@@ -15,11 +15,33 @@ At `23f180e`, the [Blood implementation](../chat_ref.blood) and [three native te
 | Support for member 17 in group 42 | `#42(_support:17)` |
 | Direct contact at the maximum signed 64-bit ID | `@9223372036854775807` |
 
-This establishes formatting only. No complete command, response decoder, peer exchange, durable store, restart or performance comparison has been demonstrated.
+This comparison establishes target formatting only.
+
+### Offline history
+
+**Stage 1 · 2026-12-28 · Windows x64 · Blood 0.0.25 (`02fef4fd`).** The [history implementation](../history.blood) and [13 history tests](../history_tests.blood) ran locally with the three existing target tests. All 16 passed on the native engine in development and release modes. The two [README examples](../README.md#request-and-decode-history) also passed in a separate native run.
+
+**Audit correction.** A received item could carry a sent status or content tag. The pinned [item](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L258-L262), [status](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L958-L967) and [content](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages/CIContent.hs#L142-L175) share a direction. The decoder now rejects conflicting or unknown status and content tags across the entire page. Eight regression cases place the invalid item after a valid one.
+
+| Reference and case | Observed in Blood |
+| --- | --- |
+| [`APIGetChat`](sdk-7.1.3/commands.md#apigetchat) and the [five page forms](sdk-7.1.3/variants.md#chatpagination) | All 25 combinations matched independently specified local text. Each pair decoded both an empty page without navigation and a populated page with navigation. |
+| [Filter and search placement](sdk-7.1.3/syntax.md#worked-history-trace) | All eight content tags appeared before paging. Search followed paging. Omitted and empty search differed. Leading spaces, Unicode and command-like text survived. |
+| [`apiChat`](sdk-7.1.3/messages.md#response-apichat), [items](sdk-7.1.3/records.md#chatitem), [statistics](sdk-7.1.3/records.md#chatstats) and [navigation](sdk-7.1.3/records.md#navigationinfo) | Preserved item order, all seven direction variants, zero navigation counters and integer IDs through `9223372036854775807`. Rejected integer overflow, invalid types, partial navigation and a malformed second item. |
+| [Chat identity](sdk-7.1.3/records.md#chatinfo_group) and [support member](sdk-7.1.3/records.md#groupchatscopeinfo_membersupport) | Rejected all 20 off-diagonal target pairs sharing ID 42. Also refused another member or group, ambiguous scope, another user, an inactive user, a foreign note folder, a remote host and a stale session. |
+| [Envelopes and errors](sdk-7.1.3/native.md#request-and-event-envelopes) | Outer errors failed with `ApiError`. A synthetic `chatCmdError` returned `CommandError`. `chatError` and `apiChats` were unexpected results. Neither singular error tag was observed from a running core. |
+
+**Input policy.** IDs use signed 64-bit storage and must be nonnegative for this decimal command. Counts range from zero through 1,000. Search is limited to 4,096 UTF-8 bytes. Embedded NUL and trailing whitespace fail explicitly. These are Vena limits for offline comparisons. The pinned [parser](sdk-7.1.3/raw.md#input-boundaries) can lose part of those inputs.
+
+**Decoding policy.** Accept one local JSON envelope of at most 1 MiB, 32 levels of nesting and 2,048 items. The item ceiling is independent of requested count. Reject duplicate keys, lone surrogate escapes, conflicting result and error fields, and unexpected fields on the chat identity or support wrapper. Python gives a dictionary result precedence when both fields occur. Vena rejects that ambiguity.
+
+Require an active `user.userId` matching the supplied session, an exact target, a list of items, all five statistics and both navigation counters when present. Items project the direction, ID, timestamp, display text and status. The user, chat info and item objects remain available as decoded JSON, including nested content. Only the fields used by the history path receive schema checks. Timestamps and every nested SDK variant have yet to be independently validated. Error families omit raw details.
+
+**Limits of the evidence.** These are declaration-derived commands and synthetic responses. The decoder depends on the caller for the current session generation and request association. No SDK or core was launched for Stage 1. Query selection, permissions, [support attention changes](sdk-7.1.3/raw.md#history-and-tags), durable state, restart, delivery and performance remain unverified.
 
 ## Reference contract
 
-The versioned inventory comes from the installed [official Python SDK](https://github.com/simplex-chat/simplex-chat/tree/stable/packages/simplex-chat-python), distribution `simplex-chat==7.1.3`. Its `_version.py` selects `core-7.1.3.0`. The upstream links on this page are navigation aids and can move. Use the pinned package and record the artifact digest, source revision and target platform when reproducing a result.
+The [SDK source map](sdk-7.1.3/README.md) covers `simplex-chat==7.1.3` and `core-7.1.3.0`. On 2026-12-28 all 15 installed Python files matched the [published source revision](sdk-7.1.3/README.md#module-audit) by Git blob ID. [Package and core identities](sdk-7.1.3/README.md#source-identity) include the registry revisions and published archive digests. The source audit was static.
 
 | Inventory key | Count | How to identify the surface in the pinned package |
 | --- | ---: | --- |
@@ -32,7 +54,7 @@ Count each list separately. For example, `newChatItems` can be a response or an 
 
 ## Capability map
 
-Each pinned command appears once below. The stage numbers refer to the [build order](../PLAN.md#build-order). A row groups planned work and may span several demonstrations. All complete commands remain open.
+Each generated command appears once below. See the [command catalogue](sdk-7.1.3/commands.md) for field definitions, local text and response alternatives, and the [helper map](sdk-7.1.3/helpers.md) for actual calls. Stage numbers refer to the [build order](../PLAN.md#build-order). Only `APIGetChat` has offline request and response coverage. Execution remains open for every command.
 
 | Family | Stages | Reference commands | Key comparison |
 | --- | --- | --- | --- |
@@ -53,10 +75,10 @@ Each pinned command appears once below. The stage numbers refer to the [build or
 ## Beyond the command list
 
 - **Input and output shapes.** Follow nested variants, optional values, defaults and error families. Preserve signed 64-bit IDs. Compare typed data semantically, including the difference between omitted and empty values. Compare exact bytes where the protocol requires them.
-- **Raw commands.** The reference accepts command strings through `send_chat_cmd`. Inventory the accepted grammar of the pinned core independently of generated classes. Start with unlisted operations such as `/_get tags` and `/_temp_folder`. Confirm syntax and effects in an isolated reference run before claiming support. Share the typed executor and authorization checks.
-- **Client and bot behavior.** Cover initialization, start, stop, close, cancellation, event iteration, message filters, handler ordering, middleware, replies, timeouts and exceptions. Check the return values and side effects of each of the 56 helpers. Add lifecycle methods without the `api_` prefix separately.
-- **Files and storage.** Include image resizing, file read and write, encrypted storage, send and receive cancellation, recovery and migration decisions. Track SQLite and PostgreSQL separately. The upstream [package guide](https://github.com/simplex-chat/simplex-chat/tree/stable/packages/simplex-chat-python) lists the PostgreSQL reference build for Linux x86-64. Verify actual releases before extending platform claims.
-- **Known declaration questions.** The 7.1.3 serializer for `Connect` omits its declared `incognito` field. The `APIRejectContact` serializer omits `notify`. Record intended behavior, emitted text and observed peer effect separately. Do not assume either option took effect or advertise privacy based on a field name.
+- **Raw commands.** The [grammar guide](sdk-7.1.3/raw.md) and [native index](sdk-7.1.3/core-index.md) cover the pinned parser, including `/_get tags`, `/_temp_folder` and the [member-contact helper](sdk-7.1.3/raw.md#member-contact-acceptance) missing from the generated command list. Confirm effects in isolated reference runs before claiming support. Share the typed executor and authorization checks.
+- **Client and bot behavior.** Exercise the [client flow](sdk-7.1.3/client.md), [helper return paths](sdk-7.1.3/helpers.md) and [controller lifecycle](sdk-7.1.3/helpers.md#controller-lifecycle) separately. Check cancellation, callback order, timeouts, exceptions and side effects against isolated reference observations.
+- **Files and storage.** Include image resizing, file read and write, encrypted storage, send and receive cancellation, recovery and migration decisions. Track SQLite and PostgreSQL separately. The [pinned loader](sdk-7.1.3/native.md#native-loader-and-installation) selects the PostgreSQL reference build only for Linux x86-64 under normal resolution. Verify actual releases before extending platform claims.
+- **Known differences.** See [serializer omissions and defaults](sdk-7.1.3/syntax.md#differences-to-retain), [generated and native error differences](sdk-7.1.3/native.md#request-and-event-envelopes) and [waiter correlation](sdk-7.1.3/client.md#connection-and-reply-waits). Record declared behavior, emitted text and observed effects separately. Do not advertise privacy based on a field name.
 
 ## How to record a result
 

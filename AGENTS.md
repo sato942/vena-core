@@ -19,10 +19,23 @@ The check is read-only. Keep builds on the project pin unless an upgrade is in s
 | Document | When to use it |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Begin with the [Blood version and capability check](#start-every-development-cycle-with-blood), then follow the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |
-| [README.md](README.md) | Check what works today, [build and test](README.md#build-and-test) the library or try the [chat reference example](README.md#address-a-conversation). |
+| [README.md](README.md) | Check what works today, [build and test](README.md#build-and-test) the library or try the [chat reference](README.md#address-a-conversation) and [offline history](README.md#request-and-decode-history) examples. |
 | [PLAN.md](PLAN.md) | Find the [first change](PLAN.md#first-change), [architecture](PLAN.md#architecture), [build order](PLAN.md#build-order), [peer demonstration](PLAN.md#first-peer-demonstration), [benchmarks](PLAN.md#performance) and [completion criteria](PLAN.md#what-counts-as-complete). |
 | [docs/compatibility.md](docs/compatibility.md) | Review [verified behavior](docs/compatibility.md#verified-behavior), [command coverage](docs/compatibility.md#capability-map), [open dependencies](docs/compatibility.md#open-dependencies) and [protocol sources](docs/compatibility.md#protocol-references). Use the [evidence format](docs/compatibility.md#how-to-record-a-result) for new results. |
 | [docs/python-sdk-7.1.3.json](docs/python-sdk-7.1.3.json) | Look up the pinned Python SDK and core versions, command names, response and event tags, and async helpers. This inventory describes the reference SDK. |
+| [SDK 7.1.3 source map](docs/sdk-7.1.3/README.md) | Start here for exports, coverage, the exact package and core commits, source hashes and verification limits. |
+| [Callable signatures](docs/sdk-7.1.3/signatures.md) | Look up parameters, defaults, overloads and result annotations by module. |
+| [ChatApi behavior](docs/sdk-7.1.3/helpers.md) | Trace lifecycle, each helper, raw exceptions and return transformations. |
+| [Client and Bot](docs/sdk-7.1.3/client.md) | Check profile synchronization, dispatch, filters, middleware, waiters and utilities. |
+| [Generated commands](docs/sdk-7.1.3/commands.md) | Find each input record, formatter template, network label and response alternatives. |
+| [Serialization](docs/sdk-7.1.3/syntax.md) | Read the template notation, type formatters, role restrictions and serializer differences. |
+| [Responses and events](docs/sdk-7.1.3/messages.md) | Look up the two tag namespaces and exact payload fields. |
+| [Event meanings](docs/sdk-7.1.3/events.md) | Distinguish asynchronous signals, correlation and observation limits. |
+| [Record fields](docs/sdk-7.1.3/records.md) | Find required and optional keys, type annotations and nested records. |
+| [Unions and literals](docs/sdk-7.1.3/variants.md) | Resolve alternatives, enumerations and discriminators. |
+| [Native boundary](docs/sdk-7.1.3/native.md) | Review errors, envelopes, migration, file and image operations and loader behavior. |
+| [Raw parser guide](docs/sdk-7.1.3/raw.md) | Find raw command families, scope, default values and side effects beyond generated commands. |
+| [Native constructor index](docs/sdk-7.1.3/core-index.md) | Cross-reference native commands, responses and events with parser alternatives and Python declarations. |
 
 When adding, renaming, moving or removing a document or reference inventory, update this map in the same change. Check that every project document has a direct relative link here and that all links and section anchors resolve.
 
@@ -41,9 +54,9 @@ When adding, renaming, moving or removing a document or reference inventory, upd
 
 1. Run `git status -sb --untracked-files=all` in this repository. Preserve uncommitted work. Do not edit sibling projects.
 2. Use the [document map](#document-map) to read the relevant guidance before editing. Follow the user's current scope. A planned feature does not authorize deployment or additional work.
-3. Consult [the pinned inventory](docs/python-sdk-7.1.3.json) and the relevant upstream declarations before making a compatibility claim. Keep each new reference version in a separate file.
+3. Consult [the pinned inventory](docs/python-sdk-7.1.3.json), the [versioned source map](docs/sdk-7.1.3/README.md) and the relevant upstream declarations before making a compatibility claim. Keep each new reference version separate.
 
-For the current implementation, see [chat_ref.blood](chat_ref.blood) and its [native tests](chat_ref_tests.blood).
+For the current implementation, see [chat references](chat_ref.blood) and [their tests](chat_ref_tests.blood), then [offline history](history.blood), the [25-case matrix and decoder tests](history_tests.blood) and [the verified limits](docs/compatibility.md#offline-history).
 
 ## Design rules
 

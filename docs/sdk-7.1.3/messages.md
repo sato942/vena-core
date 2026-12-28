@@ -1,0 +1,665 @@
+# Responses and events
+
+[SDK map](README.md) · [Commands](commands.md) · [Event handling](client.md) · [Types](records.md)
+
+Each [response](#responses) or [event](#events) heading gives the exact required string in the `type` field. Each entry identifies the source, record class and all remaining fields. A question mark marks an optional key. `CR.ChatResponse` and `CEvt.ChatEvent` are separate unions, even for identical tags. Their respective `_Tag` literals list these headings in order.
+
+The [event decorator](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L410) has one positional tag overload per event, plus a string fallback over `ChatEvent`. Each returns a decorator that preserves an asynchronous handler receiving the matching record and returning no value. See [event meanings](events.md) and [dispatch order](client.md#event-dispatch).
+
+## Responses
+
+### Response acceptingContactRequest
+
+[L7](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L7) · `AcceptingContactRequest` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+Declared by [APIAcceptContact](commands.md#apiacceptcontact)
+
+### Response activeUser
+
+[L12](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L12) · `ActiveUser` · `user: User` → [User](records.md#user)
+
+Declared by [ShowActiveUser](commands.md#showactiveuser), [CreateActiveUser](commands.md#createactiveuser), [APISetActiveUser](commands.md#apisetactiveuser)
+
+### Response apiChat
+
+[L16](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L16) · `ApiChat` · `user: User` → [User](records.md#user) · `chat: AChat` → [AChat](records.md#achat) · `navInfo?: NavigationInfo` → [NavigationInfo](records.md#navigationinfo)
+
+Declared by [APIGetChat](commands.md#apigetchat)
+
+### Response chatItemInfo
+
+[L22](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L22) · `ChatItemInfo` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem) · `chatItemInfo: ChatItemInfo` → [ChatItemInfo](records.md#chatiteminfo)
+
+Declared by [APIGetChatItemInfo](commands.md#apigetchatiteminfo)
+
+### Response chatItemNotChanged
+
+[L28](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L28) · `ChatItemNotChanged` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+Declared by [APIUpdateChatItem](commands.md#apiupdatechatitem)
+
+### Response chatItemReaction
+
+[L33](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L33) · `ChatItemReaction` · `user: User` → [User](records.md#user) · `added: bool` · `reaction: ACIReaction` → [ACIReaction](records.md#acireaction)
+
+Declared by [APIChatItemReaction](commands.md#apichatitemreaction)
+
+### Response chatItemUpdated
+
+[L39](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L39) · `ChatItemUpdated` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+Declared by [APIUpdateChatItem](commands.md#apiupdatechatitem)
+
+### Response chatItemsDeleted
+
+[L44](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L44) · `ChatItemsDeleted` · `user: User` → [User](records.md#user) · `chatItemDeletions: list[ChatItemDeletion]` → [ChatItemDeletion](records.md#chatitemdeletion) · `byUser: bool` · `timed: bool`
+
+Declared by [APIDeleteChatItem](commands.md#apideletechatitem), [APIDeleteMemberChatItem](commands.md#apideletememberchatitem)
+
+### Response chatMsgContent
+
+[L51](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L51) · `ChatMsgContent` · `user: User` → [User](records.md#user) · `msgContent: MsgContent` → [MsgContent](variants.md#msgcontent)
+
+Declared by [APIShareMyAddress](commands.md#apisharemyaddress), [APIShareChatMsgContent](commands.md#apisharechatmsgcontent)
+
+### Response chatRunning
+
+[L56](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L56) · `ChatRunning` · No additional fields.
+
+Declared by [StartChat](commands.md#startchat)
+
+### Response chatStarted
+
+[L59](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L59) · `ChatStarted` · No additional fields.
+
+Declared by [StartChat](commands.md#startchat)
+
+### Response chatStopped
+
+[L62](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L62) · `ChatStopped` · No additional fields.
+
+Declared by [APIStopChat](commands.md#apistopchat)
+
+### Response cmdOk
+
+[L65](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L65) · `CmdOk` · `user_?: User` → [User](records.md#user)
+
+Declared by [APISetGroupCustomData](commands.md#apisetgroupcustomdata), [APISetContactCustomData](commands.md#apisetcontactcustomdata), [APISetUserAutoAcceptMemberContacts](commands.md#apisetuserautoacceptmembercontacts), [APISetUserAutoAcceptGroupInvitations](commands.md#apisetuserautoacceptgroupinvitations), [APIDeleteUser](commands.md#apideleteuser), [APISetNetworkConfig](commands.md#apisetnetworkconfig)
+
+### Response chatCmdError
+
+[L69](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L69) · `ChatCmdError` · `chatError: ChatError` → [ChatError](variants.md#chaterror)
+
+Declared by 70 generated commands. See [error envelope handling](native.md#request-and-event-envelopes).
+
+### Response connectionPlan
+
+[L73](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L73) · `ConnectionPlan` · `user: User` → [User](records.md#user) · `connLink: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink) · `planSimplexName?: SimplexNameInfo` → [SimplexNameInfo](records.md#simplexnameinfo) · `otherSimplexName?: SimplexNameInfo` → [SimplexNameInfo](records.md#simplexnameinfo) · `connectionPlan: ConnectionPlan` → [ConnectionPlan](variants.md#connectionplan)
+
+Declared by [APIConnectPlan](commands.md#apiconnectplan), [Connect](commands.md#connect)
+
+### Response contactAlreadyExists
+
+[L81](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L81) · `ContactAlreadyExists` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+Declared by [APIConnect](commands.md#apiconnect), [Connect](commands.md#connect), [APIConnectPreparedContact](commands.md#apiconnectpreparedcontact)
+
+### Response contactConnectionDeleted
+
+[L86](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L86) · `ContactConnectionDeleted` · `user: User` → [User](records.md#user) · `connection: PendingContactConnection` → [PendingContactConnection](records.md#pendingcontactconnection)
+
+Declared by [APIDeleteChat](commands.md#apideletechat)
+
+### Response contactDeleted
+
+[L91](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L91) · `ContactDeleted` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+Declared by [APIDeleteChat](commands.md#apideletechat)
+
+### Response contactInfo
+
+[L96](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L96) · `ContactInfo` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `connectionStats_?: ConnectionStats` → [ConnectionStats](records.md#connectionstats) · `customUserProfile?: Profile` → [Profile](records.md#profile)
+
+Declared by [APIContactInfo](commands.md#apicontactinfo)
+
+### Response contactPrefsUpdated
+
+[L103](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L103) · `ContactPrefsUpdated` · `user: User` → [User](records.md#user) · `fromContact: Contact` → [Contact](records.md#contact) · `toContact: Contact` → [Contact](records.md#contact)
+
+Declared by [APISetContactPrefs](commands.md#apisetcontactprefs)
+
+### Response contactRequestRejected
+
+[L109](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L109) · `ContactRequestRejected` · `user: User` → [User](records.md#user) · `contactRequest: UserContactRequest` → [UserContactRequest](records.md#usercontactrequest) · `contact_?: Contact` → [Contact](records.md#contact)
+
+Declared by [APIRejectContact](commands.md#apirejectcontact)
+
+### Response contactsList
+
+[L115](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L115) · `ContactsList` · `user: User` → [User](records.md#user) · `contacts: list[Contact]` → [Contact](records.md#contact)
+
+Declared by [APIListContacts](commands.md#apilistcontacts)
+
+### Response groupDeletedUser
+
+[L120](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L120) · `GroupDeletedUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `msgSigned: bool` · `localDeletion: bool`
+
+Declared by [APIDeleteChat](commands.md#apideletechat)
+
+### Response groupLink
+
+[L127](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L127) · `GroupLink` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink)
+
+Declared by [APIGroupLinkMemberRole](commands.md#apigrouplinkmemberrole), [APIGetGroupLink](commands.md#apigetgrouplink)
+
+### Response groupLinkCreated
+
+[L133](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L133) · `GroupLinkCreated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink)
+
+Declared by [APICreateGroupLink](commands.md#apicreategrouplink)
+
+### Response groupLinkDeleted
+
+[L139](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L139) · `GroupLinkDeleted` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
+
+Declared by [APIDeleteGroupLink](commands.md#apideletegrouplink)
+
+### Response groupCreated
+
+[L144](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L144) · `GroupCreated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
+
+Declared by [APINewGroup](commands.md#apinewgroup)
+
+### Response publicGroupCreated
+
+[L149](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L149) · `PublicGroupCreated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay)
+
+Declared by [APINewPublicGroup](commands.md#apinewpublicgroup)
+
+### Response publicGroupCreationFailed
+
+[L156](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L156) · `PublicGroupCreationFailed` · `user: User` → [User](records.md#user) · `addRelayResults: list[AddRelayResult]` → [AddRelayResult](records.md#addrelayresult)
+
+Declared by [APINewPublicGroup](commands.md#apinewpublicgroup)
+
+### Response groupRelays
+
+[L161](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L161) · `GroupRelays` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay)
+
+Declared by [APIGetGroupRelays](commands.md#apigetgrouprelays)
+
+### Response groupRelaysAdded
+
+[L167](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L167) · `GroupRelaysAdded` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay)
+
+Declared by [APIAddGroupRelays](commands.md#apiaddgrouprelays)
+
+### Response groupRelaysAddFailed
+
+[L174](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L174) · `GroupRelaysAddFailed` · `user: User` → [User](records.md#user) · `addRelayResults: list[AddRelayResult]` → [AddRelayResult](records.md#addrelayresult)
+
+Declared by [APIAddGroupRelays](commands.md#apiaddgrouprelays)
+
+### Response relayGroupAllowed
+
+[L179](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L179) · `RelayGroupAllowed` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
+
+Declared by [APIAllowRelayGroup](commands.md#apiallowrelaygroup)
+
+### Response groupMembers
+
+[L184](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L184) · `GroupMembers` · `user: User` → [User](records.md#user) · `group: Group` → [Group](records.md#group)
+
+Declared by [APIListMembers](commands.md#apilistmembers)
+
+### Response groupUpdated
+
+[L189](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L189) · `GroupUpdated` · `user: User` → [User](records.md#user) · `fromGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `toGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member_?: GroupMember` → [GroupMember](records.md#groupmember) · `msgSigned: bool`
+
+Declared by [APIUpdateGroupProfile](commands.md#apiupdategroupprofile)
+
+### Response groupsList
+
+[L197](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L197) · `GroupsList` · `user: User` → [User](records.md#user) · `groups: list[GroupInfo]` → [GroupInfo](records.md#groupinfo)
+
+Declared by [APIListGroups](commands.md#apilistgroups)
+
+### Response groupDomainVerified
+
+[L202](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L202) · `GroupDomainVerified` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `verificationFailure?: str`
+
+Declared by [APIVerifyGroupDomain](commands.md#apiverifygroupdomain)
+
+### Response invitation
+
+[L208](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L208) · `Invitation` · `user: User` → [User](records.md#user) · `connLinkInvitation: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink) · `connection: PendingContactConnection` → [PendingContactConnection](records.md#pendingcontactconnection)
+
+Declared by [APIAddContact](commands.md#apiaddcontact)
+
+### Response itemsReadForChat
+
+[L214](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L214) · `ItemsReadForChat` · `user: User` → [User](records.md#user) · `chatInfo: ChatInfo` → [ChatInfo](variants.md#chatinfo)
+
+Declared by [APIChatItemsRead](commands.md#apichatitemsread)
+
+### Response leftMemberUser
+
+[L219](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L219) · `LeftMemberUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
+
+Declared by [APILeaveGroup](commands.md#apileavegroup)
+
+### Response memberAccepted
+
+[L224](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L224) · `MemberAccepted` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+Declared by [APIAcceptMember](commands.md#apiacceptmember)
+
+### Response membersBlockedForAllUser
+
+[L230](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L230) · `MembersBlockedForAllUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `members: list[GroupMember]` → [GroupMember](records.md#groupmember) · `blocked: bool` · `msgSigned: bool`
+
+Declared by [APIBlockMembersForAll](commands.md#apiblockmembersforall)
+
+### Response membersRoleUser
+
+[L238](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L238) · `MembersRoleUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `members: list[GroupMember]` → [GroupMember](records.md#groupmember) · `toRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole) · `msgSigned: bool`
+
+Declared by [APIMembersRole](commands.md#apimembersrole)
+
+### Response networkConfig
+
+[L246](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L246) · `NetworkConfig` · `networkConfig: NetworkConfig` → [NetworkConfig](records.md#networkconfig)
+
+Declared by [APIGetNetworkConfig](commands.md#apigetnetworkconfig)
+
+### Response newChatItems
+
+[L250](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L250) · `NewChatItems` · `user: User` → [User](records.md#user) · `chatItems: list[AChatItem]` → [AChatItem](records.md#achatitem)
+
+Declared by [APISendMessages](commands.md#apisendmessages)
+
+### Response newMemberContact
+
+[L255](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L255) · `NewMemberContact` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+Declared by [APICreateMemberContact](commands.md#apicreatemembercontact)
+
+### Response newMemberContactSentInv
+
+[L262](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L262) · `NewMemberContactSentInv` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+Declared by [APISendMemberContactInvitation](commands.md#apisendmembercontactinvitation)
+
+### Response newPreparedChat
+
+[L269](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L269) · `NewPreparedChat` · `user: User` → [User](records.md#user) · `chat: AChat` → [AChat](records.md#achat)
+
+Declared by [APIPrepareContact](commands.md#apipreparecontact), [APIPrepareGroup](commands.md#apipreparegroup)
+
+### Response rcvFileAccepted
+
+[L274](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L274) · `RcvFileAccepted` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+Declared by [ReceiveFile](commands.md#receivefile)
+
+### Response rcvFileAcceptedSndCancelled
+
+[L279](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L279) · `RcvFileAcceptedSndCancelled` · `user: User` → [User](records.md#user) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer)
+
+Declared by [ReceiveFile](commands.md#receivefile)
+
+### Response rcvFileCancelled
+
+[L284](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L284) · `RcvFileCancelled` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer)
+
+Declared by [CancelFile](commands.md#cancelfile)
+
+### Response remoteCtrlConnected
+
+[L290](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L290) · `RemoteCtrlConnected` · `remoteCtrl: RemoteCtrlInfo` → [RemoteCtrlInfo](records.md#remotectrlinfo) · `compression: bool`
+
+Declared by [VerifyRemoteCtrlSession](commands.md#verifyremotectrlsession)
+
+### Response remoteCtrlConnecting
+
+[L295](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L295) · `RemoteCtrlConnecting` · `remoteCtrl_?: RemoteCtrlInfo` → [RemoteCtrlInfo](records.md#remotectrlinfo) · `ctrlAppInfo: CtrlAppInfo` → [CtrlAppInfo](records.md#ctrlappinfo) · `appVersion: str`
+
+Declared by [ConnectRemoteCtrl](commands.md#connectremotectrl)
+
+### Response sentConfirmation
+
+[L301](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L301) · `SentConfirmation` · `user: User` → [User](records.md#user) · `connection: PendingContactConnection` → [PendingContactConnection](records.md#pendingcontactconnection) · `customUserProfile?: Profile` → [Profile](records.md#profile)
+
+Declared by [APIConnect](commands.md#apiconnect), [Connect](commands.md#connect)
+
+### Response sentGroupInvitation
+
+[L307](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L307) · `SentGroupInvitation` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `contact: Contact` → [Contact](records.md#contact) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+Declared by [APIAddMember](commands.md#apiaddmember)
+
+### Response sentGroupInvitationViaGroup
+
+[L314](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L314) · `SentGroupInvitationViaGroup` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `viaGroupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `viaMember: GroupMember` → [GroupMember](records.md#groupmember)
+
+Declared by [APIAddMemberViaGroup](commands.md#apiaddmemberviagroup)
+
+### Response sentInvitation
+
+[L322](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L322) · `SentInvitation` · `user: User` → [User](records.md#user) · `connection: PendingContactConnection` → [PendingContactConnection](records.md#pendingcontactconnection) · `customUserProfile?: Profile` → [Profile](records.md#profile)
+
+Declared by [APIConnect](commands.md#apiconnect), [Connect](commands.md#connect)
+
+### Response sentInvitationToContact
+
+[L328](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L328) · `SentInvitationToContact` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `customUserProfile?: Profile` → [Profile](records.md#profile)
+
+Declared by [Connect](commands.md#connect), [APIConnectContactViaAddress](commands.md#apiconnectcontactviaaddress)
+
+### Response serviceReplyAccepted
+
+[L334](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L334) · `ServiceReplyAccepted` · `user: User` → [User](records.md#user) · `connectionId: str`
+
+Declared by [APISendServiceResponse](commands.md#apisendserviceresponse)
+
+### Response sndFileCancelled
+
+[L339](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L339) · `SndFileCancelled` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `fileTransferMeta: FileTransferMeta` → [FileTransferMeta](records.md#filetransfermeta) · `sndFileTransfers: list[SndFileTransfer]` → [SndFileTransfer](records.md#sndfiletransfer)
+
+Declared by [CancelFile](commands.md#cancelfile)
+
+### Response startedConnectionToContact
+
+[L346](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L346) · `StartedConnectionToContact` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `customUserProfile?: Profile` → [Profile](records.md#profile)
+
+Declared by [Connect](commands.md#connect), [APIConnectPreparedContact](commands.md#apiconnectpreparedcontact)
+
+### Response startedConnectionToGroup
+
+[L352](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L352) · `StartedConnectionToGroup` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `customUserProfile?: Profile` → [Profile](records.md#profile) · `relayResults: list[RelayConnectionResult]` → [RelayConnectionResult](records.md#relayconnectionresult)
+
+Declared by [Connect](commands.md#connect), [APIConnectPreparedGroup](commands.md#apiconnectpreparedgroup)
+
+### Response userAcceptedGroupSent
+
+[L359](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L359) · `UserAcceptedGroupSent` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostContact?: Contact` → [Contact](records.md#contact)
+
+Declared by [APIJoinGroup](commands.md#apijoingroup)
+
+### Response userContactLink
+
+[L365](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L365) · `UserContactLink` · `user: User` → [User](records.md#user) · `contactLink: UserContactLink` → [UserContactLink](records.md#usercontactlink)
+
+Declared by [APIShowMyAddress](commands.md#apishowmyaddress)
+
+### Response userContactLinkCreated
+
+[L370](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L370) · `UserContactLinkCreated` · `user: User` → [User](records.md#user) · `connLinkContact: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink)
+
+Declared by [APICreateMyAddress](commands.md#apicreatemyaddress)
+
+### Response userContactLinkDeleted
+
+[L375](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L375) · `UserContactLinkDeleted` · `user: User` → [User](records.md#user)
+
+Declared by [APIDeleteMyAddress](commands.md#apideletemyaddress)
+
+### Response userContactLinkUpdated
+
+[L379](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L379) · `UserContactLinkUpdated` · `user: User` → [User](records.md#user) · `contactLink: UserContactLink` → [UserContactLink](records.md#usercontactlink)
+
+Declared by [APISetAddressSettings](commands.md#apisetaddresssettings)
+
+### Response userDeletedMembers
+
+[L384](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L384) · `UserDeletedMembers` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `members: list[GroupMember]` → [GroupMember](records.md#groupmember) · `withMessages: bool` · `msgSigned: bool`
+
+Declared by [APIRemoveMembers](commands.md#apiremovemembers)
+
+### Response userProfileUpdated
+
+[L392](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L392) · `UserProfileUpdated` · `user: User` → [User](records.md#user) · `fromProfile: Profile` → [Profile](records.md#profile) · `toProfile: Profile` → [Profile](records.md#profile) · `updateSummary: UserProfileUpdateSummary` → [UserProfileUpdateSummary](records.md#userprofileupdatesummary)
+
+Declared by [APISetProfileAddress](commands.md#apisetprofileaddress), [APISetUserDomain](commands.md#apisetuserdomain), [APIUpdateProfile](commands.md#apiupdateprofile)
+
+### Response userProfileNoChange
+
+[L399](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L399) · `UserProfileNoChange` · `user: User` → [User](records.md#user)
+
+Declared by [APISetProfileAddress](commands.md#apisetprofileaddress), [APISetUserDomain](commands.md#apisetuserdomain), [APIUpdateProfile](commands.md#apiupdateprofile)
+
+### Response userServers
+
+[L403](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L403) · `UserServers` · `user: User` → [User](records.md#user) · `userServers: list[UserOperatorServers]` → [UserOperatorServers](records.md#useroperatorservers)
+
+Declared by [APIGetUserServers](commands.md#apigetuserservers)
+
+### Response usersList
+
+[L408](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L408) · `UsersList` · `users: list[UserInfo]` → [UserInfo](records.md#userinfo)
+
+Declared by [ListUsers](commands.md#listusers)
+
+### Response apiChats
+
+[L412](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L412) · `ApiChats` · `user: User` → [User](records.md#user) · `chats: list[AChat]` → [AChat](records.md#achat)
+
+Declared by [APIGetChats](commands.md#apigetchats)
+
+## Events
+
+### Event contactConnected
+
+[L8](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L8) · `ContactConnected` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `userCustomProfile?: Profile` → [Profile](records.md#profile)
+
+### Event contactUpdated
+
+[L14](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L14) · `ContactUpdated` · `user: User` → [User](records.md#user) · `fromContact: Contact` → [Contact](records.md#contact) · `toContact: Contact` → [Contact](records.md#contact)
+
+### Event contactDeletedByContact
+
+[L20](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L20) · `ContactDeletedByContact` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+### Event receivedContactRequest
+
+[L25](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L25) · `ReceivedContactRequest` · `user: User` → [User](records.md#user) · `contactRequest: UserContactRequest` → [UserContactRequest](records.md#usercontactrequest) · `chat_?: AChat` → [AChat](records.md#achat)
+
+### Event newMemberContactReceivedInv
+
+[L31](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L31) · `NewMemberContactReceivedInv` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event contactSndReady
+
+[L38](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L38) · `ContactSndReady` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+### Event newChatItems
+
+[L43](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L43) · `NewChatItems` · `user: User` → [User](records.md#user) · `chatItems: list[AChatItem]` → [AChatItem](records.md#achatitem)
+
+### Event chatItemReaction
+
+[L48](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L48) · `ChatItemReaction` · `user: User` → [User](records.md#user) · `added: bool` · `reaction: ACIReaction` → [ACIReaction](records.md#acireaction)
+
+### Event chatItemsDeleted
+
+[L54](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L54) · `ChatItemsDeleted` · `user: User` → [User](records.md#user) · `chatItemDeletions: list[ChatItemDeletion]` → [ChatItemDeletion](records.md#chatitemdeletion) · `byUser: bool` · `timed: bool`
+
+### Event chatItemUpdated
+
+[L61](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L61) · `ChatItemUpdated` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+### Event groupChatItemsDeleted
+
+[L66](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L66) · `GroupChatItemsDeleted` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `chatItemIDs: list[int]` (int64) · `byUser: bool` · `member_?: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event chatItemsStatusesUpdated
+
+[L74](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L74) · `ChatItemsStatusesUpdated` · `user: User` → [User](records.md#user) · `chatItems: list[AChatItem]` → [AChatItem](records.md#achatitem)
+
+### Event receivedGroupInvitation
+
+[L79](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L79) · `ReceivedGroupInvitation` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `contact: Contact` → [Contact](records.md#contact) · `fromMemberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole) · `memberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole)
+
+### Event receivedGroupInvitationViaGroup
+
+[L87](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L87) · `ReceivedGroupInvitationViaGroup` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `viaGroupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `viaMember: GroupMember` → [GroupMember](records.md#groupmember) · `fromMemberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole) · `memberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole)
+
+### Event userJoinedGroup
+
+[L96](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L96) · `UserJoinedGroup` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostMember: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event groupUpdated
+
+[L102](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L102) · `GroupUpdated` · `user: User` → [User](records.md#user) · `fromGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `toGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member_?: GroupMember` → [GroupMember](records.md#groupmember) · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event joinedGroupMember
+
+[L110](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L110) · `JoinedGroupMember` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event memberRole
+
+[L116](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L116) · `MemberRole` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `byMember: GroupMember` → [GroupMember](records.md#groupmember) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `fromRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole) · `toRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole) · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event deletedMember
+
+[L126](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L126) · `DeletedMember` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `byMember: GroupMember` → [GroupMember](records.md#groupmember) · `deletedMember: GroupMember` → [GroupMember](records.md#groupmember) · `withMessages: bool` · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event leftMember
+
+[L135](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L135) · `LeftMember` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event deletedMemberUser
+
+[L142](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L142) · `DeletedMemberUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `withMessages: bool` · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event groupDeleted
+
+[L150](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L150) · `GroupDeleted` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event connectedToGroupMember
+
+[L157](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L157) · `ConnectedToGroupMember` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `memberContact?: Contact` → [Contact](records.md#contact)
+
+### Event memberAcceptedByOther
+
+[L164](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L164) · `MemberAcceptedByOther` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `acceptingMember: GroupMember` → [GroupMember](records.md#groupmember) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event memberBlockedForAll
+
+[L171](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L171) · `MemberBlockedForAll` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `byMember: GroupMember` → [GroupMember](records.md#groupmember) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `blocked: bool` · `msgSigned?: MsgSigStatus` → [MsgSigStatus](variants.md#msgsigstatus)
+
+### Event groupMemberUpdated
+
+[L180](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L180) · `GroupMemberUpdated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `fromMember: GroupMember` → [GroupMember](records.md#groupmember) · `toMember: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event groupLinkDataUpdated
+
+[L187](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L187) · `GroupLinkDataUpdated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay) · `relaysChanged: bool`
+
+### Event groupRelayUpdated
+
+[L195](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L195) · `GroupRelayUpdated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member: GroupMember` → [GroupMember](records.md#groupmember) · `groupRelay: GroupRelay` → [GroupRelay](records.md#grouprelay)
+
+### Event rcvFileDescrReady
+
+[L202](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L202) · `RcvFileDescrReady` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer) · `rcvFileDescr: RcvFileDescr` → [RcvFileDescr](records.md#rcvfiledescr)
+
+### Event rcvFileComplete
+
+[L209](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L209) · `RcvFileComplete` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+### Event sndFileCompleteXFTP
+
+[L214](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L214) · `SndFileCompleteXFTP` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem) · `fileTransferMeta: FileTransferMeta` → [FileTransferMeta](records.md#filetransfermeta)
+
+### Event rcvFileStart
+
+[L220](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L220) · `RcvFileStart` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+### Event rcvFileSndCancelled
+
+[L225](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L225) · `RcvFileSndCancelled` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer)
+
+### Event rcvFileAccepted
+
+[L231](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L231) · `RcvFileAccepted` · `user: User` → [User](records.md#user) · `chatItem: AChatItem` → [AChatItem](records.md#achatitem)
+
+### Event rcvFileError
+
+[L236](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L236) · `RcvFileError` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `agentError: AgentErrorType` → [AgentErrorType](variants.md#agenterrortype) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer)
+
+### Event rcvFileWarning
+
+[L243](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L243) · `RcvFileWarning` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `agentError: AgentErrorType` → [AgentErrorType](variants.md#agenterrortype) · `rcvFileTransfer: RcvFileTransfer` → [RcvFileTransfer](records.md#rcvfiletransfer)
+
+### Event sndFileError
+
+[L250](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L250) · `SndFileError` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `fileTransferMeta: FileTransferMeta` → [FileTransferMeta](records.md#filetransfermeta) · `errorMessage: str`
+
+### Event sndFileWarning
+
+[L257](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L257) · `SndFileWarning` · `user: User` → [User](records.md#user) · `chatItem_?: AChatItem` → [AChatItem](records.md#achatitem) · `fileTransferMeta: FileTransferMeta` → [FileTransferMeta](records.md#filetransfermeta) · `errorMessage: str`
+
+### Event acceptingContactRequest
+
+[L264](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L264) · `AcceptingContactRequest` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+### Event acceptingBusinessRequest
+
+[L269](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L269) · `AcceptingBusinessRequest` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
+
+### Event contactConnecting
+
+[L274](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L274) · `ContactConnecting` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
+
+### Event businessLinkConnecting
+
+[L279](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L279) · `BusinessLinkConnecting` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostMember: GroupMember` → [GroupMember](records.md#groupmember) · `fromContact: Contact` → [Contact](records.md#contact)
+
+### Event joinedGroupMemberConnecting
+
+[L286](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L286) · `JoinedGroupMemberConnecting` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostMember: GroupMember` → [GroupMember](records.md#groupmember) · `member: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event groupLinkConnecting
+
+[L293](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L293) · `GroupLinkConnecting` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostMember: GroupMember` → [GroupMember](records.md#groupmember)
+
+### Event hostConnected
+
+[L299](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L299) · `HostConnected` · `protocol: str` · `transportHost: str`
+
+### Event hostDisconnected
+
+[L304](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L304) · `HostDisconnected` · `protocol: str` · `transportHost: str`
+
+### Event subscriptionStatus
+
+[L309](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L309) · `SubscriptionStatus` · `server: str` · `subscriptionStatus: SubscriptionStatus` → [SubscriptionStatus](variants.md#subscriptionstatus) · `connections: list[str]`
+
+### Event serviceRequest
+
+[L315](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L315) · `ServiceRequest` · `user: User` → [User](records.md#user) · `requestId: str` · `signerKey?: str` · `requestData: dict[str, object]`
+
+### Event serviceReplySent
+
+[L322](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L322) · `ServiceReplySent` · `connectionId: str`
+
+### Event remoteCtrlSessionCode
+
+[L326](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L326) · `RemoteCtrlSessionCode` · `remoteCtrl_?: RemoteCtrlInfo` → [RemoteCtrlInfo](records.md#remotectrlinfo) · `sessionCode: str`
+
+### Event remoteCtrlStopped
+
+[L331](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L331) · `RemoteCtrlStopped` · `rcsState: RemoteCtrlSessionState` → [RemoteCtrlSessionState](variants.md#remotectrlsessionstate) · `rcStopReason: RemoteCtrlStopReason` → [RemoteCtrlStopReason](variants.md#remotectrlstopreason)
+
+### Event messageError
+
+[L336](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L336) · `MessageError` · `user: User` → [User](records.md#user) · `severity: str` · `errorMessage: str`
+
+### Event chatError
+
+[L342](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L342) · `ChatError` · `chatError: ChatError` → [ChatError](variants.md#chaterror)
+
+### Event chatErrors
+
+[L346](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L346) · `ChatErrors` · `chatErrors: list[ChatError]` → [ChatError](variants.md#chaterror)

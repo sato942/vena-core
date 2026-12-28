@@ -1,0 +1,104 @@
+# SimpleX Python SDK 7.1.3 reference
+
+[Project](../../README.md) · [Compatibility evidence](../compatibility.md) · [Original name inventory](../python-sdk-7.1.3.json) · [Implementation plan](../../PLAN.md)
+
+This is the source map for `simplex-chat==7.1.3` with `core-7.1.3.0`. It covers all 15 Python modules in the published package, including the generated schema, callable surface and native boundary. The tables describe the reference SDK. See [verified behavior](../compatibility.md#verified-behavior) for Vena Core's local target formatting and offline history support.
+
+## Find an operation
+
+| Question | Start here |
+| --- | --- |
+| What can an application call, with which defaults and result types? | [Callable signatures](signatures.md) and [ChatApi behavior](helpers.md) |
+| What goes into a command and which responses can it return? | [75 generated commands](commands.md), [format notation and nine type serializers](syntax.md) |
+| How does a result differ from a later event or error? | [Response and event fields](messages.md), [event meanings](events.md), [exceptions and envelopes](native.md#errors) |
+| What does a nested value contain? | [715 record definitions](records.md) and [195 unions and literal aliases](variants.md) |
+| How do profiles, bots, handlers, filters and waits work? | [Client and Bot](client.md), including [eleven utilities](client.md#utilities) |
+| Where do stores, migration, files and images enter? | [Native boundary](native.md) |
+| What can raw text reach beyond the Python declarations? | [Parser guide](raw.md) and [native command, response and event index](core-index.md) |
+
+For example, trace history from [the helper](helpers.md#chats-and-custom-data) to [APIGetChat](commands.md#apigetchat), [pagination](variants.md#chatpagination), [the local format](syntax.md#worked-history-trace), [the core read](raw.md#history-and-tags), [apiChat](messages.md#response-apichat) and [AChat](records.md#achat). The helper discards navigation. A support read can affect stored attention. These differences matter when choosing which behavior to compare.
+
+## Public exports
+
+The package [root](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/__init__.py) exports 34 names. The groups below account for every entry in its explicit export list. The generated modules live under the separate [types namespace](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/__init__.py).
+
+| Owner | Root exports |
+| --- | --- |
+| Client identity and execution | `Client`, `Bot`, `Profile`, `BotProfile`, `BotCommand` |
+| Messages | `Message`, `TextMessage`, `LinkMessage`, `ImageMessage`, `VideoMessage`, `VoiceMessage`, `FileMessage`, `ReportMessage`, `ChatMessage`, `UnknownMessage` |
+| Registration | `MessageHandler`, `CommandHandler`, `EventHandler`, `Middleware`, `ParsedCommand` |
+| Controller and storage | `ChatApi`, `Db`, `SqliteDb`, `PostgresDb`, `ConnReqType`, `MigrationConfirmation`, `CryptoArgs` |
+| Exceptions | `ChatError`, `ChatAPIError`, `ChatCommandError`, `ContactAlreadyExistsError`, `ChatInitError` |
+| Metadata and utilities | `__version__`, `util` |
+
+`client` exports the identity, message and handler names except `Bot` and `BotCommand`. `bot` re-exports them and adds those two. `types` exposes `T` (records and aliases), `CC` (commands), `CR` (responses) and `CEvt` (events). Module-level interfaces such as `core.ImageSize` and `filters.compile_message_filter` are documented even though absent from the root list.
+
+## Coverage and limits
+
+| Source boundary | Indexed surface | Interpretation |
+| --- | --- | --- |
+| Handwritten SDK | 189 signature rows across eight modules | Includes constructors, accessors, private functions, overloads and implementations. Nested worker and decorator closures are described with their owner. Count unique public operations separately. |
+| ChatApi | 56 asynchronous `api_*` helpers and six other public async methods | 50 distinct generated operations have a convenience method or hand-built equivalent. Five helpers compose other helpers and one uses an additional raw operation. [25 generated operations](helpers.md#commands-without-a-convenience-method) have no `api_*` counterpart. |
+| CC | 75 input records, 164 fields, 75 serializers and 75 response aliases | The declared response alternatives collectively reference all 73 CR classes. Two declared flags never appear in their serializers. |
+| CR and CEvt | 73 response records with 264 fields, 54 event records with 234 fields | Counts include each required `type` discriminator. Each namespace adds a union and tag list. The event decorator has 54 tag-specific overloads and a generic one. |
+| T | 715 records with 1,737 fields, 69 record aliases/unions and 126 literal aliases | Includes 714 class declarations and the functional [SegmentRange](records.md#segmentrange) record. Of the literals, 69 are discriminator lists. |
+| Pinned native core | 357 command, 158 response and 110 event constructors across conditional branches | Name matches cover 75 CC, 72 CR and 53 CEvt records. Native types can carry different fields. Native counts include internal and platform-specific cases, including a filtered terminal event. |
+
+**Three boundaries matter for parity.** [Member-contact acceptance](raw.md#member-contact-acceptance) bypasses CC and CR. [Errors](native.md#request-and-event-envelopes) may travel outside generated tags. [Connection and reply waits](client.md#connection-and-reply-waits) use weak correlation. Retain evidence of the Python behavior without weakening Vena's profile and target isolation.
+
+## Implementation boundaries
+
+These are responsibility assignments from the [project plan](../../PLAN.md#build-order). The [offline history checks](../compatibility.md#offline-history) cover one request and its response boundary. Executing the read, persisting changes and observing live behavior remain open.
+
+| Reference capability | Vena responsibility | Evidence still needed |
+| --- | --- | --- |
+| Commands, results, events, nested types and errors | Typed operations and bounded local encoders and decoders | Accepted and rejected fixtures, omitted versus empty fields and unknown alternatives. Start with scoped history. |
+| ChatApi and client lifecycle | Profile owner, storage services, subscriptions and shutdown | Exclusive open, two users with identical local IDs, cancellation, failed stop and durable reopen. |
+| Messaging, contacts, settings and waits | Chat engine, agent and protocol clients | Both invitation directions, sender acceptance, peer observation, history and delayed or duplicate events. |
+| Bot support, middleware, filters and utilities | SDK-level dispatch and helpers | Callback order, timeout, concurrent waits and failure isolation. Application moderation policy stays outside. |
+| Groups, support, public groups and relays | Membership and authorization checks | Separate observations from the owner, intended member and uninvolved peer, including stale roles and private scope. |
+| Files, images and encrypted storage | File lifecycle, protected storage and transport services | Byte equality, destination behavior, transfer interruptions, cancellation and restart. |
+| Raw operations, remote control, backend and host differences | Compatibility boundary with the same authorization path | Verify exact backend availability and permitted effects per operation. Raw text must not bypass scope checks. |
+
+## Source identity
+
+Checked on **2026-12-28** on Windows x64. The upstream [release registry](https://github.com/simplex-chat/simplex-chat-libs/blob/c239f3323a1fa4e705c11f2f7c4efb383e154d7a/releases.toml#L1-L24) identifies different revisions for the package and core.
+
+| Component | Pinned identity |
+| --- | --- |
+| Python package | [b7b05a261860395c234528ecb09d31b99d38ec8d](https://github.com/simplex-chat/simplex-chat/tree/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python) for 7.1.3, Python 3.11 or later, metadata license `AGPL-3.0-only` |
+| Native libraries | [9764699e0fca7c6d226331f3043aadf80ba3a945](https://github.com/simplex-chat/simplex-chat/tree/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat) for core-7.1.3.0, selected by the [package pin and platform hashes](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/_version.py#L7-L16) |
+| PyPI wheel | `simplex_chat-7.1.3-py3-none-any.whl`, SHA-256 `7b98f8ecc1e24fbf1b2d171297ed23031ac46d3b90f435b6e9f2de23fc8e38ed` |
+| PyPI source archive | `simplex_chat-7.1.3.tar.gz`, SHA-256 `6b62ed16510260762dba771700a3dee847cf3234aced2a849ce2bb22b803aa30` |
+
+Archive digests are the [PyPI release metadata](https://pypi.org/pypi/simplex-chat/7.1.3/json) values. The archives were not downloaded or rehashed. The similarly named [app tag](https://github.com/simplex-chat/simplex-chat/blob/v7.1.3/packages/simplex-chat-python/src/simplex_chat/_version.py#L7-L8) selects Python 7.1.0b6.post2 and a different core. Use the package commit for every Python line reference here.
+
+### Module audit
+
+Git blob IDs computed without filters from the installed package matched the published source for every Python file. Paths are relative to `simplex_chat`. The table records the full identities so a later comparison can detect changes even if a package label is reused.
+
+| Module | Git blob | Mapped responsibility |
+| --- | --- | --- |
+| [`__init__.py`](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/__init__.py) | `a60e60c82049a5b9b29f5756dde68cc84b04c836` | [Exports](#public-exports) |
+| [`__main__.py`](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/__main__.py) | `d14fa377b04da4dd19e202a48c953b0708c2ba3a` | [Installer](native.md#native-loader-and-installation) |
+| [_native.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/_native.py) | `73a3eb60bca54c60b4b48daf9e74441b46a4149e` | [Platform and backend selection](native.md#native-loader-and-installation) |
+| [_version.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/_version.py) | `1ca921507141f07d6a2bb217444bd56cc7fd2ffb` | [Version and archive pins](#source-identity) |
+| [api.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/api.py) | `62dec42292bf6b96d707c6d039c980dde431a6c8` | [Controller and 56 helpers](helpers.md) |
+| [bot.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/bot.py) | `2bc17f7f5dfd8393ef67d376f1b0f2df05d9b20f` | [Bot settings and profile](client.md#profile-and-address-synchronization) |
+| [client.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/client.py) | `476dd70ac3dd0e1958c9ed227bd19bf30bc29910` | [Lifecycle and dispatch](client.md) |
+| [core.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/core.py) | `a2ac7242e0a89ddb9f0751de759aa19ec7e07cfa` | [Errors, migration, files and images](native.md) |
+| [filters.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/filters.py) | `a119ede25aeb25d9292784369c0e1e804d46dd82` | [Filter semantics](client.md#filters) |
+| [util.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/util.py) | `92f2fa52cfe3b3bad8d5fa2de49aac4234c1eee1` | [Utility behavior](client.md#utilities) |
+| [`types/__init__.py`](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/__init__.py) | `4d21965dd460da2f9f67a53a41790d3bfff90bef` | [Namespace exports](#public-exports) |
+| [types/_commands.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py) | `6c50c1bae656a1601f68390138765ca3f304c644` | [Inputs, local text and response alternatives](commands.md) |
+| [types/_events.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py) | `13f6d5cb6e89a7ada54af6bf823f8f6fdc39eec5` | [Events and handler overloads](messages.md#events) |
+| [types/_responses.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py) | `f76c6c53427f4f57a6087afac8872c09d5cca484` | [Response payloads](messages.md#responses) |
+| [types/_types.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py) | `255be167537a122ae60a72d04ee92c8c4fbcb4de` | [Records](records.md), [alternatives](variants.md) and [type serializers](syntax.md#the-nine-type-formatters) |
+
+## Verification boundary
+
+This is a static snapshot. A temporary Blood reader extracted names, field annotations, signatures, alternatives and source locations. Command notation and behavior summaries were reviewed against the pinned declarations and bodies. The native cross-reference links constructors and parser branches at the recorded revision. The SDK was never imported or executed for this audit. No account, bot profile, database, library installation or live peer was used.
+
+**Snapshot check on 2026-12-28.** Blood 0.0.25 checked the four original name lists against the installed declarations and the resulting pages, enumerated the 34 root exports, checked signature locations and verified that every record and alias had an entry. The check accounted for all 625 rows in the native index, including the generated error names that lack direct native counterparts. It resolved 2,366 relative link occurrences across 17 Markdown files with no missing files or anchors. External links were excluded from that count. These numbers describe this revision only.
+
+For a later version, retain this directory. Pin both release revisions, compare the installed source blobs, capture a separate inventory and check names, fields, defaults, helper behavior, parser branches and cross-links again. Record runtime comparisons in the [evidence ledger](../compatibility.md#how-to-record-a-result).

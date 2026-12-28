@@ -1,0 +1,313 @@
+namespace vena_core
+
+priv fn test_session() -> HistorySession {
+    HistorySession { user_id: 7, generation: 3 }
+}
+
+priv fn request(target: ChatRef) -> HistoryRequest {
+    HistoryRequest { session: test_session(), target, page: .Last(20) }
+}
+
+// Synthetic projections of the SDK records. Keep the expected strings and
+// returned chatInfo independent of the command and decoding implementations.
+priv const DIRECT: str = r#"{"type":"direct","contact":{"contactId":42}}"#
+priv const GROUP: str = r#"{"type":"group","groupInfo":{"groupId":42}}"#
+priv const LOCAL: str = r#"{"type":"local","noteFolder":{"noteFolderId":42,"userId":7}}"#
+priv const SUPPORT: str = r#"{"type":"group","groupInfo":{"groupId":42},"groupChatScope":{"type":"memberSupport"}}"#
+priv const MEMBER: str = r#"{"type":"group","groupInfo":{"groupId":42},"groupChatScope":{"type":"memberSupport","groupMember_":{"groupId":42,"groupMemberId":17}}}"#
+priv const STATS: str = r#"{"unreadCount":0,"unreadMentions":0,"reportsCount":0,"minUnreadItemId":0,"unreadChat":false}"#
+priv const RECEIVED: str = r#"{"chatDir":DIRECTION,"meta":{"itemId":71,"itemTs":"2026-01-01T00:00:00Z","itemText":"test","itemStatus":{"type":"rcvRead"}},"content":{"type":"rcvMsgContent","msgContent":{"type":"text","text":"test"}},"mentions":{},"reactions":[]}"#
+priv const SENDING: str = r#"{"chatDir":DIRECTION,"meta":{"itemId":71,"itemTs":"2026-01-01T00:00:00Z","itemText":"test","itemStatus":{"type":"sndNew"}},"content":{"type":"sndMsgContent","msgContent":{"type":"text","text":"test"}},"mentions":{},"reactions":[]}"#
+
+priv fn api_chat(info: str, items: str, stats: str, extra: str) -> str {
+    "{\"result\":{\"type\":\"apiChat\",\"user\":{\"userId\":7,\"activeUser\":true},\"chat\":{\"chatInfo\":$info,\"chatItems\":$items,\"chatStats\":$stats}$extra}}"
+}
+
+priv fn empty_page(info: str) -> str {
+    api_chat(info, "[]", STATS, "")
+}
+
+priv fn targets() -> Vec<ChatRef> {
+    [.Direct(42), .Group(42), .Local(42), .GroupSupport(42), .MemberSupport { group_id: 42, member_id: 17 }]
+}
+
+priv fn infos() -> Vec<str> {
+    [DIRECT, GROUP, LOCAL, SUPPORT, MEMBER]
+}
+
+test "all 25 APIGetChat target and pagination pairs encode and decode" {
+    let chats = targets()
+    let expected: Vec<str> = ["@42", "#42", "*42", "#42(_support)", "#42(_support:17)"]
+    let responses = infos()
+    let items: Vec<str> = [
+        RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#),
+        RECEIVED.replace("DIRECTION", r#"{"type":"channelRcv"}"#),
+        SENDING.replace("DIRECTION", r#"{"type":"localSnd"}"#),
+        SENDING.replace("DIRECTION", r#"{"type":"groupSnd"}"#),
+        RECEIVED.replace("DIRECTION", r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#)
+    ]
+    let directions: Vec<HistoryDirection> = [.DirectReceived, .ChannelReceived, .LocalSent, .GroupSent, .GroupReceived(17)]
+    let navigation = r#","navInfo":{"afterUnread":1,"afterTotal":3}"#
+    let pages: Vec<ChatPagination> = [
+        .Last(20), .Before { item_id: 81, count: 20 }, .After { item_id: 81, count: 20 },
+        .Around { item_id: 81, count: 20 }, .Initial(20)
+    ]
+    let arguments: Vec<str> = [
+        "count=20", "before=81 count=20", "after=81 count=20", "around=81 count=20", "initial=20"
+    ]
+    let pairs: u64 = 0
+    for i in 0..chats.len() {
+        let response = empty_page(responses[i])
+        let populated = api_chat(responses[i], "[${items[i]}]", STATS, navigation)
+        for j in 0..pages.len() {
+            let req = HistoryRequest { session: test_session(), target: chats[i], page: pages[j] }
+            assert req.command()? == "/_get chat ${expected[i]} ${arguments[j]}"
+            let .Page(page) = req.decode(test_session(), response)? else { fail HistoryError.UnexpectedResult }
+            assert page.session == test_session()
+            assert page.target == chats[i]
+            assert page.items.is_empty()
+            assert page.nav_info is .None
+            assert page.stats.unread_count == 0
+            let .Page(full) = req.decode(test_session(), populated)? else { fail HistoryError.UnexpectedResult }
+            assert full.target == chats[i]
+            assert full.user.get("userId")?.as_i64() is .Some(7)
+            assert full.chat_info == std.json.Value.parse(responses[i])?
+            assert full.items.len() == 1
+            assert full.items[0].record == std.json.Value.parse(items[i])?
+            assert full.items[0].direction == directions[i]
+            let .Some(nav) = full.nav_info else { fail HistoryError.Malformed }
+            assert nav.after_unread == 1
+            assert nav.after_total == 3
+            pairs += 1
+        }
+    }
+    assert pairs == 25
+}
+
+test "all content tags precede the page and literal search comes last" {
+    let tags: Vec<MsgContentTag> = [.Text, .Link, .Image, .Video, .Voice, .File, .Report, .Chat]
+    let names: Vec<str> = ["text", "link", "image", "video", "voice", "file", "report", "chat"]
+    let req = request(.MemberSupport { group_id: 42, member_id: 17 })
+    req.page = .Before { item_id: 81, count: 20 }
+    req.search = .Some("/help now")
+    for i in 0..tags.len() {
+        req.content = .Some(tags[i])
+        assert req.command()? == "/_get chat #42(_support:17) content=${names[i]} before=81 count=20 search=/help now"
+    }
+    req.content = .None
+    req.search = .Some("  مرحبا 👋 /_stop count=8")
+    assert req.command()? == "/_get chat #42(_support:17) before=81 count=20 search=  مرحبا 👋 /_stop count=8"
+    req.search = .Some("")
+    assert req.command()? == "/_get chat #42(_support:17) before=81 count=20 search="
+    req.search = .None
+    assert req.command()? == "/_get chat #42(_support:17) before=81 count=20"
+}
+
+test "signed 64-bit IDs remain exact through command, identity, items and stats" {
+    let req = request(.Direct(std.i64.MAX))
+    req.page = .After { item_id: std.i64.MAX, count: 1 }
+    assert req.command()? == "/_get chat @9223372036854775807 after=9223372036854775807 count=1"
+    let info = r#"{"type":"direct","contact":{"contactId":9223372036854775807}}"#
+    let first = r#"{"chatDir":{"type":"directRcv"},"meta":{"itemId":9223372036854775807,"itemTs":"2026-01-01T00:00:00Z","itemText":"a\u03bb","itemStatus":{"type":"rcvNew"}},"content":{"type":"rcvMsgContent","msgContent":{"type":"text","text":"aλ"}},"mentions":{},"reactions":[]}"#
+    let second = r#"{"chatDir":{"type":"directSnd"},"meta":{"itemId":9007199254740993,"itemTs":"2026-01-01T00:00:01Z","itemText":"b","itemStatus":{"type":"sndNew"}},"content":{"type":"sndMsgContent","msgContent":{"type":"text","text":"b"}},"mentions":{},"reactions":[]}"#
+    let stats = r#"{"unreadCount":4,"unreadMentions":2,"reportsCount":1,"minUnreadItemId":9223372036854775807,"unreadChat":true}"#
+    let nav = r#","navInfo":{"afterUnread":0,"afterTotal":5}"#
+    req.page = .Last(20)
+    let .Page(page) = req.decode(test_session(), api_chat(info, "[$first,$second]", stats, nav))? else { fail HistoryError.UnexpectedResult }
+    assert page.target == ChatRef.Direct(std.i64.MAX)
+    assert page.items.len() == 2
+    assert page.items[0].item_id == std.i64.MAX
+    assert page.items[1].item_id == 9007199254740993
+    assert page.items[0].text == "aλ"
+    assert page.items[0].status == "rcvNew"
+    assert page.items[0].timestamp == "2026-01-01T00:00:00Z"
+    assert page.items[0].direction is .DirectReceived
+    assert page.items[1].direction is .DirectSent
+    assert page.items[1].record.get("content")?.get("msgContent")?.get("text")?.as_str() is .Some("b")
+    assert page.stats.unread_count == 4
+    assert page.stats.unread_mentions == 2
+    assert page.stats.reports_count == 1
+    assert page.stats.min_unread_item_id == std.i64.MAX
+    assert page.stats.unread_chat
+    let .Some(nav_info) = page.nav_info else { fail HistoryError.Malformed }
+    assert nav_info.after_unread == 0
+    assert nav_info.after_total == 5
+}
+
+test "direction, content and status must agree before exposing a history item" {
+    let req = request(.Direct(42))
+    let incoming = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let outgoing = SENDING.replace("DIRECTION", r#"{"type":"directSnd"}"#)
+    let conflicts: Vec<str> = [
+        incoming.replace("rcvRead", "sndNew"), outgoing.replace("sndNew", "rcvRead"),
+        incoming.replace("rcvMsgContent", "sndMsgContent"), outgoing.replace("sndMsgContent", "rcvMsgContent"),
+        incoming.replace("rcvMsgContent", "chatBanner"), incoming.replace("rcvRead", "invalid"),
+        incoming.replace("rcvRead", "unknown"), outgoing.replace("sndMsgContent", "sndUnknown")
+    ]
+    for item in conflicts {
+        let envelope = api_chat(DIRECT, "[$incoming,$item]", STATS, "")
+        assert (try req.decode(test_session(), envelope)) is .Err(.Malformed)
+    }
+}
+
+test "a page for any other chat is refused even with the same local ID" {
+    let chats = targets()
+    let responses = infos()
+    let mismatches: u64 = 0
+    for i in 0..chats.len() {
+        let req = request(chats[i])
+        for j in 0..responses.len() {
+            if i != j {
+                let result = try req.decode(test_session(), empty_page(responses[j]))
+                assert result is .Err(.WrongTarget)
+                mismatches += 1
+            }
+        }
+    }
+    assert mismatches == 20
+}
+
+test "private scope checks include the member and its owning group" {
+    let req = request(.MemberSupport { group_id: 42, member_id: 17 })
+    let wrong_member = MEMBER.replace("17", "18")
+    let wrong_group = MEMBER.replace(r#""groupId":42,"groupMemberId""#, r#""groupId":43,"groupMemberId""#)
+    assert (try req.decode(test_session(), empty_page(wrong_member))) is .Err(.WrongTarget)
+    assert (try req.decode(test_session(), empty_page(wrong_group))) is .Err(.WrongTarget)
+    assert (try req.decode(test_session(), empty_page(MEMBER.replace("memberSupport", "other")))) is .Err(.Malformed)
+    let bad = r#"{"type":"group","groupInfo":{"groupId":42},"groupChatScope":null}"#
+    assert (try request(.Group(42)).decode(test_session(), empty_page(bad))) is .Err(.Malformed)
+    let null_member = SUPPORT.replace(r#""memberSupport""#, r#""memberSupport","groupMember_":null"#)
+    assert (try request(.GroupSupport(42)).decode(test_session(), empty_page(null_member))) is .Err(.Malformed)
+}
+
+test "session generation, profile, local folder ownership and host are checked" {
+    let req = request(.Direct(42))
+    let response = empty_page(DIRECT)
+    let later = HistorySession { user_id: 7, generation: 4 }
+    let other = HistorySession { user_id: 8, generation: 3 }
+    assert (try req.decode(later, response)) is .Err(.StaleSession)
+    assert (try req.decode(other, response)) is .Err(.StaleSession)
+    assert (try req.decode(test_session(), response.replace("7", "8"))) is .Err(.WrongUser)
+    assert (try req.decode(test_session(), response.replace("true", "false"))) is .Err(.WrongUser)
+    assert (try req.decode(test_session(), response.replace("42", "43"))) is .Err(.WrongTarget)
+    let folder = empty_page(LOCAL.replace("7", "8"))
+    assert (try request(.Local(42)).decode(test_session(), folder)) is .Err(.WrongUser)
+    let remote = response.replace(r#""result""#, r#""remoteHostId":1,"result""#)
+    assert (try req.decode(test_session(), remote)) is .Err(.RemoteHost)
+}
+
+test "controller errors, generated command results and event tags stay distinct" {
+    let req = request(.Direct(42))
+    let outer = r#"{"error":{"type":"error","errorType":{"type":"commandError","message":"test"}}}"#
+    let store = r#"{"error":{"type":"errorStore","storeError":{"type":"userContactLinkNotFound"}}}"#
+    let agent = r#"{"error":{"type":"errorAgent","agentConnId":"","agentError":{"type":"NO_USER"}}}"#
+    assert (try req.decode(test_session(), outer)) is .Err(.ApiError(.Chat))
+    assert (try req.decode(test_session(), store)) is .Err(.ApiError(.Store))
+    assert (try req.decode(test_session(), agent)) is .Err(.ApiError(.Agent))
+    // Declaration-only result and event, with no corresponding native constructors.
+    let command = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+    assert req.decode(test_session(), command)? is .CommandError(.Chat)
+    assert (try req.decode(test_session(), command.replace("chatCmdError", "chatError"))) is .Err(.UnexpectedResult)
+    assert (try req.decode(test_session(), r#"{"result":{"type":"apiChats"}}"#)) is .Err(.UnexpectedResult)
+}
+
+test "request limits, unsigned decimal grammar and lossy input are explicit" {
+    let req = request(.MemberSupport { group_id: 0, member_id: 0 })
+    req.page = .Initial(0)
+    assert req.command()? == "/_get chat #0(_support:0) initial=0"
+    req.page = .Around { item_id: 0, count: MAX_HISTORY_COUNT }
+    assert req.command()? == "/_get chat #0(_support:0) around=0 count=1000"
+    req.page = .Before { item_id: -1, count: 1 }
+    assert (try req.command()) is .Err(.InvalidId)
+    req.page = .Initial(MAX_HISTORY_COUNT + 1)
+    assert (try req.command()) is .Err(.LimitExceeded)
+    assert (try req.decode(test_session(), empty_page(MEMBER))) is .Err(.LimitExceeded)
+    assert (try request(.Direct(-1)).command()) is .Err(.InvalidId)
+    assert (try request(.MemberSupport { group_id: 42, member_id: -1 }).command()) is .Err(.InvalidId)
+    req.page = .Last(20)
+    let nul = std.text.from_scalar(0)
+    req.search = .Some("before${nul}after")
+    assert (try req.command()) is .Err(.EmbeddedNul)
+    for value in ["trailing ", "trailing\t", "trailing\r\n", "trailing　"] {
+        req.search = .Some(value.clone())
+        assert (try req.command()) is .Err(.TrailingWhitespace)
+    }
+    let limit = std.text.repeat("λ", MAX_HISTORY_SEARCH_BYTES / 2)
+    req.search = .Some(limit.clone())
+    assert req.command()?.ends_with(limit)
+    req.search = .Some("${limit}x")
+    assert (try req.command()) is .Err(.LimitExceeded)
+}
+
+test "navigation may be omitted or zero, never partial, negative or null" {
+    let req = request(.Direct(42))
+    let zero = r#","navInfo":{"afterUnread":0,"afterTotal":0}"#
+    let .Page(page) = req.decode(test_session(), api_chat(DIRECT, "[]", STATS, zero))? else { fail HistoryError.UnexpectedResult }
+    let .Some(nav) = page.nav_info else { fail HistoryError.Malformed }
+    assert nav.after_total == 0
+    assert nav.after_unread == 0
+    for extra in [r#","navInfo":null"#, r#","navInfo":{"afterTotal":0}"#, r#","navInfo":{"afterTotal":-1,"afterUnread":0}"#] {
+        assert (try req.decode(test_session(), api_chat(DIRECT, "[]", STATS, extra))) is .Err(.Malformed)
+    }
+}
+
+test "incomplete, conflicting and malformed envelopes cannot return a page" {
+    let req = request(.Direct(42))
+    let valid = empty_page(DIRECT)
+    let bad: Vec<str> = [
+        "", "null", "[]", "{}", "{", "$valid{}", r#"{"result":null}"#,
+        r#"{"error":{}}"#, r#"{"error":{"type":"error"}}"#,
+        r#"{"result":{"type":"chatCmdError"}}"#,
+        r#"{"result":{"type":"apiChat"}}"#,
+        r#"{"result":{"type":"\uD800"}}"#,
+        valid.replace(r#""result""#, r#""error":{"type":"other"},"result""#),
+        valid.replace(r#""userId":7"#, r#""userId":8,"\u0075serId":7"#),
+        valid.replace(r#""contactId":42"#, r#""contactId":43,"contactId":42"#),
+        valid.replace("activeUser", "missing"), valid.replace("userId", "missing"),
+        valid.replace("chatInfo", "missing"), valid.replace("chatItems", "missing"),
+        valid.replace("chatStats", "missing"), valid.replace("unreadCount", "missing"),
+        valid.replace("false", "1"), valid.replace("[]", "{}"),
+        valid.replace("42", "9223372036854775808"), valid.replace("42", "-1"),
+        valid.replace("42", "42.0"), valid.replace("42", "42e0"), valid.replace("42", "\"42\""),
+        api_chat(DIRECT, "[{}]", STATS, "")
+    ]
+    for input in bad {
+        assert (try req.decode(test_session(), input)) is .Err(.Malformed)
+    }
+    assert (try request(.Group(42)).decode(test_session(), empty_page(SUPPORT.replace("groupChatScope", "chatScope")))) is .Err(.Malformed)
+    assert (try request(.GroupSupport(42)).decode(test_session(), empty_page(MEMBER.replace("groupMember_", "groupMember")))) is .Err(.Malformed)
+}
+
+test "decoding bounds the envelope, nesting and returned item count" {
+    let req = request(.Direct(42))
+    let valid = empty_page(DIRECT)
+    let padding = std.text.repeat(" ", MAX_HISTORY_RESPONSE_BYTES - valid.len())
+    let at_limit = "$valid$padding"
+    assert req.decode(test_session(), at_limit)? is .Page(_)
+    assert (try req.decode(test_session(), "$at_limit ")) is .Err(.LimitExceeded)
+    let deep = std.text.repeat("[", 33)
+    let close = std.text.repeat("]", 33)
+    assert (try req.decode(test_session(), api_chat(DIRECT, "$deep$close", STATS, ""))) is .Err(.Malformed)
+    let entries = std.text.repeat("{},", MAX_HISTORY_ITEMS)
+    assert (try req.decode(test_session(), api_chat(DIRECT, "[${entries}{}]", STATS, ""))) is .Err(.LimitExceeded)
+}
+
+test "group and note items validate direction and reject a partially bad page" {
+    let req = request(.MemberSupport { group_id: 42, member_id: 17 })
+    let direction = r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#
+    let received = RECEIVED.replace("DIRECTION", direction)
+    let .Page(page) = req.decode(test_session(), api_chat(MEMBER, "[$received]", STATS, ""))? else { fail HistoryError.UnexpectedResult }
+    assert page.items[0].direction is .GroupReceived(17)
+    let note = RECEIVED.replace("DIRECTION", r#"{"type":"localRcv"}"#)
+    let .Page(local) = request(.Local(42)).decode(test_session(), api_chat(LOCAL, "[$note]", STATS, ""))? else { fail HistoryError.UnexpectedResult }
+    assert local.items[0].direction is .LocalReceived
+    let other_group = received.replace("42", "43")
+    assert (try req.decode(test_session(), api_chat(MEMBER, "[$other_group]", STATS, ""))) is .Err(.WrongTarget)
+    assert (try req.decode(test_session(), api_chat(MEMBER, "[$received,$note]", STATS, ""))) is .Err(.WrongTarget)
+    let invalid = received.replace("71", "9223372036854775808")
+    assert (try req.decode(test_session(), api_chat(MEMBER, "[$received,$invalid]", STATS, ""))) is .Err(.Malformed)
+    for key in ["meta", "itemStatus", "itemText", "chatDir", "content", "msgContent", "mentions", "reactions"] {
+        let broken = received.replace(key, "missing")
+        assert (try req.decode(test_session(), api_chat(MEMBER, "[$received,$broken]", STATS, ""))) is .Err(.Malformed)
+    }
+}

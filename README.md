@@ -10,9 +10,9 @@ Vena Core aims to give Blood applications every capability of the official Simpl
 
 ## Build and test
 
-Use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), pinned in [package.blood](package.blood). The initial native checks ran on Windows x64 with Clang 21, MSVC build tools and the Windows SDK. Windows support in this compiler release is experimental.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), pinned in [package.blood](package.blood). Native checks ran on Windows x64 with Clang 21, MSVC build tools and the Windows SDK. Windows support in this compiler release is experimental.
 
-From the repository root, with `blood` on your PATH, run the following commands. The first compiles and runs the native tests. No SimpleX account, server or external SDK is required.
+From the repository root, with `blood` on your PATH, run the following commands. The test command compiles and runs the native tests. No SimpleX account, server or external SDK is required.
 
 ```text
 blood version
@@ -21,7 +21,7 @@ blood check
 blood lint
 ```
 
-If the compiler is unpacked locally on Windows, use `.tools\blood-0.0.23\bin\blood.exe` in place of `blood`. The toolchain is excluded from Git.
+If the compiler is unpacked locally on Windows, use `.tools\blood-0.0.25\bin\blood.exe` in place of `blood`. The toolchain is excluded from Git.
 
 ## Address a conversation
 

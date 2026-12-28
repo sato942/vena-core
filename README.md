@@ -77,6 +77,6 @@ The [name inventory](docs/python-sdk-7.1.3.json) lists 75 generated commands, 73
 
 ## What comes next
 
-The [feasibility checks](PLAN.md#feasibility-checks) cover storage, transport, security and cancellation. The local engine will then execute history queries on synthetic profiles. The [first network demonstration](PLAN.md#first-peer-demonstration) will exchange messages with an official client and recover an offline message after a restart.
+The [Stage 2 checks](docs/feasibility.md) exercised storage, transport and cancellation in an isolated package on Windows and Linux. The next stage builds the local engine and executes history queries on synthetic profiles. The [first network demonstration](PLAN.md#first-peer-demonstration) requires compatible security providers and a disposable relay.
 
 All code in this project uses Blood, including examples, tests, benchmarks and developer tools. The project covers the client SDK and its engine. User interfaces, moderation policy and hosting services live elsewhere.

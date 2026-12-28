@@ -97,7 +97,7 @@ Map generated IDs to consistent participant aliases and compare causal order. Ig
 
 ## Open dependencies
 
-The pinned Blood toolchain labels its cryptography and TLS implementations unaudited. Production use remains blocked pending adequate review of compatible Blood providers and the integrated engine. A durable, protected Blood-only store and transport have yet to be demonstrated. See [feasibility checks](../PLAN.md#feasibility-checks) before choosing dependencies.
+The [Stage 2 report](feasibility.md) records Windows and Linux loopback, cancellation, authenticated file replacement and simulated crash checks. These isolated probes do not establish integrated recovery or peer interoperability. The [provider map](feasibility.md#provider-decisions) identifies open requirements for relay authentication, message and file protection and both database backends. The pinned Blood toolchain labels cryptography and TLS unaudited. Production use remains blocked pending adequate review of compatible providers and the integrated engine.
 
 ## Protocol references
 

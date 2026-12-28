@@ -1,0 +1,75 @@
+namespace vena_core
+
+// Only a disposable listener on the IPv4 loopback interface. No SDK, server
+// credentials or user traffic is needed for these transport checks.
+@timeout(ms: 5000)
+test "loopback split reads, stalled receive cancellation and reuse" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let address = std.sys.SocketAddr.localhost(port)
+        let deadline = std.os.Timespec { sec: 1, nsec: 0 }
+        let sender = std.sys.Net.connect(address, .Some(deadline))?
+        defer std.sys.Net.close_quiet(move sender)
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move receiver)
+
+        let bytes = std.bytes.Bytes.new()
+        std.sys.Net.send(sender, "A")?
+        assert std.sys.Net.recv_upto(receiver, mut bytes, 2)? == 1
+        std.sys.Net.send(sender, "B")?
+        assert std.sys.Net.recv_upto(receiver, mut bytes, 1)? == 1
+        assert bytes.to_str()? == "AB"
+
+        // No more data is available. Cancellation must join the blocked task
+        // and leave no pending reader that could consume the next byte.
+        let cancelled = std.sync.Atomic.new(false)
+        let expired = try {
+            with_timeout(std.time.millis(100)) {
+                let stalled = std.bytes.Bytes.new()
+                let result = try std.sys.Net.recv_upto(receiver, mut stalled, 1)
+                if result is .Err(std.sys.IoError { kind: .Other(code), .. }) {
+                    cancelled.store(code == std.os.ECANCELED, .Release)
+                }
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert expired
+        assert cancelled.load(.Acquire)
+        std.sys.Net.send(sender, "C")?
+        assert std.sys.Net.recv_upto(receiver, mut bytes, 1)? == 1
+        assert bytes.to_str()? == "ABC"
+    }
+}
+
+@timeout(ms: 5000)
+test "cancellation releases a full queue and an idle receiver" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move ch)
+        assert ch.send(7) is .Ok(_)
+        let woke = std.sync.Atomic.new(false)
+        let send_expired = try {
+            with_timeout(std.time.millis(50)) {
+                woke.store(ch.send(8) is .Err(.Closed(8)), .Release)
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert send_expired
+        assert woke.load(.Acquire)
+        assert ch.try_recv() is .Ok(7)
+        woke.store(false, .Release)
+        let receive_expired = try {
+            with_timeout(std.time.millis(50)) {
+                woke.store((try ch.recv()) is .Err(_), .Release)
+            }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert receive_expired
+        assert woke.load(.Acquire)
+        assert ch.try_send(9) is .Ok(_)
+        assert ch.try_recv() is .Ok(9)
+        ch.close()
+    }
+}

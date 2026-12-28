@@ -1,0 +1,158 @@
+namespace vena_core
+
+// Probe the platform primitives separately from Vena's production capabilities.
+// Only authenticated synthetic bytes are written, with a disposable in-memory key.
+priv fn publish(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, std.sys.AtomicCommitError } {
+    let stage = std.sys.AtomicFile.create(path, 384)?
+    stage.write_all(bytes) catch {
+        e => {
+            stage.abort()
+            fail e
+        }
+    }
+    stage.commit_durable_staged(.Stable)?
+}
+
+priv fn stage_and_abort(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(path, 384)?
+    defer std.sys.AtomicFile.abort(move stage)
+    stage.write_all(bytes)?
+}
+
+test "independent store handles exclude a second writer and release on close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vena-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("owner")?
+        let second = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move second)
+        {
+            let first = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move first)
+            std.sys.Fs.lock(first, .ExclusiveNonBlocking)?
+            let conflict = try std.sys.Fs.lock(second, .ExclusiveNonBlocking)
+            assert conflict is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+        }
+        std.sys.Fs.lock(second, .ExclusiveNonBlocking)?
+    }
+}
+
+@derive(std.Json)
+priv struct OldSnapshot {
+    version: u64
+    rows: Vec<i64>
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    version: u64
+    rows: Vec<i64>
+    unread: u64
+}
+
+@derive(Copy)
+priv enum SnapshotError { Unsupported, OverLimit }
+
+priv fn migrate(plain: str) -> Snapshot fails { SnapshotError, std.json.Bad } {
+    let old = std.json.decode<OldSnapshot>(plain)?
+    if old.version != 1 { fail .Unsupported }
+    if old.rows.len() > 64 { fail .OverLimit }
+    Snapshot { version: 2, rows: old.rows, unread: 0 }
+}
+
+priv fn last(snapshot: Snapshot, count: u64) -> Vec<i64> fails { SnapshotError } {
+    if count > 16 { fail .OverLimit }
+    let n = snapshot.rows.len()
+    snapshot.rows.slice(if n > count { n - count } else { 0 }, n)
+}
+
+test "authenticated snapshot migration, rollback and bounded reads after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vena-snapshot-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state")?
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let first_nonce = std.sys.Random.bytes(12)?
+        let next_nonce = std.sys.Random.bytes(12)?
+        let first = std.bytes.Bytes.new()
+        let next = std.bytes.Bytes.new()
+        let seed = OldSnapshot { version: 1, rows: [1, 2, 9007199254740993] }
+        std.crypto.aes_gcm_seal(key.expose_bytes(), first_nonce, "owner:a", std.json.encode(seed), mut first)?
+        publish(path, first)?
+        let original = std.sys.Fs.read(path)?
+        let clear = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(key.expose_bytes(), first_nonce, "owner:a", original, mut clear)?
+        let updated = migrate(clear.to_str()?)?
+        std.crypto.aes_gcm_seal(key.expose_bytes(), next_nonce, "owner:a", std.json.encode(updated), mut next)?
+        stage_and_abort(path, next)?
+        let rolled_back = std.sys.Fs.read(path)?
+        let old = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(key.expose_bytes(), first_nonce, "owner:a", rolled_back, mut old)?
+        assert old.to_str()? == std.json.encode(seed)
+        publish(path, next)?
+        let saved = std.sys.Fs.read(path)?
+        let opened = std.bytes.Bytes.new()
+        let wrong_owner = try std.crypto.aes_gcm_open(key.expose_bytes(), next_nonce, "owner:b", saved, mut opened)
+        assert wrong_owner is .Err(.BadTag)
+        assert opened.is_empty()
+        std.crypto.aes_gcm_open(key.expose_bytes(), next_nonce, "owner:a", saved, mut opened)?
+        let reopened = std.json.decode<Snapshot>(opened.to_str()?)?
+        assert reopened.version == 2
+        assert reopened.unread == 0
+        assert last(reopened, 2)? == [2, 9007199254740993]
+        assert last(reopened, 16)? == seed.rows
+        assert last(reopened, 0)?.is_empty()
+        assert (try last(reopened, 17)) is .Err(.OverLimit)
+        let newer = OldSnapshot { version: 3, rows: [] }
+        let refused = try {
+            let _ = migrate(std.json.encode(newer))?
+            false
+        } catch {
+            SnapshotError.Unsupported => true
+            _ => ?
+        }
+        assert refused
+        opened.clear()
+        saved[0] = saved[0] ^ 1
+        let corrupt = try std.crypto.aes_gcm_open(key.expose_bytes(), next_nonce, "owner:a", saved, mut opened)
+        assert corrupt is .Err(.BadTag)
+        assert opened.is_empty()
+    }
+}
+
+// The simulated disk cuts before and after each mutation and also replays
+// successful returns. The old and new values represent indivisible snapshots.
+priv fn publish_for_sweep(data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    publish("snapshot", data) catch {
+        std.sys.AtomicCommitError.Sync(e) | std.sys.AtomicCommitError.Close(e)
+        | std.sys.AtomicCommitError.Rename(e) | std.sys.AtomicCommitError.SyncDir(e) => fail e
+        _ => ?
+    }
+}
+
+priv layer ReplaceSnapshot: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        publish_for_sweep("one:1,2,3")?
+    }
+    fn run() fails { std.sys.IoError } {
+        publish_for_sweep("two:1,2,3,4")?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let data = std.sys.Fs.read("snapshot")?
+        data == std.bytes.of_str("one:1,2,3") || data == std.bytes.of_str("two:1,2,3,4")
+    }
+}
+
+test "a simulated crash at every snapshot write boundary keeps one whole version" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ReplaceSnapshot } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        // On the pinned toolchain, 16 crash outcomes follow a successful run
+        // and each cut before or after the five mutating operations.
+        assert sweep.edges() == 5
+        assert sweep.checks() == 176
+        assert sweep.passed()
+    }
+}

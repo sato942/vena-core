@@ -10,9 +10,9 @@ The initial target is **capability parity with `simplex-chat==7.1.3` using `core
 
 ## Current position
 
-**The source audit and offline Stage 1 are complete.** On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
+**Stages 1 and 2 are complete. Stage 3 is next.** On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
 
-Vena formats [five local chat targets](chat_ref.blood) and [history requests](history.blood). The [native tests](history_tests.blood) cover all 25 target and page combinations with empty and populated synthetic responses. See the [verification boundary](docs/compatibility.md#offline-history). Stage 2 is next. Storage, delivery, recovery and performance remain unverified.
+Vena formats [five local chat targets](chat_ref.blood) and [history requests](history.blood). The [native tests](history_tests.blood) cover all 25 target and page combinations with empty and populated synthetic responses. See the [verification boundary](docs/compatibility.md#offline-history). The [dependency probes](docs/feasibility.md) ran separately from the client. Integrated storage, delivery, recovery and performance remain unverified.
 
 ### How to measure parity
 
@@ -79,7 +79,7 @@ Completed offline on 2026-12-28. Keep the [first change](#first-change) covered 
 
 ### 2. Blood dependencies
 
-Run the [feasibility checks](#feasibility-checks) for bounded decoding, task cancellation, transport, protected storage and security providers. For each target, record the working example or the [specific blocker](docs/compatibility.md#open-dependencies) and which operations remain unavailable.
+Completed the [feasibility checks](#feasibility-checks) on 2026-12-28. See [results and provider decisions](docs/feasibility.md) for the Windows and Linux probes, simulated crash outcomes and remaining security blockers. Repeat the affected checks when the pin, dependency or target changes.
 
 ### 3. Local engine and recovery
 

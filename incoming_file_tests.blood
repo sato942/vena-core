@@ -1,0 +1,114 @@
+namespace vena_core
+
+priv fn transfer_entry(status: str) -> str {
+    let base = received_entry("demo")
+    let file = r#""file":{"fileId":91,"fileProtocol":"XFTP","fileName":"fiction","fileSize":33,"fileStatus":{"type":"STATUS"}},"mentions":{}"#
+    base.replace(r#""mentions":{}"#, file.replace("STATUS", status))
+}
+
+priv fn transfer_frame(tag: str, fields: str) -> str {
+    "{\"result\":{\"type\":\"$tag\",\"user\":{\"userId\":7,\"activeUser\":true},$fields}}"
+}
+
+priv fn item_frame(tag: str, status: str) -> str {
+    let entry = transfer_entry(status)
+    transfer_frame(tag, "\"chatItem\":$entry")
+}
+
+priv fn offered_file(e: LocalEngine, r: Receiver) -> IncomingFile fails { LocalError } {
+    let event = e.decode_event(r, item_batch(transfer_entry("rcvInvitation"))) catch { _ => fail .InvalidItem }
+    event.file_offer(e, 0)?
+}
+
+test "file consent is explicit and local acceptance does not imply start or completion" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let file = offered_file(e, r)?
+    let accepted = item_frame("rcvFileAccepted", "rcvAccepted")
+    let start = item_frame("rcvFileStart", "rcvTransfer")
+    assert file.size() == 33 && file.phase() == .Offered
+    assert (try file.receive_command(e, .Refuse, .None, .None)) is .Err(.Unauthorized)
+    assert (try file.observe(e, r, .ReceiveResult, accepted)) is .Err(.InvalidRequest)
+    assert file.receive_command(e, .Approve, .Some(false), .Some(true))? == "/freceive 91 approved_relays=on encrypt=off inline=on"
+    assert (try file.receive_command(e, .Approve, .None, .None)) is .Err(.AlreadyExists)
+    assert (try file.observe(e, r, .ReceiveResult, start)) is .Err(.InvalidRequest)
+    assert file.observe(e, r, .ReceiveResult, accepted)?
+    assert file.phase() == .Accepted && !file.observe(e, r, .Event, accepted)?
+    assert file.observe(e, r, .Event, start)?
+    assert !file.observe(e, r, .ReceiveResult, accepted)? && file.phase() == .Started
+    assert (try file.observe(e, r, .Event, item_frame("rcvFileComplete", "rcvTransfer"))) is .Err(.InvalidItem)
+    assert file.phase() == .Started
+    assert file.observe(e, r, .Event, item_frame("rcvFileComplete", "rcvComplete"))?
+    assert file.phase() == .Completed
+    e.end_receive(r)?
+}
+
+test "cancellation and completion races never report two final outcomes" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let complete = item_frame("rcvFileComplete", "rcvComplete")
+    let transfer = r#""rcvFileTransfer":{"fileId":91}"#
+    let cancelled = transfer_frame("rcvFileCancelled", transfer)
+    for first in [true, false] {
+        let file = offered_file(e, r)?
+        assert file.receive_command(e, .Approve, .None, .None)? == "/freceive 91 approved_relays=on"
+        assert file.cancel_command(e)? == "/fcancel 91"
+        assert file.cancel_pending() && file.phase() == .Requested
+        if first {
+            assert file.observe(e, r, .CancelResult, cancelled)?
+            assert (try file.observe(e, r, .Event, complete)) is .Err(.Unavailable)
+            assert file.phase() == .Cancelled
+        } else {
+            assert file.observe(e, r, .Event, complete)?
+            assert (try file.observe(e, r, .CancelResult, cancelled)) is .Err(.InvalidRequest)
+            assert file.phase() == .Completed
+        }
+        assert !file.cancel_pending()
+        assert (try file.cancel_command(e)) is .Err(.AlreadyExists)
+    }
+    let file = offered_file(e, r)?
+    let _ = file.receive_command(e, .Approve, .None, .None)?
+    assert file.observe(e, r, .ReceiveResult, transfer_frame("rcvFileAcceptedSndCancelled", transfer))?
+    assert file.phase() == .SenderCancelled
+    e.end_receive(r)?
+}
+
+test "file transfer rejects prohibited offers, changed identity and old lease observations" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let entry = transfer_entry("rcvInvitation").replace(r#""fileId":"#, r#""fileProhibited":{},"fileId":"#)
+    let event = e.decode_event(r, item_batch(entry))?
+    assert (try event.file_offer(e, 0)) is .Err(.Unauthorized)
+    let file = offered_file(e, r)?
+    let _ = file.receive_command(e, .Approve, .None, .None)?
+    let frame = item_frame("rcvFileAccepted", "rcvAccepted")
+    for wrong in ["91", "71", "42", "33", "XFTP"] {
+        let other = frame.replace(wrong, "55")
+        assert (try file.observe(e, r, .Event, other)) is .Err(.Unauthorized)
+    }
+    let bad = transfer_frame("rcvFileWarning", r#""rcvFileTransfer":{"fileId":92}"#)
+    assert (try file.observe(e, r, .Event, bad)) is .Err(.Unauthorized)
+    assert file.phase() == .Requested
+    e.end_receive(r)?
+    let fresh = e.begin_receive(s)?
+    assert (try file.observe(e, fresh, .Event, frame)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+}
+
+test "file updates cannot change the author within a group or use another support thread" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let dir = r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#
+    let offer = transfer_entry("rcvInvitation").replace(DIRECT, MEMBER).replace(r#"{"type":"directRcv"}"#, dir)
+    let file = e.decode_event(r, item_batch(offer))?.file_offer(e, 0)?
+    let _ = file.receive_command(e, .Approve, .None, .None)?
+    let start = item_frame("rcvFileStart", "rcvTransfer").replace(DIRECT, MEMBER).replace(r#"{"type":"directRcv"}"#, dir)
+    assert (try file.observe(e, r, .Event, start.replace(dir, dir.replace("17", "18")))) is .Err(.Unauthorized)
+    assert (try file.observe(e, r, .Event, start.replace(MEMBER, GROUP))) is .Err(.Unauthorized)
+    assert file.observe(e, r, .Event, start)?
+    e.end_receive(r)?
+}

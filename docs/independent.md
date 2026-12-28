@@ -34,3 +34,11 @@ The [role parser](sdk-7.1.3/syntax.md#role-and-scope-limits) accepts five of sev
 [Member contact acceptance](../member_contact.blood) takes a trusted invitation mapping to a registered contact. It follows the [raw-only helper](sdk-7.1.3/raw.md#member-contact-acceptance). The local tracker accepts one matching contact result or records the direct chat-info update on the failure path. A failure update requires reconciliation. Reuse is refused within the lease. The tracker is transient. It cannot establish the remote invitation state after restart.
 
 [Native cases](../group_roles_tests.blood) include stale authority, batch failures, channel restrictions, private support, disappeared items, wrong contact IDs, success, replay and failure updates. Peer membership, link and domain operations, delivery privacy and durable contact reconciliation remain open.
+
+## Stage 8 · Receive consent and file observations
+
+[IncomingFile](../incoming_file.blood) captures an incoming SMP or XFTP attachment from a decoded event. It binds the receive lease, profile, target, author direction, item, file ID, size and protocol. A prohibited offer fails. The [reference helper](sdk-7.1.3/helpers.md#messages-and-files) approves relays automatically. Vena requires a decision before returning any local receive text. Refusal leaves the original state intact. The caller can omit encryption and inline flags or select each explicitly. No supplied file name becomes a local path.
+
+The [event catalogue](sdk-7.1.3/events.md#files) distinguishes acceptance, transfer start, completion, warnings, errors and cancellation. A cancel request remains pending until a terminal result. Repeated observations do not cause another transition. A late acceptance cannot move a started transfer backwards. Terminal outcomes cannot replace one another. A completion observation reports the supplied controller state only. No bytes were verified.
+
+[Native cases](../incoming_file_tests.blood) cover refusal, approval, prohibited offers, repeated acceptance, sender cancellation, opposite race orders, mismatched tags, identities, support scope and stale leases. The tracker is transient. XFTP transport, encrypted file helpers, previews, destination checks, resume, actual cancellation and cleanup await their dependencies.

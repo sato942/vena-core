@@ -8,6 +8,8 @@ Vena Core aims to give Blood applications every capability of the official Simpl
 
 [Implementation plan](PLAN.md) · [Python SDK source map](docs/sdk-7.1.3/README.md) · [Compatibility and evidence](docs/compatibility.md) · [Contributor instructions](AGENTS.md)
 
+The [local client guide](docs/independent.md) lists the operations available while live relay work is on hold, their evidence and the remaining peer checks.
+
 ## Build and test
 
 Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), pinned in [package.blood](package.blood). Native checks ran on Windows x64 with Clang 21, MSVC build tools and the Windows SDK. Windows support in this compiler release is experimental.

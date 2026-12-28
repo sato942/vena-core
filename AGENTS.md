@@ -16,6 +16,8 @@ The check is read-only. Keep builds on the project pin unless an upgrade is in s
 
 ## Document map
 
+While the live relay is on hold, use the [independent stage record](docs/independent.md) for local client behavior, test boundaries and deferred peer checks.
+
 | Document | When to use it |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Begin with the [Blood version and capability check](#start-every-development-cycle-with-blood), then follow the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |

@@ -4,6 +4,8 @@
 
 ## Verified behavior
 
+See [independent stage results](independent.md) for the client paths that can run while live relay work is on hold. The Stage 4 results, where available, cover synthetic inputs only.
+
 At `23f180e`, the [Blood implementation](../chat_ref.blood) and [three native tests](../chat_ref_tests.blood) covered six distinct examples. The pinned SDK's `simplex_chat.types.T.ChatRef_cmd_string` returned the same strings in a separate offline comparison. No user profile, engine or network was needed.
 
 | Fictional local target | Observed command argument |
@@ -64,7 +66,7 @@ Count each list separately. For example, `newChatItems` can be a response or an 
 
 ## Capability map
 
-Each generated command appears once below. See the [command catalogue](sdk-7.1.3/commands.md) for field definitions, local text and response alternatives, and the [helper map](sdk-7.1.3/helpers.md) for actual calls. Stage numbers refer to the [build order](../PLAN.md#build-order). Only `APIGetChat` has offline request and response coverage. Local history and lifecycle operations have [separate execution evidence](#local-execution). No full command has been verified against a running peer.
+Each generated command appears once below. See the [command catalogue](sdk-7.1.3/commands.md) for field definitions, local text and response alternatives, and the [helper map](sdk-7.1.3/helpers.md) for actual calls. Stage numbers refer to the [build order](../PLAN.md#build-order). See [local history and lifecycle](#local-execution) and [independent stage results](independent.md) for actual coverage. No full command has been verified against a running peer.
 
 | Family | Stages | Reference commands | Key comparison |
 | --- | --- | --- | --- |

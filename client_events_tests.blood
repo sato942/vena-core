@@ -1,0 +1,82 @@
+namespace vena_core
+
+priv fn client_fixture(mut engine: LocalEngine) -> HistorySession fails { LocalError } {
+    let session = engine.create_profile(7)?
+    let _ = engine.start(session, StartOptions {})?
+    for target in targets() { engine.register(LocalChat { session, target }, .None)? }
+    session
+}
+
+priv fn item_entry(info: str, record: str) -> str {
+    "{\"chatInfo\":$info,\"chatItem\":$record}"
+}
+
+priv fn received_entry(text: str) -> str {
+    let message = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    item_entry(DIRECT, message.replace(r#""text":"test""#, "\"text\":${std.json.encode(text)}"))
+}
+
+priv fn item_batch(entries: str) -> str {
+    "{\"result\":{\"type\":\"newChatItems\",\"user\":{\"userId\":7,\"activeUser\":true},\"chatItems\":[$entries]}}"
+}
+
+test "connection intent never falls through to invitation creation or silently drops a guarantee" {
+    let engine = LocalEngine.new()
+    let s = client_fixture(mut engine)?
+    assert engine.connection_command(s, .CreateInvitation(false))? == "/_connect 7"
+    assert engine.connection_command(s, .CreateInvitation(true))? == "/_connect 7 incognito=on"
+    assert engine.connection_command(s, .OpenTarget { target: "demo.invalid", incognito: false })? == "/connect demo.invalid"
+    for invalid in ["", " ", "i", "incognito", "a b", "a\nb", "x\u{0}"] {
+        assert (try engine.connection_command(s, .OpenTarget { target: invalid.clone(), incognito: false })) is .Err(.InvalidRequest)
+        assert (try engine.connection_command(s, .OpenPrepared { full: invalid.clone(), short: .None, incognito: false })) is .Err(.InvalidRequest)
+    }
+    assert (try engine.connection_command(s, .OpenTarget { target: "a", incognito: true })) is .Err(.Unsupported)
+    assert (try engine.connection_command(s, .Reject { request_id: 41, notify: true })) is .Err(.Unsupported)
+    assert engine.connection_command(s, .Reject { request_id: 41, notify: false })? == "/_reject 41"
+    let link = ConnectionIntent.OpenPrepared { full: "https://demo.invalid/x", short: .Some("short"), incognito: true }
+    assert engine.connection_command(s, link)? == "/_connect 7 incognito=on https://demo.invalid/x short"
+    assert engine.connection_command(s, .PreparedContact { contact_id: 42, incognito: true })? == "/_connect contact @42 incognito=on"
+    assert engine.connection_command(s, .PreparedGroup { group_id: 42, incognito: false })? == "/_connect group #42"
+    assert engine.connection_command(s, .ViaAddress { contact_id: 42, incognito: false })? == "/_connect contact 7 42"
+    assert (try engine.connection_command(s, .PreparedContact { contact_id: 43, incognito: false })) is .Err(.Unauthorized)
+    let _ = engine.activate(7)?
+    assert (try engine.connection_command(s, .CreateInvitation(false))) is .Err(.StaleSession)
+}
+
+test "newChatItems separates the scoped send result from ordered receive events" {
+    let engine = LocalEngine.new()
+    let s = client_fixture(mut engine)?
+    let chat = LocalChat { session: s, target: .Direct(42) }
+    let lease = engine.begin_receive(s)?
+    let sent = item_entry(DIRECT, SENDING.replace("DIRECTION", r#"{"type":"directSnd"}"#))
+    let incoming = received_entry("/help Ω")
+    let result = engine.decode_send(chat, item_batch(sent))?
+    assert result.items.len() == 1 && result.items[0].item.direction == .DirectSent
+    assert engine.decode_send(chat, item_batch(""))?.items.is_empty()
+    assert (try engine.decode_send(chat, item_batch(incoming))) is .Err(.WrongTarget)
+    let support = item_entry(MEMBER, RECEIVED.replace("DIRECTION", r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#))
+    let batch = item_batch("$sent,$incoming,$support")
+    let event = engine.decode_event(lease, batch)?
+    assert event.tag() == "newChatItems" && event.items.len() == 3
+    assert event.items[0].item.direction == .DirectSent && event.items[1].item.direction == .DirectReceived
+    assert event.items[1].message_text == .Some("/help Ω") && event.items[1].item.text == "test"
+    assert event.items[2].chat.target == .MemberSupport { group_id: 42, member_id: 17 }
+    engine.set_available(event.items[2].chat, false)?
+    assert (try engine.decode_event(lease, batch)) is .Err(.WrongTarget)
+}
+
+test "client envelope rejects ambiguous fields, foreign profiles and stale receive leases" {
+    let engine = LocalEngine.new()
+    let s = client_fixture(mut engine)?
+    let lease = engine.begin_receive(s)?
+    let text = item_batch(received_entry("demo"))
+    assert (try engine.decode_event(lease, text.replace("Id\":7,", "Id\":8,"))) is .Err(.WrongUser)
+    assert (try engine.decode_event(lease, text.replace("true", "false"))) is .Err(.WrongUser)
+    assert (try engine.decode_event(lease, text.replace("\"result\":", "\"remoteHostId\":2,\"result\":"))) is .Err(.RemoteHost)
+    assert (try engine.decode_event(lease, text.replace("\"userId\":7", "\"userId\":7,\"userId\":7"))) is .Err(.Malformed)
+    assert (try engine.decode_event(lease, text.replace("newChatItems", "apiChat"))) is .Err(.UnexpectedResult)
+    assert (try engine.decode_event(lease, text.replace("directRcv", "groupSnd"))) is .Err(.WrongTarget)
+    engine.end_receive(lease)?
+    let _ = engine.begin_receive(s)?
+    assert (try engine.decode_event(lease, text)) is .Err(.StaleSession)
+}

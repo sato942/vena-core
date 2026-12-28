@@ -10,7 +10,9 @@ The initial target is **capability parity with `simplex-chat==7.1.3` using `core
 
 ## Current position
 
-**Stages 1 through 3 are complete for local, disposable inputs. Stage 4 is next.** On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
+**Stages 1 through 3 are complete for local, disposable inputs. Stage 4 is on hold.** Continue [independent work](docs/independent.md) in stage order. Resume the live relay when Blood providers support validated TLS peer evidence and client Finished, compatible block protection and invitation key agreement. The [provider findings](docs/feasibility.md#provider-decisions) define the gaps.
+
+On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
 
 Vena formats [five local chat targets](chat_ref.blood) and [history requests](history.blood). The [native tests](history_tests.blood) cover all 25 target and page combinations with empty and populated synthetic responses. The [local engine](docs/local-engine.md) executes all 25 combinations and reopens protected test stores. See the [verification boundary](docs/compatibility.md#local-execution) and [provider decisions](docs/feasibility.md#provider-decisions). Peer delivery, real power-loss recovery and performance remain unverified.
 

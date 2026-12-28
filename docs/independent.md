@@ -81,3 +81,20 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 ### Release boundary
 
 The manifest pins Blood 0.0.25, declares no external dependencies and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.
+
+### Verification on 2026-12-28
+
+The table records the cumulative native development suite from an isolated copy of each Git index on Windows x64. Each copy excluded the uncommitted Stage 4 files. Check and lint passed at each checkpoint. These commits complete the indicated local work only.
+
+| Commit | Independent work | Tests passed |
+| --- | --- | ---: |
+| `89295e4` | Connection intent and message envelopes | 32 |
+| `6cc13c5` | Dispatch, waits, service matching and bot setup | 43 |
+| `64c7f68` | Group permissions and member contact outcomes | 47 |
+| `7b184ab` | Receive consent and attachment state | 51 |
+| `ec4f643` | Local raw operations and scoped snapshots | 57 |
+| `28fba3d` | History load scenarios | 58 |
+
+A fresh local clone of `28fba3d6c82370e61c2f927f186e8329a9bd1d50` contained only Blood source, project documents, the reference JSON and Git metadata. Using separate fresh compiler caches with verdict caching disabled, `blood test --engine native --release` passed 58 of 58 on Windows x64 and Debian x64 under WSL. Both used Blood 0.0.25, store vintage `e480e909`. Both passed `blood check` and `blood lint` with zero findings. The clone remained clean. This establishes independence from the Stage 4 worktree and an in-tree official engine. The installed SDK was never invoked.
+
+With the held changes present, the root suite passed 96 of 96 on Windows in native development and release modes and on Debian under WSL in native development mode. Both passed check and lint. The additional 38 cases cover the 37 relay tests and the schema 2 migration. The committed checkout retains the Stage 3 store format. Keep disposable snapshots from the uncommitted schema 3 work separate. The nested probe package is outside these counts.

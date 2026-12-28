@@ -1,0 +1,255 @@
+namespace vena_core
+
+/// Private, experimental store for disposable profiles on a trusted local volume.
+/// The application owns the directory, unique store ID and key across reopens.
+@derive(Copy, Eq)
+pub enum OpenMode { Create, Existing, Migrate }
+
+/// A single encrypted file covers chat and agent state at a common revision.
+/// All mutable access goes through a transaction while the lock is held.
+pub linear struct LocalStore {
+    priv lock: std.os.Fd
+    priv key: std.crypto.Secret<Vec<u8>>
+    priv path: str
+    priv owner: u64
+    priv engine: LocalEngine
+    priv uncertain: bool
+}
+
+pub linear enum CloseResult {
+    Closed
+    CloseFailed
+    Retry { store: LocalStore, reason: LocalError }
+}
+
+priv const SNAPSHOT_LIMIT: u64 = 16777216
+
+// The first schema predates pending agent work.
+@derive(std.Json)
+priv struct PreviousChat {
+    user_id: i64
+    target: ChatRef
+    attention: Option<i64>
+    available: bool
+    rows: Vec<LocalItem>
+}
+
+@derive(std.Json)
+priv struct PreviousState {
+    version: u64
+    generation: u64
+    users: Vec<i64>
+    active: Option<i64>
+    chats: Vec<PreviousChat>
+}
+
+priv fn migrate_state(text: str) -> LocalState fails { LocalError } {
+    let old = std.json.decode<PreviousState>(text) catch { _ => fail .InvalidStore }
+    let chats: Vec<StoredChat> = []
+    for chat in move old.chats {
+        chats.push(StoredChat {
+            user_id: chat.user_id, target: chat.target, attention: chat.attention
+            available: chat.available, rows: chat.rows
+        })
+    }
+    LocalState { version: 2, generation: old.generation, users: old.users, active: old.active, chats }
+}
+
+priv fn validate_state(state: LocalState) fails { LocalError } {
+    if state.version != 2 || state.users.len() > 32 || state.chats.len() > 512 { fail .InvalidStore }
+    if state.active is .Some(id) {
+        if !state.users.contains(id) { fail .InvalidStore }
+    } else if !state.users.is_empty() { fail .InvalidStore }
+    for i in 0..state.users.len() {
+        if state.users[i] < 0 { fail .InvalidStore }
+        for j in 0..i {
+            if state.users[i] == state.users[j] { fail .InvalidStore }
+        }
+    }
+    for i in 0..state.chats.len() {
+        let chat = state.chats[i]
+        if !state.users.contains(chat.user_id) { fail .InvalidStore }
+        let session = HistorySession { user_id: chat.user_id, generation: state.generation }
+        let req = HistoryRequest { session, target: chat.target, page: .Last(0) }
+        validate_history_request(req) catch { _ => fail .InvalidStore }
+        for j in 0..i {
+            let earlier_chat = state.chats[j]
+            if earlier_chat.user_id == chat.user_id && earlier_chat.target == chat.target { fail .InvalidStore }
+        }
+        if chat.attention is .Some(n) {
+            if n < 0 || !(chat.target is .MemberSupport { .. }) { fail .InvalidStore }
+        }
+        if chat.rows.len() > 100000 || chat.queue.len() > 256 { fail .InvalidStore }
+        let identifiers: Vec<i64> = []
+        for j in 0..chat.rows.len() {
+            let row = chat.rows[j]
+            validate_local_item(chat.target, row)?
+            if j > 0 && !earlier(chat.target, chat.rows[j-1], row) { fail .InvalidStore }
+            identifiers.push(row.item_id)
+        }
+        identifiers.sort()
+        for j in 1..identifiers.len() {
+            if identifiers[j] == identifiers[j-1] { fail .InvalidStore }
+        }
+        for j in 0..chat.queue.len() {
+            let work = chat.queue[j]
+            if work.logical_id < 0 || work.body.is_empty() || work.body.len() > 65536 { fail .InvalidStore }
+            for k in 0..j {
+                let other = chat.queue[k]
+                if work.logical_id == other.logical_id && work.side == other.side { fail .InvalidStore }
+            }
+        }
+    }
+}
+
+priv fn read_snapshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { LocalError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail .StoreFailure
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let length = std.sys.Fs.size(file) catch { _ => fail .StoreFailure }
+    if length < 28 || length > SNAPSHOT_LIMIT { fail .InvalidStore }
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    while bytes.len() < length {
+        let got = std.sys.Fs.read_at(file, bytes.len(), length - bytes.len(), mut bytes) catch { _ => fail .StoreFailure }
+        if got == 0 { fail .InvalidStore }
+    }
+    .Some(bytes.into_vec())
+}
+
+priv fn open_snapshot(data: [u8], owner: u64, key: [u8], mode: OpenMode) -> LocalState fails { LocalError } {
+    if data.len < 28 || data.len > SNAPSHOT_LIMIT { fail .InvalidStore }
+    let clear = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut clear)
+    std.crypto.aes_gcm_open(key, data[0..12], "vena_core/local/$owner", data[12..data.len], mut clear) catch {
+        _ => fail .Authentication
+    }
+    let plain = clear.to_str() catch { _ => fail .InvalidStore }
+    defer std.text.zeroize(mut plain)
+    let doc = std.json.Doc.parse_with(plain, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
+        _ => fail .InvalidStore
+    }
+    let root = doc.root()
+    check_keys(root) catch { _ => fail .InvalidStore }
+    let .Some(version) = root.get("version") else { fail .InvalidStore }
+    let .Some(schema) = version.as_u64() else { fail .InvalidStore }
+    let state = match schema {
+        2 => std.json.decode<LocalState>(plain) catch { _ => fail .InvalidStore }
+        1 => {
+            if mode != .Migrate { fail .MigrationRequired }
+            migrate_state(plain)?
+        }
+        0 => fail .InvalidStore
+        _ => fail .NewerSchema
+    }
+    validate_state(state)?
+    state
+}
+
+priv fn publish_snapshot(path: str, owner: u64, key: [u8], plain: str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if plain.len() > SNAPSHOT_LIMIT - 28 { fail .LimitExceeded }
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail .StoreFailure }
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key, nonce, "vena_core/local/$owner", plain, mut sealed) catch { _ => fail .StoreFailure }
+    let stage = std.sys.AtomicFile.create(path, 384) catch { _ => fail .StoreFailure }
+    stage.write_all(sealed) catch {
+        std.sys.IoError { .. } => {
+            stage.abort()
+            fail .StoreFailure
+        }
+    }
+    stage.commit_durable_staged(.Stable) catch {
+        // An interrupted rename can leave the new name visible on recovery.
+        // Require a reopen before any further write from this owner.
+        std.sys.AtomicCommitError.Rename(_) => fail .CommitUncertain
+        std.sys.AtomicCommitError.SyncDir(_) => fail .CommitUncertain
+        _ => fail .StoreFailure
+    }
+}
+
+priv fn save_state(path: str, owner: u64, key: [u8], state: LocalState) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let plain = std.json.encode(state)
+    defer std.text.zeroize(mut plain)
+    publish_snapshot(path, owner, key, plain)?
+}
+
+/// Opening never creates a missing database unless explicitly requested.
+/// On every reopen persist a new generation before handing out a session.
+pub fn LocalStore.open(directory: str, owner: u64, key: std.crypto.Secret<Vec<u8>>, mode: OpenMode) -> LocalStore
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if directory.is_empty() || key.expose_bytes().len != 32 { fail .InvalidRequest }
+    let path = "$directory/vena.snapshot"
+    let lock = std.sys.Fs.open("$directory/vena.owner", .ReadWriteCreateNoFollow) catch { _ => fail .StoreFailure }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .StoreBusy
+        _ => fail .StoreFailure
+    }
+    let engine = LocalEngine.new()
+    match read_snapshot(path)? {
+        .None => if mode != .Create { fail .StoreMissing }
+        .Some(data) => {
+            if mode == .Create { fail .AlreadyExists }
+            engine.state = open_snapshot(data, owner, key.expose_bytes(), mode)?
+            engine.state.generation = next_epoch(engine.state.generation)?
+        }
+    }
+    save_state(path, owner, key.expose_bytes(), engine.state)?
+    let material = key.expose_bytes().to_vec()
+    LocalStore { lock, key: std.crypto.Secret.new(move material), path, owner, engine, uncertain: false }
+}
+
+/// Changes and results become visible together after authenticated publication.
+/// Callback failures discard the candidate, including queued events and work.
+pub fn LocalStore.transaction<T>(mut store: LocalStore, body: (mut LocalEngine) -> Result<T, LocalError> from { body }) -> T
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let candidate = store.engine.clone()
+    let result = body(mut candidate)?
+    if candidate.closed { fail .Closed }
+    if candidate.state.generation < store.engine.state.generation { fail .StaleSession }
+    if candidate.state != store.engine.state {
+        validate_state(candidate.state)?
+        save_state(store.path, store.owner, store.key.expose_bytes(), candidate.state) catch {
+            LocalError.CommitUncertain => {
+                store.uncertain = true
+                fail .CommitUncertain
+            }
+            _ => ?
+        }
+    }
+    store.engine = candidate
+    result
+}
+
+/// Leases are transient. Let a poller finish even when writes are suspended
+/// after an uncertain commit and a reopen is mandatory.
+pub fn LocalStore.end_receive(mut store: LocalStore, handle: Receiver) fails { LocalError } {
+    store.engine.end_receive(handle)?
+}
+
+/// A poller still holding its lease keeps the owner and key alive for retry.
+pub fn LocalStore.close(move store: LocalStore) -> CloseResult needs { std.sys.Fs } {
+    let owner = move store
+    let stopped = try owner.engine.stop()
+    if stopped is .Err(reason) {
+        return .Retry { store: move owner, reason }
+    }
+    if (try std.sys.Fs.lock(owner.lock, .Unlock)) is .Err(_) {
+        return .Retry { store: move owner, reason: .StoreFailure }
+    }
+    let LocalStore { lock, key, .. } = move owner
+    key.wipe()
+    if (try std.sys.Fs.close(move lock)) is .Err(_) { return .CloseFailed }
+    .Closed
+}
+
+/// Emergency cleanup after an abort. Every successful transaction is already
+/// committed. No further commands are executed during cleanup.
+pub fn LocalStore.release(move store: LocalStore) needs { std.sys.Fs } {
+    let LocalStore { lock, key, .. } = move store
+    key.wipe()
+    std.sys.Fs.close_quiet(move lock)
+}

@@ -37,7 +37,17 @@ This comparison establishes target formatting only.
 
 Require an active `user.userId` matching the supplied session, an exact target, a list of items, all five statistics and both navigation counters when present. Items project the direction, ID, timestamp, display text and status. The user, chat info and item objects remain available as decoded JSON, including nested content. Only the fields used by the history path receive schema checks. Timestamps and every nested SDK variant have yet to be independently validated. Error families omit raw details.
 
-**Limits of the evidence.** These are declaration-derived commands and synthetic responses. The decoder depends on the caller for the current session generation and request association. No SDK or core was launched for Stage 1. Query selection, permissions, [support attention changes](sdk-7.1.3/raw.md#history-and-tags), durable state, restart, delivery and performance remain unverified.
+**Limits of the evidence.** These are declaration-derived commands and synthetic responses. The decoder depends on the caller for the current session generation and request association. No SDK or core was launched for Stage 1. See the separate local execution results below.
+
+### Local execution
+
+**Stage 3 · 2026-12-28 · Blood 0.0.25.** All 29 root tests passed on Windows x64 in native development and release modes, and in native development mode on Debian x64 under WSL. Windows check and lint passed. The [local engine record](local-engine.md) links the pinned query branches and describes deliberate scope restrictions.
+
+- The [query tests](../local_history_tests.blood) executed all 25 combinations on synthetic profiles. They checked ordering, navigation, filtering, marker changes, deletion and [member attention](sdk-7.1.3/raw.md#history-and-tags). The [controller tests](../local_engine_tests.blood) checked reused IDs, stale requests, partial previews, separate errors, startup defaults and a single receiver.
+- The [store tests](../local_store_tests.blood) reopened protected disposable files and verified migration, item order, attention, read state, pending work, exclusive ownership, shutdown retry and callback rollback. They refused wrong keys, wrong store IDs, altered ciphertext and truncated files. All 176 simulated crash outcomes recovered complete batches. Successful batches always survived the simulated crash.
+- The audit separated final descriptor failures from clean shutdown, preserved lease cleanup during an uncertain commit, required reconciliation after ambiguous publication and blocked local deletion while work is pending.
+
+Only trusted local provisioning and synthetic rows were exercised. Full native responses, role authorization, physical power loss, peer delivery, background workers, SQLite, PostgreSQL and performance remain open. The experimental store uses unaudited cryptography.
 
 ## Reference contract
 
@@ -54,7 +64,7 @@ Count each list separately. For example, `newChatItems` can be a response or an 
 
 ## Capability map
 
-Each generated command appears once below. See the [command catalogue](sdk-7.1.3/commands.md) for field definitions, local text and response alternatives, and the [helper map](sdk-7.1.3/helpers.md) for actual calls. Stage numbers refer to the [build order](../PLAN.md#build-order). Only `APIGetChat` has offline request and response coverage. Execution remains open for every command.
+Each generated command appears once below. See the [command catalogue](sdk-7.1.3/commands.md) for field definitions, local text and response alternatives, and the [helper map](sdk-7.1.3/helpers.md) for actual calls. Stage numbers refer to the [build order](../PLAN.md#build-order). Only `APIGetChat` has offline request and response coverage. Local history and lifecycle operations have [separate execution evidence](#local-execution). No full command has been verified against a running peer.
 
 | Family | Stages | Reference commands | Key comparison |
 | --- | --- | --- | --- |

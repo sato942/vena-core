@@ -1,0 +1,95 @@
+namespace vena_core
+
+test "controller requires an active owner and joins its sole receiver before close" {
+    let engine = LocalEngine.new()
+    assert engine.current()? is .None
+    let session = engine.create_profile(7)?
+    assert (try engine.begin_receive(session)) is .Err(.NotStarted)
+    let options = StartOptions { main_app: false }
+    assert engine.start(session, options)? is .Started
+    assert (try engine.create_profile(8)) is .Err(.AlreadyRunning)
+    assert !engine.options(session)?.send_files
+    assert engine.start(session, StartOptions {})? is .Running
+    assert !engine.options(session)?.main_app
+    let receiver = engine.begin_receive(session)?
+    assert (try engine.begin_receive(session)) is .Err(.ReceiverBusy)
+    assert (try engine.activate(7)) is .Err(.ReceiverBusy)
+    assert (try engine.close()) is .Err(.ReceiverBusy)
+    assert (try engine.next_event(receiver)) is .Err(.Stopping)
+    assert engine.current()? is .Some(_)
+    engine.end_receive(receiver)?
+    engine.stop()?
+    assert (try engine.end_receive(receiver)) is .Err(.InvalidReceiver)
+    assert (try engine.start(session, options)) is .Err(.StaleSession)
+    let .Some(next) = engine.current()? else { fail LocalError.InvalidProfile }
+    assert engine.start(next, StartOptions {})? is .Started
+    let effective = engine.options(next)?
+    assert effective.main_app && effective.send_files && !effective.services
+    engine.close()?
+    assert (try engine.current()) is .Err(.Closed)
+}
+
+test "profile change invalidates queued work, reads and mutations at reused IDs" {
+    let engine = LocalEngine.new()
+    let a = engine.create_profile(1)?
+    let b = engine.create_profile(2)?
+    assert (try engine.start(a, StartOptions {})) is .Err(.StaleSession)
+    let _ = engine.start(b, StartOptions {})?
+    let contact = LocalChat { session: b, target: .Direct(42) }
+    let private_chat = LocalChat { session: b, target: .MemberSupport { group_id: 42, member_id: 1 } }
+    engine.register(contact, .None)?
+    assert (try engine.history(read_page(private_chat, .Last(1)))) is .Err(.Unauthorized)
+    assert engine.append(contact, local_row(1, .DirectReceived, true))?
+    let work = PendingItem { side: .Outbox, logical_id: 3, body: [1, 2] }
+    assert engine.enqueue(contact, work)?
+    assert !engine.enqueue(contact, work)?
+    assert (try engine.clear_history(contact)) is .Err(.PendingWork)
+    assert (try engine.delete_item(contact, 1)) is .Err(.PendingWork)
+    let reused = LocalChat { session: engine.activate(1)?, target: .Direct(42) }
+    engine.register(reused, .None)?
+    assert engine.append(reused, local_row(1, .DirectSent, false))?
+    assert (try engine.mark_read(contact, [1])) is .Err(.StaleSession)
+    assert (try engine.history(read_page(contact, .Last(1)))) is .Err(.StaleSession)
+    assert (try engine.acknowledge(contact, .Outbox, 3)) is .Err(.StaleSession)
+    assert engine.pending(reused, .Outbox)?.is_empty()
+    assert !engine.item(reused, 1)?.unread
+    let restored = LocalChat { session: engine.activate(2)?, target: .Direct(42) }
+    assert engine.item(restored, 1)?.unread
+    assert engine.pending(restored, .Outbox)?.len() == 1
+    assert engine.acknowledge(restored, .Outbox, 3)?
+    assert !engine.acknowledge(restored, .Outbox, 3)?
+}
+
+test "preview errors accompany healthy results and retain FIFO session scope" {
+    let engine = LocalEngine.new()
+    let session = engine.create_profile(8)?
+    let _ = engine.start(session, StartOptions {})?
+    let handle = engine.begin_receive(session)?
+    let one = LocalChat { session, target: .Direct(1) }
+    let two = LocalChat { session, target: .Direct(2) }
+    engine.register(one, .None)?
+    engine.register(two, .None)?
+    assert engine.append(one, local_row(1, .DirectReceived, false))?
+    assert engine.append(two, local_row(2, .DirectReceived, true))?
+    let latest = engine.previews(session, 1)?
+    assert latest.complete && latest.chats.len() == 1
+    assert latest.chats[0].chat == two
+    assert latest.chats[0].stats.unread_count == 1
+    assert engine.next_event(handle)? is .None
+    engine.set_available(two, false)?
+    let partial = engine.previews(session, 10)?
+    assert !partial.complete && partial.chats.len() == 1
+    assert partial.chats[0].chat == one
+    assert (try engine.item(two, 2)) is .Err(.Unavailable)
+    engine.set_available(two, true)?
+    engine.set_available(one, false)?
+    let _ = engine.previews(session, 10)?
+    let .Some(first) = engine.next_event(handle)? else { fail LocalError.Unavailable }
+    let .Some(second) = engine.next_event(handle)? else { fail LocalError.Unavailable }
+    assert first.session == session
+    assert first.unavailable == [two.target]
+    assert second.unavailable == [one.target]
+    assert engine.next_event(handle)? is .None
+    engine.end_receive(handle)?
+    engine.close()?
+}

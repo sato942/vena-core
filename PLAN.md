@@ -10,9 +10,9 @@ The initial target is **capability parity with `simplex-chat==7.1.3` using `core
 
 ## Current position
 
-**Stages 1 and 2 are complete. Stage 3 is next.** On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
+**Stages 1 through 3 are complete for local, disposable inputs. Stage 4 is next.** On 2026-12-28 all 15 installed Python modules matched the [published package revision](docs/sdk-7.1.3/README.md#module-audit). Use the [separate package and core commits](docs/sdk-7.1.3/README.md#source-identity) for comparisons. The application tag `v7.1.3` selects a different SDK.
 
-Vena formats [five local chat targets](chat_ref.blood) and [history requests](history.blood). The [native tests](history_tests.blood) cover all 25 target and page combinations with empty and populated synthetic responses. See the [verification boundary](docs/compatibility.md#offline-history). The [dependency probes](docs/feasibility.md) ran separately from the client. Integrated storage, delivery, recovery and performance remain unverified.
+Vena formats [five local chat targets](chat_ref.blood) and [history requests](history.blood). The [native tests](history_tests.blood) cover all 25 target and page combinations with empty and populated synthetic responses. The [local engine](docs/local-engine.md) executes all 25 combinations and reopens protected test stores. See the [verification boundary](docs/compatibility.md#local-execution) and [provider decisions](docs/feasibility.md#provider-decisions). Peer delivery, real power-loss recovery and performance remain unverified.
 
 ### How to measure parity
 
@@ -82,6 +82,8 @@ Completed offline on 2026-12-28. Keep the [first change](#first-change) covered 
 Completed the [feasibility checks](#feasibility-checks) on 2026-12-28. See [results and provider decisions](docs/feasibility.md) for the Windows and Linux probes, simulated crash outcomes and remaining security blockers. Repeat the affected checks when the pin, dependency or target changes.
 
 ### 3. Local engine and recovery
+
+Completed locally on 2026-12-28. The [controller](local_engine.blood) uses a single synchronous poller. There are no background workers to join in this stage. The [query](local_history.blood) and [protected store](local_store.blood) share one state. See [recovery evidence](docs/local-engine.md#protected-recovery) for the limits of this implementation. Repeat shutdown and outstanding-work checks when the relay worker exists.
 
 1. **Execute history in memory.** Seed synthetic profiles with overlapping IDs. Select the active user, authorize the exact target and query ordered pages. Check filters, navigation, unread counts, item details, read markers and deletion. Recheck ownership before committing changes.
 2. **Exercise the [support read](docs/sdk-7.1.3/raw.md#history-and-tags).** When the returned member has support data, count consecutive `rcvNew` items from that member at the end of the returned page. Stop at the first other item. If `memberAttention` differs, persist the correction and return updated group and member data. Test a truncated page, a run of zero, unchanged attention, missing support data and an interrupted write. Keep this distinct from marking items read.

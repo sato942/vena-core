@@ -24,6 +24,7 @@ The check is read-only. Keep builds on the project pin unless an upgrade is in s
 | [docs/compatibility.md](docs/compatibility.md) | Review [verified behavior](docs/compatibility.md#verified-behavior), [command coverage](docs/compatibility.md#capability-map), [open dependencies](docs/compatibility.md#open-dependencies) and [protocol sources](docs/compatibility.md#protocol-references). Use the [evidence format](docs/compatibility.md#how-to-record-a-result) for new results. |
 | [docs/python-sdk-7.1.3.json](docs/python-sdk-7.1.3.json) | Look up the pinned Python SDK and core versions, command names, response and event tags, and async helpers. This inventory describes the reference SDK. |
 | [docs/feasibility.md](docs/feasibility.md) | Check [Stage 2 results](docs/feasibility.md#stage-2-results), [opt-in probes](docs/feasibility.md#run-the-probes) and [provider decisions](docs/feasibility.md#provider-decisions) before storage or network changes. |
+| [docs/local-engine.md](docs/local-engine.md) | Understand [session ownership](docs/local-engine.md#session-ownership), [history selection](docs/local-engine.md#history-selection) and [protected recovery](docs/local-engine.md#protected-recovery) on synthetic profiles. |
 | [SDK 7.1.3 source map](docs/sdk-7.1.3/README.md) | Start here for exports, coverage, the exact package and core commits, source hashes and verification limits. |
 | [Callable signatures](docs/sdk-7.1.3/signatures.md) | Look up parameters, defaults, overloads and result annotations by module. |
 | [ChatApi behavior](docs/sdk-7.1.3/helpers.md) | Trace lifecycle, each helper, raw exceptions and return transformations. |
@@ -59,11 +60,13 @@ When adding, renaming, moving or removing a document or reference inventory, upd
 
 For the current implementation, see [chat references](chat_ref.blood) and [their tests](chat_ref_tests.blood), then [offline history](history.blood), the [25-case matrix and decoder tests](history_tests.blood) and [the verified limits](docs/compatibility.md#offline-history).
 
+The [local engine](local_engine.blood) owns [history queries](local_history.blood) and pending work. Use the [store](local_store.blood) only with disposable data. Check the [recovery tests](local_store_tests.blood) before changing the transaction boundary.
+
 ## Design rules
 
 - Keep the public API idiomatic Blood. Separate typed operations, local command text, protocol bytes and durable state. A local command string must never become a relay payload.
 - Require profile and conversation scope on every read, mutation and event. Distinguish group, member support and direct targets. Reject stale or unauthorized operations. Never fall back from private support to the public group.
-- Keep deterministic logic free of host access. Use explicit Blood services for storage, time, randomness and transport. The current manifest grants no host capabilities. Add only the minimum grants a working feature requires and explain each change.
+- Keep deterministic logic free of host access. Use explicit Blood services for storage, time, randomness and transport. Production grants remain empty. Root test grants cover temporary files, temporary-directory lookup and randomness. Add only the minimum grants a working feature requires and explain each change.
 - Bound queues, input lengths and work per request. Define who owns a task and how it stops. Preserve ordering where observable. Test cancellation, duplicate delivery and restart at persistence boundaries before claiming reliable delivery.
 - Keep credentials, identifiers, keys, invitation links, chat content, databases and raw traces out of logs, fixtures and commits. Use synthetic examples, disposable profiles and isolated relays. Never open a personal or bot profile. Leave existing processes and installations alone.
 

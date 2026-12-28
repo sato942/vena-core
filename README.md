@@ -4,7 +4,7 @@
 
 Vena Core aims to give Blood applications every capability of the official SimpleX Python SDK. The package will own the client engine, from local chat history to message delivery through existing SimpleX relays. It will run without a desktop application, a Python interpreter, the Haskell runtime or `libsimplex`.
 
-**Available today** · Vena formats local chat references and history requests, then decodes supplied history responses offline. All five targets and five pagination modes are covered. It has no persistent store, network client or encrypted messaging yet. Use fictional data only.
+**Available today** · Vena formats, decodes and executes history requests offline across five targets and five pagination modes. The local engine can reopen an experimental protected store and resume pending work. Use fictional data only. Relay connections and peer messaging are unavailable.
 
 [Implementation plan](PLAN.md) · [Python SDK source map](docs/sdk-7.1.3/README.md) · [Compatibility and evidence](docs/compatibility.md) · [Contributor instructions](AGENTS.md)
 
@@ -69,6 +69,12 @@ Pass the **current** session to `decode`. It checks the request against that ses
 
 `HistoryResponse.Page` gives the validated target, ordered items, statistics and optional navigation. The decoded `user`, `chat_info` and each item's `record` retain nested fields as private JSON data. Do not log them. A generated `chatCmdError` returns `HistoryResponse.CommandError`. An outer `error` fails with `HistoryError.ApiError`. See the [native tests](history_tests.blood) and [accepted inputs and limits](docs/compatibility.md#offline-history).
 
+## Execute a local history query
+
+Create a profile with `LocalEngine.create_profile` or obtain its current session with `current`. Start the engine and register each authorized conversation separately. Append synthetic items, then pass a `HistoryRequest` to `history`. The result carries the exact target, selected items, statistics, navigation and any change to support attention. See the [25 executable examples](local_history_tests.blood) and [session tests](local_engine_tests.blood).
+
+For a disposable store, use `LocalStore.open` with a private directory, stable store ID and caller-managed 32-byte key. Apply changes through `transaction`. Finish a receive lease before closing. See the [open, retry and recovery tests](local_store_tests.blood) and [storage limits](docs/local-engine.md#protected-recovery). The root suite uses test-only filesystem, environment and randomness grants. Production grants remain empty. Blood's cryptography is unaudited.
+
 ## Reference SDK
 
 The [versioned SDK map](docs/sdk-7.1.3/README.md) covers all 15 Python modules in `simplex-chat==7.1.3` and traces the boundary with `core-7.1.3.0`. Follow a [helper](docs/sdk-7.1.3/helpers.md) to its [command](docs/sdk-7.1.3/commands.md), [response or event](docs/sdk-7.1.3/messages.md) and [nested types](docs/sdk-7.1.3/records.md). The [raw command guide](docs/sdk-7.1.3/raw.md) covers operations outside the generated classes.
@@ -77,6 +83,6 @@ The [name inventory](docs/python-sdk-7.1.3.json) lists 75 generated commands, 73
 
 ## What comes next
 
-The [Stage 2 checks](docs/feasibility.md) exercised storage, transport and cancellation in an isolated package on Windows and Linux. The next stage builds the local engine and executes history queries on synthetic profiles. The [first network demonstration](PLAN.md#first-peer-demonstration) requires compatible security providers and a disposable relay.
+Stage 4 begins with the SMP relay and messaging agent. The [first network demonstration](PLAN.md#first-peer-demonstration) requires [compatible security providers](docs/feasibility.md#provider-decisions) and a disposable relay.
 
 All code in this project uses Blood, including examples, tests, benchmarks and developer tools. The project covers the client SDK and its engine. User interfaces, moderation policy and hosting services live elsewhere.

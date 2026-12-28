@@ -2,11 +2,23 @@
 
 This repository has one purpose. Build a complete, independent SimpleX client SDK in Blood. Match the capabilities of the pinned Python SDK and interoperate with official peers. Preserve privacy, correctness and recovery while improving performance. Keep UI, bot policy, server implementations and hosting administration outside this repository.
 
+## Start every development cycle with Blood
+
+**Check Blood upstream before planning, coding, debugging or choosing a dependency.** Repeat this at the start of each new task and whenever resuming a development cycle. Never rely on a previous session's version check.
+
+1. **Check upstream live.** Open the [latest official release](https://github.com/anomalyco/blood/releases/latest) and the [release history](https://github.com/anomalyco/blood/releases). Identify the latest published version and date. Distinguish prereleases and unreleased development work from features available in a release.
+2. **Compare versions.** Read the toolchain pin in [package.blood](package.blood) and run `blood version` from the repository root. Record the actual compiler separately from the pin and upstream. On Windows, if needed, use `.tools\blood-<pin>\bin\blood.exe` with the pinned version in place of `<pin>`. Keep the compiler outside version control.
+3. **Check capabilities for the task, even when the versions match.** Read the relevant tagged documentation, bundled Blood skill and release notes, including intervening releases, API changes and migration notes. Look for new Blood features or packages, fixes, breaking changes, platform limits and security warnings that affect the work. Revisit previous blockers before building a workaround.
+4. **Verify locally.** Use `blood guide`, `blood map --sig` or `blood show` to check the selected toolchain. If behavior is uncertain, use a small isolated Blood example. Distinguish documented support from behavior demonstrated on the target platform. Apply the [Blood-only rule](#blood-only) to every candidate.
+5. **Report briefly.** In the first update after checking, give the check date, upstream release link, pin, active compiler and any finding that changes the approach. If upstream is unreachable, report the latest version as unverified, continue work supported by local evidence and retry before relying on a newer capability.
+
+The check is read-only. Keep builds on the project pin unless an upgrade is in scope. If an upgrade would help, explain the benefit, migration impact and required checks. Never update the compiler, dependencies or pin as a side effect of this check.
+
 ## Document map
 
 | Document | When to use it |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Start here for the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |
+| [AGENTS.md](AGENTS.md) | Begin with the [Blood version and capability check](#start-every-development-cycle-with-blood), then follow the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |
 | [README.md](README.md) | Check what works today, [build and test](README.md#build-and-test) the library or try the [chat reference example](README.md#address-a-conversation). |
 | [PLAN.md](PLAN.md) | Find the [first change](PLAN.md#first-change), [architecture](PLAN.md#architecture), [build order](PLAN.md#build-order), [peer demonstration](PLAN.md#first-peer-demonstration), [benchmarks](PLAN.md#performance) and [completion criteria](PLAN.md#what-counts-as-complete). |
 | [docs/compatibility.md](docs/compatibility.md) | Review [verified behavior](docs/compatibility.md#verified-behavior), [command coverage](docs/compatibility.md#capability-map), [open dependencies](docs/compatibility.md#open-dependencies) and [protocol sources](docs/compatibility.md#protocol-references). Use the [evidence format](docs/compatibility.md#how-to-record-a-result) for new results. |
@@ -25,12 +37,11 @@ When adding, renaming, moving or removing a document or reference inventory, upd
 - The official SDK and core are external references only. Read their declarations and compare against sanitized observations or isolated official peers. Never write a Python adapter to drive them. Default builds and tests must work with the reference implementation absent.
 - If a capability lacks a safe Blood implementation, document the precise gap in [compatibility](docs/compatibility.md), keep that capability unavailable and continue independent work. Do not invent crypto, weaken security or change languages to pass a test.
 
-## Start here
+## After the Blood check
 
 1. Run `git status -sb --untracked-files=all` in this repository. Preserve uncommitted work. Do not edit sibling projects.
 2. Use the [document map](#document-map) to read the relevant guidance before editing. Follow the user's current scope. A planned feature does not authorize deployment or additional work.
-3. Check [package.blood](package.blood) and `blood version`. Use Blood 0.0.23 and its bundled skill or `blood guide` for syntax. On Windows the optional local executable is `.tools\blood-0.0.23\bin\blood.exe`. Keep the compiler outside version control.
-4. Consult [the pinned inventory](docs/python-sdk-7.1.3.json) and the relevant upstream declarations before making a compatibility claim. Keep each new reference version in a separate file.
+3. Consult [the pinned inventory](docs/python-sdk-7.1.3.json) and the relevant upstream declarations before making a compatibility claim. Keep each new reference version in a separate file.
 
 For the current implementation, see [chat_ref.blood](chat_ref.blood) and its [native tests](chat_ref_tests.blood).
 

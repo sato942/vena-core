@@ -42,3 +42,17 @@ The [role parser](sdk-7.1.3/syntax.md#role-and-scope-limits) accepts five of sev
 The [event catalogue](sdk-7.1.3/events.md#files) distinguishes acceptance, transfer start, completion, warnings, errors and cancellation. A cancel request remains pending until a terminal result. Repeated observations do not cause another transition. A late acceptance cannot move a started transfer backwards. Terminal outcomes cannot replace one another. A completion observation reports the supplied controller state only. No bytes were verified.
 
 [Native cases](../incoming_file_tests.blood) cover refusal, approval, prohibited offers, repeated acceptance, sender cancellation, opposite race orders, mismatched tags, identities, support scope and stale leases. The tracker is transient. XFTP transport, encrypted file helpers, previews, destination checks, resume, actual cancellation and cleanup await their dependencies.
+
+## Stage 9 · Local raw operations
+
+[LocalCommands](../raw_commands.blood) belongs to one active receiver. Run `execute` inside a `LocalStore.transaction` for a protected store. The following is the entire accepted raw surface. Every other route in the [native index](sdk-7.1.3/core-index.md) remains unavailable to this executor, including SQL, host paths, shell and extension hooks, remote control and network mutations. No fallback forwards text to a different process or a relay.
+
+| Input | Local behavior |
+| --- | --- |
+| `/_get chat` | Parse canonical `HistoryRequest.command` output only. Preserve the entire search remainder. Apply the typed engine's ownership, query, support attention and [filter limits](local-engine.md#history-selection). |
+| `/_get item info` | Return the stored local item for the exact scope. Native version history and delivery details are outside this projection. |
+| `/_read chat items` | Validate every ID before marking items read. Return the number changed. No receipt is sent. |
+| `/_get tags` | Require the session's numeric user ID. `record_tags` accepts a [chatTags result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L705-L707) with distinct [tag IDs](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L2242-L2247), text and optional emoji. |
+| `/network` and `/net` | Return only a [recorded configuration](../network_settings.blood) from this receiver. [The native alternatives](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6866-L6871) also include setters and reconnect. These are unavailable. |
+
+Snapshots are in memory. Unobserved tags and network settings return `Unavailable`. A rejected update preserves the last accepted value. Do not log network configuration. This code cannot establish running host, proxy or relay policy. The [native tests](../raw_commands_tests.blood) compare all 25 raw and typed history cases, check canonical parsing, enforce the allowlist and verify marker rollback and persistence through a disposable store reopen. The tags and network results are synthetic. Pairing, remote sessions, real backend configuration, SQLite and PostgreSQL remain open.

@@ -2,6 +2,18 @@
 
 This repository has one purpose. Build a complete, independent SimpleX client SDK in Blood. Match the capabilities of the pinned Python SDK and interoperate with official peers. Preserve privacy, correctness and recovery while improving performance. Keep UI, bot policy, server implementations and hosting administration outside this repository.
 
+## Document map
+
+| Document | When to use it |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | Start here for the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |
+| [README.md](README.md) | Check what works today, [build and test](README.md#build-and-test) the library or try the [chat reference example](README.md#address-a-conversation). |
+| [PLAN.md](PLAN.md) | Find the [first change](PLAN.md#first-change), [architecture](PLAN.md#architecture), [build order](PLAN.md#build-order), [peer demonstration](PLAN.md#first-peer-demonstration), [benchmarks](PLAN.md#performance) and [completion criteria](PLAN.md#what-counts-as-complete). |
+| [docs/compatibility.md](docs/compatibility.md) | Review [verified behavior](docs/compatibility.md#verified-behavior), [command coverage](docs/compatibility.md#capability-map), [open dependencies](docs/compatibility.md#open-dependencies) and [protocol sources](docs/compatibility.md#protocol-references). Use the [evidence format](docs/compatibility.md#how-to-record-a-result) for new results. |
+| [docs/python-sdk-7.1.3.json](docs/python-sdk-7.1.3.json) | Look up the pinned Python SDK and core versions, command names, response and event tags, and async helpers. This inventory describes the reference SDK. |
+
+When adding, renaming, moving or removing a document or reference inventory, update this map in the same change. Check that every project document has a direct relative link here and that all links and section anchors resolve.
+
 ## Blood only
 
 **Write 100% of project code in Blood.** This rule applies throughout the repository and to temporary work created for it.
@@ -16,9 +28,11 @@ This repository has one purpose. Build a complete, independent SimpleX client SD
 ## Start here
 
 1. Run `git status -sb --untracked-files=all` in this repository. Preserve uncommitted work. Do not edit sibling projects.
-2. Read [README.md](README.md) for the public surface, [PLAN.md](PLAN.md) for implementation order and [docs/compatibility.md](docs/compatibility.md) for evidence and open questions. Follow the user's current scope. A planned feature does not authorize deployment or additional work.
+2. Use the [document map](#document-map) to read the relevant guidance before editing. Follow the user's current scope. A planned feature does not authorize deployment or additional work.
 3. Check [package.blood](package.blood) and `blood version`. Use Blood 0.0.23 and its bundled skill or `blood guide` for syntax. On Windows the optional local executable is `.tools\blood-0.0.23\bin\blood.exe`. Keep the compiler outside version control.
 4. Consult [the pinned inventory](docs/python-sdk-7.1.3.json) and the relevant upstream declarations before making a compatibility claim. Keep each new reference version in a separate file.
+
+For the current implementation, see [chat_ref.blood](chat_ref.blood) and its [native tests](chat_ref_tests.blood).
 
 ## Design rules
 

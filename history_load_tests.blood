@@ -1,0 +1,93 @@
+namespace vena_core
+
+// Isolate query cost. Install synthetic rows in sorted order and validate the
+// complete state before measurement. No insertion or persistence is timed.
+priv fn load_fixture(mut engine: LocalEngine, size: i64) -> LocalChat fails { LocalError } {
+    let s = engine.create_profile(1)?
+    let _ = engine.start(s, StartOptions {})?
+    let chat = LocalChat { session: s, target: .Direct(1) }
+    engine.register(chat, .None)?
+    for id in 1i64..=size {
+        engine.state.chats[0].rows.push(local_row(id, .DirectReceived, id > size / 2))
+    }
+    validate_state(engine.state)?
+    chat
+}
+
+priv fn check_load_page(page: LocalPage, chat: LocalChat, size: i64, mode: u64) {
+    assert page.chat == chat
+    let middle = size / 2
+    let first = match mode {
+        0 => size - 19
+        1 => middle - 20
+        2 => middle + 1
+        _ => middle - 10
+    }
+    let expected: u64 = if mode < 3 { 20 } else { 21 }
+    assert page.items.len() == expected
+    for i in 0..expected {
+        let id = first + i.to_i64()
+        assert page.items[i].item_id == id
+        assert page.items[i].unread == (id > middle)
+        assert page.items[i].content == .Some(.Text)
+    }
+    if mode < 3 {
+        assert page.nav_info is .None && page.stats.unread_count == 0
+    } else {
+        assert page.stats.unread_count == middle && page.stats.min_unread_item_id == middle + 1
+        assert page.nav_info == .Some(NavigationInfo { after_total: middle - 10, after_unread: middle - 10 })
+    }
+}
+
+test "offline history load checks every page at 1000 and 100000 rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let measure = std.sys.Env.var_non_empty("VENA_HISTORY_METRICS") == .Some("1")
+        let output = "rows\tmode\tsamples\tmedian_ns\tp95_ns\tmedian_allocations\tmedian_allocated_bytes\tprocess_peak_rss_bytes\n"
+        let samples: u64 = if measure { 31 } else { 1 }
+        let warmups: u64 = if measure { 3 } else { 0 }
+        for size in [1000i64, 100000i64] {
+            let engine = LocalEngine.new()
+            let chat = load_fixture(mut engine, size)?
+            let middle = size / 2
+            let pages: Vec<ChatPagination> = [
+                .Last(20), .Before { item_id: middle, count: 20 }, .After { item_id: middle, count: 20 },
+                .Around { item_id: middle, count: 10 }, .Initial(10)
+            ]
+            let modes = ["last", "before", "after", "around", "initial"]
+            for mode in 0..pages.len() {
+                let request = read_page(chat, pages[mode])
+                let times: Vec<u64> = []
+                let counts: Vec<u64> = []
+                let bytes: Vec<u64> = []
+                for i in 0..(warmups + samples) {
+                    let base = std.perf.heap_allocs()
+                    let allocated = std.perf.heap_bytes()
+                    let start = std.perf.now_ns()
+                    let page = engine.history(request)?
+                    let elapsed = std.perf.now_ns() - start
+                    let used = std.perf.heap_bytes() - allocated
+                    let allocs = std.perf.heap_allocs() - base
+                    check_load_page(page, chat, size, mode)
+                    if i >= warmups {
+                        times.push(elapsed)
+                        counts.push(allocs)
+                        bytes.push(used)
+                    }
+                }
+                if measure {
+                    times.sort()
+                    counts.sort()
+                    bytes.sort()
+                    let median = samples / 2
+                    let p95 = (samples * 95 + 99) / 100 - 1
+                    let peak = match std.perf.peak_rss_bytes() {
+                        .Some(value) => "$value"
+                        .None => "unavailable"
+                    }
+                    output.push("$size\t${modes[mode]}\t$samples\t${times[median]}\t${times[p95]}\t${counts[median]}\t${bytes[median]}\t$peak\n")
+                }
+            }
+        }
+        if measure { std.sys.Fs.write_atomic(".check/history-load.tsv", output)? }
+    }
+}

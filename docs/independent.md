@@ -56,3 +56,28 @@ The [event catalogue](sdk-7.1.3/events.md#files) distinguishes acceptance, trans
 | `/network` and `/net` | Return only a [recorded configuration](../network_settings.blood) from this receiver. [The native alternatives](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6866-L6871) also include setters and reconnect. These are unavailable. |
 
 Snapshots are in memory. Unobserved tags and network settings return `Unavailable`. A rejected update preserves the last accepted value. Do not log network configuration. This code cannot establish running host, proxy or relay policy. The [native tests](../raw_commands_tests.blood) compare all 25 raw and typed history cases, check canonical parsing, enforce the allowlist and verify marker rollback and persistence through a disposable store reopen. The tags and network results are synthetic. Pairing, remote sessions, real backend configuration, SQLite and PostgreSQL remain open.
+
+## Stage 10 · Local load evidence
+
+[History load test](../history_load_tests.blood) · [Measurement plan](../PLAN.md#performance). This exercise covers the direct in-memory history path. It excludes relay work, insertion, disk, encryption, startup and end-to-end delivery. The test creates ordered synthetic text rows with half unread, validates the state and checks the scope, all item IDs, text content type, unread flags, counts and navigation after each query. Last, before and after return 20 items. Around and initial take ten either side of the pivot and return 21. No filters were enabled.
+
+On 2026-12-28 the Windows x64 worktree used Blood 0.0.25 in native release mode on an AMD Ryzen 9 9950X3D, Windows build 26100. Each cell uses 31 measured calls after three warmups. Timings are median and nearest-rank p95 in microseconds. Allocation counts and bytes are median per query. Peak process memory is the cumulative high-water mark sampled after each mode, including fixture setup. It cannot isolate an individual query.
+
+| Rows | Page | Median µs | p95 µs | Allocations | Allocated bytes | Peak process bytes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | Last | 0.2 | 0.3 | 11 | 3,784 | 5,279,744 |
+| 1,000 | Before | 0.3 | 0.3 | 11 | 3,784 | 5,283,840 |
+| 1,000 | After | 0.3 | 0.3 | 7 | 3,248 | 5,283,840 |
+| 1,000 | Around | 0.9 | 1.0 | 10 | 3,520 | 5,283,840 |
+| 1,000 | Initial | 1.6 | 1.7 | 10 | 3,520 | 5,283,840 |
+| 100,000 | Last | 0.2 | 0.3 | 11 | 3,784 | 15,839,232 |
+| 100,000 | Before | 22.0 | 22.2 | 11 | 3,784 | 15,839,232 |
+| 100,000 | After | 22.1 | 25.8 | 7 | 3,248 | 15,839,232 |
+| 100,000 | Around | 84.3 | 86.3 | 10 | 3,520 | 15,839,232 |
+| 100,000 | Initial | 150.6 | 153.2 | 10 | 3,520 | 15,839,232 |
+
+To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `BLOOD_NO_VERDICT_CACHE=1` for `blood test --engine native --release -k "offline history load"`. The opt-in run replaces the ignored `.check/history-load.tsv` with aggregate results. Default tests check the pages once without writing a report. This is a single-machine baseline. Submicrosecond observations are sensitive to clock resolution. There is no comparison with an official engine.
+
+### Release boundary
+
+The manifest pins Blood 0.0.25, declares no external dependencies and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.

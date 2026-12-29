@@ -1,0 +1,267 @@
+namespace vena_core
+
+priv fn reaction_link_entry(sent: bool) -> str {
+    let entry = if sent { sent_link_entry(8) } else { link_entry(10, SAMPLE_VIDEO, PREVIEW) }
+    quoted_file_entry(entry, SOURCE_QUOTE)
+}
+
+priv fn reaction_link_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = mixed_store_setup(mut e)?
+    let a = file_access(chat)
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(7)
+    let p = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+    assert e.apply_messages(a, p, item_batch(reaction_link_entry(true)))? is .Accepted(_)
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, item_batch(reaction_link_entry(false))) catch { _ => fail .InvalidItem }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    e.end_receive(r)?
+    chat
+}
+
+test "direct link reactions add and remove both choices on either direction without changing the quoted message" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let a = ReactionAccess { chat, enabled: true }
+    let source = e.item(chat, 7)?
+    for sent in [true, false] {
+        let id: i64 = if sent { 8 } else { 10 }
+        let original = e.item(chat, id)?
+        let entry = reaction_link_entry(sent)
+        let p = e.prepare_reaction(a, id, .Heart, true)?
+        let line = p.command(e, a)?
+        let token = r#"{"type": "emoji", "emoji": "\u2764"}"#
+        assert line == "/_reaction @42 $id on $token"
+        let parsed = raw.prepare_reaction(e, a, line)?
+        let reply = reaction_response(entry, "❤", true, reaction_count("❤", true, 1))
+        let .Applied { item, sent_at } = e.apply_reaction(a, parsed, reply)? else { fail LocalError.InvalidItem }
+        assert item.reaction_revision == 1 && sent_at == 1000000
+        assert e.apply_reaction(a, p, reply)? == .Replay { item: item.clone(), sent_at }
+        let peer = peer_reaction(entry, "❤", true, reaction_count("❤", true, 2))
+        let change = e.review_received_reaction(r, chat, id, 0)?
+        let _ = e.decode_event(r, peer)?
+        assert e.item(chat, id)? == item
+        assert e.apply_received_reaction(change, 0, peer)? is .Applied { .. }
+        assert e.apply_received_reaction(change, 0, peer)? is .Replay { .. }
+        assert (try e.apply_reaction(a, p, reply)) is .Err(.InvalidItem)
+        if !sent {
+            let event = e.decode_event(r, item_batch(entry))?
+            assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [id]
+        }
+        let both = e.item(chat, id)?
+        assert both.reactions == [DirectReactionCount { reaction: .Heart, user_reacted: true, total: 2 }]
+        assert both.reaction_revision == 2 && both.unread == !sent && both.link_preview == original.link_preview
+        let remove = e.prepare_reaction(a, id, .Heart, false)?
+        assert remove.command(e, a)? == "/_reaction @42 $id off $token"
+        let off = reaction_response(entry, "❤", false, reaction_count("❤", false, 1))
+        assert e.apply_reaction(a, remove, off)? is .Applied { .. }
+        let undo = e.review_received_reaction(r, chat, id, 0)?
+        assert e.apply_received_reaction(undo, 0, peer_reaction(entry, "❤", false, ""))? is .Applied { .. }
+        let expected = original.clone()
+        expected.reaction_revision = 4
+        expected.last_reaction_at = .Some(1000000)
+        assert e.item(chat, id)? == expected && e.resolve_direct_quote(chat, id)? == .Some(7)
+    }
+    assert e.file_jobs(chat)?.is_empty() && e.item(chat, 7)? == source
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link reactions reject changed previews quotes bodies and identities on both paths" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let prior = e.state.clone()
+    for sent in [true, false] {
+        let id: i64 = if sent { 8 } else { 10 }
+        let entry = reaction_link_entry(sent)
+        let p = e.prepare_reaction(a, id, .Check, true)?
+        let change = e.review_received_reaction(r, chat, id, 0)?
+        let mine = reaction_count("✅", true, 1)
+        let theirs = reaction_count("✅", false, 1)
+        let status = if sent { entry.replace("sndNew", "rcvNew") } else { entry.replace("rcvNew", "rcvRead") }
+        for bad in [entry.replace(SAMPLE_URI, "https://example.invalid/changed"), entry.replace("Summary", "Other"),
+            entry.replace("Title", "title"), entry.replace(PREVIEW, "data:image/jpg;base64,/9j/"),
+            entry.replace(SAMPLE_VIDEO, r#"{"type":"video"}"#), entry.replace(SAMPLE_VIDEO, r#"{"type":"page"}"#),
+            entry.replace("duration\":19", "duration\":20"), entry.replace("preview\":", "other\":"),
+            entry.replace("text\":\"look", "text\":\"different"), entry.replace("itemText\":\"look", "itemText\":\"else"),
+            entry.replace("source", "other"), entry.replace("original", "changed"), entry.replace("fake-$id", "other"),
+            entry.replace("hasLink\":true", "hasLink\":false"), entry.replace("contactId\":42", "contactId\":43"),
+            entry.replace("mentions\":", "file\":{},\"mentions\":"), entry.replace("msgContent\":", "extra\":1,\"msgContent\":"),
+            entry.replace("hasLink\":true", "hasLink\":true,\"showGroupAsSender\":true"), status] {
+            assert bad != entry
+            assert (try e.apply_reaction(a, p, reaction_response(bad, "✅", true, mine))) is .Err(_)
+            assert (try e.apply_received_reaction(change, 0, peer_reaction(bad, "✅", true, theirs))) is .Err(_)
+            assert e.state == prior
+        }
+        let local = reaction_response(entry, "✅", true, mine)
+        let event = peer_reaction(entry, "✅", true, theirs)
+        assert (try e.apply_reaction(a, p, event)) is .Err(.InvalidItem)
+        assert (try e.apply_received_reaction(change, 0, local)) is .Err(.InvalidItem)
+        assert (try e.apply_reaction(a, p, local.replace(mine, theirs))) is .Err(.InvalidItem)
+        assert (try e.apply_received_reaction(change, 0, event.replace(theirs, mine))) is .Err(.InvalidItem)
+        assert (try e.apply_received_reaction(change, 0, event.replace(theirs, "$theirs,$theirs"))) is .Err(.InvalidItem)
+        assert e.apply_reaction(a, p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.apply_reaction(a, p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert e.state == prior
+    }
+    e.end_receive(r)?
+}
+
+priv const REACTION_OPAQUE: str = r#"{"type":"audio","data":[2.00,9007199254740993,"opaque"]}"#
+
+test "direct link reactions preserve unfamiliar content number tokens and distinguish the generated wrapper" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let wrapped = "{\"type\":\"unknown\",\"tag\":\"audio\",\"json\":$REACTION_OPAQUE}"
+    let same = r#"{"data":[2.00,9007199254740993,"op\u0061que"],"type":"audio"}"#
+    let forms = [REACTION_OPAQUE, wrapped]
+    for i in 0..forms.len() {
+        let id: i64 = if i == 0 { 10 } else { 11 }
+        let kind = forms[i]
+        let entry = link_entry(id, kind)
+        let event = e.decode_event(r, item_batch(entry))?
+        let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+        let p = e.prepare_reaction(a, id, .Smile, true)?
+        let first = reaction_response(entry, "😀", true, reaction_count("😀", true, 1))
+        let second = peer_reaction(entry, "😀", true, reaction_count("😀", true, 2))
+        let prior = e.state.clone()
+        let swapped = first.replace(kind, forms[1 - i])
+        assert (try e.apply_reaction(a, p, swapped)) is .Err(.InvalidItem)
+        for bad in [kind.replace("2.00", "2.0"), kind.replace("0993", "0992")] {
+            assert (try e.apply_reaction(a, p, first.replace(kind, bad))) is .Err(.InvalidItem)
+            assert e.state == prior
+        }
+        assert e.apply_reaction(a, p, first.replace(REACTION_OPAQUE, same))? is .Applied { .. }
+        assert e.apply_reaction(a, p, first)? is .Replay { .. }
+        let change = e.review_received_reaction(r, chat, id, 0)?
+        assert (try e.apply_received_reaction(change, 0, second.replace("2.00", "2.0"))) is .Err(.InvalidItem)
+        assert e.apply_received_reaction(change, 0, second)? is .Applied { .. }
+        assert e.apply_received_reaction(change, 0, second.replace(REACTION_OPAQUE, same))? is .Replay { .. }
+        assert !std.json.encode(e.state).contains("opaque")
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link reactions recheck both directional preferences connections and receiver ownership" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(a, 10, .Smile, true)?
+    let parsed = e.local_commands(r)?.prepare_reaction(e, a, p.command(e, a)?)?
+    let change = e.review_received_reaction(r, chat, 10, 0)?
+    let entry = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+    let result = reaction_response(entry, "😀", true, reaction_count("😀", true, 1))
+    let event = peer_reaction(entry, "😀", true, reaction_count("😀", false, 1))
+    let mine = reaction_metadata("no", "always", true, false)
+    let theirs = reaction_metadata("always", "no", false, true)
+    let reduced = r#"{"contactId":42}"#
+    assert (try e.apply_reaction(a, parsed, result.replace(reduced, theirs))) is .Err(.Unauthorized)
+    assert (try e.apply_received_reaction(change, 0, event.replace(reduced, mine))) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.apply_reaction(a, parsed, result)) is .Err(.InvalidReceiver)
+    assert (try e.apply_received_reaction(change, 0, event)) is .Err(.InvalidReceiver)
+    let cards = [mine, theirs]
+    for i in 0..cards.len() {
+        let copy = e.clone()
+        let card = cards[i]
+        record_initial(mut copy, chat, direct_info_frame(card))?
+        let replaced = card.replace("connId\":11", "connId\":12")
+        assert card != replaced
+        if i == 0 {
+            assert (try p.command(copy, a)) is .Err(.StaleSession)
+            assert (try copy.review_received_reaction(fresh, chat, 10, 0)) is .Err(.Unauthorized)
+            let current = copy.prepare_reaction(a, 10, .Smile, true)?
+            assert (try copy.apply_reaction(a, current, result.replace(reduced, replaced))) is .Err(.StaleSession)
+            assert copy.apply_reaction(a, current, result.replace(reduced, card))? is .Applied { .. }
+        } else {
+            assert (try copy.prepare_reaction(a, 10, .Smile, true)) is .Err(.Unauthorized)
+            let current = copy.review_received_reaction(fresh, chat, 10, 0)?
+            assert (try copy.apply_received_reaction(current, 0, event.replace(reduced, replaced))) is .Err(.StaleSession)
+            assert copy.apply_received_reaction(current, 0, event.replace(reduced, card))? is .Applied { .. }
+        }
+        copy.end_receive(fresh)?
+        validate_state(copy.state)?
+    }
+    e.end_receive(fresh)?
+}
+
+test "direct link reactions preserve first read clocks and reject expired commands and peer events" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let entry = timed_link(10)
+    let event = e.decode_event(r, item_batch(entry))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let first = e.review_received_reaction(r, chat, 10, 0)?
+    let peer = peer_reaction(entry, "❤", true, reaction_count("❤", false, 1))
+    assert e.apply_received_reaction(first, 0, peer)? is .Applied { .. }
+    assert e.item(chat, 10)?.unread && e.next_direct_expiry(chat)? is .None
+    let stale = e.prepare_reaction(a, 10, .Heart, true)?
+    assert e.mark_read_at(chat, [10], 0)? == 1
+    let at: i64 = 30000000
+    let read = entry.replace("rcvNew", "rcvRead").replace(r#""ttl":30"#, r#""ttl":30,"deleteAt":"1970-01-01T00:00:30Z""#)
+    assert (try stale.command(e, a)) is .Err(.InvalidItem)
+    assert (try e.prepare_reaction(a, 10, .Heart, true)) is .Err(.InvalidRequest)
+    let p = e.prepare_reaction_at(a, 10, .Heart, true, at - 1)?
+    let line = p.command_at(e, a, at - 1)?
+    let raw = e.local_commands(r)?
+    assert (try raw.prepare_reaction_at(e, a, line, at)) is .Err(.Unauthorized)
+    let current = raw.prepare_reaction_at(e, a, line, at - 1)?
+    assert (try current.command_at(e, a, at)) is .Err(.Unauthorized)
+    let result = reaction_response(read, "❤", true, reaction_count("❤", true, 2))
+    assert (try e.apply_reaction(a, p, result.replace("00:00:01Z", "00:00:30Z"))) is .Err(.Unauthorized)
+    assert (try e.apply_reaction(a, p, result.replace("ttl\":30", "ttl\":31"))) is .Err(.InvalidItem)
+    assert e.apply_reaction(a, current, result)? is .Applied { .. }
+    let review = e.review_received_reaction(r, chat, 10, at - 1)?
+    let undo = peer_reaction(read, "❤", false, reaction_count("❤", true, 1))
+    assert (try e.review_received_reaction(r, chat, 10, at)) is .Err(.Unauthorized)
+    assert (try e.apply_received_reaction(review, at, undo)) is .Err(.Unauthorized)
+    assert e.apply_received_reaction(review, at - 1, undo)? is .Applied { .. }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [10]
+    assert e.item(chat, 10)?.reaction_revision == 3 && e.next_direct_expiry(chat)? == .Some(at)
+    assert e.expire_direct(chat, at)? == [10]
+    assert (try e.apply_received_reaction(review, at - 1, undo)) is .Err(.UnknownItem)
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link reactions require a unique shared identity and keep other operations separate" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let missing = link_entry(11, "").replace(r#","itemSharedMsgId":"fake-11""#, "")
+    let event = e.decode_event(r, item_batch(missing))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert (try e.prepare_reaction(a, 11, .Check, true)) is .Err(.InvalidItem)
+    assert (try e.review_received_reaction(r, chat, 11, 0)) is .Err(.InvalidItem)
+    assert (try e.prepare_delete(chat, [8], .History, 0)) is .Err(.Unsupported)
+    assert (try e.prepare_edit(chat, 8, "replace")) is .Err(_)
+    let read = e.prepare_item_info(chat, 8)?
+    let p = e.prepare_reaction(a, 8, .Check, true)?
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let other = received_timed(12).replace("fake-12", "fake-8")
+    let collision = e.decode_event(r, item_batch(other))?
+    let _ = e.record_direct_messages(chat, collision, FILE_LIMIT)?
+    let peer = peer_reaction(reaction_link_entry(true), "✅", true, reaction_count("✅", false, 1))
+    assert (try p.command(e, a)) is .Err(.AlreadyExists)
+    assert (try read.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_received_reaction(change, 0, peer)) is .Err(.AlreadyExists)
+    assert e.mark_read_at(chat, [12], 0)? == 1 && e.expire_direct(chat, 30000000)? == [12]
+    assert (try e.prepare_reaction(a, 8, .Check, true)) is .Err(.AlreadyExists)
+    assert (try e.review_received_reaction(r, chat, 8, 0)) is .Err(.AlreadyExists)
+    assert e.item(chat, 8)?.reactions.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

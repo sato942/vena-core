@@ -1,0 +1,148 @@
+namespace vena_core
+
+priv const SEND_META: str = r#""fileTransferMeta":{"fileId":91,"fileName":"demo.bin","filePath":"folder/demo.bin","fileSize":33,"chunkSize":8,"cancelled":false}"#
+priv const RECEIVE_META: str = r#""rcvFileTransfer":{"fileId":91,"fileInvitation":{"fileName":"demo.bin","fileSize":33}}"#
+
+priv fn sample_send(mut e: LocalEngine, chat: LocalChat) -> PendingAttachments fails { LocalError } {
+    let a = file_access(chat)
+    let pending = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    let _ = e.apply_attachments(a, pending, file_batch())?
+    pending
+}
+
+priv fn sample_offer(e: LocalEngine, receiver: Receiver) -> ClientEvent fails { LocalError } {
+    e.decode_event(receiver, item_batch(inbound_media("rcvInvitation"))) catch { _ => fail .InvalidItem }
+}
+
+priv fn send_progress(done: i64, total: i64) -> str {
+    transfer_frame("sndFileProgressXFTP", "$SEND_META,\"sentSize\":$done,\"totalSize\":$total")
+}
+
+priv fn receive_progress(done: i64, total: i64) -> str {
+    transfer_frame("rcvFileProgressXFTP", "$RECEIVE_META,\"receivedSize\":$done,\"totalSize\":$total")
+}
+
+priv fn send_complete() -> str {
+    let entry = media_entry(8, 91, "sndComplete")
+    transfer_frame("sndFileCompleteXFTP", "$SEND_META,\"chatItem\":$entry")
+}
+
+priv fn send_cancelled() -> str {
+    transfer_frame("sndFileCancelled", "$SEND_META,\"sndFileTransfers\":[]")
+}
+
+priv fn descriptor_event() -> str {
+    let fields = r#""rcvFileDescr":{"fileDescrId":2,"fileDescrText":"synthetic-descriptor","fileDescrPartNo":3,"fileDescrComplete":true}"#
+    let entry = inbound_media("rcvInvitation")
+    transfer_frame("rcvFileDescrReady", "$RECEIVE_META,$fields,\"chatItem\":$entry")
+}
+
+test "send progress can finish before completion and replay cannot undo progress or terminal state" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let p = sample_send(mut e, chat)?
+    let entry = media_entry(8, 91, "sndTransfer").replace(r#""sndTransfer""#, r#""sndTransfer","sndProgress":3,"sndTotal":50"#)
+    let fields = "$SEND_META,\"sentSize\":3,\"totalSize\":50,\"chatItem_\":$entry"
+    let event = transfer_frame("sndFileProgressXFTP", fields)
+    assert e.observe_file(r, chat, 8, .Event, event)?
+    assert !e.observe_file(r, chat, 8, .Event, event)?
+    for bad in [send_progress(-1, 50), send_progress(2, 50), send_progress(4, 49), send_progress(51, 50),
+        send_progress(0, 0), event.replace(r#""sndProgress":3"#, r#""sndProgress":4"#),
+        event.replace("folder/", "else/"), event.replace("caption", "other"), event.replace("91", "90"),
+        event.replace("42", "43"), event.replace("activeUser\":true", "activeUser\":false")] {
+        assert (try e.observe_file(r, chat, 8, .Event, bad)) is .Err(_)
+    }
+    assert e.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 3, total: 50 })
+    let marker = event.replace(r#""sentSize":3,"totalSize":50"#, r#""sentSize":1,"totalSize":1"#)
+    assert e.observe_file(r, chat, 8, .Event, marker)?
+    assert e.apply_attachments(file_access(chat), p, file_batch())? is .Replay(_)
+    let job = e.file_transfer(chat, 8)?
+    assert job.phase == .Started && job.progress == .Some(FileProgress { transferred: 50, total: 50 })
+    assert (try e.observe_file(r, chat, 8, .Event, send_progress(4, 50))) is .Err(.InvalidItem)
+    assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+    assert (try e.observe_file(r, chat, 8, .Event, send_complete().replace("sndComplete", "sndStored"))) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 8, .Event, send_complete())?
+    assert !e.observe_file(r, chat, 8, .Event, send_complete())?
+    assert (try e.observe_file(r, chat, 8, .CancelResult, send_cancelled())) is .Err(.InvalidRequest)
+    assert e.file_transfer(chat, 8)?.phase == .Completed && !e.file_transfer(chat, 8)?.cancel_pending
+    e.delete_item(chat, 8)?
+    assert e.file_jobs(chat)?.is_empty()
+    assert (try e.apply_attachments(file_access(chat), p, file_batch())) is .Err(.AlreadyExists)
+    assert (try e.observe_file(r, chat, 8, .Event, send_complete())) is .Err(.UnknownItem)
+    e.end_receive(r)?
+}
+
+test "send errors and warnings preserve only outcomes and cancellation needs the right command result" {
+    for cancel in [true, false] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let _ = sample_send(mut e, chat)?
+        let entry = media_entry(8, 91, "sndWarning").replace(r#""sndWarning""#, r#""sndWarning","sndFileError":{"type":"auth"}"#)
+        let fields = "$SEND_META,\"errorMessage\":\"synthetic-alert\",\"chatItem_\":$entry"
+        let warning = transfer_frame("sndFileWarning", fields)
+        assert (try e.observe_file(r, chat, 8, .Event, warning.replace("auth", "other"))) is .Err(.InvalidItem)
+        assert e.observe_file(r, chat, 8, .Event, warning)?
+        assert !e.observe_file(r, chat, 8, .Event, warning)?
+        assert e.file_transfer(chat, 8)?.warning && e.file_transfer(chat, 8)?.phase == .Stored
+        assert !std.json.encode(e.state).contains("synthetic-alert")
+        assert (try e.observe_file(r, chat, 8, .CancelResult, send_cancelled())) is .Err(.InvalidRequest)
+        let _ = e.cancel_file(r, chat, 8)?
+        assert (try e.cancel_file(r, chat, 8)) is .Err(.AlreadyExists)
+        if cancel {
+            let record = r#"[{"fileId":91,"fileName":"demo.bin","filePath":"folder/demo.bin","fileSize":33,"chunkSize":8,"recipientDisplayName":"sample","connId":9,"agentConnId":"stub","fileStatus":"accepted"}]"#
+            let result = send_cancelled().replace("[]", record)
+            assert (try e.observe_file(r, chat, 8, .Event, result)) is .Err(_)
+            assert (try e.observe_file(r, chat, 8, .CancelResult, result.replace(record, record.replace("91", "92")))) is .Err(.Unauthorized)
+            assert e.observe_file(r, chat, 8, .CancelResult, result)?
+            assert !e.observe_file(r, chat, 8, .CancelResult, result)?
+            assert e.file_transfer(chat, 8)?.phase == .Cancelled
+        } else {
+            let error = warning.replace("sndFileWarning", "sndFileError").replace("sndWarning", "sndError")
+            assert e.observe_file(r, chat, 8, .Event, error)?
+            assert e.file_transfer(chat, 8)?.phase == .Failed
+        }
+        assert !e.file_transfer(chat, 8)?.cancel_pending
+        assert (try e.observe_file(r, chat, 8, .Event, send_complete())) is .Err(.Unavailable)
+        e.clear_history(chat)?
+        assert e.file_jobs(chat)?.is_empty()
+        e.end_receive(r)?
+    }
+}
+
+test "incoming descriptors are independent of consent and replay retains read status and cancellation" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let offer = sample_offer(e, r)?
+    let empty = inbound_media("rcvInvitation").replace(r#""fileSize":33"#, r#""fileSize":0"#)
+    let invalid = e.decode_event(r, item_batch(empty))?
+    assert (try invalid.file_offer(e, 0)) is .Err(.InvalidItem)
+    assert (try e.record_file_offer(invalid, 0, FILE_LIMIT)) is .Err(.InvalidItem)
+    let bad = e.decode_event(r, item_batch(inbound_media("rcvInvitation").replace("rcvMsgContent", "rcvDeleted")))?
+    assert (try e.record_file_offer(bad, 0, FILE_LIMIT)) is .Err(.InvalidItem)
+    assert (try e.record_file_offer(offer, 0, AttachmentLimits { max_bytes: 32 })) is .Err(.LimitExceeded)
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    let event = descriptor_event()
+    assert (try e.observe_file(r, chat, 8, .Event, event.replace("demo.bin", "new.bin"))) is .Err(.Unauthorized)
+    assert (try e.observe_file(r, chat, 8, .Event, event.replace("Complete\":true", "Complete\":false"))) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 8, .Event, event)?
+    assert !e.observe_file(r, chat, 8, .Event, event)?
+    assert (try e.observe_file(r, chat, 8, .Event, event.replace("synthetic-descriptor", "changed"))) is .Err(.InvalidItem)
+    assert (try e.observe_file(r, chat, 8, .Event, receive_progress(2, 33))) is .Err(.InvalidRequest)
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.item(chat, 8)?.unread
+    let _ = e.mark_read(chat, [8])?
+    let _ = e.cancel_file(r, chat, 8)?
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Replay(_)
+    assert !e.item(chat, 8)?.unread && e.file_transfer(chat, 8)?.cancel_pending
+    assert !std.json.encode(e.state).contains("synthetic-descriptor")
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.record_file_offer(offer, 0, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    let result = transfer_frame("rcvFileCancelled", RECEIVE_META)
+    assert (try e.observe_file(r, chat, 8, .CancelResult, result)) is .Err(.InvalidReceiver)
+    assert e.observe_file(fresh, chat, 8, .CancelResult, result)?
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled
+    e.end_receive(fresh)?
+}

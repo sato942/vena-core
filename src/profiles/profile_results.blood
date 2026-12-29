@@ -1,0 +1,194 @@
+namespace vena_core
+
+@derive(Eq)
+pub struct ProfileUpdateSummary {
+    pub successes: i64
+    pub failures: i64
+    pub changed_contacts: Vec<ContactRecord>
+}
+
+@derive(Eq)
+pub enum ProfileResult {
+    Applied { summary: Option<ProfileUpdateSummary> }
+    Unchanged { summary: Option<ProfileUpdateSummary> }
+    Replay { summary: Option<ProfileUpdateSummary> }
+    VerifyAutoAccept
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn profile_summary(session: HistorySession, node: std.json.DocNode) -> ProfileUpdateSummary fails { LocalError } {
+    let successes = contact_id_field(node, "updateSuccesses")?
+    let failures = contact_id_field(node, "updateFailures")?
+    let .Some(contacts) = node.get("changedContacts") else { fail .InvalidItem }
+    if !contacts.is_array() || contacts.len() > MAX_HISTORY_COUNT { fail .InvalidItem }
+    let changed_contacts: Vec<ContactRecord> = []
+    let seen: Map<i64, bool> = Map.new()
+    let entries = contacts.elems()
+    let available = successes
+    while entries.next(contacts) is .Some(entry) {
+        if available == 0 { fail .InvalidItem }
+        let contact = contact_record(session, entry)?
+        let .Direct(id) = contact.chat.target else { fail .InvalidItem }
+        if seen.contains(id) { fail .InvalidItem }
+        seen.insert(id, true)
+        changed_contacts.push(move contact)
+        available -= 1
+    }
+    ProfileUpdateSummary { successes, failures, changed_contacts }
+}
+
+priv fn expected_profile(pending: PendingProfile) -> str fails { LocalError } {
+    match pending.action {
+        .Update(profile) => {
+            let doc = direct_document(profile)?
+            profile_fields(doc.root(), false)?
+        }
+        .ProfileAddress(enable) => profile_link_change(pending.reviewed, enable)?
+        .DeleteAddress => profile_link_change(pending.reviewed, false)?
+        _ => pending.reviewed.profile.clone()
+    }
+}
+
+priv fn profile_tag(pending: PendingProfile, changed: bool) -> str {
+    match pending.action {
+        .Update(_) | .ProfileAddress(_) => if changed { "userProfileUpdated" } else { "userProfileNoChange" }
+        .ShowAddress => "userContactLink"
+        .CreateAddress(_) => "userContactLinkCreated"
+        .DeleteAddress => "userContactLinkDeleted"
+        .AddressSettings { .. } => "userContactLinkUpdated"
+        .AutoAccept { .. } => "cmdOk"
+    }
+}
+
+priv fn checked_profile_user(pending: PendingProfile, node: std.json.DocNode, desired: str) -> ProfileSnapshot fails { LocalError } {
+    let old = pending.reviewed
+    let user = user_record(node)?
+    let actual = observed_profile(node, user)?
+    if !equal_settings(actual.profile, desired)? { fail .InvalidProfile }
+    let expected = old.user.clone()
+    if expected.display_name != user.display_name {
+        if user.local_display_name.is_empty() { fail .InvalidProfile }
+        expected.local_display_name = user.local_display_name.clone()
+    }
+    expected.display_name = user.display_name.clone()
+    expected.full_name = user.full_name.clone()
+    if user != expected { fail .InvalidProfile }
+    actual.address = old.address.clone()
+    actual.revision = old.revision
+    keep_order(mut actual, old)?
+    if old.full_preferences is .Some(_) && actual.full_preferences is .None { fail .InvalidProfile }
+    if actual.profile == old.profile && actual.full_preferences != old.full_preferences { fail .InvalidProfile }
+    actual
+}
+
+priv fn changed_profile(pending: PendingProfile, result: std.json.DocNode, desired: str)
+    -> ProfileUpdateSummary fails { LocalError } {
+    if result.len() != 5 { fail .InvalidItem }
+    let .Some(before) = result.get("fromProfile") else { fail .InvalidItem }
+    let .Some(after) = result.get("toProfile") else { fail .InvalidItem }
+    let .Some(summary) = result.get("updateSummary") else { fail .InvalidItem }
+    if !equal_settings(profile_fields(before, false)?, pending.reviewed.profile)? ||
+        !equal_settings(profile_fields(after, false)?, desired)? { fail .InvalidProfile }
+    profile_summary(pending.session, summary)?
+}
+
+priv fn observed_address(pending: PendingProfile, result: std.json.DocNode) -> AddressState fails { LocalError } {
+    if result.len() != 3 { fail .InvalidItem }
+    if pending.action is .CreateAddress(_) { return .Created(address_link(result)?) }
+    let current = address_record(result)?
+    if pending.action is .AddressSettings { settings, .. } {
+        let .Available(old) = pending.reviewed.address else { fail .Unavailable }
+        if current.link_id != old.link_id || current.link.full != old.link.full || current.short_data != old.short_data ||
+            !equal_settings(current.settings, settings)? { fail .InvalidItem }
+        if !old.short_data || equal_settings(old.settings, current.settings)? {
+            if old.link.short != current.link.short || current.large_data != old.large_data { fail .InvalidItem }
+        } else if !current.large_data { fail .InvalidItem }
+    } else if pending.reviewed.address is .Created(link) {
+        if current.link != link { fail .InvalidItem }
+    }
+    .Available(current)
+}
+
+priv fn commit_profile(mut engine: LocalEngine, pending: PendingProfile, current: ProfileSnapshot,
+    move next: ProfileSnapshot, summary: Option<ProfileUpdateSummary>) -> ProfileResult fails { LocalError } {
+    keep_order(mut next, pending.reviewed)?
+    if next == pending.reviewed {
+        if current != next { fail .StaleSession }
+        return .Unchanged(summary.clone())
+    }
+    next.revision = next_epoch(pending.reviewed.revision)?
+    if current != pending.reviewed {
+        if current == next { return .Replay(summary.clone()) }
+        fail .StaleSession
+    }
+    validate_profile_snapshot(next)?
+    save_observation(mut engine.state, move next)
+    .Applied(summary.clone())
+}
+
+priv fn missing_address(root: std.json.DocNode) -> bool {
+    let .Some(error) = root.get("error") else { return false }
+    let .Some(store) = error.get("storeError") else { return false }
+    let .Some(tag) = store.get("type") else { return false }
+    tag.as_str() == .Some("userContactLinkNotFound")
+}
+
+/// The caller pairs each response with its reviewed command. A partial
+/// contact delivery summary still describes a completed local update.
+pub fn LocalEngine.apply_profile(mut engine: LocalEngine, pending: PendingProfile, envelope: str)
+    -> ProfileResult fails { LocalError } {
+    let current = checked_profile(engine, pending.session, pending.action)?
+    if pending.action is .AutoAccept { .. } {
+        if current != pending.reviewed { fail .StaleSession }
+        return auto_accept_receipt(pending, envelope)?
+    }
+    let desired = expected_profile(pending)?
+    let changed = !equal_settings(desired, pending.reviewed.profile)?
+    let tag = profile_tag(pending, changed)
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), pending.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            if current != pending.reviewed { fail .StaleSession }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if pending.action is .ShowAddress && kind == .Store && missing_address(doc.root()) {
+                if pending.reviewed.address is .Created(_) { fail .Unavailable }
+                let missing = pending.reviewed.clone()
+                missing.address = .Missing
+                return commit_profile(mut engine, pending, current, move missing, .None)?
+            }
+            if current != pending.reviewed { fail .StaleSession }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let .Some(node) = result.get("user") else { fail .InvalidItem }
+    let next = checked_profile_user(pending, node, desired)?
+    let summary: Option<ProfileUpdateSummary> = .None
+    match pending.action {
+        .Update(_) | .ProfileAddress(_) => {
+            if changed {
+                summary = .Some(changed_profile(pending, result, desired)?)
+            } else {
+                if result.len() != 2 { fail .InvalidItem }
+                if pending.action is .ProfileAddress(_) {
+                    summary = .Some(ProfileUpdateSummary { successes: 0, failures: 0, changed_contacts: [] })
+                }
+            }
+        }
+        .DeleteAddress => {
+            if result.len() != 2 { fail .InvalidItem }
+            next.address = .Missing
+        }
+        .ShowAddress | .CreateAddress(_) | .AddressSettings { .. } => next.address = observed_address(pending, result)?
+        .AutoAccept { .. } => fail .InvalidRequest
+    }
+    commit_profile(mut engine, pending, current, move next, summary)?
+}
+
+pub fn LocalStore.apply_profile(mut store: LocalStore, pending: PendingProfile, envelope: str)
+    -> ProfileResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_profile(pending, envelope) }?
+}

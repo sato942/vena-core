@@ -1,0 +1,305 @@
+namespace vena_core
+
+priv fn public_setup(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = peer_setup(mut e, info, channel_rows())?
+    e.register(text_chat(group.session), .None)?
+    e.register(note_folder(group.session), .None)?
+    group
+}
+
+priv fn public_entry(info: str, entry: str) -> str {
+    ordinary_reply(info, entry).replace("groupSnd", "channelRcv").replace("sndNew", "rcvNew")
+        .replace("sndMsgContent", "rcvMsgContent")
+        .replace(r#""showGroupAsSender":false"#, r#""showGroupAsSender":true,"msgVerified":{"type":"signed","sigStatus":"verified"},"forwardedByMember":19"#)
+}
+
+priv fn public_source(info: str) -> str { public_entry(info, linked_media(text_entry(7, "theirs"), 7)) }
+
+priv fn public_origin(entry: str, id: i64, sent: bool, named: bool) -> str {
+    let copy = group_origin(entry, id, sent).replace("\"groupId\":42", "\"groupType\":\"channel\",\"groupId\":42")
+    if named { return copy }
+    copy.replace("\"memberId\":\"demo-token-17\",", "").replace("\"memberId\":\"demo-creator\",", "")
+}
+
+test "public origin records a channel post and verifies a redacted copy through raw, typed and original reads" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let source = public_source(info)
+    let batch = support_batch(source)
+    let page = origin_page(info, source)?
+    assert e.record_public_posts(r, group, [7], page, FILE_LIMIT)?.inserted == [7]
+    assert e.record_public_posts(r, group, [7], batch, FILE_LIMIT)?.replayed == [7]
+    let row = e.item(group, 7)?
+    let .Some(post) = row.public_post else { fail LocalError.InvalidItem }
+    assert row.direction == .ChannelReceived && post.as_group() && post.signature_report == .Some(.Verified)
+    assert !std.json.encode(row).contains("demo-channel-link") && !std.json.encode(post).contains("demo-token")
+    let access = e.group_forward_access(group, chat, 1, true, [7], batch)?
+    let raw = e.local_commands(r)?
+    let pending = raw.prepare_forward(e, access, "/_forward @42 #42 7", 0)?
+    let typed = e.prepare_forward(access, [7], .None, 0)?
+    assert pending.command(e, access, 0)? == typed.command(e, access, 0)?
+    let copy = public_origin(text_entry(22, "theirs"), 7, false, false)
+    let before = e.state.clone()
+    for bad in [public_origin(text_entry(22, "theirs"), 7, false, true), copy.replace("channel", "group"),
+        copy.replace("\"groupType\":\"channel\",", ""), copy.replace("file-7", "file-8"),
+        copy.replace("msgDir\":\"rcv", "msgDir\":\"snd"), copy.replace("Room", "Other")] {
+        assert bad != copy && (try e.apply_forward(access, pending, 0, support_batch(bad))) is .Err(_)
+    }
+    assert e.state == before
+    assert e.apply_forward(access, pending, 0, support_batch(copy))? == .Accepted([22])
+    assert e.apply_forward(access, typed, 0, support_batch(copy))? == .Replay([22])
+    assert e.item(chat, 22)?.forwarded is .Some(.PublicGroup { member_fingerprint: .None, kind: .Some(.Channel), .. })
+    let read = e.prepare_forward_info(chat, 22, group, 0)?
+    let frame = origin_read(copy, source, 22, "theirs")
+    assert e.decode_forward_info(read, 0, frame)? is .Details { .. }
+    for bad in [frame.replace("verified", "signedNoKey"), frame.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+        frame.replace("demo-channel-link", "other"), frame.replace("showGroupAsSender\":true", "showGroupAsSender\":false")] {
+        assert frame != bad && (try e.decode_forward_info(read, 0, bad)) is .Err(_)
+    }
+    assert e.mark_read(group, [7])? == 1
+    assert e.record_public_posts(r, group, [7], page, FILE_LIMIT)?.replayed == [7]
+    assert !e.item(group, 7)?.unread && (try pending.command(e, access, 0)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "public origin distinguishes sent group identity, self and a visible peer in a public group" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?.replace("channel\"", "group\"")
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let member = origin_text(info, false).replace(roster_row(17), chat_peer(true))
+    let sent = origin_text(info, true)
+    let anonymous = ordinary_reply(info, linked_media(text_entry(9, "broadcast"), 9)).replace("showGroupAsSender\":false", "showGroupAsSender\":true")
+    let batch = support_batch("$member,$sent,$anonymous")
+    let ids: Vec<i64> = [9, 8, 7]
+    assert e.record_public_posts(r, group, ids, batch, FILE_LIMIT)?.inserted == [7, 8, 9]
+    let chat = text_chat(group.session)
+    let a = e.group_forward_access(group, chat, 1, true, ids, batch)?
+    let p = e.prepare_forward(a, ids, .None, 0)?
+    let first = public_origin(text_entry(29, "broadcast"), 9, true, false)
+    let second = public_origin(text_entry(28, "mine"), 8, true, true)
+    let third = public_origin(text_entry(27, "theirs"), 7, false, true)
+    let reply = support_batch("$first,$second,$third").replace("channel\"", "group\"")
+    for bad in [reply.replace("demo-creator", "demo-token-17"), reply.replace("\"memberId\":\"demo-token-17\",", ""),
+        reply.replace("\"groupType\":\"group\",", ""), reply.replace("file-9", "file-8")] {
+        assert reply != bad && (try e.apply_forward(a, p, 0, bad)) is .Err(_)
+    }
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([29, 28, 27])
+    assert e.item(chat, 29)?.forwarded is .Some(.PublicGroup { sent: true, kind: .Some(.Group), member_fingerprint: .None, .. })
+    assert e.item(chat, 28)?.forwarded is .Some(.PublicGroup { sent: true, member_fingerprint: .Some(_), .. })
+    assert e.item(chat, 27)?.forwarded is .Some(.PublicGroup { sent: false, member_fingerprint: .Some(_), .. })
+    for id in [27i64, 28, 29] { let _ = e.prepare_forward_info(chat, id, group, 0)? }
+    validate_state(e.state)?
+}
+
+test "public origin rejects stale, private, hidden, duplicate and mixed observations before writing anything" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let first = public_source(info)
+    let next = origin_member(ordinary_reply(info, linked_media(text_entry(8, "next"), 8)))
+    let before = e.state.clone()
+    for bad in [next.replace(roster_row(17), channel_peer(20, "author")), next.replace(roster_row(17), channel_peer(19, "relay")),
+        next.replace(roster_row(17), channel_peer(16, "observer")), next.replace("demo-token-17", "wrong"),
+        next.replace(ordinary_info(info), support_info(info, .None)), next.replace("demo-channel-link", "wrong"),
+        next.replace("showGroupAsSender\":false", "showGroupAsSender\":true"), next.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        next.replace("groupId\":42", "groupId\":43"), first.clone()] {
+        assert next != bad && (try e.record_public_posts(r, group, [7, 8], support_batch("$first,$bad"), FILE_LIMIT)) is .Err(_)
+    }
+    for bad in [first.replace("verified", "invalid"), first.replace("forwardedByMember\":19", "forwardedByMember\":20"),
+        first.replace("showGroupAsSender\":true", "showGroupAsSender\":false"),
+        first.replace("\"channelRcv\"", "\"channelRcv\",\"groupMember\":${roster_row(17)}")] {
+        assert first != bad && (try e.record_public_posts(r, group, [7], support_batch(bad), FILE_LIMIT)) is .Err(_)
+    }
+    let batch = support_batch(first)
+    assert (try e.record_public_posts(r, group, [7, 7], batch, FILE_LIMIT)) is .Err(.InvalidRequest)
+    assert (try e.record_public_posts(r, group, [7, 8], batch, FILE_LIMIT)) is .Err(.UnknownItem)
+    assert e.state == before
+    let _ = e.record_public_posts(r, group, [7], batch, FILE_LIMIT)?
+    let saved = e.state.clone()
+    let conflicting = public_entry(info, linked_media(text_entry(8, "next"), 7))
+    assert (try e.record_public_posts(r, group, [8], support_batch(conflicting), FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.record_public_posts(r, group, [7], batch.replace("verified", "signedNoKey"), FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.record_public_posts(r, group, [7], batch.replace("theirs", "changed"), FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.state == saved
+    e.end_receive(r)?
+    assert (try e.record_public_posts(r, group, [7], batch, FILE_LIMIT)) is .Err(.InvalidReceiver)
+}
+
+test "public origin without a shared ID makes no link or original lookup claim" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let source = public_entry(info, text_entry(7, "theirs")).replace("verified", "signedNoKey")
+    let batch = support_batch(source)
+    let _ = e.record_public_posts(r, group, [7], batch, FILE_LIMIT)?
+    let a = e.group_forward_access(group, chat, 1, true, [7], batch)?
+    let p = e.prepare_forward(a, [7], .None, 0)?
+    let with_id = public_origin(text_entry(22, "theirs"), 7, false, false)
+    let without_id = with_id.replace(",\"sharedMsgId_\":\"file-7\"", "")
+    let copy = without_id.replace("\"groupType\":\"channel\",", "")
+    for bad in [with_id, without_id] { assert (try e.apply_forward(a, p, 0, support_batch(bad))) is .Err(_) }
+    assert e.apply_forward(a, p, 0, support_batch(copy))? == .Accepted([22])
+    assert e.item(chat, 22)?.forward_anchor is .None
+    assert (try e.prepare_forward_info(chat, 22, group, 0)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+priv fn public_voice(info: str) -> str {
+    let file = source_media_entry(14, .Voice).replace("sndStored", "rcvInvitation")
+        .replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "")
+    public_entry(info, file)
+}
+
+test "public origin voice invitation and completed copy require the same public post and separate approval" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let original = public_voice(info)
+    let event = e.decode_event(r, support_batch(original))?
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+    let slot = check_receipt(e, r, group, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+    let complete = original.replace("rcvInvitation", "rcvComplete")
+    let frame = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, frame.replace("verified", "signedNoKey"))) is .Err(_)
+    assert e.file_transfer(group, 14)?.phase == .Requested
+    assert e.observe_file(r, group, 14, .Event, frame)?
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Replay(_)
+    let base = e.group_forward_access(group, chat, 1, true, [14], support_batch(complete))?
+    let a = media_pair(e, base, [14], true)?
+    let p = approve_media(e, a, [14], profile_observation(forward_plan(1, "14")))?
+    let copy = public_origin(forward_media_entry(34, 204, .Voice), 14, false, false)
+    let reply = support_batch(copy)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([34])
+    assert e.apply_forward(a, p, 0, reply)? == .Replay([34])
+    let read = e.prepare_forward_info(chat, 34, group, 0)?
+    let detail = profile_observation(media_info_frame(copy, complete, 34, .Voice, ""))
+    assert e.decode_forward_info(read, 0, detail)? is .Media { .. }
+    assert e.file_transfer(group, 14)?.phase == .Completed && e.file_transfer(chat, 34)?.file_id == 204
+    validate_state(e.state)?
+}
+
+test "public origin drops live mentions outside the channel and keeps first attribution through notes" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let member = mention_key("Old", 17, "test")
+    let source = with_mentions(public_entry(info, linked_media(text_entry(7, "@Old"), 7)), member, mention_part("Old", "@Old"))
+    let batch = support_batch(source)
+    assert (try e.record_public_posts(r, group, [7], batch.replace(member, mention_key("Old", 20, "hidden")), FILE_LIMIT)) is .Err(_)
+    assert e.record_public_posts(r, group, [7], batch, FILE_LIMIT)?.inserted == [7]
+    let other = LocalChat { session: group.session, target: .Group(43) }
+    e.register(other, .None)?
+    let room = support_actor("author", GROUP_SIMPLE)?.replace("groupId\":42", "groupId\":43").replace("Room", "Other")
+    let _ = e.record_roster(e.prepare_roster(other)?, peer_list(room, ""))?
+    let folder = note_folder(group.session)
+    let copied = public_origin(text_entry(22, "@test"), 7, false, false)
+    let targets = [other, folder]
+    let copies = [ordinary_reply(room, copied), as_note(copied)]
+    for j in 0..targets.len() {
+        let chat = targets[j]
+        let a = e.group_forward_access(group, chat, 1, true, [7], batch)?
+        let p = e.prepare_forward(a, [7], .None, 0)?
+        let copy = copies[j]
+        let injected = with_mentions(copy, member, mention_part("Old", "@Old"))
+        assert (try e.apply_forward(a, p, 0, support_batch(injected))) is .Err(_)
+        assert e.apply_forward(a, p, 0, support_batch(copy))? == .Accepted([22])
+        assert e.item(chat, 22)?.forward_mentions is .Some(ForwardMentions { retained: .None, .. })
+        let read = e.prepare_forward_info(chat, 22, group, 0)?
+        let frame = origin_read(copy, source, 22, "@test")
+        if chat == folder { frame = frame.replace("1970-01-01T00:00:00.000123Z", "2026-01-01T00:00:00.000123Z") }
+        let detail = e.decode_forward_info(read, 0, frame)?
+        if chat == folder { assert detail is .Details { .. } } else { assert detail is .Group { .. } }
+    }
+    let chat = text_chat(group.session)
+    let a = e.note_forward_access(folder, chat, 1, true)?
+    let p = e.prepare_forward(a, [22], .None, 0)?
+    assert e.apply_forward(a, p, 0, support_batch(copied))? == .Accepted([22])
+    assert e.item(chat, 22)?.forward_anchor == e.item(folder, 22)?.forward_anchor
+    let _ = e.prepare_forward_info(chat, 22, group, 0)?
+    let old = e.group_forward_access(group, chat, 2, true, [7], batch)?
+    let _ = refresh_support(mut e, group.session, info, channel_rows().replace("\"test\"", "\"changed\""))?
+    assert (try e.prepare_forward(old, [7], .None, 0)) is .Err(.StaleSession)
+    assert (try e.group_forward_access(group, chat, 3, true, [7], batch)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "public origin respects destination link restrictions and loses access to hidden authors after demotion" {
+    let e = LocalEngine.new()
+    let info = channel_info("moderator")?
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let source = origin_text(info, false).replace(roster_row(17), channel_peer(20, "author"))
+    let batch = support_batch(source)
+    let _ = e.record_public_posts(r, group, [7], batch, FILE_LIMIT)?
+    let other = LocalChat { session: group.session, target: .Group(43) }
+    e.register(other, .None)?
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let room = support_actor("author", limited)?.replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(other)?, peer_list(room, ""))?
+    let a = e.group_forward_access(group, other, 1, true, [7], batch)?
+    assert (try e.prepare_forward(a, [7], .None, 0)) is .Err(.Unauthorized)
+    let b = e.group_forward_access(group, chat, 2, true, [7], batch)?
+    let p = e.prepare_forward(b, [7], .None, 0)?
+    let now = channel_info("observer")?
+    let _ = refresh_support(mut e, group.session, now, channel_rows())?
+    assert (try p.command(e, b, 0)) is .Err(.StaleSession)
+    assert (try e.group_forward_access(group, chat, 3, true, [7], batch.replace(info, now))) is .Err(_)
+}
+
+test "public origin hides private delivery rows and invalidates raw item reads with the receiver" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let frame = support_batch(origin_text(info, true))
+    let _ = e.record_public_posts(r, group, [8], frame, FILE_LIMIT)?
+    let raw = e.local_commands(r)?
+    let p = raw.prepare_group_item_info(e, group, "/_get item info #42 8")?
+    let reply = group_send_info(info)
+    let visible = member_status(18, "\"type\":\"sent\"")
+    let .Success(details) = e.decode_group_item_info(p, delivery_frame(reply, visible))? else { fail LocalError.InvalidItem }
+    assert details.members.len() == 1 && details.members[0].member_id == 18
+    for id in [16i64, 20, 23] {
+        let hidden = member_status(id, "\"type\":\"sent\"")
+        assert (try e.decode_group_item_info(p, delivery_frame(reply, "$visible,$hidden"))) is .Err(.Unauthorized)
+    }
+    e.end_receive(r)?
+    assert (try p.command(e)) is .Err(.InvalidReceiver)
+}
+
+test "public origin partial reconciliation preserves the same selected index and a missing ID stays unanchored" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let note = note_folder(group.session)
+    let hidden = public_source(info).replace(r#"{"type":"signed","sigStatus":"verified"}"#, r#"{"type":"sigMissing"}"#)
+    let named = ordinary_reply(info, text_entry(8, "mine"))
+    let batch = support_batch("$hidden,$named")
+    let _ = e.record_public_posts(r, group, [7, 8], batch, FILE_LIMIT)?
+    assert e.item(group, 7)?.public_post is .Some(PublicPost { signature_report: .Some(.Missing), .. })
+    let a = e.group_forward_access(group, note, 1, true, [7, 8], batch)?
+    let p = e.prepare_forward(a, [7, 8], .None, 0)?
+    let copy = as_note(group_origin_text(21, true).replace(",\"sharedMsgId_\":\"file-8\"", ""))
+    let reply = support_batch(copy)
+    assert e.apply_forward(a, p, 0, reply)? is .Incomplete { .. }
+    assert (try e.item(note, 21)) is .Err(.UnknownItem)
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? ==
+        .Applied { item_ids: [21], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? is .Replay { .. }
+    assert e.item(note, 21)?.forwarded is .Some(.Group { shared_fingerprint: .None, .. })
+    assert (try e.prepare_forward_info(note, 21, group, 0)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}

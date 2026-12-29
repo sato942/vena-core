@@ -1,0 +1,138 @@
+namespace vena_core
+
+priv fn support_saved_rows(mut e: LocalEngine, info: str, member: str) -> LocalChat fails { LocalError } {
+    let group = peer_setup(mut e, info, member)?
+    let chat = private_thread(group.session)
+    e.register(chat, .Some(2))?
+    for id in [4i64, 5] {
+        let _ = e.append(chat, local_row(id, .GroupReceived(17), true))?
+        let _ = e.append(group, local_row(id, .GroupReceived(17), true))?
+    }
+    chat
+}
+
+test "support result store requires a new list after reading, losing a reply and deleting a private thread" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-support-changes-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_case()?
+        let row = with_summary(roster_row(17))
+        let after = support_reduced(info)
+        let reply = support_reply("memberSupportChatRead", after, read_summary(row))
+        let first = LocalStore.open(dir, 935, key, .Create)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try support_saved_rows(mut e, info, row) }?
+            let request = first.engine.prepare_support_change(chat, .MarkRead)?
+            let prior = std.sys.Fs.read(path)?
+            assert (try first.apply_support_change(request, reply.replace("demo-token-17", "other"))) is .Err(_)
+            assert prior == std.sys.Fs.read(path)?
+            let .Success(report) = first.apply_support_change(request, reply)? else { fail LocalError.InvalidItem }
+            assert report.changed_rows == 2 && prior != std.sys.Fs.read(path)?
+            assert !std.json.encode(first.engine.state).contains("memberAttention")
+            request
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 935, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = private_thread(s)
+            let group = roster_room(s)
+            assert (try second.apply_support_change(pending, reply)) is .Err(.StaleSession)
+            assert (try second.engine.item(chat, 4)) is .Err(_)
+            let frame = peer_list(after, read_summary(row))
+            let _ = second.record_roster(second.engine.prepare_roster(group)?, frame)?
+            let i = locate_chat(second.engine, chat)?
+            assert second.engine.state.chats[i].attention == .Some(0) && second.engine.item(chat, 4)?.viewed
+            let old = second.engine.prepare_support_change(chat, .Delete)?
+            second.mark_support_change_uncertain(old)?
+            assert (try second.engine.item(chat, 4)) is .Err(.StaleSession)
+            let _ = second.record_roster(second.engine.prepare_roster(group)?, frame)?
+            let result = support_reply("memberSupportChatDeleted", after, roster_row(17))
+            assert (try second.apply_support_change(old, result)) is .Err(.StaleSession)
+            let delete = second.engine.prepare_support_change(chat, .Delete)?
+            let .Success(report) = second.apply_support_change(delete, result)? else { fail LocalError.InvalidItem }
+            assert report.changed_rows == 2 && report.members_require_attention == 1
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 935, key, .Existing)?
+        defer LocalStore.release(move last)
+        let s = last.transaction { mut e => try startup(mut e) }?
+        let group = roster_room(s)
+        let _ = last.record_roster(last.engine.prepare_roster(group)?, peer_list(after, roster_row(17)))?
+        assert (try last.engine.item(private_thread(s), 4)) is .Err(.UnknownItem)
+        assert last.engine.item(group, 4)?.unread && last.engine.item(group, 5)?.unread
+        let list = last.engine.prepare_support_list(group)?
+        let .Success(threads) = list.decode(last.engine, support_list_frame(after, ""))? else { fail LocalError.InvalidItem }
+        assert threads.is_empty()
+    }
+}
+
+test "support result interrupted read or deletion recovers all private rows and attention together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_case()?
+        let row = with_summary(roster_row(17))
+        let after = support_reduced(info)
+        for action in [SupportAction.MarkRead, .Delete] {
+            let member = if action == .MarkRead { read_summary(row) } else { roster_row(17) }
+            let tag = if action == .MarkRead { "memberSupportChatRead" } else { "memberSupportChatDeleted" }
+            let reply = support_reply(tag, after, member)
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 936, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try support_saved_rows(mut e, info, row) }?
+                        let request = store.engine.prepare_support_change(chat, action)?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        match try store.apply_support_change(request, reply) {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                assert (try store.mark_support_change_uncertain(request)) is .Err(.CommitUncertain)
+                                uncertain += 1
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.item(chat, 4)?.unread && store.engine.item(chat, 5)?.unread
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 936, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let s = restored.transaction { mut e => try startup(mut e) }?
+                    let group = roster_room(s)
+                    let chat = private_thread(s)
+                    assert (try restored.engine.item(chat, 4)) is .Err(_)
+                    let index = locate_chat(restored.engine, group)?
+                    let .Some(roster) = restored.engine.state.chats[index].roster else { fail LocalError.InvalidStore }
+                    let changed = roster.metadata_revision == 0
+                    if changed { committed += 1 }
+                    let list = if changed { peer_list(after, member) } else { peer_list(info, row) }
+                    let _ = restored.record_roster(restored.engine.prepare_roster(group)?, list)?
+                    let saved = restored.engine.state.chats[locate_chat(restored.engine, chat)?]
+                    if changed { assert saved.attention == .Some(0) } else { assert saved.attention == .Some(2) }
+                    for id in [4i64, 5] {
+                        assert restored.engine.item(group, id)?.unread
+                        if changed && action == .Delete { assert (try restored.engine.item(chat, id)) is .Err(.UnknownItem) }
+                        else {
+                            let item = restored.engine.item(chat, id)?
+                            assert item.unread != changed && item.viewed == changed
+                        }
+                    }
+                }
+            }
+            assert uncertain > 0 && committed > 0 && committed < 10
+        }
+    }
+}

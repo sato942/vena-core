@@ -1,0 +1,212 @@
+namespace vena_core
+
+/// A new receiver can inspect a prior decision but cannot recover a command
+/// handle. The journal contains no display text or raw invitation.
+pub struct ContactRecovery {
+    priv receiver: Receiver
+    priv entry: StoredContactDecision
+}
+
+pub fn ContactRecovery.request_id(review: ContactRecovery) -> i64 { review.entry.request.request_id }
+pub fn ContactRecovery.profile_id(review: ContactRecovery) -> i64 { review.entry.request.profile_id }
+pub fn ContactRecovery.original_contact_id(review: ContactRecovery) -> Option<i64> { review.entry.request.contact_id }
+pub fn ContactRecovery.decision(review: ContactRecovery) -> ContactDecision { review.entry.decision }
+pub fn ContactRecovery.status(review: ContactRecovery) -> ContactDecisionStatus { review.entry.status }
+
+pub fn LocalEngine.contact_decisions(engine: LocalEngine, receiver: Receiver) -> Vec<ContactRecovery> fails { LocalError } {
+    local_scope(engine, receiver)?
+    let rows: Vec<ContactRecovery> = []
+    for entry in engine.state.contact_decisions {
+        if entry.request.user_id == receiver.session.user_id {
+            rows.push(ContactRecovery { receiver, entry: entry.clone() })
+        }
+    }
+    rows
+}
+
+pub fn LocalEngine.contact_decision(engine: LocalEngine, receiver: Receiver, request_id: i64)
+    -> ContactRecovery fails { LocalError } {
+    local_scope(engine, receiver)?
+    let .Some(i) = stored_decision_index(engine.state, receiver.session.user_id, request_id) else { fail .UnknownItem }
+    ContactRecovery { receiver, entry: engine.state.contact_decisions[i].clone() }
+}
+
+// While the original lease is active only its pending handle can apply a
+// result. A repeated request notification on a new lease has no decision.
+priv fn recovery_index(engine: LocalEngine, review: ContactRecovery, abandoning: bool) -> u64 fails { LocalError } {
+    let receiver = review.receiver
+    local_scope(engine, receiver)?
+    let key = review.entry.request
+    if key.user_id != receiver.session.user_id { fail .InvalidProfile }
+    if key.identity != bound_identity(engine, receiver) && !(abandoning && key.identity is .None) { fail .InvalidProfile }
+    for track in engine.contact_requests {
+        if track.review.request_id == key.request_id && track.decision is .Some(_) { fail .PendingWork }
+    }
+    let .Some(i) = stored_decision_index(engine.state, key.user_id, key.request_id) else { fail .UnknownItem }
+    let saved = engine.state.contact_decisions[i]
+    if saved.request != key || saved.decision != review.entry.decision { fail .StaleSession }
+    if saved.status != review.entry.status {
+        if saved.status is .Registered { .. } && review.entry.status is .Ready { .. } &&
+            decision_binding(saved.status) == decision_binding(review.entry.status) { return i }
+        if saved.status != .Rejected || review.entry.status != .AwaitingResult { fail .StaleSession }
+    }
+    i
+}
+
+pub fn ContactRecovery.contacts_command(review: ContactRecovery, engine: LocalEngine) -> str fails { LocalError } {
+    let i = recovery_index(engine, review, false)?
+    let saved = engine.state.contact_decisions[i]
+    if saved.decision != .Accept || !unresolved_contact(saved.status) { fail .InvalidRequest }
+    engine.contacts_command(review.receiver.session)?
+}
+
+/// Missing, disconnected and unlinked records cannot prove a decision.
+/// A recorded accepting response binds the exact contact and connection.
+/// Otherwise the contact must explicitly refer to the reviewed request.
+priv fn ready_contact(engine: LocalEngine, review: ContactRecovery, result: std.json.DocNode)
+    -> Option<ContactRecord> fails { LocalError } {
+    only_fields(result, ["type", "user", "contacts"])?
+    let .Some(rows) = result.get("contacts") else { fail .InvalidItem }
+    if !rows.is_array() { fail .InvalidItem }
+    if rows.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let key = review.entry.request
+    let expected = key.contact_id
+    let connection: Option<i64> = .None
+    if decision_binding(review.entry.status) is .Some(binding) {
+        let (id, conn) = binding
+        expected = .Some(id)
+        connection = .Some(conn)
+    }
+    let ids: Map<i64, bool> = Map.new()
+    let connections: Map<i64, bool> = Map.new()
+    let matched = false
+    let ready: Option<ContactRecord> = .None
+    let contacts = rows.elems()
+    while contacts.next(rows) is .Some(node) {
+        let row = contact_record(review.receiver.session, node)?
+        let .Direct(id) = row.chat.target else { fail .InvalidItem }
+        if ids.contains(id) { fail .InvalidItem }
+        ids.insert(id, true)
+        if row.connection_id is .Some(conn) {
+            if connections.contains(conn) { fail .InvalidItem }
+            connections.insert(conn, true)
+            if connection == .Some(conn) && expected != .Some(id) { fail .InvalidItem }
+        }
+        let linked = row.request_id == .Some(key.request_id)
+        if !linked && expected != .Some(id) { continue }
+        if matched || (expected is .Some(_) && expected != .Some(id)) { fail .InvalidItem }
+        matched = true
+        verify_request_contact(key, row)?
+        if connection is .Some(_) && row.connection_id != connection { fail .InvalidItem }
+        if !linked && connection is .None { continue }
+        if row.status != .Active || row.chat_deleted || row.connection_status != .Some(.Ready) { continue }
+        let .Some(active) = node.get("activeConn") else { fail .InvalidItem }
+        if contact_id_field(active, "entityId")? != id || node.get("preparedContact") is .Some(_) ||
+            node.get("contactGroupMemberId") is .Some(_) || node.get("groupDirectInv") is .Some(_) { fail .InvalidItem }
+        let .Some(conn) = row.connection_id else { fail .InvalidItem }
+        check_decision_binding(engine.state, key, .Ready { contact_id: id, connection_id: conn })?
+        ready = .Some(move row)
+    }
+    ready
+}
+
+@derive(Copy, Eq)
+pub enum ContactReconciliation {
+    Unresolved
+    Ready { chat: LocalChat, connection_id: i64 }
+    Rejected
+}
+
+/// Supply the response to a fresh contact list for an acceptance, or
+/// the exact rejection receipt. Never resend the old mutation.
+pub fn LocalEngine.reconcile_contact_decision(mut engine: LocalEngine, review: ContactRecovery, envelope: str)
+    -> ConnectionResult<ContactReconciliation> fails { LocalError } {
+    let i = recovery_index(engine, review, false)?
+    let status = engine.state.contact_decisions[i].status
+    if status is .Registered { .. } | .Abandoned | .AbandonedConnection { .. } { fail .AlreadyExists }
+    let session = review.receiver.session
+    let reject = review.decision() == .Reject
+    let tag = if reject { "contactRequestRejected" } else { "contactsList" }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => {
+            if reject { fail .InvalidItem }
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if reject { fail .InvalidItem }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, session, result)?
+    if reject {
+        match_contact_rejection(engine, review.receiver, review.entry.request, result)?
+        engine.state.contact_decisions[i].status = .Rejected
+        return .Success(.Rejected)
+    }
+    let .Some(row) = ready_contact(engine, review, result)? else { return .Success(.Unresolved) }
+    let .Direct(contact_id) = row.chat.target else { fail .InvalidItem }
+    let .Some(connection_id) = row.connection_id else { fail .InvalidItem }
+    engine.state.contact_decisions[i].status = .Ready { contact_id, connection_id }
+    .Success(.Ready { chat: row.chat, connection_id })
+}
+
+/// Recheck a scoped list and a distinct connection event. A saved Ready
+/// observation alone cannot grant a chat, even if it survived a restart.
+pub fn LocalEngine.register_reconciled_contact(mut engine: LocalEngine, review: ContactRecovery, approved: LocalChat,
+    contacts: str, connected: str) -> bool fails { LocalError } {
+    let i = recovery_index(engine, review, false)?
+    if !(review.entry.status is .Ready { .. } | .Registered { .. }) { fail .InvalidRequest }
+    let doc = direct_document(contacts)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = scoped_result(doc.root(), review.receiver.session, "contactsList")?
+    metadata_user(engine, review.receiver.session, result)?
+    let .Some(row) = ready_contact(engine, review, result)? else { fail .PendingWork }
+    if row.chat != approved { fail .Unauthorized }
+    register_decided_contact(mut engine, i, review.receiver, connected)?
+}
+
+/// End local tracking of an ambiguous attempt. This keeps the reservation
+/// against replay. It neither cancels a remote operation nor proves failure.
+pub fn LocalEngine.abandon_contact_decision(mut engine: LocalEngine, review: ContactRecovery) fails { LocalError } {
+    let i = recovery_index(engine, review, true)?
+    if !unresolved_contact(engine.state.contact_decisions[i].status) { fail .AlreadyExists }
+    let old = engine.state.contact_decisions[i].status
+    if decision_binding(old) is .Some(binding) {
+        let (contact_id, connection_id) = binding
+        engine.state.contact_decisions[i].status = .AbandonedConnection { contact_id, connection_id }
+    } else { engine.state.contact_decisions[i].status = .Abandoned }
+}
+
+pub fn LocalStore.decide_contact(mut store: LocalStore, review: ContactRequestReview, decision: ContactDecision)
+    -> PendingContactDecision needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.decide_contact(review, decision) }?
+}
+
+pub fn LocalStore.apply_contact_decision(mut store: LocalStore, pending: PendingContactDecision, response: str)
+    -> ConnectionResult<ContactOutcome> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_contact_decision(pending, response) }?
+}
+
+pub fn LocalStore.register_accepted_contact(mut store: LocalStore, pending: PendingContactDecision, connected: str)
+    -> bool needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.register_accepted_contact(pending, connected) }?
+}
+
+pub fn LocalStore.reconcile_contact_decision(mut store: LocalStore, review: ContactRecovery, envelope: str)
+    -> ConnectionResult<ContactReconciliation> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.reconcile_contact_decision(review, envelope) }?
+}
+
+pub fn LocalStore.register_reconciled_contact(mut store: LocalStore, review: ContactRecovery, approved: LocalChat,
+    contacts: str, connected: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.register_reconciled_contact(review, approved, contacts, connected) }?
+}
+
+pub fn LocalStore.abandon_contact_decision(mut store: LocalStore, review: ContactRecovery)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.abandon_contact_decision(review) }?
+}

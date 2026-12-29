@@ -1,0 +1,122 @@
+namespace vena_core
+
+priv fn reviewed_link_files(e: LocalEngine, pair: ForwardAccess) -> (ForwardAccess, PendingForward) fails { LocalError } {
+    let a = media_pair(e, pair, [11], true)?
+    let p = approve_media(e, a, [11, 8, 10], forward_plan(3, "11,8,10"))?
+    (a, p)
+}
+
+priv fn check_saved_link_copy(e: LocalEngine, pair: ForwardAccess, partial: bool) fails { LocalError } {
+    let row = e.item(pair.destination, 25)?
+    assert row.link_preview == e.item(pair.source, 10)?.link_preview && row.forward_anchor is .Some(_)
+    assert row.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 10 })
+    assert row.forward_media is .None && !row.editable
+    assert e.file_jobs(pair.destination)?.len() == 1 && e.file_transfer(pair.destination, 31)?.file_id == 201
+    if partial { assert (try e.item(pair.destination, 21)) is .Err(.UnknownItem) }
+    else { assert e.item(pair.destination, 21)?.text == "before" }
+    let info = e.prepare_forward_info(pair.destination, 25, pair.source, 0)?
+    let frame = link_forward_detail(forwarded_link(25, 10, "rcv"), link_version(25, "Title"), link_entry(10, SAMPLE_VIDEO, PREVIEW))
+    assert e.decode_forward_info(info, 0, frame)? is .Details { .. }
+}
+
+test "direct link forward reopens complete and reconciled results without reusing prior authorization or rewriting replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for partial in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-link-copy-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let frame = mixed_link_frame(partial)
+            let first = LocalStore.open(dir, 739, key, .Create)?
+            let (old, request, read) = {
+                errdefer LocalStore.release(move first)
+                let pair = first.transaction { mut e => try mixed_link_sources(mut e) }?
+                let (a, p) = reviewed_link_files(first.engine, pair)?
+                if partial {
+                    let r = first.transaction { mut e => try e.begin_receive(pair.source.session) }?
+                    assert first.reconcile_forward(r, a, p, 0, frame, [STORE_EVENT])? is .Applied { .. }
+                    first.end_receive(r)?
+                } else { assert first.apply_forward(a, p, 0, frame)? == .Accepted([31, 21, 25]) }
+                (a, p, first.engine.prepare_forward_info(pair.destination, 25, pair.source, 0)?)
+            }
+            close_clean(move first)?
+            let second = LocalStore.open(dir, 739, key, .Existing)?
+            {
+                errdefer LocalStore.release(move second)
+                let session = second.transaction { mut e => try startup(mut e) }?
+                let pair = fresh_forward_access(second.engine, session)?
+                check_saved_link_copy(second.engine, pair, partial)?
+                let (a, p) = reviewed_link_files(second.engine, pair)?
+                let r = second.transaction { mut e => try e.begin_receive(session) }?
+                let before = std.sys.Fs.read(path)?
+                assert (try read.command(second.engine, 0)) is .Err(.StaleSession)
+                assert (try second.apply_forward(old, request, 0, frame)) is .Err(.StaleSession)
+                if partial {
+                    assert second.reconcile_forward(r, a, p, 0, frame, [STORE_EVENT])? is .Replay { .. }
+                } else { assert second.apply_forward(a, p, 0, frame)? == .Replay([31, 21, 25]) }
+                assert before == std.sys.Fs.read(path)?
+                let data = std.json.encode(second.engine.state)
+                assert !data.contains(SAMPLE_URI) && !data.contains(PREVIEW) && !data.contains("folder/")
+                second.end_receive(r)?
+            }
+            close_clean(move second)?
+        }
+    }
+}
+
+test "direct link forward rejects damaged copy records and keeps an opaque preview after its original is removed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-origin-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 735, key, .Create)?
+        let original = {
+            errdefer LocalStore.release(move first)
+            let a = first.transaction { mut e => try forward_fixture(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(a.source.session) }?
+            let _ = first.transaction { mut e => try add_quote_source(mut e, a.source, r, REACTION_OPAQUE) }?
+            first.end_receive(r)?
+            let p = first.engine.prepare_forward(a, [10], .None, 0)?
+            let frame = item_batch(forwarded_link(21, 10, "rcv", REACTION_OPAQUE))
+            let _ = first.apply_forward(a, p, 0, frame)?
+            let _ = first.transaction { mut e => try e.delete_item(a.source, 10) }?
+            first.engine.item(a.destination, 21)?
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 735, key, .Existing)?
+        let (saved, index) = {
+            errdefer LocalStore.release(move next)
+            let session = next.transaction { mut e => try startup(mut e) }?
+            let a = fresh_forward_access(next.engine, session)?
+            assert next.engine.item(a.destination, 21)? == original
+            assert (try next.engine.prepare_forward_info(a.destination, 21, a.source, 0)) is .Err(.UnknownItem)
+            assert !std.json.encode(next.engine.state).contains("opaque")
+            (next.engine.state.clone(), locate_chat(next.engine, a.destination)?)
+        }
+        close_clean(move next)?
+        for mode in 0..5 {
+            let damaged = saved.clone()
+            let row = original.clone()
+            match mode {
+                0 => { row.editable = true }
+                1 => { row.forward_anchor = .Some("bad") }
+                2 => {
+                    row.forwarded = .None
+                    row.forward_anchor = .None
+                }
+                3 => { row.forward_media = .Some(.File(87)) }
+                _ => { row.has_link = false }
+            }
+            damaged.chats[index].rows[0] = move row
+            publish_snapshot(path, 735, key.expose_bytes(), std.json.encode(damaged))?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 735, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

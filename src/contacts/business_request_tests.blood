@@ -1,0 +1,185 @@
+namespace vena_core
+
+priv fn customer_projection_fixture() -> str {
+    BUSINESS_BASE.replace("\"demo\"", "\"Room\"").replace("\"Ω\"", "\"\"")
+}
+
+priv fn customer_group() -> str fails { LocalError } {
+    let info = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let profile = customer_projection_fixture()
+    let .Ok(prefs) = try profile.strip_prefix(r#"{"displayName":"Room","fullName":"","groupPreferences":"#) else { fail .InvalidItem }
+    let full = prefs.replace(r#""signMessages":{"enable":"off"}}}"#, r#""signMessages":{"enable":"off"},"commands":[]}"#)
+    let business = r#""businessChat":{"chatType":"customer","businessId":"demo-creator","customerId":"demo-token-8"},"#
+    info.replace("\"groupProfile\":", "$business\"groupProfile\":").replace("currentMembers\":1", "currentMembers\":2")
+        .replace(GROUP_SIMPLE, profile).replace(GROUP_DEFAULTS, full)
+}
+
+priv fn customer_member() -> str {
+    let connection = r#""activeConn":{"connType":"member","connStatus":{"type":"ready"},"entityId":8,"connId":58}"#
+    let invited = r#""invitedBy":{"type":"user"},"invitedByGroupMemberId":3,"memberContactProfileId":10"#
+    roster_row(8).replace("\"profileId\":10", "\"profileId\":10,\"displayName\":\"Room\",\"fullName\":\"\"")
+        .replace("\"memberRole\":", "$invited,$connection,\"memberRole\":")
+}
+
+priv fn customer_accept(info: str) -> str {
+    profile_frame("acceptingBusinessRequest", SIMPLE_PROFILE, ",\"groupInfo\":$info")
+}
+
+priv fn customer_join(info: str, row: str) -> str {
+    profile_frame("joinedGroupMember", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"member\":$row")
+}
+
+test "business request observes automatic acceptance separately from direct decisions and registers only the group" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let lease = e.begin_receive(s)?
+    let room = roster_room(s)
+    let info = customer_group()?
+    let event = customer_accept(info)
+    let before = e.state.clone()
+    let pending = e.review_business_request(lease, event)?
+    assert pending.chat() == room && equal_settings(pending.profile_json(), customer_projection_fixture())?
+    assert (try e.review_contact_request(lease, event)) is .Err(.InvalidItem)
+    let other = REQUEST_FIELDS.replace("\"contactId_\":49", "\"businessGroupId_\":42")
+    let direct = profile_frame("receivedContactRequest", SIMPLE_PROFILE, ",$other")
+    assert (try e.review_contact_request(lease, direct)) is .Err(.Unsupported)
+    assert (try e.review_business_request(lease, direct)) is .Err(.InvalidItem)
+    assert e.contact_requests.is_empty() && e.state == before
+    let joined = customer_join(info, customer_member())
+    for target in [ChatRef.Direct(42), .GroupSupport(42), .Group(43)] {
+        assert (try e.register_business_request(pending, LocalChat { session: s, target }, joined)) is .Err(.Unauthorized)
+    }
+    assert (try e.register_business_request(pending, room, event)) is .Err(.InvalidItem)
+    assert e.state == before
+    e.register_business_request(pending, room, joined)?
+    assert e.state.chats.len() == 1 && e.contact_requests.is_empty()
+    let .Some(data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert data.local_name == "Room_2" && data.display_name == "Room" && data.group_profile is .None
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    assert (try group_send_policy(e, room, .None)) is .Err(.StaleSession)
+    let after = e.state.clone()
+    assert (try e.register_business_request(pending, room, joined)) is .Err(.AlreadyExists)
+    assert (try e.review_business_request(lease, event)) is .Err(.AlreadyExists)
+    assert after == e.state
+    let read = e.prepare_roster(room)?
+    let row = customer_member()
+    let list = profile_frame("groupMembers", SIMPLE_PROFILE, ",\"group\":{\"groupInfo\":$info,\"members\":[$row]}")
+    assert (try e.record_roster(read, list.replace("memberId\":\"demo-token-8", "memberId\":\"changed"))) is .Err(.Unauthorized)
+    let _ = e.record_roster(read, list)?
+    assert e.saved_member(room, 8)?.profile_id == 10 && (try group_send_policy(e, room, .None)) is .Err(.Unavailable)
+}
+
+test "business request checks the business profile defaults separately from the customer name" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let profile = r#"{"displayName":"first","fullName":"","preferences":{}}"#
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(profile)))?
+    let _ = e.start(s, StartOptions {})?
+    let lease = e.begin_receive(s)?
+    let base = customer_group()?
+    let no_delete = base.replace(r#""enable":"on","role":"moderator""#, r#""enable":"off""#)
+    let explicit = no_delete.replace(r#""sessions":{"enable":"on"}"#, r#""sessions":{"enable":"off"}"#)
+    for bad in [base, no_delete, explicit.replace(r#""commands":[]"#, r#""commands":[{}]"#)] {
+        let event = profile_frame("acceptingBusinessRequest", profile, ",\"groupInfo\":$bad")
+        assert (try e.review_business_request(lease, event)) is .Err(.InvalidItem)
+    }
+    let accept = customer_accept(explicit)
+    assert (try e.review_business_request(lease, accept)) is .Err(.StaleSession)
+    let review = e.review_business_request(lease, accept.replace(profile_user(SIMPLE_PROFILE), profile_user(profile)))?
+    let joined = customer_join(explicit, customer_member()).replace(profile_user(SIMPLE_PROFILE), profile_user(profile))
+    e.register_business_request(review, roster_room(s), joined)?
+}
+
+test "business request rejects the customer perspective and partial or contradictory creator observations" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let lease = e.begin_receive(s)?
+    let info = customer_group()?
+    let event = customer_accept(info)
+    let before = e.state.clone()
+    for bad in [
+        event.replace("acceptingBusinessRequest", "businessLinkConnecting"),
+        event.replace("groupInfo\":", "contactRequestId\":1,\"groupInfo\":"),
+        event.replace("groupInfo\":", "contact\":{},\"groupInfo\":"),
+        event.replace("\"customer\"", "\"business\""), event.replace("demo-token-8", "demo-creator"),
+        event.replace("memberId\":\"demo-creator", "memberId\":\"changed"),
+        event.replace("customerId\":", "businessDomain\":{},\"customerId\":"),
+        event.replace("businessChat\":", "preparedGroup\":{},\"businessChat\":"),
+        event.replace("businessChat\":", "groupDomainVerified\":true,\"businessChat\":"),
+        event.replace("useRelays\":false", "useRelays\":true"), event.replace("\"creator\"", "\"invited\""),
+        event.replace("memberContactId\":27", "memberContactId\":28"), event.replace("\"owner\"", "\"admin\""),
+        event.replace("agentUserId\":17", "agentUserId\":18"), event.replace("activeUser\":true", "activeUser\":false"),
+        event.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), event.replace("\"moderator\"", "\"member\""),
+        event.replace("Room_2", "Room_03"), event.replace("membership\":", "other\":")
+    ] {
+        assert bad != event && (try e.review_business_request(lease, bad)) is .Err(_)
+    }
+    assert e.state == before
+}
+
+test "business request binds the customer join to the original owner, profile and member connection" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let lease = e.begin_receive(s)?
+    let info = customer_group()?
+    let pending = e.review_business_request(lease, customer_accept(info))?
+    let row = customer_member()
+    let room = roster_room(s)
+    let before = e.state.clone()
+    for bad in [
+        row.replace("demo-token-8", "demo-token-9"), row.replace("\"Room\"", "\"Another\""),
+        row.replace("fullName\":\"\"", "fullName\":\"Other\""), row.replace("profileId\":10", "profileId\":11"),
+        row.replace("groupId\":42", "groupId\":43"), row.replace("entityId\":8", "entityId\":9"),
+        row.replace("entityId\":8", "other\":8"),
+        row.replace("memberContactProfileId\":", "memberContactId\":5,\"memberContactProfileId\":"),
+        row.replace("invitedByGroupMemberId\":3", "invitedByGroupMemberId\":4"),
+        row.replace("\"invitee\"", "\"host\""), row.replace("memberRole\":\"member", "memberRole\":\"admin"),
+        row.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), row.replace("\"ready\"", "\"failed\""),
+        row.replace("connected", "accepted"), row.replace("activeConn", "other"),
+        row.replace("entityId\":8", "entityId\":3").replace("groupMemberId\":8", "groupMemberId\":3")
+    ] {
+        assert bad != row && (try e.register_business_request(pending, room, customer_join(info, bad))) is .Err(_)
+    }
+    let good = customer_join(info, row)
+    for bad in [
+        good.replace("demo-creator", "other"), good.replace("demo-token-8", "other"),
+        good.replace("groupId\":42", "groupId\":43"), good.replace("joinedGroupMember", "userJoinedGroup"),
+        good.replace("Room", "Changed"), good.replace("agentUserId\":17", "agentUserId\":18"),
+        good.replace("groupInfo\":", "fromContact\":{},\"groupInfo\":"),
+        good.replace("updatedAt\":\"1970-01-01T00:00:01", "updatedAt\":\"1970-01-01T00:00:00")
+    ] {
+        assert bad != good && (try e.register_business_request(pending, room, bad)) is .Err(_)
+    }
+    assert before == e.state
+    e.end_receive(lease)?
+    let _ = e.begin_receive(s)?
+    assert (try e.register_business_request(pending, room, good)) is .Err(.InvalidReceiver)
+}
+
+test "business request dispatch reserves capacity and rechecks the new destination before queued delivery" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let client = e.start_dispatch(s)?
+    let lease = client.receiver()
+    let info = customer_group()?
+    let input = delivery_input(lease, customer_accept(info), 1)
+    let ticket = client.subscribe(e, .Some("acceptingBusinessRequest"), 1)?
+    let decoded = e.decode_event(lease, customer_accept(info))?
+    assert decoded.effect() is .BusinessRequest(_) && decoded.targets().is_empty()
+    assert (try e.decode_event(lease, customer_accept(info.replace("demo-token-8", "demo-creator")))) is .Err(.Malformed)
+    let received = deliver_sample(mut client, mut e, input)?
+    assert received.event.targets().is_empty() && received.event.effect() is .BusinessRequest(_)
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.PendingWork)
+    let .Some(copy) = client.next_delivery(e, ticket)? else { fail LocalError.InvalidItem }
+    let .BusinessRequest(review) = copy.effect() else { fail LocalError.InvalidItem }
+    assert e.state.chats.is_empty() && review.chat() == roster_room(s)
+    let _ = deliver_sample(mut client, mut e, input)?
+    e.register(roster_room(s), .None)?
+    e.set_available(roster_room(s), false)?
+    assert (try client.dispatch(e, decoded, 2, { _, _ => .Continue })) is .Err(.AlreadyExists)
+    assert (try client.next_delivery(e, ticket)) is .Err(.AlreadyExists)
+    assert client.unsubscribe(ticket)? == 1
+    assert (try e.register_business_request(review, roster_room(s), customer_join(info, customer_member()))) is .Err(.AlreadyExists)
+    assert (try e.chat_metadata(roster_room(s))) is .Err(.Unavailable)
+    let _ = client.finish(mut e)?
+}

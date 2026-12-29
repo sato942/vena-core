@@ -1,0 +1,235 @@
+namespace vena_core
+
+priv fn received_edit_entry(info: str, body: str) -> str {
+    edited_note(origin_member(ordinary_reply(info, linked_media(text_entry(7, body), 7))))
+}
+
+priv fn edit_sequence(info: str, body: str, newest: str) -> str {
+    let original = version_entry(10, "theirs", "2026-01-01T00:00:00Z")
+    profile_observation(info_response(received_edit_entry(info, body), "$newest,$original"))
+}
+
+priv fn return_sequence(info: str) -> str {
+    let middle = version_entry(12, "second", "2026-01-01T00:00:09Z")
+    let last = version_entry(15, "theirs", "2026-01-01T00:00:02Z")
+    edit_sequence(info, "theirs", "$last,$middle")
+}
+
+priv fn missing_middle(info: str) -> str {
+    let middle = version_entry(12, "second", "2026-01-01T00:00:09Z")
+    let last = version_entry(15, "third", "2026-01-01T00:00:02Z")
+    edit_sequence(info, "third", "$last,$middle")
+}
+
+test "group edit check recovers an unseen middle body without replacing the current message or a stamped revision" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let current = incoming_group_update(info, "third")
+    let event = e.decode_event(r, current)?
+    assert e.record_group_edit(group, 7, event)? is .Updated(_)
+    let late = e.decode_event(r, incoming_group_update(info, "second"))?
+    let pending = e.prepare_group_edit_check(group, 7, late)?
+    let detail = missing_middle(info)
+    let before = e.state.clone()
+    let extra = version_entry(11, "second", "2026-01-01T00:00:01Z")
+    let original = version_entry(10, "theirs", "2026-01-01T00:00:00Z")
+    for bad in [detail.replace("second", "different"), detail.replace("second", "theirs"),
+        detail.replace(original, "$extra,$original"), detail.replace(original, extra), detail.replace("theirs", "other")] {
+        assert bad != detail && (try e.record_group_edit_check(pending, bad)) is .Err(_)
+    }
+    assert before == e.state
+    let f = e.clone()
+    let fresh = f.decode_event(r, current)?
+    let confirmed = f.prepare_group_edit_check(group, 7, fresh)?
+    let last = version_entry(15, "third", "2026-01-01T00:00:02Z")
+    assert f.record_group_edit_check(confirmed, edit_sequence(info, "third", last))? is .Success(.Confirmed(_))
+    assert (try f.record_group_edit_check(pending, detail)) is .Err(.InvalidItem)
+    assert f.text_versions(group, 7)?.len() == 2
+    let .Success(.Recovered(row)) = e.record_group_edit_check(pending, detail)? else { fail LocalError.InvalidItem }
+    assert row.text == "third" && row.edit_revision == 2 && row.unread
+    let history = e.text_versions(group, 7)?
+    assert history[1].text == "second" && history[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+    assert history[0].stamp is .Some(VersionStamp { version_id: 15, .. })
+    let after = e.state.clone()
+    assert (try e.record_group_edit(group, 7, late)) is .Err(.StaleSession)
+    let repeat = e.decode_event(r, incoming_group_update(info, "second"))?
+    assert (try e.record_group_edit(group, 7, repeat)) is .Err(.PendingWork)
+    let replay = e.prepare_group_edit_check(group, 7, repeat)?
+    assert e.record_group_edit_check(replay, detail)? is .Success(.Superseded(_))
+    assert e.state == after
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group edit check retains all four caption histories and leaves transfer consent with the receiver" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let offer = group_edit_offer(info, kind, "caption")
+        let initial = e.decode_event(r, support_batch(offer))?
+        let _ = e.record_group_messages(group, initial, FILE_LIMIT)?
+        let job = e.file_transfer(group, id)?
+        let entry = edited_note(group_edit_offer(info, kind, "second"))
+        let event = e.decode_event(r, group_change(entry))?
+        let read = e.prepare_group_edit_check(group, id, event)?
+        let detail = profile_observation(caption_info(entry, kind, "second"))
+        let before = e.state.clone()
+        for bad in [detail.replace("fileSize\":33", "fileSize\":34"), detail.replace("caption", "other"),
+            detail.replace("rcvInvitation", "rcvComplete"), detail.replace("file-$id", "wrong")] {
+            assert bad != detail && (try e.record_group_edit_check(read, bad)) is .Err(_)
+        }
+        assert e.state == before
+        assert e.record_group_edit_check(read, detail)? is .Success(.Updated(_))
+        let again = edited_note(offer)
+        let repeated = e.decode_event(r, group_change(again))?
+        assert (try e.record_group_edit(group, id, repeated)) is .Err(.PendingWork)
+        let pending = e.prepare_group_edit_check(group, id, repeated)?
+        assert e.record_group_edit_check(pending, detail)? is .Success(.Superseded(_))
+        let one = note_media_version(16, kind, "caption", "2026-01-01T00:00:00Z")
+        let two = note_media_version(19, kind, "second", "2026-01-01T00:00:01Z")
+        let three = note_media_version(21, kind, "caption", "2026-01-01T00:00:02Z")
+        let changed = profile_observation(info_response(again, "$three,$two,$one"))
+        if kind == .Voice {
+            assert (try e.record_group_edit_check(pending, changed.replace(two, two.replace("65", "64")))) is .Err(_)
+        }
+        assert e.record_group_edit_check(pending, changed)? is .Success(.Updated(_))
+        let history = e.text_versions(group, id)?
+        assert history[0].text == history[2].text && history[1].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert e.file_transfer(group, id)? == job && job.phase == .Offered
+        if kind == .Voice {
+            let recent = e.decode_event(r, group_change(again))?
+            let stale = e.prepare_group_edit_check(group, id, recent)?
+            let slot = check_receipt(e, r, group, id, .Approve)?
+            let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+            assert (try e.record_group_edit_check(stale, changed)) is .Err(.StaleSession)
+        }
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group edit check distinguishes a delayed observation from a genuine return and preserves known stamps" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let raw = e.local_commands(r)?
+    let frame = incoming_group_update(info, "second")
+    let event = e.decode_event(r, frame)?
+    let line = "/_get item info #42 7"
+    let first = raw.prepare_group_edit_check(e, group, event, line)?
+    assert first.command(e)? == line
+    for bad in ["/_get item info #42 07", "/_get item info #42 8", "/_get item info #42(_support) 7",
+        "/_get item info @42 7", "/_get item info #42 7 extra"] {
+        assert (try raw.prepare_group_edit_check(e, group, event, bad)) is .Err(_)
+    }
+    let middle = version_entry(12, "second", "2026-01-01T00:00:09Z")
+    let detail = edit_sequence(info, "second", middle)
+    assert e.record_group_edit_check(first, detail)? is .Success(.Updated(_))
+    let row = e.item(group, 7)?
+    assert row.text == "second" && row.edit_revision == 1
+    let before = e.state.clone()
+    let old = e.decode_event(r, incoming_group_update(info, "theirs"))?
+    assert (try e.record_group_edit(group, 7, old)) is .Err(.PendingWork)
+    let pending = e.prepare_group_edit_check(group, 7, old)?
+    let .Success(delayed) = e.record_group_edit_check(pending, detail)? else { fail LocalError.InvalidItem }
+    assert delayed == .Superseded(row.clone())
+    let fresh = e.decode_event(r, frame)?
+    let confirm = e.prepare_group_edit_check(group, 7, fresh)?
+    assert e.record_group_edit_check(confirm, detail)? is .Success(.Confirmed(_))
+    let other = e.decode_event(r, incoming_group_update(info, "different"))?
+    let competing = e.prepare_group_edit_check(group, 7, other)?
+    assert (try e.record_group_edit_check(competing, detail)) is .Err(.InvalidItem)
+    assert e.record_group_edit_check(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.record_group_edit_check(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let back = return_sequence(info)
+    for bad in [back.replace("VersionId\":12", "VersionId\":13"), back.replace("00:00:09", "00:00:07"),
+        back.replace("VersionId\":15", "VersionId\":12"), back.replace("second", "wrong"),
+        back.replace("file-7", "file-8"), back.replace("demo-token-17", "other"),
+        back.replace("userMention\":false", "userMention\":true"), back.replace("rcvNew", "rcvRead"),
+        back.replace("itemVersions\":", "memberDeliveryStatuses\":[],\"itemVersions\":"),
+        back.replace("itemVersions\":", "forwardedFromChatItem\":{},\"itemVersions\":"),
+        back.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unexpected\"]")] {
+        assert bad != back && (try e.record_group_edit_check(pending, bad)) is .Err(_)
+    }
+    assert before == e.state
+    assert e.record_group_edit_check(pending, back)? is .Success(.Updated(_))
+    let versions = e.text_versions(group, 7)?
+    assert versions.len() == 3 && versions[0].text == "theirs" && versions[1].text == "second"
+    assert versions[0].stamp is .Some(VersionStamp { version_id: 15, .. })
+    assert versions[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+    let after = e.state.clone()
+    assert e.record_group_edit(group, 7, old)? is .Replay(_)
+    assert (try e.record_group_edit_check(competing, detail)) is .Err(_)
+    assert (try e.record_group_edit_check(pending, back)) is .Err(_)
+    assert (try e.prepare_group_edit_check(group, 7, old)) is .Err(.StaleSession)
+    let late = e.decode_event(r, frame)?
+    assert (try e.record_group_edit(group, 7, late)) is .Err(.PendingWork)
+    let delayed_read = e.prepare_group_edit_check(group, 7, late)?
+    assert e.record_group_edit_check(delayed_read, back)? is .Success(.Superseded(_))
+    assert after == e.state
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group edit check recovers skipped bodies even when the current body equals the original" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let event = e.decode_event(r, incoming_group_update(info, "theirs"))?
+    let pending = e.prepare_group_edit_check(group, 7, event)?
+    let before = e.state.clone()
+    assert (try e.record_group_edit(group, 7, event)) is .Err(.PendingWork)
+    let back = return_sequence(info)
+    for bad in [back.replace("second", ""), back.replace("second", "theirs"), back.replace("VersionId\":12", "VersionId\":18"),
+        back.replace("itemVersionTs\":\"2026-01-01T00:00:00Z", "itemVersionTs\":\"2026-01-01T00:00:04Z"),
+        back.replace("demo-creator", "other"), back.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true")] {
+        assert bad != back && (try e.record_group_edit_check(pending, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.record_group_edit_check(pending, back)? is .Success(.Updated(_))
+    let versions = e.text_versions(group, 7)?
+    assert versions.len() == 3 && versions[1].text == "second" && versions[0].text == versions[2].text
+    assert e.item(group, 7)?.edit_revision == 2
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group edit check binds the latest mentions roster receiver and reviewed unread flag" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let frame = received_group_mention(info, 18)
+    let event = e.decode_event(r, frame)?
+    let pending = e.prepare_group_edit_check(group, 7, event)?
+    let original = version_entry(10, "theirs", "2026-01-01T00:00:00Z")
+    let latest = version_entry(12, "Hi @New!", "2026-01-01T00:00:09Z")
+    let entry = edited_note(origin_member(addressed_entry(info, 7, 18)))
+    let other = edited_note(origin_member(addressed_entry(info, 7, 19)))
+    let detail = profile_observation(info_response(entry, "$latest,$original"))
+    let changed = profile_observation(info_response(other, "$latest,$original"))
+    assert (try e.record_group_edit_check(pending, changed)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    let next = e.begin_receive(group.session)?
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.record_group_edit_check(pending, detail)) is .Err(.InvalidReceiver)
+    let current = e.decode_event(next, frame)?
+    let stale = e.prepare_group_edit_check(group, 7, current)?
+    let _ = refresh_support(mut e, group.session, info, mention_roster("Renamed"))?
+    assert (try e.record_group_edit_check(stale, detail)) is .Err(_)
+    let _ = refresh_support(mut e, group.session, info, mention_roster("New"))?
+    assert (try stale.command(e)) is .Err(_)
+    let recent = e.decode_event(next, frame)?
+    let read = e.prepare_group_edit_check(group, 7, recent)?
+    assert e.mark_read(group, [7])? == 1
+    assert (try e.record_group_edit_check(read, detail)) is .Err(.InvalidItem)
+    let viewed = e.decode_event(next, frame.replace("rcvNew", "rcvRead"))?
+    let reviewed = e.prepare_group_edit_check(group, 7, viewed)?
+    assert e.record_group_edit_check(reviewed, detail.replace("rcvNew", "rcvRead"))? is .Success(.Updated(_))
+    assert e.item(group, 7)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    e.end_receive(next)?
+    validate_state(e.state)?
+}

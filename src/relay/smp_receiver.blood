@@ -1,0 +1,184 @@
+namespace vena_core
+
+/// A creation attempt has a chat and endpoint but no queue ID yet.
+@derive(Eq)
+priv struct CreationSession {
+    chat: LocalChat
+    endpoint: SmpEndpoint
+    version: u16
+    finished: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+priv struct RecipientBinding {
+    endpoint: SmpEndpoint
+    correlation: Vec<u8>
+    signing_public: Vec<u8>
+    transport_public: Vec<u8>
+    invitation_public: Vec<u8>
+    subscribe: bool
+}
+
+@derive(Eq, std.Json)
+priv struct RecipientAddress {
+    recipient: Vec<u8>
+    sender: Vec<u8>
+    relay_dh: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+priv struct StoredRecipient {
+    binding: RecipientBinding
+    sealed: Vec<u8>
+    address: Option<RecipientAddress> = .None
+    suspended: bool = false
+    deleted: bool = false
+}
+
+priv struct CreationAttempt {
+    link: CreationSession
+    request: NewQueue
+    transmission: Vec<u8>
+}
+
+priv fn validate_stored_recipient(record: StoredRecipient) fails { LocalError } {
+    let b = record.binding
+    if b.endpoint.fingerprint.len() != 32 || !dns_host(b.endpoint.host) || b.endpoint.port == 0 ||
+        b.correlation.len() != 24 || b.signing_public.len() != 32 || b.transport_public.len() != 32 ||
+        b.invitation_public.len() != 32 || record.sealed.len() != 124 { fail .InvalidStore }
+    if record.address is .Some(address) {
+        if address.recipient.is_empty() || address.recipient.len() > 255 ||
+            address.sender.is_empty() || address.sender.len() > 255 ||
+            address.recipient == address.sender || address.relay_dh.len() != 32 { fail .InvalidStore }
+    } else if record.suspended || record.deleted { fail .InvalidStore }
+}
+
+priv fn receiver_context(owner: u64, chat: LocalChat, binding: RecipientBinding) -> str {
+    "vena_core/recipient/1/$owner/${chat.session.user_id}/${chat.target.command_arg()}/${std.json.encode(binding)}"
+}
+
+priv fn public_dh(seed: [u8]) -> Vec<u8> requires seed.len == 32 {
+    let private_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut private_key)
+    let _ = std.slice.copy_bytes(mut private_key, seed)
+    std.crypto.x25519_public(private_key).to_vec()
+}
+
+priv fn attach_recipient(mut engine: LocalEngine, chat: LocalChat, candidate: StoredRecipient) fails { LocalError } {
+    let index = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .InvalidRoute }
+    if engine.state.chats[index].recipient is .Some(_) { fail .AlreadyExists }
+    validate_stored_recipient(candidate)?
+    engine.state.chats[index].recipient = .Some(candidate.clone())
+}
+
+/// Commit the intent and all three key identities before making a NEW frame
+/// available. A lost reply may mean the relay already created this queue.
+/// Ordinary NEW has no demonstrated replay guarantee.
+priv fn begin_creation(mut store: LocalStore, link: CreationSession, subscribe: bool) -> CreationAttempt
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let index = locate_chat(store.engine, link.chat)?
+    if !(link.chat.target is .Direct(_)) || link.finished.len() != 32 ||
+        link.version < SMP_RELAY_MIN || link.version > SMP_RELAY_MAX { fail .InvalidRoute }
+    if link.endpoint.fingerprint.len() != 32 || !dns_host(link.endpoint.host) || link.endpoint.port == 0 {
+        fail .InvalidRoute
+    }
+    if store.engine.state.chats[index].recipient is .Some(previous) {
+        if previous.binding.endpoint != link.endpoint { fail .InvalidRoute }
+        if previous.address is .None { fail .CreationUncertain }
+        fail .AlreadyExists
+    }
+    let seeds = std.sys.Random.bytes(96) catch { _ => fail .StoreFailure }
+    defer std.crypto.Wipe.wipe_in_place(mut seeds)
+    if seeds.len() != 96 { fail .StoreFailure }
+    let signer = chain_secret(seeds[0..32])
+    defer std.crypto.Secret.wipe(move signer)
+    let correlation = std.sys.Random.bytes(24) catch { _ => fail .StoreFailure }
+    let binding = RecipientBinding {
+        endpoint: link.endpoint.clone(), correlation: correlation.clone(), subscribe
+        signing_public: signer.ed25519_public().to_vec()
+        transport_public: public_dh(seeds[32..64])
+        invitation_public: public_dh(seeds[64..96])
+    }
+    let request = NewQueue { version: link.version, correlation, subscribe, recipient_dh: binding.transport_public.clone() }
+    let transmission = sign_new_queue(request, link.finished, signer) catch { _ => fail .InvalidRequest }
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail .StoreFailure }
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    let context = receiver_context(store.owner, link.chat, binding)
+    std.crypto.aes_gcm_seal(store.key.expose_bytes(), nonce, context, seeds, mut sealed) catch { _ => fail .StoreFailure }
+    let candidate = StoredRecipient { binding, sealed: sealed.into_vec() }
+    store.transaction { mut engine => try attach_recipient(mut engine, link.chat, candidate) }?
+    CreationAttempt { link: link.clone(), request, transmission }
+}
+
+priv fn open_receiver_keys(store: LocalStore, chat: LocalChat, record: StoredRecipient, mut plain: std.bytes.Bytes) fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    validate_stored_recipient(record)?
+    let context = receiver_context(store.owner, chat, record.binding)
+    std.crypto.aes_gcm_open(store.key.expose_bytes(), record.sealed[0..12], context, record.sealed[12..124], mut plain) catch {
+        _ => fail .Authentication
+    }
+    if plain.len() != 96 { fail .InvalidStore }
+}
+
+priv fn record_queue(mut engine: LocalEngine, chat: LocalChat, binding: RecipientBinding, address: RecipientAddress) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let .Some(candidate) = engine.state.chats[i].recipient.clone() else { fail .InvalidRoute }
+    if candidate.binding != binding || candidate.address is .Some(_) { fail .InvalidResponse }
+    candidate.address = .Some(address.clone())
+    engine.state.chats[i].recipient = .Some(candidate)
+}
+
+priv fn accept_creation(mut store: LocalStore, link: CreationSession, sent: CreationAttempt, bytes: [u8]) -> ReceiptRoute
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let i = locate_chat(store.engine, link.chat)?
+    if sent.link != link { fail .InvalidRoute }
+    let .Some(current) = store.engine.state.chats[i].recipient.clone() else { fail .InvalidRoute }
+    if current.address is .Some(_) || current.binding.endpoint != link.endpoint ||
+        sent.request.version != link.version || sent.request.subscribe != current.binding.subscribe ||
+        current.binding.correlation != sent.request.correlation || current.binding.transport_public != sent.request.recipient_dh {
+        fail .InvalidResponse
+    }
+    let offer = parse_queue_offer(sent.request, bytes) catch { _ => fail .InvalidResponse }
+    let keys = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut keys)
+    open_receiver_keys(store, link.chat, current, mut keys)?
+    let private_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut private_key)
+    let _ = std.slice.copy_bytes(mut private_key, keys.view_range(32, 64))
+    let peer = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut peer, offer.relay_dh)
+    let shared = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(private_key, peer, mut shared) catch { _ => fail .InvalidResponse }
+    let address = RecipientAddress { recipient: offer.recipient, sender: offer.sender, relay_dh: offer.relay_dh }
+    store.transaction { mut engine => try record_queue(mut engine, link.chat, current.binding, address) }?
+    ReceiptRoute { endpoint: link.endpoint.clone(), queue: address.recipient }
+}
+
+priv fn bound_receiver(engine: LocalEngine, link: ReceiptSession) -> StoredRecipient fails { LocalError } {
+    let i = locate_chat(engine, link.chat)?
+    let .Some(receiver) = engine.state.chats[i].recipient else { fail .InvalidRoute }
+    if receiver.deleted { fail .Unavailable }
+    let .Some(address) = receiver.address else { fail .CreationUncertain }
+    if receiver.binding.endpoint != link.route.endpoint || address.recipient != link.route.queue ||
+        link.finished.len() != 32 || link.version < SMP_RELAY_MIN || link.version > SMP_RELAY_MAX { fail .InvalidRoute }
+    receiver.clone()
+}
+
+/// Use only the private key belonging to the scoped recipient route.
+priv fn sign_bound_recipient(store: LocalStore, link: ReceiptSession, request: RecipientRequest) -> Vec<u8> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let receiver = bound_receiver(store.engine, link)?
+    if link.version != request.version || link.route.queue != request.queue { fail .InvalidRoute }
+    let plain = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut plain)
+    open_receiver_keys(store, link.chat, receiver, mut plain)?
+    let signer = chain_secret(plain.view_range(0, 32))
+    defer std.crypto.Secret.wipe(move signer)
+    if !std.crypto.ct_eq(signer.ed25519_public(), receiver.binding.signing_public) { fail .Authentication }
+    sign_recipient(request, link.finished, signer) catch { _ => fail .InvalidRequest }
+}

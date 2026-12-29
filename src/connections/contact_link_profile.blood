@@ -1,0 +1,120 @@
+namespace vena_core
+
+// The local IDs are allocated after preparation. Bind the fields the
+// caller reviewed, never an inferred identity or a verified domain.
+priv struct ContactLinkReview {
+    kind: PlanKind
+    expected: str
+    layout: Option<str>
+}
+
+priv fn link_layout(node: std.json.DocNode) -> Option<str> fails { LocalError } {
+    if node.get("chatLayout") is .None { return .None }
+    let name = contact_string(node, "chatLayout")?
+    if name != "classic" && name != "terminal" { fail .Unsupported }
+    .Some(name)
+}
+
+// The native business branch projects only selected user preferences.
+// Omitting preferences entirely enables sessions and moderator deletion.
+// An explicit empty object instead selects the conversion defaults.
+priv fn business_settings(profile: std.json.DocNode) -> std.json.Value fails { LocalError } {
+    let prefs = profile.get("preferences")
+    let result = std.json.object()
+    for name in ["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files",
+        "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages"] {
+        let entry = std.json.object()
+        let enabled = name == "reactions" || name == "files" || name == "simplexLinks" ||
+            name == "history" || name == "support" || (name == "sessions" && prefs is .None)
+        if prefs is .Some(fields) && fields.get(name) is .Some(choice) {
+            enabled = contact_string(choice, "allow")? != "no"
+            if name == "timedMessages" && choice.get("ttl") is .Some(ttl) { entry.push("ttl", ttl.to_value()) }
+        } else if name == "fullDelete" && prefs is .None {
+            enabled = true
+            entry.push("role", .Str("moderator"))
+        }
+        entry.push("enable", .Str(if enabled { "on" } else { "off" }))
+        result.push(name, entry.finish())
+    }
+    if prefs is .Some(fields) && fields.get("commands") is .Some(menu) { result.push("commands", menu.to_value()) }
+    result.finish()
+}
+
+priv fn business_link_profile(profile: std.json.DocNode, layout: Option<str>) -> str fails { LocalError } {
+    let result = std.json.object()
+    for key in ["displayName", "fullName", "shortDescr", "description", "image"] {
+        if profile.get(key) is .Some(value) { result.push(key, value.to_value()) }
+    }
+    if layout is .Some(name) { result.push("chatLayout", .Str(name.clone())) }
+    result.push("groupPreferences", business_settings(profile)?)
+    result.finish().encode()
+}
+
+priv fn review_contact_link(kind: PlanKind, data: std.json.DocNode, profile: std.json.DocNode, business: bool)
+    -> ContactLinkReview fails { LocalError } {
+    let fields = link_profile_fields(profile, false)?
+    if profile.get("image") is .Some(_) {
+        let image = contact_string(profile, "image")?
+        let _ = preview_digest(image, AttachmentLimits { max_bytes: MAX_FILE_PREVIEW_BYTES.to_i64() })?
+    }
+    let requested = link_layout(data)?
+    let layout: Option<str> = if kind == .Invitation { .None } else { requested }
+    let expected = if business { business_link_profile(profile, layout)? } else { fields }
+    ContactLinkReview { kind, expected, layout }
+}
+
+priv fn check_link_contact(review: ContactLinkReview, entity: std.json.DocNode, prepared: std.json.DocNode,
+    link: Option<LinkBadge>) -> Option<ReportedBadge> fails { LocalError } {
+    only_fields(prepared, ["connLinkToConnect", "uiConnLinkType", "welcomeSharedMsgId"])?
+    let mode = if review.kind == .Invitation { "INV" } else { "CON" }
+    if contact_string(prepared, "uiConnLinkType")? != mode || link_layout(entity)? != review.layout ||
+        contact_flag(entity, "chatDeleted")? || !contact_flag(entity, "contactUsed")? ||
+        contact_string(entity, "contactStatus")? != "active" { fail .InvalidItem }
+    for key in ["activeConn", "contactRequestId", "contactRequest", "contactGroupMemberId", "groupDirectInv"] {
+        if entity.get(key) is .Some(_) { fail .InvalidItem }
+    }
+    let .Some(profile) = entity.get("profile") else { fail .InvalidItem }
+    let _ = contact_id_field(profile, "profileId")?
+    let badge = prepared_badge(link, profile)?
+    if !contact_string(profile, "localAlias")?.is_empty() ||
+        !equal_settings(review.expected, link_profile_fields(profile, true)?)? { fail .InvalidItem }
+    if entity.get("mergedPreferences") is .Some(merged) {
+        let .Some(overrides) = entity.get("userPreferences") else { fail .InvalidItem }
+        validate_preferences(overrides, false)?
+        checked_merged_fields(merged, overrides)?
+        check_peer_settings(entity, merged)?
+    } else if entity.get("userPreferences") is .Some(_) { fail .InvalidItem }
+    badge
+}
+
+priv fn check_link_business(review: ContactLinkReview, entity: std.json.DocNode, prepared: std.json.DocNode)
+    fails { LocalError } {
+    only_fields(prepared, ["connLinkToConnect", "connLinkPreparedConnection", "connLinkStartedConnection", "welcomeSharedMsgId"])?
+    let _ = contact_flag(prepared, "connLinkPreparedConnection")?
+    let .Some(info) = entity.get("businessChat") else { fail .InvalidItem }
+    only_fields(info, ["chatType", "businessId", "customerId"])?
+    let user = public_token(info, "customerId")?
+    if review.kind != .ContactAddress || contact_string(info, "chatType")? != "business" ||
+        public_token(info, "businessId")? == user || contact_flag(entity, "useRelays")? { fail .InvalidItem }
+    let .Some(member) = entity.get("membership") else { fail .InvalidItem }
+    if public_token(member, "memberId")? != user { fail .InvalidItem }
+    if entity.get("groupDomainVerified") is .Some(_) && contact_flag(entity, "groupDomainVerified")? { fail .Unsupported }
+    let .Some(profile) = entity.get("groupProfile") else { fail .InvalidItem }
+    if !equal_settings(review.expected, profile.to_value().encode())? { fail .InvalidItem }
+    if entity.get("fullGroupPreferences") is .Some(full) &&
+        !same_fields(merged_group_settings(profile)?, full.to_value()) { fail .InvalidItem }
+}
+
+priv fn check_prepared_contact_link(review: ContactLinkReview, entity: std.json.DocNode, prepared: std.json.DocNode,
+    page: HistoryPage, business: bool, link: Option<LinkBadge>) -> Option<ReportedBadge> fails { LocalError } {
+    if entity.get("localBadge") is .Some(_) || entity.get("badge") is .Some(_) { fail .InvalidItem }
+    if !business { return check_link_contact(review, entity, prepared, link)? }
+    check_link_business(review, entity, prepared)?
+    if !page.items.is_empty() {
+        let .Some(info) = entity.get("businessChat") else { fail .InvalidItem }
+        if nested_label(page.items[0].record, ["chatDir", "groupMember", "memberId"])? != public_token(info, "businessId")? {
+            fail .InvalidItem
+        }
+    }
+    .None
+}

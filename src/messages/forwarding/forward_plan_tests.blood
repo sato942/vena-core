@@ -1,0 +1,136 @@
+namespace vena_core
+
+priv fn image_fallback(id: i64, original: i64) -> str {
+    forwarded_entry(id, "caption", original, "snd").replace(r#""type":"text""#, "\"type\":\"image\",\"image\":\"$PREVIEW\"")
+}
+
+priv fn missing_plan(count: i64, ids: str, missing: i64) -> str {
+    confirm_files(count, ids, "\"type\":\"filesMissing\",\"filesCount\":$missing")
+}
+
+test "forward files missing sources require an exact warning and preserve only approved captions and previews" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let a = media_pair(e, pair, [11, 12, 13, 14], false)?
+    let pending = e.prepare_forward(a, [11, 12, 13, 14, 7], .None, 0)?
+    let plan = missing_plan(5, "11,12,13,14", 4)
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert confirmation == .Some(.FilesMissing(4))
+    assert items[0].disposition == .Caption && items[1].disposition == .Preview
+    assert items[2].disposition == .Caption && items[3].disposition == .Caption
+    assert items[4].disposition == .Skip && items[4].problem is .None
+    for bad in [forward_plan(5, "11,12,13,14"), plan.replace("filesMissing", "filesFailed"),
+        plan.replace("filesCount\":4", "filesCount\":3"), plan.replace("filesCount\":4", "filesCount\":0"),
+        plan.replace("filesCount\":4", "fileIds\":[4]"), plan.replace("11,12", "12,11"),
+        plan.replace("itemsCount\":5", "itemsCount\":4"), plan.replace("filesMissing", "unknown")] {
+        assert bad != plan && (try e.decode_forward_plan(a, pending, 0, bad)) is .Err(_)
+    }
+    let ready = e.approve_file_forward(a, pending, 0, plan, answer)?
+    assert ready.command(e, a, 0)? == "/_forward @43 @42 11,12,13,14"
+    let one = forwarded_entry(31, "caption", 11, "snd")
+    let two = image_fallback(32, 12)
+    let three = forwarded_entry(33, "caption", 13, "snd")
+    let four = forwarded_entry(34, "voice message (01:05); caption", 14, "snd")
+    let reply = item_batch("$one,$two,$three,$four")
+    for bad in [reply.replace(one, forwarded_media(11, .File)), reply.replace(two, forwarded_entry(32, "caption", 12, "snd")),
+        reply.replace(PREVIEW, "data:image/jpg;base64,/9j/"), reply.replace("voice message (01:05); ", "")] {
+        assert (try e.apply_forward(a, ready, 0, bad)) is .Err(_)
+    }
+    assert e.apply_forward(a, ready, 0, reply)? == .Accepted([31, 32, 33, 34])
+    assert e.file_jobs(a.destination)?.is_empty()
+    assert e.item(a.destination, 32)?.forward_media == .Some(.Preview(file_digest(PREVIEW)))
+    assert e.item(a.destination, 33)?.content == .Some(.Text)
+    assert !std.json.encode(e.state).contains(PREVIEW)
+    let again = e.forward_access(forward_contact(e, pair.destination, "next")?, pair.source, 1, true)?
+    let b = e.forward_file_access(again, file_access(again.destination), FILE_LIMIT, [])?
+    let repeat = approve_media(e, b, [32], forward_plan(1, "32"))?
+    let nested = image_fallback(52, 12).replace("contactId\":43", "contactId\":42")
+    assert e.apply_forward(b, repeat, 0, item_batch(nested))? == .Accepted([52])
+    assert e.item(pair.source, 52)?.forwarded == e.item(pair.destination, 32)?.forwarded
+}
+
+test "forward files empty captions omit files video and voice while images keep previews" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    let inputs: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW)), media_input(.Video { preview: PREVIEW, seconds: 20 }),
+        media_input(.Voice(65))]
+    for input in mut inputs { input.text = "" }
+    let permission = file_access(pair.source)
+    let send = e.prepare_attachments(permission, inputs, FILE_LIMIT)?
+    let one = forward_media_entry(11, 101, .File)
+    let two = forward_media_entry(12, 102, .Image)
+    let three = forward_media_entry(13, 103, .Video)
+    let four = forward_media_entry(14, 104, .Voice)
+    let frame = item_batch("$one,$two,$three,$four").replace("; caption", "").replace("caption", "")
+    let _ = e.apply_attachments(permission, send, frame)?
+    let a = media_pair(e, pair, [11, 12, 13, 14], false)?
+    let pending = e.prepare_forward(a, [11, 12, 13, 14], .None, 0)?
+    assert (try e.decode_forward_plan(a, pending, 0, missing_plan(4, "11,12,13,14", 4))) is .Err(.InvalidItem)
+    let plan = missing_plan(4, "12", 4)
+    let .Files { items, .. } = e.decode_forward_plan(a, pending, 0, plan)? else { fail LocalError.InvalidItem }
+    for index in [0u64, 2, 3] { assert items[index].disposition == .Skip && items[index].problem == .Some(.Missing) }
+    let ready = approve_media(e, a, [11, 12, 13, 14], plan)?
+    assert ready.command(e, a, 0)? == "/_forward @43 @42 12"
+    let no_image = media_pair(e, pair, [11, 13, 14], false)?
+    assert (try approve_media(e, no_image, [11, 13, 14], missing_plan(3, "", 3))) is .Err(.Unavailable)
+    let reply = item_batch(image_fallback(32, 12).replace("caption", ""))
+    assert e.apply_forward(a, ready, 0, reply)? == .Accepted([32])
+}
+
+priv fn unaccepted_source(id: i64, file: i64) -> ForwardFileInput {
+    ForwardFileInput { item_id: id, file_id: file, location: .Unavailable }
+}
+
+priv fn offer_forward(mut e: LocalEngine, receiver: Receiver, id: i64, file: i64) fails { LocalError } {
+    let entry = inbound_media("rcvInvitation").replace("itemId\":8", "itemId\":$id").replace("fileId\":91", "fileId\":$file")
+    let event = e.decode_event(receiver, item_batch(entry)) catch { _ => fail .InvalidItem }
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+}
+
+test "forward files prioritize outstanding invitations over in-progress failed and missing sources" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    offer_forward(mut e, r, 61, 161)?
+    offer_forward(mut e, r, 62, 162)?
+    offer_forward(mut e, r, 63, 163)?
+    offer_forward(mut e, r, 64, 164)?
+    let _ = e.cancel_file(r, pair.source, 61)?
+    let cancelled = transfer_frame("rcvFileCancelled", RECEIVE_META.replace("91", "161"))
+    assert e.observe_file(r, pair.source, 61, .CancelResult, cancelled)?
+    let slot = check_receipt(e, r, pair.source, 62, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    let permission = file_access(pair.destination)
+    assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [unaccepted_source(62, 162)])) is .Err(.PendingWork)
+    let progress = receive_progress(1, 33).replace("fileId\":91", "fileId\":162")
+    assert e.observe_file(r, pair.source, 62, .Event, progress)?
+    let inputs: Vec<ForwardFileInput> = [forward_file_input(11, .Unavailable), unaccepted_source(61, 161)]
+    let failed = e.forward_file_access(pair, permission, FILE_LIMIT, inputs)?
+    let failed_plan = confirm_files(2, "11,61", r#""type":"filesFailed","filesCount":1"#)
+    let _ = approve_media(e, failed, [11, 61], failed_plan)?
+    inputs.push(unaccepted_source(62, 162))
+    let active = e.forward_file_access(pair, permission, FILE_LIMIT, inputs)?
+    let active_plan = confirm_files(3, "11,61,62", r#""type":"filesInProgress","filesCount":1"#)
+    let _ = approve_media(e, active, [11, 61, 62], active_plan)?
+    inputs.push(unaccepted_source(63, 163))
+    inputs.push(unaccepted_source(64, 164))
+    let offered = e.forward_file_access(pair, permission, FILE_LIMIT, inputs)?
+    let pending = e.prepare_forward(offered, [11, 61, 62, 64, 63], .None, 0)?
+    let plan = confirm_files(5, "11,61,62,64,63", r#""type":"filesNotAccepted","fileIds":[164,163]"#)
+    let .Files { items, confirmation, .. } = e.decode_forward_plan(offered, pending, 0, plan)? else { fail LocalError.InvalidItem }
+    assert confirmation == .Some(.FilesNotAccepted([164, 163]))
+    assert items[0].problem == .Some(.Missing) && items[1].problem == .Some(.Failed)
+    assert items[2].problem == .Some(.InProgress) && items[3].problem == .Some(.NotAccepted)
+    for bad in [plan.replace("164,163", "163,164"), plan.replace("164,163", "164,164"), plan.replace("164,163", "64,63"),
+        plan.replace("164,163", "164"), plan.replace("164,163", ""), plan.replace("fileIds", "filesCount")] {
+        assert (try e.decode_forward_plan(offered, pending, 0, bad)) is .Err(.InvalidItem)
+    }
+    let single = e.forward_file_access(pair, permission, FILE_LIMIT, [unaccepted_source(63, 163)])?
+    let eligible = confirm_files(1, "63", r#""type":"filesNotAccepted","fileIds":[163]"#)
+    let approved = approve_media(e, single, [63], eligible)?
+    let caption = item_batch(forwarded_entry(71, "caption", 63, "rcv"))
+    assert e.apply_forward(single, approved, 0, caption)? == .Accepted([71])
+    assert e.file_jobs(pair.destination)?.is_empty() && e.file_transfer(pair.source, 63)?.phase == .Offered
+    e.end_receive(r)?
+}

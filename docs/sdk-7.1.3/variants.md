@@ -1,8 +1,25 @@
-# Unions and literals
+# Python unions, literals and supported choices
 
 [SDK map](README.md) · [Record fields](records.md) · [Responses and events](messages.md)
 
-Each heading names an alias in T. Links enumerate the allowed records in source order. A Literal lists exact permitted values. For tagged alternatives, the corresponding _Tag alias gives the discriminator vocabulary. Read the record for the actual field names.
+The 195 aliases below include 69 record aliases or unions and 126 literal aliases in the pinned `T` module. Links enumerate records in source order. The `_Tag` aliases supply discriminator strings. Read the [record definitions](records.md) for the fields required by each choice.
+
+**Current Blood choices** depend on the operation. A value accepted in a supplied record can still be unavailable as a command argument.
+
+| Reference vocabulary | Current behavior |
+| --- | --- |
+| [ChatPagination](#chatpagination) and [MsgContentTag](#msgcontenttag) | [HistoryRequest](../../src/engine/history.blood) formats five page modes and eight content tags. [Local execution](../local-engine.md#history-selection) rejects filtered support and nonempty initial search. |
+| [ChatInfo](#chatinfo) and [CIDirection](#cidirection) | [ChatRef](../../src/engine/chat_ref.blood) distinguishes five targets. History checks all seven directions against the selected target. A channel direction is accepted only for the public group target. |
+| [MsgContent](#msgcontent) and [CIStatus](#cistatus) | [New direct text](../../src/messages/direct/text_batch.blood) requires `text` and `sndNew`. An [edit result](../../src/messages/edits/text_edit.blood) can also carry `sndSent` or `sndRcvd`. [Incoming text](../../src/messages/direct/incoming_text.blood) checks `rcvNew` or `rcvRead`. [Media](../../src/files/attachment_content.blood) accepts file, image, video and voice. [Mixed results](../../src/messages/message_results.blood) check each variant against the corresponding ordered input. [Ordinary group results](../independent.md#ordinary-group-sends) require `groupSnd` and `sndNew`. No edit or send projection establishes a delivery receipt. |
+| [CIForwardedFrom](#ciforwardedfrom) | [Forwarding](../independent.md#direct-text-forwarding) checks reviewed `contact` and [`group`](../independent.md#forwarding-from-ordinary-groups) originals. Received text and file offers can carry `unknown`, [`groupLink` or a group without an item ID](../independent.md#received-group-attribution). A later copy retains a reported group origin. An ordinary [note](../independent.md#forwarding-notes) carries no attribution. |
+| [GroupSndStatus](#groupsndstatus) | [Group item details](../independent.md#ordinary-group-item-details) classify all eight variants, both receipt outcomes, nested errors and warnings. Member observations are read-only. |
+| [CIFileStatus](#cifilestatus) and [FileProtocol](#fileprotocol) | [Initial records](../../src/files/attachment_content.blood) require `sndStored` for XFTP sends and LOCAL note files or `rcvInvitation` for XFTP or SMP offers. [Transfer events](../../src/files/file_events.blood) check the corresponding status and saved quote where an item is supplied. |
+| [CIDeleteMode](#cideletemode) and [MsgReaction](#msgreaction) | [Direct deletion](../../src/messages/direct/direct_delete.blood) accepts three modes and rejects history deletion. [Note removal](../independent.md#note-removal) supports all four modes through explicit preparation. None leaves a marker. [Direct reactions](../../src/messages/direct/direct_reaction.blood) require one known emoji scalar. |
+| [ConnectionPlan](#connectionplan) | [Plan results](../../src/connections/connection_plan.blood) distinguish invitation, address and group variants plus nested plan errors. The core's owner and relay claims stay unverified. |
+| [GroupMemberRole](#groupmemberrole) | [GroupRole.observed](../../src/groups/group_roles.blood) recognizes seven roles. `argument` accepts owner, admin, moderator, member and observer. Author and relay cannot be assigned through that formatter. |
+| [AgentErrorType](#agenterrortype) | The [incoming file observer](../../src/files/incoming_file.blood) checks the alert discriminator. [History errors](../../src/engine/history.blood) retain only an error family. Neither projects every nested error variant. |
+
+The [network snapshot reader](../../src/commands/network_settings.blood) separately checks allowed configuration values. Recording a choice never applies a host setting.
 
 ### AgentCryptoError
 

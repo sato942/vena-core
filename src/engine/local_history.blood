@@ -1,0 +1,506 @@
+namespace vena_core
+
+/// Ordering times are signed microseconds on one UTC timeline. "viewed"
+/// distinguishes an item the user saw from an event born in the read state.
+@derive(std.Json, Eq)
+pub struct LocalItem {
+    pub item_id: i64
+    pub created_at: i64
+    pub item_ts: i64
+    pub direction: HistoryDirection
+    pub text: str
+    pub content: Option<MsgContentTag> = .None
+    pub has_link: bool = false
+    pub unread: bool = false
+    pub viewed: bool = false
+    pub user_mention: bool = false
+    pub shared_msg_id: Option<str> = .None
+    pub quote: Option<TextQuote> = .None
+    pub editable: bool = false
+    pub edit_revision: u64 = 0
+    pub deleted_at: Option<i64> = .None
+    pub reactions: Vec<DirectReactionCount> = []
+    pub reaction_revision: u64 = 0
+    pub last_reaction_at: Option<i64> = .None
+    pub timer: Option<DirectTimer> = .None
+    pub forwarded: Option<DirectAttribution> = .None
+    pub received_quote: Option<ReceivedQuote> = .None
+    pub forward_anchor: Option<str> = .None
+    pub forward_media: Option<ForwardMedia> = .None
+    pub forward_mentions: Option<ForwardMentions> = .None
+    pub public_post: Option<PublicPost> = .None
+    pub group_edit_origin: Option<str> = .None
+    /// First seen in a received update. Revision one is the earliest
+    /// supplied body, with no assertion about the sender's original.
+    pub original_unseen: bool = false
+    /// Present only for a validated rich link. A plain URL in text can
+    /// set has_link without carrying preview metadata.
+    pub link_preview: Option<ReceivedLinkPreview> = .None
+    /// Media observed on a recreated update with no attached file.
+    /// This has the same bounded fields as a quoted media snapshot.
+    pub caption_media: Option<QuoteMedia> = .None
+    /// Stable scope of a recovered direct caption. A matching observation
+    /// must still identify the current receiver, contact and connection.
+    pub direct_caption_origin: Option<str> = .None
+    /// An ordinary group preview is bound to its sender even when the
+    /// controller reports a forward or supplies no shared message ID.
+    pub group_preview_origin: Option<str> = .None
+}
+
+pub struct LocalPage {
+    pub chat: LocalChat
+    pub items: Vec<LocalItem>
+    pub stats: ChatStats
+    pub nav_info: Option<NavigationInfo>
+    pub attention: Option<i64>
+    pub attention_changed: bool
+}
+
+pub struct ChatPreview {
+    pub chat: LocalChat
+    pub latest: Option<LocalItem>
+    pub stats: ChatStats
+}
+
+pub struct PreviewErrors {
+    pub session: HistorySession
+    pub unavailable: Vec<ChatRef>
+}
+
+pub struct PreviewList {
+    pub session: HistorySession
+    pub chats: Vec<ChatPreview>
+    pub complete: bool
+}
+
+priv fn is_group(target: ChatRef) -> bool {
+    target is .Group(_) | .GroupSupport(_) | .MemberSupport { .. }
+}
+
+priv fn is_support(target: ChatRef) -> bool {
+    target is .GroupSupport(_) | .MemberSupport { .. }
+}
+
+priv fn order_time(target: ChatRef, row: LocalItem) -> i64 {
+    if is_group(target) { row.item_ts } else { row.created_at }
+}
+
+priv fn received_by_chat(row: LocalItem) -> bool {
+    row.direction is .DirectReceived | .GroupReceived(_) | .ChannelReceived | .LocalReceived
+}
+
+priv const MAX_LOCAL_TEXT_BYTES: u64 = 65536
+priv const MAX_CHAT_ROWS: u64 = 100000
+
+priv fn validate_local_item(target: ChatRef, row: LocalItem) fails { LocalError } {
+    if row.item_id < 0 || (row.unread && (row.viewed || !received_by_chat(row))) { fail .InvalidItem }
+    if row.text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let matches = match row.direction {
+        .DirectSent | .DirectReceived => target is .Direct(_)
+        .LocalSent | .LocalReceived => target is .Local(_)
+        .GroupReceived(member) => is_group(target) && member >= 0
+        .GroupSent => is_group(target)
+        .ChannelReceived => target is .Group(_)
+    }
+    if !matches { fail .InvalidItem }
+    if row.original_unseen && row.edit_revision > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    if row.original_unseen && (!(row.direction is .DirectReceived | .GroupReceived(_)) ||
+        (row.link_preview is .None && !group_caption_item(row) && !direct_caption_item(row) &&
+            (row.content != .Some(.Text) || row.text.is_empty())) ||
+        row.edit_revision == 0 ||
+        row.shared_msg_id is .None || row.editable || row.forwarded is .Some(_)) { fail .InvalidItem }
+    if row.caption_media is .Some(media) {
+        if !row.original_unseen || (!group_caption_item(row) && !direct_caption_item(row)) ||
+            row.content != .Some(media.kind) || row.received_quote is .Some(_) { fail .InvalidItem }
+        validate_quote_media(row.caption_media)?
+        if media.kind == .Voice { check_voice_display(row.text, media.duration)? }
+    }
+    if (row.direct_caption_origin is .Some(_)) != (row.original_unseen && direct_caption_item(row)) { fail .InvalidItem }
+    if row.direct_caption_origin is .Some(origin) {
+        if !valid_digest(origin) || row.user_mention || (row.unread && row.timer is .Some(t) && t.delete_at is .Some(_)) {
+            fail .InvalidItem
+        }
+    }
+    validate_text_metadata(row)?
+    if row.direction is .GroupReceived(_) | .GroupSent { validate_group_preview(target, row)? }
+    else {
+        if row.group_preview_origin is .Some(_) { fail .InvalidItem }
+        validate_direct_link(row)?
+    }
+    validate_group_edit(target, row)?
+    validate_public_post(target, row)?
+    validate_attribution(target, row)?
+    validate_received_quote(row)?
+    validate_direct_state(target, row)?
+}
+
+priv fn earlier(target: ChatRef, a: LocalItem, b: LocalItem) -> bool {
+    let left = order_time(target, a)
+    let right = order_time(target, b)
+    left < right || (left == right && a.item_id < b.item_id)
+}
+
+priv fn sort_rows(mut stored: StoredChat) {
+    let target = stored.target
+    stored.rows.sort_by { a, b =>
+        if earlier(target, a, b) { .Less }
+        else if earlier(target, b, a) { .Greater }
+        else { .Equal }
+    }
+}
+
+pub fn LocalEngine.append(mut engine: LocalEngine, chat: LocalChat, row: LocalItem) -> bool fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    validate_local_item(chat.target, row)?
+    if row.original_unseen || row.link_preview is .Some(_) { fail .InvalidRequest }
+    if row.quote is .Some(sent) && sent.link_preview is .Some(_) { fail .InvalidRequest }
+    if row.received_quote is .Some(received) && received.link_preview is .Some(_) { fail .InvalidRequest }
+    if row.public_post is .Some(_) || row.forwarded is .Some(.PublicGroup { .. }) || remote_origin(row.forwarded) { fail .InvalidRequest }
+    // File-backed forwards and replies require a matching journal entry.
+    if requires_file_job(row) { fail .InvalidRequest }
+    // Only reviewed sends and incoming events bind a group edit origin.
+    if row.group_edit_origin is .Some(_) { fail .InvalidRequest }
+    // Edited notes require a complete version log from the first change.
+    if chat.target is .Local(_) && row.edit_revision != 0 { fail .InvalidRequest }
+    if engine.state.chats[i].retired_ids.contains(row.item_id) { fail .AlreadyExists }
+    check_retired_message(engine.state.chats[i], row, false)?
+    for existing in engine.state.chats[i].rows {
+        if existing.item_id == row.item_id {
+            if existing != row { fail .AlreadyExists }
+            return false
+        }
+    }
+    let n = engine.state.chats[i].rows.len()
+    if n >= MAX_CHAT_ROWS { fail .LimitExceeded }
+    if row.quote is .Some(quote) {
+        let source = review_quote(engine, chat, quote.item_id)?
+        if quote != source.snapshot { fail .InvalidItem }
+    }
+    let reorder = n > 0 && earlier(chat.target, row, engine.state.chats[i].rows[n - 1])
+    engine.state.chats[i].rows.push(row.clone())
+    if reorder { sort_rows(mut engine.state.chats[i]) }
+    true
+}
+
+priv fn find_row(chat: StoredChat, id: i64) -> u64 fails { LocalError } {
+    for i in 0..chat.rows.len() {
+        if chat.rows[i].item_id == id { return i }
+    }
+    fail .UnknownItem
+}
+
+pub fn LocalEngine.item(engine: LocalEngine, chat: LocalChat, id: i64) -> LocalItem fails { LocalError } {
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    stored.rows[find_row(stored, id)?].clone()
+}
+
+/// Check every ID before changing any marker.
+pub fn LocalEngine.mark_read(mut engine: LocalEngine, chat: LocalChat, ids: Vec<i64>) -> u64 fails { LocalError } {
+    mark_read_at_time(mut engine, chat, ids, .None)?
+}
+
+/// A received timer starts only on the first read, on the caller's UTC timeline.
+pub fn LocalEngine.mark_read_at(mut engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, now_us: i64) -> u64 fails { LocalError } {
+    mark_read_at_time(mut engine, chat, ids, .Some(now_us))?
+}
+
+priv fn mark_read_at_time(mut engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, now: Option<i64>) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if chat.target is .Local(_) { fail .Unsupported }
+    if ids.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let indexes: Vec<(u64, Option<i64>)> = []
+    for id in ids {
+        let index = find_row(engine.state.chats[i], id)?
+        let row = engine.state.chats[i].rows[index]
+        let deadline: Option<i64> = .None
+        if row.timer is .Some(timer) {
+            if timer.delete_at is .None {
+                let .Some(at) = now else { fail .InvalidRequest }
+                deadline = .Some(direct_deadline(timer, at)?)
+            }
+        }
+        indexes.push((index, deadline))
+    }
+    let changed: u64 = 0
+    for (index, deadline) in indexes {
+        if engine.state.chats[i].rows[index].unread {
+            if deadline is .Some(_) {
+                if engine.state.chats[i].rows[index].timer is .Some(timer) {
+                    engine.state.chats[i].rows[index].timer = .Some(DirectTimer { ttl_seconds: timer.ttl_seconds, delete_at: deadline })
+                }
+            }
+            engine.state.chats[i].rows[index].unread = false
+            engine.state.chats[i].rows[index].viewed = true
+            changed += 1
+        }
+    }
+    changed
+}
+
+// Maintenance leaves no retired message IDs. Invalidate missing-item reads
+// from before a removal, even when that item was absent at review time.
+// Typed forwards and edits can outlive the current receiver. Keep one
+// revision per affected direct chat or group until the session changes.
+@derive(Copy)
+priv struct HistoryChange {
+    chat: LocalChat
+    revision: u64
+}
+
+priv fn history_change(engine: LocalEngine, chat: LocalChat) -> u64 {
+    for change in engine.history_changes {
+        if change.chat == chat { return change.revision }
+    }
+    0
+}
+
+priv fn record_history_change(mut engine: LocalEngine, chat: LocalChat, revision: u64) {
+    if !(chat.target is .Group(_) | .Direct(_)) { return }
+    for change in mut engine.history_changes {
+        if change.chat == chat {
+            change.revision = revision
+            return
+        }
+    }
+    engine.history_changes.push(HistoryChange { chat, revision })
+}
+
+/// Local deletion has no relay effect. Pending work must be resolved explicitly.
+pub fn LocalEngine.clear_history(mut engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !engine.state.chats[i].queue.is_empty() { fail .PendingWork }
+    let selected: Map<i64, bool> = Map.new()
+    let revision = next_epoch(history_change(engine, chat))?
+    release_file_rows(mut engine.state.chats[i], true, selected, false)?
+    record_history_change(mut engine, chat, revision)
+    engine.state.chats[i].edits.clear()
+    engine.state.chats[i].rows.clear()
+    if engine.state.chats[i].attention is .Some(_) { engine.state.chats[i].attention = .Some(0) }
+}
+
+pub fn LocalEngine.delete_item(mut engine: LocalEngine, chat: LocalChat, id: i64) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !engine.state.chats[i].queue.is_empty() { fail .PendingWork }
+    let _ = find_row(engine.state.chats[i], id)?
+    let selected: Map<i64, bool> = Map.new()
+    selected.insert(id, true)
+    let revision = next_epoch(history_change(engine, chat))?
+    release_file_rows(mut engine.state.chats[i], false, selected, false)?
+    record_history_change(mut engine, chat, revision)
+    forget_edits(mut engine.state.chats[i], selected)
+    engine.state.chats[i].rows.retain { row => row.item_id != id }
+}
+
+priv fn zero_stats() -> ChatStats {
+    ChatStats { unread_count: 0, unread_mentions: 0, reports_count: 0, min_unread_item_id: 0, unread_chat: false }
+}
+
+priv fn count_item(mut stats: ChatStats, target: ChatRef, item: LocalItem) {
+    if item.unread {
+        if stats.unread_count == 0 { stats.min_unread_item_id = item.item_id }
+        stats.unread_count += 1
+        if is_group(target) && item.user_mention { stats.unread_mentions += 1 }
+    }
+    if is_group(target) && item.content is .Some(.Report) && received_by_chat(item) {
+        stats.reports_count += 1
+    }
+}
+
+priv fn content_matches(item: LocalItem, filter: Option<MsgContentTag>) -> bool {
+    match filter {
+        .None => true
+        .Some(.Link) => item.has_link
+        .Some(_) => item.content == filter
+    }
+}
+
+// SQLite-style ASCII folding with LIKE's '%' and '_' over Unicode scalars.
+// Bound retries on long wildcard patterns across the whole query.
+priv fn search_matches(text: str, search: str, mut budget: u64) -> bool fails { LocalError } {
+    if search.is_empty() { return true }
+    let work = text.len() + search.len()
+    if work > budget { fail .LimitExceeded }
+    budget -= work
+    let folded = std.text.ascii_lower_str(text)
+    if !search.contains("%") && !search.contains("_") { return folded.contains(search) }
+    let input: Vec<std.text.Char> = []
+    let pattern: Vec<std.text.Char> = []
+    for c in folded.chars() { input.push(c) }
+    for c in search.chars() { pattern.push(c) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let retry_at: u64 = 0
+    let start: u64 = 0
+    while j < pattern.len() {
+        if budget == 0 { fail .LimitExceeded }
+        budget -= 1
+        if pattern[j] == '%' {
+            j += 1
+            retry_at = j
+            start = i
+        } else if i < input.len() && (pattern[j] == '_' || pattern[j] == input[i]) {
+            i += 1
+            j += 1
+        } else {
+            if start >= input.len() { return false }
+            start += 1
+            i = start
+            j = retry_at
+        }
+    }
+    true
+}
+
+priv fn initial_pivot(stored: StoredChat, filter: Option<MsgContentTag>) -> Option<u64> {
+    let first: Option<u64> = .None
+    let viewed: Option<u64> = .None
+    for i in 0..stored.rows.len() {
+        let row = stored.rows[i]
+        if is_group(stored.target) && filter is .Some(_) && row.content != filter { continue }
+        if row.unread && first is .None { first = .Some(i) }
+        if row.viewed { viewed = .Some(i) }
+    }
+    if first is .None || stored.target is .Local(_) { return first }
+    if viewed is .Some(_) { viewed } else { first }
+}
+
+priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str) -> Vec<u64> fails { LocalError } {
+    let end = stored.rows.len()
+    let zero: u64 = 0
+    let (pivot, before, after, include) = match req.page {
+        .Last(n) => (end, n, zero, false)
+        .After { item_id, count } => (find_row(stored, item_id)?, zero, count, false)
+        .Before { item_id, count } => (find_row(stored, item_id)?, count, zero, false)
+        .Around { item_id, count } => (find_row(stored, item_id)?, count, count, true)
+        .Initial(n) => match initial_pivot(stored, req.content) {
+            .Some(index) => (index, n, n, true)
+            .None => (end, n, zero, false)
+        }
+    }
+    let budget: u64 = 16777216
+    let prior: Vec<u64> = []
+    let cursor = pivot
+    while cursor > 0 && prior.len() < before {
+        cursor -= 1
+        let row = stored.rows[cursor]
+        if content_matches(row, req.content) && search_matches(row.text, search, mut budget)? {
+            prior.push(cursor)
+        }
+    }
+    let selected: Vec<u64> = []
+    for i in 0..prior.len() { selected.push(prior[prior.len() - 1 - i]) }
+    if include { selected.push(pivot) }
+    let limit = selected.len() + after
+    cursor = pivot + 1
+    while cursor < end && selected.len() < limit {
+        let row = stored.rows[cursor]
+        if content_matches(row, req.content) && search_matches(row.text, search, mut budget)? {
+            selected.push(cursor)
+        }
+        cursor += 1
+    }
+    selected
+}
+
+priv fn attention_for(target: ChatRef, items: Vec<LocalItem>, old: Option<i64>) -> Option<i64> {
+    let .MemberSupport { member_id, .. } = target else { return old }
+    if old is .None { return .None }
+    let count: i64 = 0
+    for i in 0..items.len() {
+        let row = items[items.len() - 1 - i]
+        if !row.unread || row.direction != .GroupReceived(member_id) { break }
+        count += 1
+    }
+    .Some(count)
+}
+
+pub fn LocalEngine.history(mut engine: LocalEngine, req: HistoryRequest) -> LocalPage fails { LocalError } {
+    let chat = LocalChat { session: req.session, target: req.target }
+    let index = locate_chat(engine, chat)?
+    validate_history_request(req) catch { _ => fail .InvalidRequest }
+    let search = match req.search {
+        .Some(value) => std.text.ascii_lower_str(value)
+        .None => ""
+    }
+    let initial = req.page is .Initial(_)
+    if initial && !search.is_empty() { fail .Unsupported }
+    if is_support(req.target) && req.content is .Some(_) { fail .Unsupported }
+    let stored = engine.state.chats[index]
+    let indexes = page_indexes(stored, req, search)?
+    let items: Vec<LocalItem> = []
+    for i in indexes { items.push(stored.rows[i].clone()) }
+    let nav_info: Option<NavigationInfo> = .None
+    let stats = zero_stats()
+    if initial || req.page is .Around { .. } {
+        let nav = NavigationInfo { after_total: 0, after_unread: 0 }
+        let filtered = initial && is_group(req.target) && req.content is .Some(_)
+        let first_match: Option<i64> = .None
+        let end = if indexes.is_empty() { stored.rows.len() } else { indexes[indexes.len() - 1] + 1 }
+        for i in 0..stored.rows.len() {
+            let row = stored.rows[i]
+            if i >= end {
+                nav.after_total += 1
+                if row.unread { nav.after_unread += 1 }
+            }
+            count_item(mut stats, req.target, row)
+            if filtered && first_match is .None && row.unread && row.content == req.content {
+                first_match = .Some(row.item_id)
+            }
+        }
+        // The group query filters the unread pivot by tag. When there is a
+        // pivot the counts cover the scope. Reports are counted either way.
+        if filtered {
+            if first_match is .Some(id) { stats.min_unread_item_id = id }
+            else {
+                stats.min_unread_item_id = 0
+                stats.unread_count = 0
+                stats.unread_mentions = 0
+            }
+        }
+        if initial && stats.unread_count == 0 { nav = NavigationInfo { after_total: 0, after_unread: 0 } }
+        nav_info = .Some(nav)
+    }
+    let attention = attention_for(req.target, items, stored.attention)
+    let attention_changed = attention != stored.attention
+    if attention_changed {
+        let checked = locate_chat(engine, chat)?
+        engine.state.chats[checked].attention = attention
+    }
+    LocalPage { chat, items, stats, nav_info, attention, attention_changed }
+}
+
+priv fn preview_time(preview: ChatPreview) -> i64 {
+    if preview.latest is .Some(row) { order_time(preview.chat.target, row) } else { std.i64.MIN }
+}
+
+/// Failed previews leave their own scoped event and do not hide healthy entries.
+pub fn LocalEngine.previews(mut engine: LocalEngine, session: HistorySession, count: u64) -> PreviewList fails { LocalError } {
+    check_running(engine, session)?
+    if count > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let chats: Vec<ChatPreview> = []
+    let unavailable: Vec<ChatRef> = []
+    for stored in engine.state.chats {
+        if stored.user_id != session.user_id { continue }
+        let chat = LocalChat { session, target: stored.target }
+        if is_support(chat.target) && (try support_index(engine, chat)) is .Err(_) { continue }
+        if !stored.available {
+            unavailable.push(stored.target)
+            continue
+        }
+        let stats = zero_stats()
+        for row in stored.rows { count_item(mut stats, stored.target, row) }
+        let latest: Option<LocalItem> = if stored.rows.is_empty() { .None } else { stored.rows.get_cloned(stored.rows.len() - 1) }
+        chats.push(ChatPreview { chat, latest, stats })
+    }
+    chats.sort_by { a, b => preview_time(b).cmp(preview_time(a)) }
+    let complete = unavailable.is_empty()
+    if !complete {
+        if engine.events.len() >= 64 { fail .LimitExceeded }
+        let events: Vec<PreviewErrors> = [PreviewErrors { session, unavailable }]
+        let prior = std.mem.replace(mut engine.events, [])
+        for event in move prior { events.push(move event) }
+        engine.events = events
+    }
+    if chats.len() > count { chats = chats.slice(0, count) }
+    PreviewList { session, chats, complete }
+}

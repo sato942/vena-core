@@ -1,0 +1,149 @@
+namespace vena_core
+
+/// Both lists retain response order. Each file references its item in
+/// the full list. IDs report a local observation, never peer delivery.
+@derive(Eq)
+pub struct SentBatch {
+    pub item_ids: Vec<i64>
+    pub files: Vec<AttachmentId>
+}
+
+@derive(Eq)
+pub enum MessageBatchResult {
+    Accepted { batch: SentBatch }
+    Replay { batch: SentBatch }
+    Incomplete { requested: u64, returned: u64 }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv struct MessageRow {
+    row: LocalItem
+    job: Option<FileTransfer>
+}
+
+priv fn matches_message(expected: ReviewedMessage, actual: MessageRow) -> bool {
+    match expected {
+        .Text(message) => actual.job is .None && actual.row.content == .Some(.Text) && text_matches(message, actual.row)
+        .Link { message, preview } => actual.job is .None && actual.row.link_preview is .Some(observed) &&
+            observed == preview && text_matches(message, actual.row)
+        .Attachment(file) => {
+            let .Some(job) = actual.job else { return false }
+            reviewed_file(file, actual.row, job)
+        }
+    }
+}
+
+priv fn project_message(engine: LocalEngine, entry: ClientItem, limits: AttachmentLimits, source: Option<TextQuote>,
+    preview: Option<ReceivedLinkPreview>)
+    -> MessageRow fails { LocalError } {
+    if entry.item.record.get_view("file") is .Some(_) {
+        let (row, job) = project_attachment(entry, true, false, limits, source)?
+        bind_sent_mentions(engine, entry, mut row)?
+        return MessageRow { row, job: .Some(move job) }
+    }
+    let row = project_direct_content(entry, source, .None, .Send, .None, preview)?
+    bind_sent_mentions(engine, entry, mut row)?
+    MessageRow { row, job: .None }
+}
+
+priv fn message_rows(engine: LocalEngine, pending: PendingMessages, result: std.json.DocNode)
+    -> (Vec<MessageRow>, Vec<u64>) fails { LocalError } {
+    let chat = pending.access.chat
+    metadata_user(engine, chat.session, result)?
+    if result.len() != 3 { fail .InvalidItem }
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > pending.reviewed.len() { fail .InvalidItem }
+    let entries = sent_items(engine, chat, result, pending.group, true)?
+    let links = for input in pending.reviewed {
+        if input is .Link { .. } { break true }
+    } else { pending.quote is .Some(q) && q.source.row.link_preview is .Some(_) }
+    let previews: Map<i64, ReceivedLinkPreview> = if links {
+        let direction: HistoryDirection = if chat.target is .Group(_) { .GroupSent } else { .DirectSent }
+        batch_link_previews(engine, chat, list, entries, pending.limits, direction)?
+    } else { Map.new() }
+    let source: Option<TextQuote> = .None
+    if pending.quote is .Some(quote) { source = .Some(quote.source.snapshot.clone()) }
+    let rows: Vec<MessageRow> = []
+    let positions: Vec<u64> = []
+    let items: Map<i64, bool> = Map.new()
+    let files: Map<i64, bool> = Map.new()
+    let next: u64 = 0
+    for entry in entries {
+        let observed = project_message(engine, entry, pending.limits, source, previews.lookup(entry.item.item_id))?
+        bind_group_edit(engine, entry, mut observed.row, pending.group, observed.job)?
+        if chat.target is .Group(_) && observed.row.link_preview is .Some(_) {
+            bind_sent_group_preview(engine, entry, mut observed.row)?
+        }
+        bind_public_send(engine, entry, mut observed.row, pending.group)?
+        validate_local_item(chat.target, observed.row)?
+        if chat.target is .Local(_) {
+            check_new_note(entry, observed.row)?
+            if !rows.is_empty() && rows[0].row.created_at != observed.row.created_at { fail .InvalidItem }
+        }
+        if pending.ttl is .Some(seconds) {
+            let .Some(timer) = observed.row.timer else { fail .InvalidItem }
+            if timer.ttl_seconds != seconds { fail .InvalidItem }
+        } else if observed.row.timer is .Some(_) { fail .Unsupported }
+        while next < pending.reviewed.len() && !matches_message(pending.reviewed[next], observed) { next += 1 }
+        if next == pending.reviewed.len() { fail .InvalidItem }
+        positions.push(next)
+        next += 1
+        let id = observed.row.item_id
+        if items.contains(id) { fail .InvalidItem }
+        items.insert(id, true)
+        if observed.job is .Some(job) {
+            if files.contains(job.file_id) { fail .InvalidItem }
+            files.insert(job.file_id, true)
+        }
+        rows.push(move observed)
+    }
+    (rows, positions)
+}
+
+priv fn commit_messages(mut engine: LocalEngine, index: u64, session: HistorySession, move messages: Vec<MessageRow>)
+    -> MessageBatchResult fails { LocalError } {
+    let rows: Vec<LocalItem> = []
+    let jobs: Vec<FileTransfer> = []
+    let files: Vec<AttachmentId> = []
+    for message in move messages {
+        if message.job is .Some(job) {
+            files.push(AttachmentId { item_id: job.item_id, file_id: job.file_id })
+            jobs.push(job.clone())
+        }
+        rows.push(move message.row)
+    }
+    let result = if jobs.is_empty() { insert_rows(mut engine.state.chats[index], move rows)? }
+        else { insert_file_batch(mut engine, index, session, move rows, move jobs)? }
+    match move result {
+        .Accepted(item_ids) => .Accepted(SentBatch { item_ids, files })
+        .Replay(item_ids) => .Replay(SentBatch { item_ids, files })
+        _ => fail .InvalidItem
+    }
+}
+
+pub fn LocalEngine.apply_messages(mut engine: LocalEngine, access: AttachmentAccess, pending: PendingMessages,
+    response: str) -> MessageBatchResult fails { LocalError } {
+    let i = check_messages(engine, access, pending)?
+    let session = access.chat.session
+    let doc = direct_document(response)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "newChatItems") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let (rows, _) = message_rows(engine, pending, result)?
+    if rows.len() < pending.reviewed.len() {
+        return .Incomplete { requested: pending.reviewed.len(), returned: rows.len() }
+    }
+    commit_messages(mut engine, i, session, move rows)?
+}
+
+pub fn LocalStore.apply_messages(mut store: LocalStore, access: AttachmentAccess, pending: PendingMessages, response: str)
+    -> MessageBatchResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_messages(access, pending, response) }?
+}

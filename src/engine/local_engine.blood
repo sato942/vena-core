@@ -1,0 +1,361 @@
+namespace vena_core
+
+/// A local capability check always includes both the profile session and target.
+@derive(Copy, Eq)
+pub struct LocalChat {
+    pub session: HistorySession
+    pub target: ChatRef
+}
+
+@derive(Copy, Eq, Show)
+pub enum LocalError {
+    Closed
+    NotStarted
+    AlreadyRunning
+    Stopping
+    ReceiverBusy
+    InvalidReceiver
+    InvalidProfile
+    StaleSession
+    Unauthorized
+    Unavailable
+    AlreadyExists
+    UnknownItem
+    InvalidItem
+    InvalidRequest
+    InvalidRoute
+    InvalidResponse
+    CreationUncertain
+    Unsupported
+    LimitExceeded
+    PendingWork
+    StoreBusy
+    StoreMissing
+    StoreFailure
+    Authentication
+    InvalidStore
+    MigrationRequired
+    NewerSchema
+    CommitUncertain
+}
+
+@derive(Copy, Eq)
+pub struct StartOptions {
+    pub main_app: bool = true
+    pub send_files: Option<bool> = .None
+    pub services: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct RunningOptions {
+    pub main_app: bool
+    pub send_files: bool
+    pub services: bool
+}
+
+@derive(Copy, Eq)
+pub enum StartResult { Started, Running }
+
+/// The epoch is invalidated on profile change, shutdown and durable reopen.
+@derive(Copy, Eq)
+pub struct Receiver {
+    priv session: HistorySession
+    priv serial: u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum QueueSide { Inbox, Outbox }
+
+@derive(Copy, Eq, std.Json)
+pub enum PendingSource { Application, Relay }
+
+/// A retry reuses its logical ID and payload in this exact conversation.
+@derive(Eq, std.Json)
+pub struct PendingItem {
+    pub side: QueueSide
+    pub logical_id: i64
+    pub body: Vec<u8>
+    pub source: PendingSource = .Application
+}
+
+@derive(Eq, std.Json)
+priv struct StoredChat {
+    user_id: i64
+    target: ChatRef
+    attention: Option<i64>
+    available: bool = true
+    rows: Vec<LocalItem> = []
+    queue: Vec<PendingItem> = []
+    sender: Option<StoredSender> = .None
+    recipient: Option<StoredRecipient> = .None
+    retired_ids: Vec<i64> = []
+    retired_direct: Vec<RetiredDirect> = []
+    files: Vec<FileTransfer> = []
+    retired_files: Vec<i64> = []
+    edits: Vec<EditHistory> = []
+    metadata: Option<ChatMetadata> = .None
+    roster: Option<StoredRoster> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct LocalState {
+    version: u64
+    generation: u64
+    users: Vec<i64> = []
+    active: Option<i64> = .None
+    chats: Vec<StoredChat> = []
+    profiles: Vec<ProfileSnapshot> = []
+    contact_decisions: Vec<StoredContactDecision> = []
+}
+
+/// Synchronous owner of local state. The store owner provisions targets explicitly.
+/// Session tokens are invalidation markers, never proof of identity.
+pub struct LocalEngine {
+    priv state: LocalState
+    priv owner: Option<u64> = .None
+    priv running: Option<RunningOptions> = .None
+    priv receiver: Option<Receiver> = .None
+    priv history_changes: Vec<HistoryChange> = []
+    priv serial: u64 = 0
+    priv stopping: bool = false
+    priv closed: bool = false
+    priv events: Vec<PreviewErrors> = []
+    priv contact_requests: Vec<RequestTracker> = []
+    priv support: Vec<SupportReview> = []
+    priv public_names: Vec<PublicMentionReview> = []
+    priv last_public_creation: Option<str> = .None
+}
+
+pub fn LocalEngine.new() -> LocalEngine {
+    LocalEngine { state: LocalState { version: LOCAL_SCHEMA, generation: 0 } }
+}
+
+/// Use a distinct application-assigned ID for each independent engine.
+pub fn LocalEngine.with_owner(owner: u64) -> LocalEngine {
+    let engine = LocalEngine.new()
+    engine.owner = .Some(owner)
+    engine
+}
+
+priv fn next_epoch(epoch: u64) -> u64 fails { LocalError } {
+    if epoch == std.u64.MAX { fail .LimitExceeded }
+    epoch + 1
+}
+
+pub fn LocalEngine.current(engine: LocalEngine) -> Option<HistorySession> fails { LocalError } {
+    if engine.closed { fail .Closed }
+    let .Some(user_id) = engine.state.active else { return .None }
+    .Some(HistorySession { user_id, generation: engine.state.generation, owner: engine.owner })
+}
+
+priv fn check_owner(engine: LocalEngine, session: HistorySession) fails { LocalError } {
+    if engine.current()? != .Some(session) { fail .StaleSession }
+    if engine.stopping { fail .Stopping }
+}
+
+priv fn check_running(engine: LocalEngine, session: HistorySession) fails { LocalError } {
+    check_owner(engine, session)?
+    if engine.running is .None { fail .NotStarted }
+}
+
+pub fn LocalEngine.create_profile(mut engine: LocalEngine, user_id: i64) -> HistorySession fails { LocalError } {
+    if engine.closed { fail .Closed }
+    if engine.running is .Some(_) { fail .AlreadyRunning }
+    if user_id < 0 { fail .InvalidProfile }
+    if engine.state.users.contains(user_id) { fail .AlreadyExists }
+    if engine.state.users.len() >= 32 { fail .LimitExceeded }
+    let generation = next_epoch(engine.state.generation)?
+    engine.state.users.push(user_id)
+    engine.history_changes.clear()
+    engine.state.active = .Some(user_id)
+    engine.state.generation = generation
+    HistorySession { user_id, generation, owner: engine.owner }
+}
+
+pub fn LocalEngine.activate(mut engine: LocalEngine, user_id: i64) -> HistorySession fails { LocalError } {
+    if engine.closed { fail .Closed }
+    if engine.receiver is .Some(_) || engine.stopping { fail .ReceiverBusy }
+    if !engine.state.users.contains(user_id) { fail .InvalidProfile }
+    let generation = next_epoch(engine.state.generation)?
+    engine.events.clear()
+    engine.history_changes.clear()
+    engine.support.clear()
+    engine.public_names.clear()
+    engine.last_public_creation = .None
+    engine.state.active = .Some(user_id)
+    engine.state.generation = generation
+    HistorySession { user_id, generation, owner: engine.owner }
+}
+
+pub fn LocalEngine.start(mut engine: LocalEngine, session: HistorySession, options: StartOptions) -> StartResult fails { LocalError } {
+    check_owner(engine, session)?
+    if engine.running is .Some(_) { return .Running }
+    engine.running = .Some(RunningOptions {
+        main_app: options.main_app
+        send_files: options.send_files ?? options.main_app
+        services: options.services
+    })
+    .Started
+}
+
+pub fn LocalEngine.options(engine: LocalEngine, session: HistorySession) -> RunningOptions fails { LocalError } {
+    check_owner(engine, session)?
+    let .Some(options) = engine.running else { fail .NotStarted }
+    options
+}
+
+priv fn local_scope(engine: LocalEngine, lease: Receiver) fails { LocalError } {
+    if engine.receiver != .Some(lease) { fail .InvalidReceiver }
+    check_running(engine, lease.session)?
+}
+
+pub fn LocalEngine.begin_receive(mut engine: LocalEngine, session: HistorySession) -> Receiver fails { LocalError } {
+    check_running(engine, session)?
+    if engine.receiver is .Some(_) { fail .ReceiverBusy }
+    engine.serial = next_epoch(engine.serial)?
+    let handle = Receiver { session, serial: engine.serial }
+    engine.receiver = .Some(handle)
+    handle
+}
+
+pub fn LocalEngine.end_receive(mut engine: LocalEngine, handle: Receiver) fails { LocalError } {
+    if engine.receiver != .Some(handle) { fail .InvalidReceiver }
+    engine.contact_requests.clear()
+    engine.receiver = .None
+}
+
+pub fn LocalEngine.next_event(mut engine: LocalEngine, handle: Receiver) -> Option<PreviewErrors> fails { LocalError } {
+    if engine.receiver != .Some(handle) { fail .InvalidReceiver }
+    check_running(engine, handle.session)?
+    // The oldest preview failure may now identify a revoked thread.
+    while !engine.events.is_empty() {
+        let event = engine.events.pop() catch { NotFound { .. } => fail .InvalidReceiver }
+        let visible: Vec<ChatRef> = []
+        for target in event.unavailable {
+            let chat = LocalChat { session: handle.session, target }
+            if is_support(target) && (try support_index(engine, chat)) is .Err(_) { continue }
+            visible.push(target)
+        }
+        if !visible.is_empty() { return .Some(PreviewErrors { session: handle.session, unavailable: move visible }) }
+    }
+    .None
+}
+
+/// Stop refuses to close underneath a poller. Release its lease and retry.
+pub fn LocalEngine.stop(mut engine: LocalEngine) fails { LocalError } {
+    if engine.closed { fail .Closed }
+    if engine.receiver is .Some(_) {
+        engine.stopping = true
+        fail .ReceiverBusy
+    }
+    if engine.running is .Some(_) {
+        engine.state.generation = next_epoch(engine.state.generation)?
+    }
+    engine.running = .None
+    engine.events.clear()
+    engine.history_changes.clear()
+    engine.support.clear()
+    engine.public_names.clear()
+    engine.last_public_creation = .None
+    engine.stopping = false
+}
+
+pub fn LocalEngine.close(mut engine: LocalEngine) fails { LocalError } {
+    engine.stop()?
+    engine.state = LocalState { version: LOCAL_SCHEMA, generation: 0 }
+    engine.closed = true
+}
+
+priv fn locate_chat(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    check_running(engine, chat.session)?
+    for i in 0..engine.state.chats.len() {
+        let stored = engine.state.chats[i]
+        if stored.user_id == chat.session.user_id && stored.target == chat.target {
+            if !stored.available { fail .Unavailable }
+            if is_support(chat.target) { let _ = support_index(engine, chat)? }
+            return i
+        }
+    }
+    fail .Unauthorized
+}
+
+/// Register an already-authorized scope. A public group grants no private access.
+pub fn LocalEngine.register(mut engine: LocalEngine, chat: LocalChat, attention: Option<i64>) fails { LocalError } {
+    check_running(engine, chat.session)?
+    let req = HistoryRequest { session: chat.session, target: chat.target, page: .Last(0) }
+    validate_history_request(req) catch { _ => fail .InvalidRequest }
+    if attention is .Some(n) {
+        if n < 0 || !(chat.target is .MemberSupport { .. }) { fail .InvalidRequest }
+    }
+    if engine.state.chats.len() >= 512 { fail .LimitExceeded }
+    for stored in engine.state.chats {
+        if stored.user_id == chat.session.user_id && stored.target == chat.target { fail .AlreadyExists }
+    }
+    engine.state.chats.push(StoredChat { user_id: chat.session.user_id, target: chat.target, attention })
+}
+
+/// Mark a known conversation unavailable without dropping its saved data.
+pub fn LocalEngine.set_available(mut engine: LocalEngine, chat: LocalChat, available: bool) fails { LocalError } {
+    check_running(engine, chat.session)?
+    for stored in mut engine.state.chats {
+        if stored.user_id == chat.session.user_id && stored.target == chat.target {
+            stored.available = available
+            return
+        }
+    }
+    fail .Unauthorized
+}
+
+pub fn LocalEngine.enqueue(mut engine: LocalEngine, chat: LocalChat, work: PendingItem) -> bool fails { LocalError } {
+    if work.source != .Application { fail .Unauthorized }
+    enqueue_work(mut engine, chat, work)?
+}
+
+priv fn enqueue_work(mut engine: LocalEngine, chat: LocalChat, work: PendingItem) -> bool fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if work.side == .Outbox && is_support(chat.target) { let _ = support_send_review(engine, chat, .Message)? }
+    if work.logical_id < 0 || work.body.is_empty() { fail .InvalidItem }
+    if work.body.len() > 65536 { fail .LimitExceeded }
+    for item in engine.state.chats[i].queue {
+        if item.logical_id == work.logical_id && item.side == work.side {
+            if item != work { fail .AlreadyExists }
+            return false
+        }
+    }
+    if engine.state.chats[i].queue.len() >= 256 { fail .LimitExceeded }
+    engine.state.chats[i].queue.push(work.clone())
+    true
+}
+
+pub fn LocalEngine.pending(engine: LocalEngine, chat: LocalChat, side: QueueSide) -> Vec<PendingItem> fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let items: Vec<PendingItem> = []
+    for item in engine.state.chats[i].queue {
+        if item.side == side { items.push(item.clone()) }
+    }
+    items
+}
+
+pub fn LocalEngine.acknowledge(mut engine: LocalEngine, chat: LocalChat, side: QueueSide, logical_id: i64) -> bool fails { LocalError } {
+    remove_work(mut engine, chat, side, logical_id, .Application)?
+}
+
+priv fn remove_work(mut engine: LocalEngine, chat: LocalChat, side: QueueSide, logical_id: i64, source: PendingSource) -> bool fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let remaining: Vec<PendingItem> = []
+    let found = false
+    for item in engine.state.chats[i].queue {
+        if item.side == side && item.logical_id == logical_id {
+            if item.source != source { fail .Unauthorized }
+            found = true
+        }
+        else { remaining.push(item.clone()) }
+    }
+    if found {
+        engine.state.chats[i].queue = remaining
+        if engine.state.chats[i].queue.is_empty() && engine.state.chats[i].recipient is .Some(receiver) {
+            if receiver.deleted { engine.state.chats[i].recipient = .None }
+        }
+    }
+    found
+}

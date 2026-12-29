@@ -1,0 +1,132 @@
+namespace vena_core
+
+/// Configuration fields are visible only to a reviewed owner. The
+/// controller's tested flag says nothing about current reachability.
+@derive(Copy, Eq)
+pub struct RelaySettings {
+    pub chat_relay_id: i64
+    pub preset: bool
+    pub tested: Option<bool>
+    pub enabled: bool
+    pub deleted: bool
+}
+
+@derive(Eq)
+pub struct GroupRelaySummary {
+    pub relay_id: i64
+    pub member_id: i64
+    pub status: GroupRelayStatus
+    pub display_name: str
+    pub full_name: str
+    pub description: Option<str>
+    pub domains: Vec<str>
+    pub web_domain: Option<str>
+    pub has_link: bool
+    pub settings: Option<RelaySettings>
+}
+
+priv fn relay_domains(user: std.json.DocNode) -> Vec<str> fails { LocalError } {
+    let .Some(list) = user.get("domains") else { fail .InvalidItem }
+    if !list.is_array() { fail .InvalidItem }
+    if list.len() > 256 { fail .LimitExceeded }
+    let domains: Vec<str> = []
+    let entries = list.elems()
+    while entries.next(list) is .Some(node) {
+        let .Some(domain) = node.as_str() else { fail .InvalidItem }
+        // The core splits a comma-separated column, including an empty column.
+        if domain.is_empty() && list.len() == 1 { continue }
+        check_link_token(domain) catch { _ => fail .InvalidItem }
+        domains.push(domain.clone())
+    }
+    domains
+}
+
+priv struct RelayAccount {
+    settings: RelaySettings
+    display_name: str
+    full_name: str
+    description: Option<str>
+    domains: Vec<str>
+}
+
+priv fn relay_account(user: std.json.DocNode) -> RelayAccount fails { LocalError } {
+    only_fields(user, ["chatRelayId", "address", "relayProfile", "domains", "preset", "tested", "enabled", "deleted"])?
+    let _ = public_token(user, "address")?
+    let .Some(profile) = user.get("relayProfile") else { fail .InvalidItem }
+    only_fields(profile, ["displayName", "fullName", "shortDescr", "image"])?
+    if profile.get("image") is .Some(_) { let _ = contact_string(profile, "image")? }
+    let description: Option<str> = .None
+    if profile.get("shortDescr") is .Some(_) { description = .Some(contact_string(profile, "shortDescr")?) }
+    let tested: Option<bool> = .None
+    if user.get("tested") is .Some(_) { tested = .Some(contact_flag(user, "tested")?) }
+    let settings = RelaySettings {
+        chat_relay_id: contact_id_field(user, "chatRelayId")?, tested, preset: contact_flag(user, "preset")?
+        enabled: contact_flag(user, "enabled")?, deleted: contact_flag(user, "deleted")?
+    }
+    RelayAccount {
+        settings, display_name: contact_string(profile, "displayName")?
+        full_name: contact_string(profile, "fullName")?, description, domains: relay_domains(user)?
+    }
+}
+
+priv fn read_group_relay(node: std.json.DocNode) -> GroupRelaySummary fails { LocalError } {
+    only_fields(node, ["groupRelayId", "groupMemberId", "userChatRelay", "relayStatus", "relayLink", "relayCap"])?
+    let .Some(user) = node.get("userChatRelay") else { fail .InvalidItem }
+    let account = relay_account(user)?
+    let .Some(cap) = node.get("relayCap") else { fail .InvalidItem }
+    only_fields(cap, ["webDomain"])?
+    let web_domain: Option<str> = .None
+    if cap.get("webDomain") is .Some(_) { web_domain = .Some(public_token(cap, "webDomain")?) }
+    let has_link = node.get("relayLink") is .Some(_)
+    if has_link { let _ = public_token(node, "relayLink")? }
+    GroupRelaySummary {
+        relay_id: contact_id_field(node, "groupRelayId")?, member_id: contact_id_field(node, "groupMemberId")?
+        status: relay_status(node, "relayStatus")?, display_name: account.display_name
+        full_name: account.full_name, description: account.description, domains: account.domains
+        web_domain, has_link, settings: .Some(account.settings)
+    }
+}
+
+priv fn relay_rows(result: std.json.DocNode, limit: u64) -> Vec<GroupRelaySummary> fails { LocalError } {
+    let .Some(list) = result.get("groupRelays") else { fail .InvalidItem }
+    if !list.is_array() { fail .InvalidItem }
+    if list.len() > limit { fail .LimitExceeded }
+    let ids: Map<i64, bool> = Map.new()
+    let members: Map<i64, bool> = Map.new()
+    let relays: Map<i64, bool> = Map.new()
+    let rows: Vec<GroupRelaySummary> = []
+    let entries = list.elems()
+    while entries.next(list) is .Some(node) {
+        let row = read_group_relay(node)?
+        let .Some(settings) = row.settings else { fail .InvalidItem }
+        if ids.contains(row.relay_id) || members.contains(row.member_id) || relays.contains(settings.chat_relay_id) {
+            fail .InvalidItem
+        }
+        ids.insert(row.relay_id, true)
+        members.insert(row.member_id, true)
+        relays.insert(settings.chat_relay_id, true)
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn channel_relays(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode)
+    -> Vec<GroupRelaySummary> fails { LocalError } {
+    if result.len() != 4 { fail .InvalidItem }
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let positions = member_positions(roster)
+    let rows: Vec<GroupRelaySummary> = []
+    let decoded = relay_rows(result, MAX_GROUP_MEMBERS)?
+    for row in move decoded {
+        let .Some(at) = positions.lookup(row.member_id) else { fail .Unauthorized }
+        let peer = roster.members[at]
+        if peer.role != .Relay { fail .Unauthorized }
+        if !visible_participant(actor, peer) { continue }
+        if actor.role != .Owner { row.settings = .None }
+        rows.push(move row)
+    }
+    rows
+}

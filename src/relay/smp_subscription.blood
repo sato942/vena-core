@@ -1,0 +1,152 @@
+namespace vena_core
+
+// Owned by a single live recipient on one relay connection. These values
+// never persist. Reconnecting starts over with a fresh Finished binding.
+@derive(Copy, Eq)
+priv enum ReadMethod { Idle, Subscription, Poll, Ended }
+
+priv struct RecipientConnection {
+    link: ReceiptSession
+    method: ReadMethod = .Idle
+    pending: Option<RecipientRequest> = .None
+}
+
+/// A just-created subscription already selected SUB for this connection.
+priv fn created_connection(link: ReceiptSession, creation: CreationAttempt) -> RecipientConnection fails { LocalError } {
+    if link.chat != creation.link.chat || link.route.endpoint != creation.link.endpoint ||
+        link.version != creation.link.version || link.finished != creation.link.finished { fail .InvalidRoute }
+    RecipientConnection {
+        link: link.clone()
+        method: if creation.request.subscribe { .Subscription } else { .Idle }
+    }
+}
+
+priv fn recipient_control(mut connection: RecipientConnection, store: LocalStore, command: RecipientCommand) -> Vec<u8>
+    needs { std.sys.Random } fails { LocalError } {
+    let receiver = bound_receiver(store.engine, connection.link)?
+    if connection.method == .Ended { fail .Unavailable }
+    if connection.pending is .Some(_) { fail .PendingWork }
+    let method = match command {
+        .Subscribe => {
+            if connection.method == .Poll { fail .InvalidRequest }
+            // The pending request blocks GET. Only a confirmed SUB can
+            // authorize unsolicited deliveries on a new connection.
+            connection.method
+        }
+        .Get => {
+            if connection.method == .Subscription { fail .InvalidRequest }
+            ReadMethod.Poll
+        }
+        .Suspend => {
+            if receiver.suspended { fail .AlreadyExists }
+            connection.method
+        }
+        .Delete => {
+            let index = locate_chat(store.engine, connection.link.chat)?
+            if !store.engine.state.chats[index].queue.is_empty() { fail .PendingWork }
+            connection.method
+        }
+        // ACK must reference an existing durable receipt.
+        .Ack(_) => fail .InvalidRequest
+    }
+    let correlation = std.sys.Random.bytes(24) catch { _ => fail .StoreFailure }
+    let request = RecipientRequest {
+        version: connection.link.version, queue: connection.link.route.queue.clone()
+        correlation, command: command.clone()
+    }
+    let transmission = sign_bound_recipient(store, connection.link, request)?
+    connection.method = method
+    connection.pending = .Some(request)
+    transmission
+}
+
+priv fn signed_ack(store: LocalStore, link: ReceiptSession, local_id: i64) -> (AckAttempt, Vec<u8>)
+    needs { std.sys.Random } fails { LocalError } {
+    let correlation = std.sys.Random.bytes(24) catch { _ => fail .StoreFailure }
+    let attempt = plan_ack(store.engine, link, local_id, correlation)?
+    let frame = sign_bound_recipient(store, link, attempt.request)?
+    (attempt, frame)
+}
+
+@derive(Copy, Eq)
+priv enum ControlResult { Accepted, Refused, Incoming, Duplicate, Ended, Deleted }
+
+priv fn stage_incoming(mut engine: LocalEngine, link: ReceiptSession, reply: RecipientReply, local_id: Option<i64>) -> ControlResult fails { LocalError } {
+    let .Message { message_id, encrypted } = reply else { fail .InvalidResponse }
+    let .Some(id) = local_id else { fail .InvalidResponse }
+    if encrypted.is_empty() { fail .InvalidResponse }
+    let receipt = Receipt { version: 1, route: link.route.clone(), message_id: message_id.clone() }
+    let next = receipt_work(receipt, id, encrypted)?
+    let index = locate_chat(engine, link.chat)?
+    if delivery_pending(engine.state.chats[index], receipt, next)? { return .Duplicate }
+    let _ = enqueue_work(mut engine, link.chat, next)?
+    .Incoming
+}
+
+// A deletion event can race an inbox delivery. Keep the decryption material
+// for outstanding work while refusing further network use of that identity.
+priv fn retire_recipient(mut chat: StoredChat, receiver: StoredRecipient) {
+    if chat.queue.is_empty() { chat.recipient = .None }
+    else {
+        let retired = receiver.clone()
+        retired.deleted = true
+        chat.recipient = .Some(retired)
+    }
+}
+
+/// Apply a response or an unsolicited delivery inside the store transaction.
+/// No local receipt is created until the incoming message can be processed.
+priv fn apply_control(mut engine: LocalEngine, link: ReceiptSession, action: Option<RecipientCommand>, reply: RecipientReply, local_id: Option<i64>) -> ControlResult fails { LocalError } {
+    let receiver = bound_receiver(engine, link)?
+    let i = locate_chat(engine, link.chat)?
+    if !(reply is .Message { .. }) && local_id is .Some(_) { fail .InvalidResponse }
+    match reply {
+        .Message { .. } => stage_incoming(mut engine, link, reply, local_id)?
+        .Error => .Refused
+        .End => .Ended
+        .Deleted => {
+            retire_recipient(mut engine.state.chats[i], receiver)
+            .Deleted
+        }
+        .Ok => {
+            let .Some(command) = action else { fail .InvalidResponse }
+            match command {
+                .Suspend => {
+                    receiver.suspended = true
+                    engine.state.chats[i].recipient = .Some(receiver)
+                    .Accepted
+                }
+                .Delete => {
+                    retire_recipient(mut engine.state.chats[i], receiver)
+                    .Deleted
+                }
+                .Get | .Subscribe => .Accepted
+                .Ack(_) => fail .InvalidRequest
+            }
+        }
+    }
+}
+
+priv fn receive_control(mut connection: RecipientConnection, mut store: LocalStore, incoming: BrokerTransmission, local_id: Option<i64>) -> ControlResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if connection.method == .Ended { fail .Unavailable }
+    if connection.link.route.queue != incoming.queue { fail .InvalidRoute }
+    let event = incoming.correlation.is_empty()
+    let action: Option<RecipientCommand> = if event {
+        if connection.method != .Subscription || !(incoming.reply is .Message { .. } | .End | .Deleted) { fail .InvalidResponse }
+        .None
+    } else {
+        let .Some(request) = connection.pending else { fail .InvalidResponse }
+        let _ = recipient_response(request, incoming) catch { _ => fail .InvalidResponse }
+        .Some(request.command.clone())
+    }
+    let result = store.transaction { mut engine =>
+        try apply_control(mut engine, connection.link, action, incoming.reply, local_id)
+    }?
+    if action is .Some(.Subscribe) {
+        connection.method = if result == .Refused { .Ended } else { .Subscription }
+    }
+    if result == .Ended || result == .Deleted { connection.method = .Ended }
+    if !event || connection.method == .Ended { connection.pending = .None }
+    result
+}

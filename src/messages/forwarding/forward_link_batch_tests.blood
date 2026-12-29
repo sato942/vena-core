@@ -1,0 +1,163 @@
+namespace vena_core
+
+priv fn mixed_link_sources(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let pair = forward_media_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    add_quote_source(mut e, pair.source, r, SAMPLE_VIDEO)?
+    e.end_receive(r)?
+    pair
+}
+
+priv fn mixed_link_frame(partial: bool) -> str {
+    let file = forwarded_media(11, .File)
+    let link = forwarded_link(25, 10, "rcv")
+    if partial { return item_batch("$file,$link") }
+    item_batch("$file,${first_forward()},$link")
+}
+
+test "direct link forward separates attachment approval and reconciles a short file and link result" {
+    let e = LocalEngine.new()
+    let pair = mixed_link_sources(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    let raw = e.local_commands(r)?
+    let line = "/_forward @43 @42 11,8,10"
+    assert (try raw.prepare_forward(e, pair, line, 0)) is .Err(.Unsupported)
+    let a = media_pair(e, pair, [11], true)?
+    let pending = raw.prepare_forward_plan(e, a, "/_forward plan @42 11,8,10", 0)?
+    let plan = forward_plan(3, "11,8,10")
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert confirmation is .None && items[0].disposition == .Attachment && items[1].disposition == .Text
+    assert items[2].disposition == .Link && items[2].file_id is .None && items[2].problem is .None
+    assert (try raw.prepare_forward(e, a, line, 0)) is .Err(.Unauthorized)
+    assert (try e.reconcile_forward(r, a, pending, 0, mixed_link_frame(true), [STORE_EVENT])) is .Err(.Unauthorized)
+    let approved = raw.approve_file_forward(e, a, pending, 0, plan, answer, line)?
+    let short = mixed_link_frame(true)
+    let saved = e.state.clone()
+    for bad in [short.replace("Title", "New"), short.replace("folder/", "else/"),
+        short.replace("contactId\":43", "contactId\":44"), short.replace(PREVIEW, ""),
+        short.replace(forwarded_link(25, 10, "rcv"), forwarded_entry(25, "look", 10, "rcv"))] {
+        assert (try e.reconcile_forward(r, a, approved, 0, bad, [STORE_EVENT])) is .Err(_)
+    }
+    assert e.apply_forward(a, approved, 0, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert e.state == saved
+    assert e.reconcile_forward(r, a, approved, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [31, 25], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, a, approved, 0, short, [STORE_EVENT])? ==
+        .Replay { item_ids: [31, 25], missing_indexes: [1], errors: [.Store] }
+    assert (try e.apply_forward(a, approved, 0, mixed_link_frame(false))) is .Err(.AlreadyExists)
+    assert e.file_jobs(a.destination)?.len() == 1 && e.file_transfer(a.destination, 31)?.file_id == 201
+    assert e.item(a.destination, 25)?.link_preview == e.item(a.source, 10)?.link_preview
+    e.end_receive(r)?
+}
+
+test "direct link forward compares both ordered matches by preview and preserves the first original on another copy" {
+    let e = LocalEngine.new()
+    let a = link_forward_pair(mut e)?
+    let first = e.prepare_forward(a, [8], .None, 0)?
+    let one = forwarded_link(21, 8, "snd")
+    let two = forwarded_link(22, 8, "snd")
+    let _ = e.apply_forward(a, first, 0, item_batch(one))?
+    let _ = e.apply_forward(a, first, 0, item_batch(two))?
+    let changed = e.prepare_link_edit(a.source, 8, "look", changed_preview("Updated"), 0)?
+    let source = changed_link(true, "Updated")
+    let _ = e.apply_edit(changed, edit_envelope("chatItemUpdated", source))?
+    let fresh = e.prepare_forward(a, [8], .None, 0)?
+    let three = forwarded_link(23, 8, "snd").replace("Title", "Updated")
+    let _ = e.apply_forward(a, fresh, 0, item_batch(three))?
+    let third = LocalChat { session: a.source.session, target: .Direct(44) }
+    e.register(third, .None)?
+    let b = e.forward_access(forward_contact(e, a.destination, "next")?, third, 1, true)?
+    let r = e.begin_receive(third.session)?
+    let frame = forwarded_link(31, 8, "snd").replace("contactId\":43", "contactId\":44")
+    let repeated = e.prepare_forward(b, [21, 22], .None, 0)?
+    assert e.reconcile_forward(r, b, repeated, 0, item_batch(frame), [STORE_EVENT])? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert (try e.item(third, 31)) is .Err(.UnknownItem)
+    let distinct = e.prepare_forward(b, [21, 23], .None, 0)?
+    assert e.reconcile_forward(r, b, distinct, 0, item_batch(frame), [STORE_EVENT])? ==
+        .Applied { item_ids: [31], missing_indexes: [1], errors: [.Store] }
+    assert e.item(third, 31)?.forward_anchor == e.item(a.destination, 21)?.forward_anchor
+    assert (try e.prepare_forward_info(third, 31, a.destination, 0)) is .Err(.Unauthorized)
+    let info = e.prepare_forward_info(third, 31, a.source, 0)?
+    let reply = link_forward_detail(frame, link_version(31, "Title"), source)
+    assert e.decode_forward_info(info, 0, reply)? is .Details { .. }
+    e.end_receive(r)?
+}
+
+test "direct link forward expires with the source and checks the separate destination clock on original reads" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let event = e.decode_event(r, item_batch(timed_link(10)))?
+    let _ = e.record_direct_messages(a.source, event, FILE_LIMIT)?
+    let before = e.prepare_forward(a, [10], .None, 0)?
+    let read_at: i64 = 1767225601000000
+    assert e.mark_read_at(a.source, [10], read_at)? == 1
+    assert (try before.command(e, a, 0)) is .Err(.InvalidItem)
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let deadline = read_at + 30000000
+    let frame = item_batch(forwarded_link(21, 10, "rcv"))
+    assert (try p.plan_command(e, a, deadline)) is .Err(.Unauthorized)
+    assert (try e.apply_forward(a, p, deadline, frame)) is .Err(.Unauthorized)
+    assert e.apply_forward(a, p, deadline - 1, frame)? == .Accepted([21])
+    assert e.item(a.destination, 21)?.timer is .None
+    let info = e.prepare_forward_info(a.destination, 21, a.source, deadline - 1)?
+    assert (try info.command(e, deadline)) is .Err(.Unauthorized)
+    let fresh = e.prepare_forward(a, [10], .Some(30), 0)?
+    let earlier = timed_link_copy(forwarded_link(22, 10, "rcv"))
+    let _ = e.apply_forward(a, fresh, 0, item_batch(earlier))?
+    let timed = e.prepare_forward_info(a.destination, 22, a.source, 0)?
+    assert (try timed.command(e, deadline - 1000000)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}
+
+test "direct link forward invalidates typed reviews after identical reinsertion across receiver changes" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    add_quote_source(mut e, a.source, r, SAMPLE_VIDEO)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let frame = item_batch(forwarded_link(21, 10, "rcv"))
+    let _ = e.apply_forward(a, p, 0, frame)?
+    let info = e.prepare_forward_info(a.destination, 21, a.source, 0)?
+    e.end_receive(r)?
+    e.delete_item(a.source, 10)?
+    let other = e.begin_receive(a.source.session)?
+    add_quote_source(mut e, a.source, other, SAMPLE_VIDEO)?
+    e.end_receive(other)?
+    assert (try e.apply_forward(a, p, 0, frame)) is .Err(.StaleSession)
+    assert (try info.command(e, 0)) is .Err(.StaleSession)
+    let fresh = e.prepare_forward(a, [10], .None, 0)?
+    assert e.apply_forward(a, fresh, 0, frame)? == .Replay([21])
+    e.clear_history(a.destination)?
+    assert (try fresh.command(e, a, 0)) is .Err(.StaleSession)
+    assert (try e.item(a.destination, 21)) is .Err(.UnknownItem)
+}
+
+test "direct link forward within one chat requires a fresh identity and isolates reactions and removal" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    add_quote_source(mut e, chat, r, REACTION_OPAQUE)?
+    let a = e.forward_access(forward_contact(e, chat, "alias")?, chat, 4, true)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let copy = forwarded_link(21, 10, "rcv", REACTION_OPAQUE).replace("contactId\":43", "contactId\":42")
+    let original = e.item(chat, 10)?
+    assert (try e.apply_forward(a, p, 0, item_batch(copy.replace("copy-21", "fake-10")))) is .Err(.AlreadyExists)
+    assert (try e.apply_forward(a, p, 0, item_batch(copy.replace("itemId\":21", "itemId\":10")))) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, item_batch(copy))? == .Accepted([21])
+    let info = e.prepare_forward_info(chat, 21, chat, 0)?
+    let access = ReactionAccess { chat, enabled: true }
+    let choice = e.prepare_reaction(access, 21, .Heart, true)?
+    let reply = reaction_response(copy, "❤", true, reaction_count("❤", true, 1))
+    assert (try e.apply_reaction(access, choice, reply.replace("0993", "0992"))) is .Err(.InvalidItem)
+    assert e.apply_reaction(access, choice, reply)? is .Applied { .. }
+    assert (try info.command(e, 0)) is .Err(.InvalidItem)
+    let deletion = e.prepare_delete(chat, [21], .Internal, 0)?
+    let frame = deletion_response(remove_entry(copy))
+    assert (try e.apply_delete(deletion, frame.replace("2.00", "2.0"))) is .Err(.InvalidItem)
+    assert e.apply_delete(deletion, frame)? is .Applied(_)
+    assert e.item(chat, 10)? == original && e.file_jobs(chat)?.is_empty()
+    assert (try e.apply_forward(a, p, 0, item_batch(copy))) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}

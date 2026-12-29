@@ -1,0 +1,96 @@
+namespace vena_core
+
+priv const MEMBER_FIELDS: str = r#""membership":{"memberCategory":"user","groupId":42,"groupMemberId":3,"memberId":"test","memberProfile":{"profileId":22},"memberRole":"member","memberStatus":"connected","blockedByAdmin":false}"#
+priv const TIMING_30: str = r#"{"timedMessages":{"allow":"yes","ttl":30}}"#
+
+priv fn metadata_group(data: str) -> str {
+    let fields = "\"groupId\":42,\"groupProfile\":{\"displayName\":\"room\"},\"useRelays\":false,\"rosterVersion\":4,\"localDisplayName\":\"demo\",\"localAlias\":\"\""
+    let times = r#""createdAt":"1970-01-01T00:00:00Z","updatedAt":"1970-01-01T00:00:01Z""#
+    "{$fields,$MEMBER_FIELDS,$times$data}"
+}
+
+priv fn group_list(rows: str) -> str {
+    connection_response("groupsList", "\"groups\":[$rows]")
+}
+
+priv fn metadata_direct(seconds: i64, data: str) -> str {
+    let prefs = TIMING_30.replace("30", "$seconds")
+    let merged = r#"{"timedMessages":{"enabled":{"forUser":true,"forContact":true},"userPreference":{"type":"contact","preference":{"allow":"yes","ttl":30}},"contactPreference":{"allow":"yes"}}}"#
+    let settings = merged.replace("30", "$seconds")
+    let extra = "\"createdAt\":\"1970-01-01T00:00:00Z\",\"userPreferences\":$prefs,\"mergedPreferences\":$settings$data,"
+    contact_entry(42).replace("\"contactId\":42,", "\"contactId\":42,$extra")
+        .replace("\"profileId\":5", "\"profileId\":5,\"localAlias\":\"alias\"")
+}
+
+priv fn direct_info_frame(row: str) -> str {
+    connection_response("contactInfo", "\"contact\":$row")
+}
+
+priv fn record_initial(mut e: LocalEngine, chat: LocalChat, frame: str) fails { LocalError } {
+    let read = e.prepare_metadata(chat)?
+    let _ = e.record_metadata(read, frame)?
+}
+
+test "metadata reads isolate groups from support and only persist the exact reviewed membership" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let chat = LocalChat { session, target: .Group(42) }
+    let read = e.prepare_metadata(chat)?
+    assert read.command(e)? == "/_groups 7"
+    assert e.groups_command(session, .Some(42), .Some("demo room"))? == "/_groups 7 @42 demo room"
+    assert (try e.groups_command(session, .Some(43), .None)) is .Err(.Unauthorized)
+    for bad in ["", "trailing ", "@9 nested", "bad\nline"] {
+        assert (try e.groups_command(session, .None, .Some(bad.clone()))) is .Err(.InvalidRequest)
+    }
+    for target in [ChatRef.GroupSupport(42), ChatRef.MemberSupport { group_id: 42, member_id: 17 }, ChatRef.Local(42)] {
+        assert (try e.prepare_metadata(LocalChat { session, target })) is .Err(.Unsupported)
+    }
+    let base = metadata_group("")
+    let other = base.replace("groupId\":42", "groupId\":41")
+    let list = group_list("$other,$base")
+    let .Success(groups) = e.decode_groups(session, list)? else { fail LocalError.InvalidItem }
+    assert groups.len() == 2 && groups[0].chat.target == .Group(41)
+    assert (try e.chat_metadata(groups[0].chat)) is .Err(.Unauthorized)
+    assert e.chat_metadata(chat)? is .None
+    assert (try e.record_metadata(read, group_list("$base,$base"))) is .Err(.InvalidItem)
+    assert (try e.record_metadata(read, group_list(other))) is .Err(.Unavailable)
+    assert e.record_metadata(read, list)? == .Applied
+    assert e.record_metadata(read, list)? == .Replay
+    let next = e.prepare_metadata(chat)?
+    assert e.record_metadata(next, list)? == .Unchanged
+    for bad in [base.replace("user", "invitee"), base.replace("groupMemberId\":3", "groupMemberId\":4"), base.replace("test", "other"),
+        base.replace("profileId\":22", "profileId\":50"), base.replace("rosterVersion\":4", "rosterVersion\":2"),
+        base.replace("connected", "fake"), base.replace("00:00:01Z", "00:00:00Z")] {
+        assert (try e.record_metadata(next, group_list(bad))) is .Err(_)
+    }
+    let removed = group_list(base.replace("connected", "removed"))
+    assert e.record_metadata(next, removed)? == .Applied
+    assert (try e.prepare_custom_data(chat, .None)) is .Err(.Unauthorized)
+    assert (try e.record_metadata(read, list)) is .Err(.StaleSession)
+}
+
+test "metadata reads invalidate saved contacts, timed requests and forwarding after a refresh" {
+    let e = LocalEngine.new()
+    let old = forward_fixture(mut e)?
+    let chat = old.source
+    let send = e.prepare_forward(old, [8], .None, 0)?
+    let read = e.prepare_metadata(chat)?
+    assert read.command(e)? == "/_info @42"
+    let one = metadata_direct(30, "")
+    assert e.record_metadata(read, direct_info_frame(one))? == .Applied
+    assert (try send.command(e, old, 0)) is .Err(.StaleSession)
+    let current = e.saved_contact(chat)?
+    let batch = e.prepare_contact_text(current, [DirectText { text: "one" }], .None)?
+    let access = e.forward_access(current, old.destination, 8, true)?
+    let refresh = e.prepare_metadata(chat)?
+    for bad in [one.replace("profileId\":5", "profileId\":15"), one.replace("contactId\":42", "contactId\":4"),
+        one.replace("00:00:00Z", "00:00:02Z"), one.replace("userPreferences", "other")] {
+        assert (try e.record_metadata(refresh, direct_info_frame(bad))) is .Err(_)
+    }
+    assert e.record_metadata(refresh, direct_info_frame(metadata_direct(10, "")))? == .Applied
+    assert (try e.prepare_forward(access, [8], .None, 0)) is .Err(.StaleSession)
+    assert (try batch.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_contact_text(current, [DirectText { text: "two" }], .None)) is .Err(.StaleSession)
+    let .Some(timing) = e.saved_contact(chat)?.timing else { fail LocalError.InvalidItem }
+    assert timing.ttl_seconds == .Some(10)
+}

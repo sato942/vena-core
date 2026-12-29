@@ -1,0 +1,136 @@
+namespace vena_core
+
+priv fn note_folder(s: HistorySession) -> LocalChat {
+    LocalChat { session: s, target: .Local(42) }
+}
+
+priv fn as_note(entry: str) -> str {
+    entry.replace(DIRECT, LOCAL).replace("directSnd", "localSnd")
+        .replace("1970-01-01T01:00:00.000123+01:00", "2026-01-01T01:00:00.000123+01:00")
+}
+
+priv fn note_entry(id: i64, body: str) -> str {
+    as_note(text_entry(id, body)).replace(r#""hasLink":false"#, r#""hasLink":false,"editable":true,"deletable":true"#)
+}
+
+test "local notes round trip typed creation and canonical raw JSON with the registered note folder" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let r = e.begin_receive(folder.session)?
+    let commands = e.local_commands(r)?
+    let before = e.state.clone()
+    let body = "é 😀\n"
+    let input: Vec<str> = [body.clone(), "tail"]
+    let batch = e.prepare_notes(folder, input)?
+    input.clear()
+    let expected = r#"/_create *42 json [{"msgContent": {"type": "text", "text": "\u00e9 \ud83d\ude00\n"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "tail"}, "mentions": {}}]"#
+    assert batch.command(e)? == expected
+    let raw = commands.prepare_notes(e, folder, expected)?
+    assert raw.command(e)? == expected
+    assert (try commands.execute(mut e, expected)) is .Err(.Unsupported)
+    let one = note_entry(15, body)
+    let two = note_entry(11, "tail")
+    let frame = item_batch("$one,$two")
+    let result = e.decode_send(folder, frame)?
+    assert result.items.len() == 2 && result.items[0].item.direction == .LocalSent
+    assert e.apply_text(batch, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_text(batch, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert before == e.state
+    assert e.apply_text(raw, frame)? == .Accepted([15, 11])
+    assert e.apply_text(batch, frame)? == .Replay([15, 11])
+    let row = e.item(folder, 15)?
+    assert row.editable && row.viewed && !row.unread && row.shared_msg_id is .None && row.forwarded is .None
+    assert row.created_at == 1767225600000123 && row.item_ts == 1767225600000000
+    assert ids(e.history(read_page(folder, .Last(4)))?) == [11, 15]
+    assert e.history(read_page(text_chat(folder.session), .Last(1)))?.items.is_empty()
+    assert e.prepare_edit(folder, 15, "changed")?.command(e)?.starts_with("/_update item *42 15 json ")
+    e.end_receive(r)?
+    let next = e.begin_receive(folder.session)?
+    assert (try e.apply_text(raw, frame)) is .Err(.InvalidReceiver)
+    assert (try raw.command(e)) is .Err(.InvalidReceiver)
+    assert e.apply_text(batch, frame)? is .Replay(_)
+    e.end_receive(next)?
+}
+
+test "local notes enforce the independent folder choice lifecycle and canonical bounds" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let r = e.begin_receive(folder.session)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let p = e.prepare_notes(folder, ["note"])?
+    let cmd = p.command(e)?
+    for bad in [cmd.replace("*42", "*43"), cmd.replace("*42", "@42"), cmd.replace("*42", "*042"),
+        cmd.replace("/_create", "/_send"), cmd.replace("json ", "ttl=10 json "), cmd.replace("json ", "json  "),
+        cmd.replace("text\"", "voice\""), cmd.replace("{}", "{\"name\":3}"),
+        cmd.replace("{}", "{}, \"quotedItemId\": 1"), cmd.replace("{}", "{}, \"fileSource\": {}"),
+        "$cmd ", "$cmd\n/_send @42 text test", "/_create *42 text note", "/_create *42 json []"] {
+        assert bad != cmd && (try raw.prepare_notes(e, folder, bad)) is .Err(_)
+    }
+    assert (try e.prepare_notes(folder, [])) is .Err(.InvalidRequest)
+    assert (try e.prepare_notes(folder, [""])) is .Err(.InvalidRequest)
+    assert (try e.prepare_notes(folder, [std.text.repeat("n", MAX_LOCAL_TEXT_BYTES + 1)])) is .Err(.LimitExceeded)
+    let many: Vec<str> = []
+    for _ in 0..MAX_TEXT_BATCH_SIZE { many.push("one") }
+    let _ = e.prepare_notes(folder, many)?
+    many.push("two")
+    assert (try e.prepare_notes(folder, many)) is .Err(.LimitExceeded)
+    assert (try e.prepare_notes(text_chat(folder.session), ["note"])) is .Err(.Unsupported)
+    assert (try e.prepare_notes(private_thread(folder.session), ["note"])) is .Err(.Unsupported)
+    assert (try e.prepare_text(folder, ["note"])) is .Err(.Unsupported)
+    assert before == e.state
+    e.set_available(folder, false)?
+    assert (try p.command(e)) is .Err(.Unavailable)
+    assert (try e.apply_text(p, item_batch(note_entry(1, "note")))) is .Err(.Unavailable)
+    e.end_receive(r)?
+}
+
+test "local notes reject cross-profile results inconsistent creation times and unsupported metadata atomically" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let first = note_entry(11, "one")
+    let second = note_entry(12, "two")
+    let p = e.prepare_notes(folder, ["one", "two"])?
+    let saved = e.state.clone()
+    for wrong in [second.replace("noteFolderId\":42", "noteFolderId\":43"), second.replace("userId\":7", "userId\":8"),
+        second.replace("itemId\":12", "itemId\":11"), second.replace("000123", "000124"),
+        second.replace("00:00:00Z", "00:00:00.000123Z"), second.replace("editable\":true", "editable\":false"),
+        second.replace("deletable\":true", "deletable\":false"), second.replace("itemEdited\":false", "itemEdited\":true"),
+        second.replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"fake\""),
+        second.replace("hasLink\":false", "hasLink\":false,\"forwardedByMember\":2"),
+        second.replace("hasLink\":false", "hasLink\":false,\"updatedAt\":\"2026-01-01T00:01:00Z\""),
+        second.replace("text\":\"two", "text\":\"wrong"), text_entry(12, "two"), timed_entry(second),
+        quoted_file_entry(second, SOURCE_QUOTE), as_note(media_entry(12, 91, "sndStored"))] {
+        assert wrong != second && (try e.apply_text(p, item_batch("$first,$wrong"))) is .Err(_)
+        assert e.state == saved
+    }
+    let early = note_entry(14, "before epoch").replace("2026-01-01T01:00:00.000123+01:00", "1969-12-31T23:59:59.999999Z")
+        .replace("2026-01-01T00:00:00Z", "1969-12-31T23:59:59Z")
+    assert e.apply_text(e.prepare_notes(folder, ["before epoch"])?, item_batch(early))? == .Accepted([14])
+    assert e.item(folder, 14)?.created_at == -1 && e.item(folder, 14)?.item_ts == -1000000
+}
+
+test "local notes require one matching error list even when the core returned no rows" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let r = e.begin_receive(folder.session)?
+    let p = e.prepare_notes(folder, ["same", "middle", "same"])?
+    let one = note_entry(11, "same")
+    let last = note_entry(13, "same")
+    let middle = note_entry(12, "middle")
+    let partial = item_batch("$one,$last")
+    let before = e.state.clone()
+    assert e.apply_text(p, partial)? == .Incomplete { requested: 3, returned: 2 }
+    let pair = e.prepare_notes(folder, ["same", "middle"])?
+    assert e.reconcile_text(r, pair, item_batch(""), FILE_ERRORS)? ==
+        .NoItems { missing_indexes: [0, 1], errors: [.Store, .Agent] }
+    assert (try e.reconcile_text(r, pair, item_batch(""), STORE_EVENT)) is .Err(.InvalidItem)
+    assert e.reconcile_text(r, p, item_batch(one), FILE_ERRORS)? is .Ambiguous { returned: 1, .. }
+    assert e.state == before
+    assert e.reconcile_text(r, p, partial, STORE_EVENT)? ==
+        .Applied { item_ids: [11, 13], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_text(r, p, partial, STORE_EVENT)? is .Replay { .. }
+    assert (try e.apply_text(p, item_batch("$one,$middle,$last"))) is .Err(.AlreadyExists)
+    assert (try e.item(folder, 12)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+}

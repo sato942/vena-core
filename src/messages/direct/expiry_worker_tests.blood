@@ -1,0 +1,182 @@
+namespace vena_core
+
+priv fn expiry_row(id: i64, due: i64) -> LocalItem {
+    LocalItem {
+        item_id: id, created_at: 1, item_ts: 1, direction: .DirectReceived, text: "timer", content: .Some(.Text)
+        timer: .Some(DirectTimer { ttl_seconds: 1, delete_at: .Some(due) })
+    }
+}
+
+test "expiry worker waits for first read and observes changed deadlines across the signed clock range" {
+    let e = LocalEngine.with_owner(42)
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let worker = DirectExpiryWorker.new(s)
+    let row = received_source()
+    row.timer = .Some(DirectTimer { ttl_seconds: 1 })
+    assert e.append(chat, row)?
+    assert e.append(chat, expiry_row(9, std.i64.MAX))?
+    assert worker.step(mut e, std.i64.MIN)? == .Waiting { next_deadline: .Some(std.i64.MAX), blocked: [] }
+    assert e.mark_read_at(chat, [7], -1000001)? == 1
+    assert worker.step(mut e, -2)? == .Waiting { next_deadline: .Some(-1), blocked: [] }
+    assert worker.step(mut e, -1)? == .Expired { chat, item_ids: [7] }
+    assert worker.step(mut e, -500)? == .Waiting { next_deadline: .Some(std.i64.MAX), blocked: [] }
+    assert worker.step(mut e, std.i64.MAX)? == .Expired { chat, item_ids: [9] }
+    assert worker.step(mut e, std.i64.MAX)? == .Waiting { next_deadline: .None, blocked: [] }
+    assert (try e.append(chat, row)) is .Err(.AlreadyExists)
+    assert expiry_micros(-1) == -1 && expiry_micros(-1000) == -1 && expiry_micros(-1001) == -2
+    assert expiry_micros(999) == 0 && expiry_micros(1000) == 1
+    assert expiry_wait_ns(.Some(std.i64.MAX), std.i64.MIN) == 1000000000
+    assert expiry_wait_ns(.Some(std.i64.MAX), std.i64.MAX - 1) == 1000
+    assert expiry_wait_ns(.Some(-10), -9) == 0 && expiry_wait_ns(.None, 0) == 1000000000
+    validate_state(e.state)?
+}
+
+test "expiry worker rotates after one bounded batch and isolates queues and unavailable targets" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let busy = LocalChat { session: s, target: .Direct(43) }
+    let second = LocalChat { session: s, target: .Direct(44) }
+    let hidden = LocalChat { session: s, target: .Direct(45) }
+    let group = LocalChat { session: s, target: .Group(42) }
+    assert e.append(group, local_row(1, .GroupReceived(17), true))?
+    for target in [busy, second, hidden] {
+        e.register(target, .None)?
+        assert e.append(target, expiry_row(1, 20))?
+    }
+    e.set_available(hidden, false)?
+    assert e.enqueue(busy, PendingItem { side: .Outbox, logical_id: 9, body: [2] })?
+    for id in 1i64..1002 { assert e.append(chat, expiry_row(id, 20))? }
+    let worker = DirectExpiryWorker.new(s)
+    let .Expired { chat: first, item_ids } = worker.step(mut e, 20)? else { fail LocalError.InvalidItem }
+    assert first == chat && item_ids.len() == 1000 && item_ids[0] == 1 && item_ids[999] == 1000
+    assert worker.step(mut e, 20)? == .Expired { chat: second, item_ids: [1] }
+    assert worker.step(mut e, 20)? == .Expired { chat, item_ids: [1001] }
+    assert worker.step(mut e, 20)? == .Waiting { next_deadline: .None, blocked: [busy] }
+    assert e.item(busy, 1)? == expiry_row(1, 20) && e.item(group, 1)?.unread
+    assert e.acknowledge(busy, .Outbox, 9)?
+    assert worker.step(mut e, 30)? == .Expired { chat: busy, item_ids: [1] }
+    assert worker.step(mut e, 30)? == .Waiting { next_deadline: .None, blocked: [] }
+    e.set_available(hidden, true)?
+    assert worker.step(mut e, 30)? == .Expired { chat: hidden, item_ids: [1] }
+    validate_state(e.state)?
+}
+
+test "expiry worker retires unrelated text while a timed invitation awaits terminal evidence" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let event = timed_file_event(e, r)?
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    assert e.append(chat, expiry_row(9, 30000000))?
+    assert e.append(chat, expiry_row(10, 30000100))?
+    assert (try e.expire_direct(chat, 30000000)) is .Err(.PendingWork)
+    let worker = DirectExpiryWorker.new(s)
+    assert worker.step(mut e, 30000000)? == .Expired { chat, item_ids: [9] }
+    assert worker.step(mut e, 30000000)? == .Waiting { next_deadline: .Some(30000100), blocked: [chat] }
+    assert e.file_transfer(chat, 8)?.phase == .Offered
+    let _ = e.cancel_file(r, chat, 8)?
+    assert worker.step(mut e, 30000100)? == .Expired { chat, item_ids: [10] }
+    assert worker.step(mut e, 30000100)? == .Waiting { next_deadline: .None, blocked: [chat] }
+    assert e.observe_file(r, chat, 8, .CancelResult, transfer_frame("rcvFileCancelled", RECEIVE_META))?
+    assert worker.step(mut e, 30000100)? == .Expired { chat, item_ids: [8] }
+    assert e.file_jobs(chat)?.is_empty()
+    assert (try e.record_file_offer(event, 0, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "expiry worker rechecks owner profile generation and shutdown before every batch" {
+    let e = LocalEngine.with_owner(41)
+    let _ = e.create_profile(5)?
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let worker = DirectExpiryWorker.new(s)
+    assert e.append(chat, expiry_row(1, 0))?
+    let other = LocalEngine.with_owner(42)
+    let _ = other.create_profile(5)?
+    let os = client_fixture(mut other)?
+    assert other.append(text_chat(os), expiry_row(1, 0))?
+    assert (try worker.step(mut other, 0)) is .Err(.StaleSession)
+    let switched = e.activate(5)?
+    let current = DirectExpiryWorker.new(switched)
+    assert current.step(mut e, 0)? == .Waiting { next_deadline: .None, blocked: [] }
+    assert (try worker.step(mut e, 0)) is .Err(.StaleSession)
+    let again = e.activate(7)?
+    assert (try worker.step(mut e, 0)) is .Err(.StaleSession)
+    assert e.item(text_chat(again), 1)? == expiry_row(1, 0)
+    let next = DirectExpiryWorker.new(again)
+    let r = e.begin_receive(again)?
+    assert (try e.stop()) is .Err(.ReceiverBusy)
+    assert (try next.step(mut e, 0)) is .Err(.Stopping)
+    e.end_receive(r)?
+    e.stop()?
+    let fresh = startup(mut e)?
+    assert (try next.step(mut e, 0)) is .Err(.StaleSession)
+    let active = DirectExpiryWorker.new(fresh)
+    assert active.step(mut e, 0)? == .Expired { chat: text_chat(fresh), item_ids: [1] }
+}
+
+@timeout(ms: 10000)
+test "expiry worker releases its lock between scans and joins on cancellation without clearing future timers" {
+    let scanned = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move scanned)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let e = LocalEngine.new()
+        let s = client_fixture(mut e)?
+        let chat = text_chat(s)
+        assert e.append(chat, expiry_row(7, 0))?
+        assert e.append(chat, expiry_row(8, std.i64.MAX))?
+        let lock = std.sync.Mutex.new(move e)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let observed = scope {
+            let job = fork {
+                let worker = DirectExpiryWorker.new(s)
+                try worker.run(lock, stop.token(), scanned)
+            }
+            let woke = scanned.wait_timeout(5000000000)
+            let removed = lock.with { mut owner => (try owner.item(chat, 7)) is .Err(.UnknownItem) }
+            stop.cancel()
+            let joined = std.tasks.Task.join_ok(move job)
+            woke && removed && joined is .Ok(_)
+        }
+        let after = std.sync.Mutex.into_inner(move lock)
+        assert observed && after.item(chat, 8)? == expiry_row(8, std.i64.MAX)
+        assert (try after.append(chat, expiry_row(7, 0))) is .Err(.AlreadyExists)
+    }
+}
+
+@timeout(ms: 10000)
+test "expiry worker checks cancellation before starting and propagates a stale owner to the joining caller" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let scanned = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move scanned)
+        let e = LocalEngine.new()
+        let s = client_fixture(mut e)?
+        let chat = text_chat(s)
+        assert e.append(chat, expiry_row(7, 0))?
+        let lock = std.sync.Mutex.new(move e)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let worker = DirectExpiryWorker.new(s)
+        let stopped = try worker.run(lock, stop.token(), scanned)
+        let other = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move other)
+        let result = scope {
+            let job = fork {
+                let stale = DirectExpiryWorker.new(HistorySession { user_id: 7, generation: 0 })
+                try stale.run(lock, other.token(), scanned)
+            }
+            std.tasks.Task.join_ok(move job)
+        }
+        let after = std.sync.Mutex.into_inner(move lock)
+        assert stopped is .Ok(_) && result is .Err(.StaleSession)
+        assert !scanned.wait_timeout(0)
+        assert after.item(chat, 7)? == expiry_row(7, 0)
+    }
+}

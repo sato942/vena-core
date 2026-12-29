@@ -1,0 +1,299 @@
+namespace vena_core
+
+/// The caller reviews the pair of chats together. Advance the revision when
+/// either access decision changes, even if the same access is later restored.
+@derive(Eq)
+pub struct ForwardAccess {
+    priv source: LocalChat
+    priv destination: LocalChat
+    priv profile_id: Option<i64>
+    priv name: str
+    priv revision: u64
+    priv users: UserRead
+    priv contact_revision: u64
+    priv destination_revision: u64
+    priv group: Option<GroupSendPolicy> = .None
+    priv origin_group: Option<GroupSource> = .None
+    priv files: Option<ForwardFilePolicy> = .None
+}
+
+pub struct PendingForward {
+    priv access: ForwardAccess
+    priv reviewed: Vec<LocalItem>
+    priv ttl: Option<i64>
+    priv ids: str
+    priv approved: bool = false
+    priv raw_owner: Option<Receiver> = .None
+    priv history: Option<ForwardHistory> = .None
+}
+
+// A typed request can outlive a receiver. An identical row reinserted
+// after local maintenance must not revive the previous review.
+@derive(Copy, Eq)
+priv struct ForwardHistory {
+    source: u64
+    destination: u64
+}
+
+priv fn forward_history(engine: LocalEngine, source: LocalChat, destination: LocalChat) -> ForwardHistory {
+    ForwardHistory { source: history_change(engine, source), destination: history_change(engine, destination) }
+}
+
+@derive(Eq)
+pub enum DirectForwardPlan {
+    Eligible { item_ids: Vec<i64> }
+    Partial { eligible: Vec<i64>, missing: Vec<i64> }
+    Files { items: Vec<ForwardChoice>, confirmation: Option<ForwardConfirmation>, binding: ForwardPlanBinding }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn forward_chats(engine: LocalEngine, source: LocalChat, destination: LocalChat) -> (u64, u64) fails { LocalError } {
+    if source.session != destination.session { fail .StaleSession }
+    if !(source.target is .Direct(_) | .Local(_) | .Group(_)) || !(destination.target is .Direct(_) | .Local(_) | .Group(_)) { fail .Unsupported }
+    (locate_chat(engine, source)?, locate_chat(engine, destination)?)
+}
+
+priv fn forward_group_policy(engine: LocalEngine, destination: LocalChat, post: Option<PublicSend>) -> Option<GroupSendPolicy> fails { LocalError } {
+    if destination.target is .Group(_) { return .Some(group_send_policy(engine, destination, post)?) }
+    if post is .Some(_) { fail .Unauthorized }
+    .None
+}
+
+/// Source display names follow the merged contact profile. Require the alias
+/// field explicitly so a truncated profile cannot silently select a name.
+pub fn LocalEngine.forward_access(engine: LocalEngine, contact: ContactRecord, destination: LocalChat,
+    revision: u64, allowed: bool) -> ForwardAccess fails { LocalError } {
+    contact_forward_access(engine, contact, destination, revision, allowed, .None)?
+}
+
+priv fn contact_forward_access(engine: LocalEngine, contact: ContactRecord, destination: LocalChat,
+    revision: u64, allowed: bool, post: Option<PublicSend>) -> ForwardAccess fails { LocalError } {
+    if !allowed { fail .Unauthorized }
+    if !(contact.chat.target is .Direct(_)) { fail .Unsupported }
+    let (i, j) = forward_chats(engine, contact.chat, destination)?
+    check_contact_observation(engine.state.chats[i], contact)?
+    if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+    let .Some(alias) = contact.local_alias else { fail .InvalidItem }
+    let name = if alias.is_empty() { contact.display_name.clone() } else { alias.clone() }
+    if name.is_empty() || name.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+    ForwardAccess { source: contact.chat, destination, profile_id: .Some(contact.profile_id), name, revision, users: engine.prepare_user_read()?,
+        group: forward_group_policy(engine, destination, post)?
+        contact_revision: metadata_revision(engine.state.chats[i]), destination_revision: metadata_revision(engine.state.chats[j]) }
+}
+
+/// A local folder has no contact identity. Bind both scopes and the
+/// application's permission revision without inventing an attribution.
+pub fn LocalEngine.note_forward_access(engine: LocalEngine, source: LocalChat, destination: LocalChat,
+    revision: u64, allowed: bool) -> ForwardAccess fails { LocalError } {
+    folder_forward_access(engine, source, destination, revision, allowed, .None)?
+}
+
+priv fn folder_forward_access(engine: LocalEngine, source: LocalChat, destination: LocalChat,
+    revision: u64, allowed: bool, post: Option<PublicSend>) -> ForwardAccess fails { LocalError } {
+    if !allowed { fail .Unauthorized }
+    if !(source.target is .Local(_)) { fail .Unsupported }
+    let (i, j) = forward_chats(engine, source, destination)?
+    ForwardAccess { source, destination, profile_id: .None, name: "", revision, users: engine.prepare_user_read()?,
+        group: forward_group_policy(engine, destination, post)?
+        contact_revision: metadata_revision(engine.state.chats[i]), destination_revision: metadata_revision(engine.state.chats[j]) }
+}
+
+priv fn forward_pair(engine: LocalEngine, access: ForwardAccess) -> (u64, u64) fails { LocalError } {
+    let (i, j) = forward_chats(engine, access.source, access.destination)?
+    check_user_read(engine, access.users)?
+    if metadata_revision(engine.state.chats[i]) != access.contact_revision ||
+        metadata_revision(engine.state.chats[j]) != access.destination_revision { fail .StaleSession }
+    if access.source.target is .Group(_) {
+        let .Some(source) = access.origin_group else { fail .Unavailable }
+        check_group_read(engine, access.source, source.read)?
+    }
+    if access.destination.target is .Group(_) {
+        let .Some(policy) = access.group else { fail .Unavailable }
+        check_group_binding(engine, access.destination, policy)?
+    }
+    check_forward_files(engine, access, i, j)?
+    check_saved_timing(engine, access.destination, engine.state.chats[j])?
+    (i, j)
+}
+
+priv fn check_forward_source(access: ForwardAccess, row: LocalItem, now_us: i64) fails { LocalError } {
+    if access.source.target is .Group(_) { check_source_row(access, row)? }
+    // The command contains IDs. A missing file can become available
+    // after planning, so require permission for the original kind too.
+    if access.group is .Some(policy) {
+        // A public source with a shared ID may add a forward link even to plain text.
+        if !policy.links && ((row.public_post is .Some(_) && row.shared_msg_id is .Some(_) && !remote_origin(row.forwarded)) ||
+            row.forwarded is .Some(.PublicGroup { kind: .Some(_), .. }) || carries_group_link(row.forwarded)) { fail .Unauthorized }
+        let .Some(kind) = row.content else { fail .Unsupported }
+        // A direct source supplies its visible text unchanged and never
+        // creates member mentions in the destination.
+        check_group_content(policy, kind, row.text, access.source.target is .Direct(_))?
+    }
+    if row.link_preview is .Some(_) && (!(access.source.target is .Direct(_)) ||
+        !(access.destination.target is .Direct(_) | .Group(_))) { fail .Unsupported }
+    if row.content == .Some(.Text) || row.link_preview is .Some(_) { return forward_source_ok(row, now_us)? }
+    if !(row.direction is .DirectSent | .DirectReceived | .LocalSent | .GroupSent | .GroupReceived(_) | .ChannelReceived) ||
+        row.deleted_at is .Some(_) { fail .InvalidItem }
+    if row.timer is .Some(timer) && timer.delete_at is .Some(deadline) && deadline <= now_us { fail .Unauthorized }
+    let _ = forward_file_choice(access, row)?
+}
+
+priv fn forward_source_ok(row: LocalItem, now_us: i64) fails { LocalError } {
+    if row.link_preview is .Some(_) {
+        validate_direct_link(row)?
+    } else {
+        if row.content != .Some(.Text) || (row.direction == .ChannelReceived && row.public_post is .None) { fail .Unsupported }
+        if row.text.is_empty() { fail .InvalidItem }
+    }
+    if row.deleted_at is .Some(_) { fail .InvalidItem }
+    if row.timer is .Some(timer) && timer.delete_at is .Some(deadline) && deadline <= now_us { fail .Unauthorized }
+}
+
+// The original lookup uses a shared ID within one contact. Missing IDs
+// still allow copying by item number, but cannot authorize a later read.
+priv fn review_forward_links(stored: StoredChat, reviewed: Vec<LocalItem>) fails { LocalError } {
+    let shared: Map<str, i64> = Map.new()
+    let retired: Map<str, bool> = Map.new()
+    for row in reviewed {
+        if row.link_preview is .Some(_) && row.shared_msg_id is .Some(id) {
+            if shared.contains(id) { fail .AlreadyExists }
+            shared.insert(id.clone(), row.item_id)
+            if !stored.retired_direct.is_empty() { retired.insert(file_digest(id), true) }
+        }
+    }
+    check_link_owners(stored, shared, retired)?
+}
+
+priv fn selected_forward_rows(stored: StoredChat, ids: Vec<i64>) -> Map<i64, u64> fails { LocalError } {
+    if ids.is_empty() { fail .InvalidRequest }
+    if ids.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let selected: Map<i64, u64> = Map.new()
+    for id in ids {
+        if id < 0 || selected.contains(id) { fail .InvalidRequest }
+        selected.insert(id, MAX_CHAT_ROWS)
+    }
+    index_reviewed_rows(stored, mut selected)
+    selected
+}
+
+pub fn LocalEngine.prepare_forward(engine: LocalEngine, access: ForwardAccess, ids: Vec<i64>, ttl: Option<i64>,
+    now_us: i64) -> PendingForward fails { LocalError } {
+    let (i, destination) = forward_pair(engine, access)?
+    if !(access.destination.target is .Direct(_)) && ttl is .Some(_) { fail .Unsupported }
+    let _ = direct_send_timing(engine.state.chats[destination], ttl)?
+    if ttl is .Some(seconds) {
+        let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
+    }
+    let stored = engine.state.chats[i]
+    let selected = selected_forward_rows(stored, ids)?
+    if access.files is .Some(policy) {
+        for file in policy.files { if !selected.contains(file.job.item_id) { fail .InvalidRequest } }
+    }
+    let reviewed: Vec<LocalItem> = []
+    let history: Option<ForwardHistory> = .None
+    let arg = ""
+    let bytes: u64 = 0
+    for id in ids {
+        let j = selected.get(id) catch { _ => fail .UnknownItem }
+        if j >= stored.rows.len() { fail .UnknownItem }
+        let row = stored.rows[j]
+        check_forward_source(access, row, now_us)?
+        if history is .None && row.link_preview is .Some(_) {
+            history = .Some(forward_history(engine, access.source, access.destination))
+        }
+        bytes += std.json.encode(row).len() + access.name.len()
+        if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+        reviewed.push(row.clone())
+        if !arg.is_empty() { arg.push(",") }
+        arg.push("$id")
+    }
+    if history is .Some(_) { review_forward_links(stored, reviewed)? }
+    PendingForward { access: access.clone(), reviewed, ttl, ids: arg, history }
+}
+
+priv fn forward_target(engine: LocalEngine, access: ForwardAccess, pending: PendingForward, now_us: i64) -> u64 fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    if access != pending.access { fail .StaleSession }
+    let (source, destination) = forward_pair(engine, access)?
+    let stored = engine.state.chats[source]
+    if pending.history is .Some(old) {
+        if old != forward_history(engine, access.source, access.destination) { fail .StaleSession }
+        review_forward_links(stored, pending.reviewed)?
+    }
+    let selected: Map<i64, u64> = Map.new()
+    for original in pending.reviewed { selected.insert(original.item_id, MAX_CHAT_ROWS) }
+    index_reviewed_rows(stored, mut selected)
+    for original in pending.reviewed {
+        let j = selected.get(original.item_id) catch { _ => fail .UnknownItem }
+        if j >= stored.rows.len() { fail .UnknownItem }
+        let current = stored.rows[j]
+        check_forward_source(access, current, now_us)?
+        if current != original { fail .InvalidItem }
+    }
+    destination
+}
+
+pub fn PendingForward.plan_command(pending: PendingForward, engine: LocalEngine, access: ForwardAccess, now_us: i64) -> str fails { LocalError } {
+    if pending.approved { fail .InvalidRequest }
+    let _ = forward_target(engine, access, pending, now_us)?
+    "/_forward plan ${access.source.target.command_arg()} ${pending.ids}"
+}
+
+pub fn PendingForward.command(pending: PendingForward, engine: LocalEngine, access: ForwardAccess, now_us: i64) -> str fails { LocalError } {
+    if access.files is .Some(_) && !pending.approved { fail .Unauthorized }
+    let destination = forward_target(engine, access, pending, now_us)?
+    check_copy_destinations(engine, access, destination, [])?
+    let sender = if forward_as_group(access) { " as_group=on" } else { "" }
+    let arg = "/_forward ${access.destination.target.command_arg()}$sender ${access.source.target.command_arg()} ${pending.ids}"
+    if pending.ttl is .Some(seconds) { arg.push(" ttl=$seconds") }
+    arg
+}
+
+/// The plan carries no chat reference. The caller must supply the response
+/// for this request. A subset never changes the original review or sends it.
+pub fn LocalEngine.decode_forward_plan(engine: LocalEngine, access: ForwardAccess, pending: PendingForward,
+    now_us: i64, envelope: str) -> DirectForwardPlan fails { LocalError } {
+    if pending.approved { fail .InvalidRequest }
+    let _ = forward_target(engine, access, pending, now_us)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), access.source.session, "forwardPlan") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, access.source.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, access.source.session, result)?
+    let confirmation = result.get("forwardConfirmation")
+    if confirmation is .Some(_) && access.files is .None { fail .Unsupported }
+    let .Some(total) = result.get("itemsCount") else { fail .InvalidItem }
+    let count = pending.reviewed.len()
+    let fields: u64 = if confirmation is .Some(_) { 5 } else { 4 }
+    if total.as_u64() != .Some(count) || result.len() != fields { fail .InvalidItem }
+    let .Some(list) = result.get("chatItemIds") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > count { fail .InvalidItem }
+    let eligible: Vec<i64> = []
+    let missing: Vec<i64> = []
+    let cursor: u64 = 0
+    let iterator = list.elems()
+    while iterator.next(list) is .Some(value) {
+        let .Some(id) = value.as_i64() else { fail .InvalidItem }
+        while cursor < count && pending.reviewed[cursor].item_id != id {
+            missing.push(pending.reviewed[cursor].item_id)
+            cursor += 1
+        }
+        if cursor == count { fail .InvalidItem }
+        eligible.push(id)
+        cursor += 1
+    }
+    while cursor < count {
+        missing.push(pending.reviewed[cursor].item_id)
+        cursor += 1
+    }
+    if access.files is .Some(_) { return file_forward_plan(pending, eligible, confirmation)? }
+    if missing.is_empty() { return .Eligible(eligible) }
+    .Partial { eligible, missing }
+}

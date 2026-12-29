@@ -1,0 +1,123 @@
+namespace vena_core
+
+@derive(Copy, Eq, std.Json)
+pub enum GroupNotifications { All, Mentions, None }
+
+/// Only observed fields can establish invitation permissions. A migrated
+/// observation or a reduced group list may have no policy at all.
+@derive(Copy, Eq, std.Json)
+pub enum InvitationPolicy {
+    Direct { incognito: bool, direct_or_used: bool }
+    Group {
+        contact_profile_id: i64
+        direct_messages: Option<GroupRole>
+        notifications: Option<GroupNotifications>
+        host_id: Option<i64>
+        inviter_contact_id: Option<i64>
+    }
+}
+
+priv fn active_actor(status: str) -> bool {
+    status == "connected" || status == "complete" || status == "creator"
+}
+
+priv fn direct_invitation_policy(node: std.json.DocNode) -> Option<InvitationPolicy> fails { LocalError } {
+    let .Some(conn) = node.get("activeConn") else { return .None }
+    let incognito = optional_contact_id(conn, "customUserProfileId")? is .Some(_)
+    if node.get("contactUsed") is .None || conn.get("connLevel") is .None { return .None }
+    let used = contact_flag(node, "contactUsed")?
+    let level = contact_id_field(conn, "connLevel")?
+    .Some(.Direct { incognito, direct_or_used: used || level == 0 })
+}
+
+priv fn group_minimum_role(dm: std.json.DocNode) -> Option<GroupRole> fails { LocalError } {
+    let enabled = match contact_string(dm, "enable")? {
+        "on" => true
+        "off" => false
+        _ => fail .Unsupported
+    }
+    let minimum = if dm.get("role") is .Some(_) { GroupRole.observed(contact_string(dm, "role")?)? }
+        else { GroupRole.Relay }
+    if enabled { .Some(minimum) } else { .None }
+}
+
+priv fn group_invitation_policy(info: std.json.DocNode, member: std.json.DocNode)
+    -> Option<InvitationPolicy> fails { LocalError } {
+    let .Some(contact_profile_id) = optional_contact_id(member, "memberContactProfileId")? else { return .None }
+    let direct_messages: Option<GroupRole> = .None
+    if info.get("fullGroupPreferences") is .Some(prefs) {
+        let .Some(dm) = prefs.get("directMessages") else { fail .InvalidItem }
+        direct_messages = group_minimum_role(dm)?
+    }
+    let notifications: Option<GroupNotifications> = .None
+    if info.get("chatSettings") is .Some(settings) {
+        notifications = match contact_string(settings, "enableNtfs")? {
+            "all" => .Some(.All)
+            "mentions" => .Some(.Mentions)
+            "none" => .Some(.None)
+            _ => fail .Unsupported
+        }
+    }
+    let inviter_contact_id: Option<i64> = .None
+    if member.get("invitedBy") is .Some(inviter) {
+        match contact_string(inviter, "type")? {
+            "contact" => {
+                if inviter.len() != 2 { fail .InvalidItem }
+                inviter_contact_id = .Some(contact_id_field(inviter, "byContactId")?)
+            }
+            "user" | "unknown" => if inviter.len() != 1 { fail .InvalidItem }
+            _ => fail .Unsupported
+        }
+    }
+    .Some(.Group {
+        contact_profile_id, direct_messages, notifications, inviter_contact_id
+        host_id: optional_contact_id(member, "invitedByGroupMemberId")?
+    })
+}
+
+priv fn validate_invitation_policy(data: ChatMetadata) fails { LocalError } {
+    let .Some(policy) = data.invitation else { return }
+    match policy {
+        .Direct { .. } => {
+            let .Direct(contact) = data.subject else { fail .InvalidItem }
+            if contact.connection_id is .None { fail .InvalidItem }
+        }
+        .Group { contact_profile_id, host_id, inviter_contact_id, .. } => {
+            let .Group(actor) = data.subject else { fail .InvalidItem }
+            if contact_profile_id < 0 { fail .InvalidItem }
+            if host_id is .Some(id) && (id < 0 || id == actor.member_id) { fail .InvalidItem }
+            if inviter_contact_id is .Some(id) && id < 0 { fail .InvalidItem }
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct MemberVersion {
+    member_id: i64
+    maximum: i64
+}
+
+priv fn invitation_version(node: std.json.DocNode, member: MemberRecord) -> Option<MemberVersion> fails { LocalError } {
+    let .Some(conn) = node.get("activeConn") else { return .None }
+    let .Some(range) = conn.get("peerChatVRange") else { return .None }
+    .Some(member_version_range(range, member.member_id)?)
+}
+
+priv fn member_version_range(range: std.json.DocNode, member_id: i64) -> MemberVersion fails { LocalError } {
+    let lower = contact_id_field(range, "minVersion")?
+    let maximum = contact_id_field(range, "maxVersion")?
+    if lower == 0 || maximum < lower || maximum > 65535 { fail .InvalidItem }
+    MemberVersion { member_id, maximum }
+}
+
+priv fn group_invitation_allowed(data: ChatMetadata, via: bool) fails { LocalError } {
+    let .Group(group) = data.subject else { fail .Unauthorized }
+    if group.use_relays { fail .Unsupported }
+    if group.blocked || !active_actor(group.status) { fail .Unauthorized }
+    let .Some(.Group { contact_profile_id, direct_messages, .. }) = data.invitation else { fail .Unavailable }
+    if group.profile_id != contact_profile_id { fail .Unauthorized }
+    if via {
+        let .Some(minimum) = direct_messages else { fail .Unauthorized }
+        if rank(group.role) < rank(minimum) || rank(group.role) < rank(.Author) { fail .Unauthorized }
+    }
+}

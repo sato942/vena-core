@@ -1,0 +1,137 @@
+namespace vena_core
+
+priv fn forward_contact(e: LocalEngine, chat: LocalChat, alias: str) -> ContactRecord fails { LocalError } {
+    let .Direct(id) = chat.target else { fail .Unsupported }
+    let raw = contact_response("contactInfo", id).replace(r#""profileId":5"#,
+        "\"profileId\":5,\"localAlias\":${std.json.encode(alias)}")
+    let .Success(details) = e.decode_contact_info(chat, raw)? else { fail .InvalidItem }
+    details.contact
+}
+
+priv fn forward_fixture(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let source = edit_fixture(mut e)?
+    let _ = e.append(source, received_source())?
+    let destination = LocalChat { session: source.session, target: .Direct(43) }
+    e.register(destination, .None)?
+    e.forward_access(forward_contact(e, source, "alias")?, destination, 5, true)?
+}
+
+priv fn forwarded_entry(id: i64, body: str, original: i64, direction: str) -> str {
+    let origin = "{\"type\":\"contact\",\"chatName\":\"alias\",\"msgDir\":\"$direction\",\"contactId\":42,\"chatItemId\":$original}"
+    text_entry(id, body).replace(r#""contactId":42"#, r#""contactId":43"#)
+        .replace(r#""hasLink":false"#, "\"hasLink\":false,\"editable\":false,\"itemForwarded\":$origin")
+}
+
+priv fn forward_plan(count: i64, ids: str) -> str {
+    connection_response("forwardPlan", "\"itemsCount\":$count,\"chatItemIds\":[$ids]")
+}
+
+priv fn first_forward() -> str { forwarded_entry(21, "before", 8, "snd") }
+priv fn second_forward() -> str { forwarded_entry(22, "source", 7, "rcv") }
+
+test "direct forward plan checks exact source order and never performs an implicit subset" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let original = e.state.clone()
+    let p = e.prepare_forward(a, [8, 7], .Some(30), 0)?
+    assert p.plan_command(e, a, 0)? == "/_forward plan @42 8,7"
+    assert p.command(e, a, 0)? == "/_forward @43 @42 8,7 ttl=30"
+    let full = forward_plan(2, "8,7")
+    assert e.decode_forward_plan(a, p, 0, full)? == .Eligible([8, 7])
+    assert e.decode_forward_plan(a, p, 0, forward_plan(2, "7"))? == .Partial { eligible: [7], missing: [8] }
+    assert e.decode_forward_plan(a, p, 0, forward_plan(2, ""))? == .Partial { eligible: [], missing: [8, 7] }
+    assert e.decode_forward_plan(a, p, 0, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.decode_forward_plan(a, p, 0, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    for bad in [forward_plan(2, "7,8"), forward_plan(1, "8"), forward_plan(2, "7,7"), forward_plan(2, "9"),
+        full.replace("userId\":7", "userId\":8"), full.replace("itemsCount", "missing"),
+        full.replace(r#""itemsCount":"#, r#""forwardConfirmation":{"type":"filesMissing","filesCount":1},"itemsCount":"#)] {
+        assert (try e.decode_forward_plan(a, p, 0, bad)) is .Err(_)
+    }
+    assert e.state == original
+    let response = item_batch("${first_forward()},${second_forward()}")
+    assert (try e.apply_forward(a, p, 0, response)) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, timed_entry(response))? == .Accepted([21, 22])
+    assert e.next_direct_expiry(a.destination)? == .Some(1767225630000000)
+}
+
+test "direct forward preserves contact origin in both directions and rejects mismatched effects atomically" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let p = e.prepare_forward(a, [8, 7], .None, 0)?
+    let first = first_forward()
+    let second = second_forward()
+    let valid = item_batch("$first,$second")
+    assert e.apply_forward(a, p, 0, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_forward(a, p, 0, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.apply_forward(a, p, 0, item_batch(first))? == .Incomplete { requested: 2, returned: 1 }
+    for bad in [item_batch("$second,$first"), valid.replace("source", "changed"),
+        valid.replace(r#""editable":false"#, r#""editable":true"#), valid.replace("alias", "test"),
+        valid.replace("chatItemId\":7", "chatItemId\":8"), valid.replace("contactId\":43", "contactId\":42"),
+        valid.replace("contactId\":42", "contactId\":43"), valid.replace("itemId\":22", "itemId\":21"),
+        valid.replace("msgDir\":\"snd", "msgDir\":\"rcv"), valid.replace("itemForwarded", "unknown"),
+        valid.replace("itemForwarded", "quotedItem"), valid.replace("userId\":7", "userId\":9")] {
+        assert (try e.apply_forward(a, p, 0, bad)) is .Err(_)
+    }
+    assert e.history(read_page(a.destination, .Last(2)))?.items.is_empty()
+    assert e.apply_forward(a, p, 0, valid)? == .Accepted([21, 22])
+    assert e.apply_forward(a, p, 0, valid)? == .Replay([21, 22])
+    let one = e.item(a.destination, 21)?
+    let two = e.item(a.destination, 22)?
+    assert one.forwarded == .Some(.Contact { chat_name: "alias", sent: true, contact_id: 42, item_id: 8 })
+    assert two.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 7 })
+    assert !one.editable && two.direction == .DirectSent && two.quote is .None
+    assert (try e.prepare_edit(a.destination, 22, "wrong")) is .Err(.Unauthorized)
+    let ordinary = e.prepare_text(a.destination, ["before"])?
+    assert (try e.apply_text(ordinary, item_batch(first))) is .Err(.Unsupported)
+    let removal = e.prepare_delete(a.destination, [22], .Internal, 0)?
+    let deleted = deletion_response(remove_entry(second))
+    assert (try e.apply_delete(removal, deleted.replace("alias", "other"))) is .Err(.InvalidItem)
+    assert e.apply_delete(removal, deleted)? is .Applied(_)
+    assert e.item(a.source, 7)?.text == "source"
+}
+
+test "direct forward rejects removed, expired, edited and differently authorized sources" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let src = forward_contact(e, a.source, "alias")?
+    assert (try e.forward_access(src, a.destination, 1, false)) is .Err(.Unauthorized)
+    assert (try e.forward_access(src, private_thread(a.source.session), 1, true)) is .Err(.Unsupported)
+    let revoked = e.forward_access(src, a.destination, 6, true)?
+    let renamed = e.forward_access(forward_contact(e, a.source, "new")?, a.destination, 5, true)?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    let frame = item_batch(first_forward())
+    assert (try e.apply_forward(revoked, p, 0, frame)) is .Err(.StaleSession)
+    assert (try p.command(e, renamed, 0)) is .Err(.StaleSession)
+    assert (try e.prepare_forward(a, [], .None, 0)) is .Err(.InvalidRequest)
+    assert (try e.prepare_forward(a, [8, 8], .None, 0)) is .Err(.InvalidRequest)
+    assert (try e.prepare_forward(a, [8], .Some(0), 0)) is .Err(.InvalidRequest)
+    let timed = e.prepare_text(a.source, ["short"])?
+    let _ = e.apply_text(timed, item_batch(timed_entry(text_entry(10, "short"))))?
+    let due: i64 = 1767225630000000
+    let expires = e.prepare_forward(a, [10], .None, due - 1)?
+    assert (try expires.command(e, a, due)) is .Err(.Unauthorized)
+    assert (try e.apply_forward(a, expires, due, item_batch(forwarded_entry(23, "short", 10, "snd")))) is .Err(.Unauthorized)
+    let change = e.prepare_edit(a.source, 8, "after")?
+    let _ = e.apply_edit(change, edit_response("after"))?
+    let restore = e.prepare_edit(a.source, 8, "before")?
+    let _ = e.apply_edit(restore, edit_response("before"))?
+    assert (try e.apply_forward(a, p, 0, frame)) is .Err(.InvalidItem)
+    let fresh = e.prepare_forward(a, [8], .None, 0)?
+    e.delete_item(a.source, 8)?
+    assert (try fresh.command(e, a, 0)) is .Err(.UnknownItem)
+    assert (try e.apply_forward(a, fresh, 0, frame)) is .Err(.UnknownItem)
+    assert e.history(read_page(a.destination, .Last(1)))?.items.is_empty()
+}
+
+test "direct forward uses a display name when the alias is empty and drops the quote on a reply" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let p = e.prepare_reply(a.source, 7, "reply")?
+    let _ = e.apply_text(p, item_batch(reply_entry(9, "reply", SOURCE_QUOTE)))?
+    let direct = e.forward_access(forward_contact(e, a.source, "")?, a.source, 1, true)?
+    let forward = e.prepare_forward(direct, [9], .None, 0)?
+    let entry = forwarded_entry(10, "reply", 9, "snd").replace("alias", "test").replace("contactId\":43", "contactId\":42")
+    assert e.apply_forward(direct, forward, 0, item_batch(entry))? == .Accepted([10])
+    assert e.item(a.source, 10)?.quote is .None
+    assert e.item(a.source, 9)?.quote is .Some(_)
+}

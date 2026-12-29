@@ -1,0 +1,107 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum PublicGroupQuery { Relays, VerifyDomain }
+
+pub struct PendingPublicGroupQuery {
+    priv read: MetadataRead
+    priv query: PublicGroupQuery
+}
+
+@derive(Eq)
+pub struct DomainReport {
+    pub domain: str
+    pub reported_match: bool
+    pub failure: Option<str>
+}
+
+@derive(Eq)
+pub enum PublicGroupResult {
+    Relays { rows: Vec<GroupRelaySummary> }
+    Domain { report: DomainReport }
+}
+
+pub fn LocalEngine.prepare_public_group_query(engine: LocalEngine, chat: LocalChat, query: PublicGroupQuery)
+    -> PendingPublicGroupQuery fails { LocalError } {
+    let _ = require_roster(engine, chat)?
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Some(public) = data.public_group else { fail .Unsupported }
+    if query == .VerifyDomain && !(public.access is .Some(PublicGroupAccess { domain: .Some(_), .. })) {
+        fail .Unavailable
+    }
+    PendingPublicGroupQuery { read: move read, query }
+}
+
+pub fn PendingPublicGroupQuery.command(pending: PendingPublicGroupQuery, engine: LocalEngine)
+    -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let _ = require_roster(engine, pending.read.chat)?
+    let target = pending.read.chat.target.command_arg()
+    match pending.query {
+        .Relays => "/_get relays $target"
+        .VerifyDomain => "/_verify domain $target"
+    }
+}
+
+pub fn LocalCommands.prepare_public_group_query(commands: LocalCommands, engine: LocalEngine, chat: LocalChat, text: str)
+    -> PendingPublicGroupQuery fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    let target = chat.target.command_arg()
+    let query: PublicGroupQuery = if text == "/_get relays $target" { .Relays }
+        else if text == "/_verify domain $target" { .VerifyDomain }
+        else { fail .InvalidRequest }
+    engine.prepare_public_group_query(chat, query)?
+}
+
+// The pinned verification handler changes only groupDomainVerified. A
+// rotated link, replacement proof or new role must be reviewed separately.
+priv fn domain_report(read: MetadataRead, info: std.json.DocNode, result: std.json.DocNode)
+    -> DomainReport fails { LocalError } {
+    only_fields(result, ["type", "user", "groupInfo", "verificationFailure"])?
+    if read.chat.target != .Group(contact_id_field(info, "groupId")?) { fail .Unauthorized }
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let .Some(prior) = before.public_group else { fail .Unavailable }
+    let .Some(access) = prior.access else { fail .Unavailable }
+    let .Some(domain) = access.domain else { fail .Unavailable }
+    let observed = group_metadata(info)?
+    reconcile_metadata(mut observed, before)?
+    let reported_match = contact_flag(info, "groupDomainVerified")?
+    let expected = before.clone()
+    let public = prior.clone()
+    public.reported_domain_verified = .Some(reported_match)
+    expected.public_group = .Some(move public)
+    if observed != expected { fail .StaleSession }
+    let failure: Option<str> = .None
+    if result.get("verificationFailure") is .Some(_) {
+        let reason = contact_string(result, "verificationFailure")?
+        if reason.trim().is_empty() { fail .InvalidItem }
+        failure = .Some(move reason)
+    }
+    if (failure is .Some(_)) == reported_match { fail .InvalidItem }
+    DomainReport { domain: domain.clone(), reported_match, failure }
+}
+
+/// Observe controller data only. Neither result is permission to contact a
+/// relay, trust a name or alter saved state. A new list updates the snapshot.
+pub fn PendingPublicGroupQuery.decode(pending: PendingPublicGroupQuery, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<PublicGroupResult> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let session = pending.read.chat.session
+    let tag = if pending.query == .Relays { "groupRelays" } else { "groupDomainVerified" }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let _ = group_writer_result(engine, session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    match pending.query {
+        .Relays => {
+            match_group_info(pending.read, info)?
+            .Success(.Relays(channel_relays(engine, pending.read.chat, result)?))
+        }
+        .VerifyDomain => .Success(.Domain(domain_report(pending.read, info, result)?))
+    }
+}

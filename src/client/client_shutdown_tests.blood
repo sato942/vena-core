@@ -1,0 +1,56 @@
+namespace vena_core
+
+test "dispatch shutdown reports pending and accepted work without duplicating shared unread events" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let first = client.wait_for(engine, .Connection, 10)?
+    let second = client.wait_for(engine, .Reply(42), 15)?
+    client.accepted(engine, second, 0)?
+    let sub = client.subscribe(engine, .Some("serviceRequest"), 2)?
+    let all = client.subscribe(engine, .None, 2)?
+    client.register(Handler { id: 1, route: .Event("serviceRequest") })?
+    client.use_middleware(1)?
+    let roster = sample_roster(r.session)
+    let _ = client.begin_member_contact(engine, roster, 17, 42)?
+    let input = delivery_input(r, SERVICE_REQUEST, 2)
+    let request = deliver_sample(mut client, mut engine, input)?
+    let .Service(reply) = request.event.effect() else { fail LocalError.InvalidItem }
+    let next = delivery_input(r, SERVICE_REQUEST.replace("r1", "r2"), 3)
+    let _ = deliver_sample(mut client, mut engine, next)?
+    let _ = client.next_delivery(engine, sub)?
+    client.pause(true)
+    assert client.reconcile_service(engine, reply, SERVICE_ACCEPTED)? == .Accepted
+    assert (try engine.stop()) is .Err(.ReceiverBusy)
+    let report = client.finish_report(mut engine)?
+    assert report.source == r && report.discarded_events == 2 && report.discarded_bytes == 2 * SERVICE_REQUEST.len()
+    assert report.services == [EndedService { request_id: "r1", connection_id: .Some("c1") },
+        EndedService { request_id: "r2", connection_id: .None }]
+    assert report.member_contacts == [EndedMemberContact { group_id: 42, member_id: 17, contact_id: 42, phase: .Pending }]
+    assert report.subscribers == [EndedSubscription { ticket: sub, unread: 1 }, EndedSubscription { ticket: all, unread: 2 }]
+    assert report.waits == [EndedWait { ticket: first, accepted: false }, EndedWait { ticket: second, accepted: true }]
+    assert client.handlers.is_empty() && client.middleware.is_empty() && client.services.is_empty()
+    assert (try client.finish_report(mut engine)) is .Err(.InvalidReceiver)
+    engine.stop()?
+}
+
+test "service reconciliation separates failure channels, late receipts and exact replay without another send" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let request = client.service_request(engine, SERVICE_REQUEST)?
+    let data = r#"{"price":9007199254740993,"text":"β"}"#
+    assert client.service_command(engine, request, data)? == r#"/_service_response 7 r1 {"price": 9007199254740993, "text": "\u03b2"}"#
+    assert client.reconcile_service(engine, request, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert client.reconcile_service(engine, request, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    let conflict = SERVICE_ACCEPTED.replace("\"connectionId\"", "\"user_\":{},\"connectionId\"")
+    assert (try client.reconcile_service(engine, request, conflict)) is .Err(.InvalidItem)
+    assert client.reconcile_service(engine, request, SERVICE_ACCEPTED)? == .Accepted
+    assert client.reconcile_service(engine, request, SERVICE_ACCEPTED)? == .Replay
+    assert (try client.reconcile_service(engine, request, MUTATION_API_ERROR)) is .Err(.AlreadyExists)
+    assert (try client.reconcile_service(engine, request, SERVICE_ACCEPTED.replace("c1", "c2"))) is .Err(.AlreadyExists)
+    assert (try client.service_command(engine, request, data)) is .Err(.AlreadyExists)
+    let r = client.receiver()
+    let _ = deliver_sample(mut client, mut engine, delivery_input(r, SERVICE_SENT, 1))?
+    assert (try client.reconcile_service(engine, request, SERVICE_ACCEPTED)) is .Err(.UnknownItem)
+    assert client.finish_report(mut engine)?.services.is_empty()
+}

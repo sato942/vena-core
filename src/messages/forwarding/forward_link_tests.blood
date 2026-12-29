@@ -1,0 +1,188 @@
+namespace vena_core
+
+priv fn link_forward_pair(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let source = reaction_link_setup(mut e)?
+    e.register(LocalChat { session: source.session, target: .Direct(43) }, .None)?
+    fresh_forward_access(e, source.session)?
+}
+
+priv fn forwarded_link(id: i64, original: i64, direction: str, kind: str = SAMPLE_VIDEO) -> str {
+    forwarded_entry(id, "look", original, direction)
+        .replace(r#"{"type":"text","text":"look"}"#, quoted_link_body(kind))
+        .replace("\"hasLink\":false", "\"hasLink\":true,\"itemSharedMsgId\":\"copy-$id\"")
+}
+
+priv fn timed_link_copy(entry: str) -> str {
+    entry.replace(r#""hasLink":true"#, r#""hasLink":true,"itemTimed":{"ttl":30,"deleteAt":"2026-01-01T00:00:30Z"}"#)
+}
+
+priv fn link_forward_detail(copy: str, version: str, original: str) -> str {
+    info_response(copy, version)
+        .replace(r#""fileXftpServers":[]"#, "\"fileXftpServers\":[],\"forwardedFromChatItem\":$original")
+}
+
+test "direct link forward checks raw and typed plans, both directions, quotes, timing and exact replay" {
+    let e = LocalEngine.new()
+    let a = link_forward_pair(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_forward(a, [10, 7, 8], .Some(30), 0)?
+    let plan = p.plan_command(e, a, 0)?
+    assert plan == "/_forward plan @42 10,7,8"
+    let query = raw.prepare_forward_plan(e, a, plan, 0)?
+    assert e.decode_forward_plan(a, query, 0, forward_plan(3, "10,8"))? == .Partial { eligible: [10, 8], missing: [7] }
+    assert e.decode_forward_plan(a, p, 0, forward_plan(3, "10,7,8"))? == .Eligible([10, 7, 8])
+    let line = p.command(e, a, 0)?
+    assert line == "/_forward @43 @42 10,7,8 ttl=30"
+    for bad in [line.replace("@43", "@42"), line.replace("@42", "@43"), line.replace("10,7", "10,10")] {
+        assert (try raw.prepare_forward(e, a, bad, 0)) is .Err(_)
+    }
+    let parsed = raw.prepare_forward(e, a, line, 0)?
+    let left = forwarded_link(20, 10, "rcv")
+    let right = forwarded_link(21, 8, "snd")
+    let frame = item_batch("$left,${second_forward()},$right")
+    assert (try e.apply_forward(a, p, 0, frame)) is .Err(.InvalidItem)
+    let timed = timed_link_copy(timed_entry(frame))
+    assert e.apply_forward(a, parsed, 0, timed)? == .Accepted([20, 22, 21])
+    assert e.apply_forward(a, p, 0, timed)? == .Replay([20, 22, 21])
+    for id in [20i64, 21] {
+        let row = e.item(a.destination, id)?
+        let source: i64 = if id == 20 { 10 } else { 8 }
+        assert row.forwarded == .Some(.Contact { chat_name: "alias", sent: id == 21, contact_id: 42, item_id: source })
+        assert row.link_preview == e.item(a.source, source)?.link_preview && row.forward_anchor is .Some(_)
+        assert row.quote is .None && row.received_quote is .None && !row.editable && row.forward_media is .None
+        assert (try e.prepare_link_edit(a.destination, id, "changed", changed_preview("New"), 0)) is .Err(_)
+    }
+    assert e.item(a.source, 10)?.unread && e.item(a.source, 8)?.quote is .Some(_)
+    assert e.next_direct_expiry(a.destination)? == .Some(1767225630000000)
+    assert e.file_jobs(a.destination)?.is_empty()
+    e.end_receive(r)?
+    assert (try e.apply_forward(a, parsed, 0, timed)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct link forward rejects substituted bodies, contacts, permissions, shared IDs and origins atomically" {
+    let e = LocalEngine.new()
+    let a = link_forward_pair(mut e)?
+    let p = e.prepare_forward(a, [8, 10], .None, 0)?
+    let first = forwarded_link(21, 8, "snd")
+    let second = forwarded_link(22, 10, "rcv")
+    let full = item_batch("$first,$second")
+    let saved = e.state.clone()
+    for bad in [second.replace("Title", "Other"), second.replace("Summary", "Different"), second.replace(PREVIEW, ""),
+        second.replace(SAMPLE_URI, "https://example.invalid/substitute"), second.replace("look", "new"),
+        second.replace("duration\":19", "duration\":18"), second.replace(SAMPLE_VIDEO, REACTION_OPAQUE),
+        second.replace("copy-22", "copy-21"), second.replace("hasLink\":true", "hasLink\":false"),
+        second.replace("contactId\":43", "contactId\":42"), second.replace("contactId\":43", "contactId\":43,\"profile\":{}"),
+        second.replace("msgDir\":\"rcv", "msgDir\":\"snd"), second.replace("alias", "other"),
+        second.replace("editable\":false", "editable\":true"), second.replace("itemForwarded", "missing"),
+        second.replace("mentions\":{}", "mentions\":{},\"file\":{}"), quoted_file_entry(second, SOURCE_QUOTE),
+        forwarded_entry(22, "look", 10, "rcv")] {
+        assert bad != second && (try e.apply_forward(a, p, 0, item_batch("$first,$bad"))) is .Err(_)
+        assert e.state == saved
+    }
+    let newer = e.forward_access(forward_contact(e, a.source, "alias")?, a.destination, 6, true)?
+    assert (try p.command(e, newer, 0)) is .Err(.StaleSession)
+    assert (try e.apply_forward(newer, p, 0, full)) is .Err(.StaleSession)
+    let folder = e.forward_access(forward_contact(e, a.source, "alias")?, note_folder(a.source.session), 5, true)?
+    assert (try e.prepare_forward(folder, [8], .None, 0)) is .Err(.Unsupported)
+    assert e.apply_forward(a, p, 0, full)? == .Accepted([21, 22])
+    let collision = forwarded_link(23, 8, "snd").replace("copy-23", "copy-22")
+    assert (try e.apply_forward(a, p, 0, item_batch(collision))) is .Err(.AlreadyExists)
+}
+
+test "direct link forward preserves exact unknown numbers and drops unknown credit in favor of the immediate contact" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let source = link_entry(10, REACTION_OPAQUE, PREVIEW)
+        .replace(r#""hasLink":true"#, r#""hasLink":true,"itemForwarded":{"type":"unknown"}"#)
+    let event = e.decode_event(r, item_batch(source))?
+    let _ = e.record_direct_messages(a.source, event, FILE_LIMIT)?
+    let copy = forwarded_link(21, 10, "rcv", REACTION_OPAQUE)
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let swapped = copy.replace(REACTION_OPAQUE, r#"{"data":[2.00,9007199254740993,"opaque"],"type":"audio"}"#)
+    for bad in [copy.replace("2.00", "2.0"), copy.replace("0993", "0992"), copy.replace("opaque", "other")] {
+        assert (try e.apply_forward(a, p, 0, item_batch(bad))) is .Err(.InvalidItem)
+    }
+    assert e.apply_forward(a, p, 0, item_batch(swapped))? == .Accepted([21])
+    assert e.apply_forward(a, p, 0, item_batch(copy))? == .Replay([21])
+    let info = e.prepare_forward_info(a.destination, 21, a.source, 0)?
+    let version = link_version(21, "Title", REACTION_OPAQUE)
+    let detail = link_forward_detail(copy, version, source)
+    assert e.decode_forward_info(info, 0, detail)? is .Details { .. }
+    for bad in [detail.replace(copy, copy.replace("2.00", "2.0")), detail.replace(source, source.replace("0993", "0992")),
+        detail.replace(version, version.replace("0993", "0992"))] {
+        assert bad != detail && (try e.decode_forward_info(info, 0, bad)) is .Err(_)
+    }
+    let row = e.item(a.destination, 21)?
+    assert row.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 10 })
+    let data = std.json.encode(e.state)
+    assert !data.contains("opaque") && !data.contains(SAMPLE_URI) && !data.contains(PREVIEW)
+    e.end_receive(r)?
+}
+
+test "direct link forward allows empty display without a shared ID and preserves reported credit without lookup authority" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let bare = link_entry(10, "", PREVIEW).replace("look", "").replace(r#","itemSharedMsgId":"fake-10""#, "")
+    let report = link_entry(11, SAMPLE_VIDEO, PREVIEW).replace("\"hasLink\":true", "\"hasLink\":true,\"itemForwarded\":$REPORTED_LINK")
+    let event = e.decode_event(r, item_batch("$bare,$report"))?
+    let _ = e.record_direct_messages(a.source, event, FILE_LIMIT)?
+    let p = e.prepare_forward(a, [10, 11], .None, 0)?
+    let first = forwarded_link(21, 10, "rcv", "").replace("look", "")
+    let second = sent_link_entry(22).replace("contactId\":42", "contactId\":43")
+        .replace("\"editable\":true", "\"editable\":false,\"itemForwarded\":$REPORTED_LINK")
+    assert (try e.apply_forward(a, p, 0, item_batch("$first,${forwarded_link(22, 11, "rcv")}"))) is .Err(_)
+    assert e.apply_forward(a, p, 0, item_batch("$first,$second"))? == .Accepted([21, 22])
+    assert e.item(a.destination, 21)?.text.is_empty() && e.item(a.destination, 21)?.forward_anchor is .None
+    assert e.item(a.destination, 22)?.forwarded == e.item(a.source, 11)?.forwarded
+    assert (try e.prepare_forward_info(a.destination, 21, a.source, 0)) is .Err(.Unauthorized)
+    assert (try e.prepare_forward_info(a.destination, 22, a.source, 0)) is .Err(.Unsupported)
+    e.end_receive(r)?
+}
+
+test "direct link forward binds both contacts and the copy version across preview edits and conversion to plain text" {
+    let e = LocalEngine.new()
+    let a = link_forward_pair(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    let copy = forwarded_link(21, 8, "snd")
+    let version = link_version(21, "Title")
+    let source = reaction_link_entry(true)
+    let frame = item_batch(copy)
+    let _ = e.apply_forward(a, p, 0, frame)?
+    let info = e.prepare_forward_info(a.destination, 21, a.source, 0)?
+    let line = info.command(e, 0)?
+    assert line == "/_get item info @43 21"
+    let parsed = raw.prepare_forward_info(e, a.destination, a.source, line, 0)?
+    let detail = link_forward_detail(copy, version, source)
+    let .Details { original, newest_first } = e.decode_forward_info(parsed, 0, detail)? else { fail LocalError.InvalidItem }
+    assert original == e.item(a.source, 8)? && newest_first[0].link_preview == original.link_preview
+    assert (try e.prepare_item_info(a.destination, 21)) is .Err(.Unsupported)
+    assert (try e.prepare_forward_info(a.destination, 21, a.destination, 0)) is .Err(.Unauthorized)
+    for bad in [detail.replace(copy, copy.replace(PREVIEW, "")), detail.replace(source, source.replace("Title", "Other")),
+        detail.replace(version, version.replace(SAMPLE_URI, "elsewhere")), detail.replace(version, version_entry(21, "look", "2026-01-01T00:00:00Z")),
+        detail.replace("fake-8", "other"), detail.replace("fileXftpServers\":[]", "fileXftpServers\":[1]"),
+        detail.replace("contactId\":42", "contactId\":42,\"profile\":{}"), detail.replace("forwardedFromChatItem", "unknown")] {
+        assert bad != detail && (try e.decode_forward_info(info, 0, bad)) is .Err(_)
+    }
+    let edit = e.prepare_link_edit(a.source, 8, "look", changed_preview("Revised"), 0)?
+    let updated = changed_link(true, "Revised")
+    let _ = e.apply_edit(edit, edit_envelope("chatItemUpdated", updated))?
+    assert (try e.decode_forward_info(info, 0, detail)) is .Err(.InvalidItem)
+    assert (try e.apply_forward(a, p, 0, frame)) is .Err(.InvalidItem)
+    let after = e.prepare_forward_info(a.destination, 21, a.source, 0)?
+    assert e.decode_forward_info(after, 0, link_forward_detail(copy, version, updated))? is .Details { .. }
+    let text = updated.replace(quoted_link_body().replace("Title", "Revised"), r#"{"type":"text","text":"look"}"#)
+    let plain = e.prepare_edit_at(a.source, 8, "look", 0)?
+    let _ = e.apply_edit(plain, edit_envelope("chatItemUpdated", text))?
+    let last = e.prepare_forward_info(a.destination, 21, a.source, 0)?
+    let .Details { original: latest, newest_first: versions } = e.decode_forward_info(last, 0,
+        link_forward_detail(copy, version, text))? else { fail LocalError.InvalidItem }
+    assert latest.link_preview is .None && versions[0].link_preview == original.link_preview
+    e.end_receive(r)?
+    assert (try parsed.command(e, 0)) is .Err(.InvalidReceiver)
+}

@@ -1,0 +1,179 @@
+namespace vena_core
+
+priv fn changed_preview(title: str) -> LinkPreviewInput {
+    let preview = sample_direct_link().preview
+    preview.title = title.clone()
+    preview
+}
+
+priv fn changed_link(sent: bool, title: str) -> str {
+    edited_note(reaction_link_entry(sent)).replace("Title", title)
+}
+
+priv fn link_version(id: i64, title: str, kind: str = SAMPLE_VIDEO) -> str {
+    version_entry(id, "look", "2026-01-01T00:00:00Z")
+        .replace(r#"{"type":"text","text":"look"}"#, quoted_link_body(kind).replace("Title", title))
+}
+
+test "direct link edit compares the whole preview and rebuilds a canonical raw command with a clock" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let at = e.item(chat, 8)?.item_ts
+    let same = e.prepare_link_edit(chat, 8, "look", changed_preview("Title"), at)?
+    let original = reaction_link_entry(true)
+    let prior = e.state.clone()
+    assert e.apply_edit(same, edit_envelope("chatItemNotChanged", original))? is .Unchanged(_)
+    assert (try e.apply_edit(same, edit_envelope("chatItemUpdated", edited_note(original)))) is .Err(.InvalidItem)
+    let p = e.prepare_link_edit(chat, 8, "look", changed_preview("New"), at)?
+    assert (try p.command(e)) is .Err(.InvalidRequest)
+    let line = p.command_at(e, at + 86399999999)?
+    let prefix = r#"/_update item @42 8 json {"msgContent": {"type": "link", "text": "look", "preview": {"uri": "https://example.invalid/preview", "title": "New", "description": "Summary", "image": ""#
+    let suffix = r#"", "content": {"type": "video", "duration": 19}}}, "mentions": {}}"#
+    assert line == "$prefix$PREVIEW$suffix"
+    assert (try p.command_at(e, at + 86400000000)) is .Err(.Unauthorized)
+    let parsed = raw.prepare_edit(e, chat, line, at)?
+    for bad in [line.replace("mentions", "others"), line.replace("8 json", "8 live=on json"),
+        line.replace("{}", "{\"a\":1}"), line.replace("19", "-1"), line.replace("video", "future"),
+        line.replace("8 json", "08 json"), line.replace("New", "New\" , \"quotedItemId\": \"7")] {
+        assert (try raw.prepare_edit(e, chat, bad, at)) is .Err(_)
+    }
+    let response = edit_envelope("chatItemUpdated", changed_link(true, "New"))
+    for bad in [response.replace("New\"", "Other\""), response.replace("Summary", "altered"), response.replace(PREVIEW, ""),
+        response.replace(SAMPLE_URI, "other"), response.replace("duration\":19", "duration\":18"),
+        response.replace("fake-8", "other"), response.replace("source", "changed"), response.replace("editable\":true", "editable\":false"),
+        response.replace("hasLink\":true", "hasLink\":false"), response.replace("activeUser\":true", "activeUser\":false"),
+        response.replace("contactId\":42", "contactId\":43"), response.replace("chatItemUpdated", "chatItemNotChanged")] {
+        assert (try e.apply_edit(parsed, bad)) is .Err(_)
+    }
+    assert prior == e.state
+    let .Updated(row) = e.apply_edit(parsed, response)? else { fail LocalError.InvalidItem }
+    assert row.text == "look" && row.edit_revision == 1 && row.quote == .Some(text_snapshot(received_source()))
+    assert e.apply_edit(p, response)? == .Replay(row)
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 2 && versions[0].link_preview != versions[1].link_preview
+    assert versions[0].text == versions[1].text && versions[1].stamp is .None
+    e.end_receive(r)?
+    assert (try e.apply_edit(parsed, response)) is .Err(.InvalidReceiver)
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "direct link edit records version stamps and rejects an altered previous preview and duplicates" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let info = e.prepare_item_info(chat, 8)?
+    let one = info_response(reaction_link_entry(true), link_version(8, "Title"))
+    assert e.record_item_info(info, one)? is .Versions(_)
+    assert e.text_versions(chat, 8)?[0].stamp is .None
+    let edit = e.prepare_link_edit(chat, 8, "look", changed_preview("New"), 0)?
+    let updated = changed_link(true, "New")
+    let _ = e.apply_edit(edit, edit_envelope("chatItemUpdated", updated))?
+    assert (try e.decode_item_info(info, one)) is .Err(.InvalidItem)
+    let read = e.prepare_item_info(chat, 8)?
+    let old = link_version(12, "Title")
+    let latest = link_version(18, "New")
+    let valid = info_response(updated, "$latest,$old")
+    assert e.decode_item_info(read, valid.replace("editable\":true", "editable\":false"))? is .Versions(_)
+    let state = e.state.clone()
+    for bad in [valid.replace("Title", "New"), valid.replace(old, old.replace(PREVIEW, "")),
+        valid.replace(latest, latest.replace("New", "Title")), valid.replace(latest, old),
+        valid.replace("VersionId\":12", "VersionId\":18"), valid.replace("fileXftpServers\":[]", "fileXftpServers\":[1]")] {
+        assert (try e.record_item_info(read, bad)) is .Err(_)
+    }
+    assert state == e.state
+    let .Versions(saved) = e.record_item_info(read, valid)? else { fail LocalError.InvalidItem }
+    let versions = e.text_versions(chat, 8)?
+    assert versions[1].stamp == .Some(supplied_stamp(saved[1])) && versions[0].stamp == .Some(supplied_stamp(saved[0]))
+    assert saved[1].link_preview == versions[1].link_preview && saved[0].link_preview == versions[0].link_preview
+    assert (try e.record_item_info(read, valid.replace("VersionId\":12", "VersionId\":11"))) is .Err(.InvalidItem)
+    validate_state(e.state)?
+}
+
+test "direct link edit changes kind in both directions and retains a full text reply quote and filter" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let q = link_quote()
+    let p = e.prepare_reply(chat, 10, "look")?
+    let entry = editable_entry(reply_entry(9, "look", q), false)
+    let _ = e.apply_text(p, item_batch(entry))?
+    let old = e.item(chat, 9)?
+    assert !old.has_link && e.resolve_direct_quote(chat, 9)? == .Some(10)
+    let edit = e.prepare_link_edit(chat, 9, "look", changed_preview("New"), 0)?
+    let updated = edited_note(entry).replace(r#"{"type":"text","text":"look"}"#, quoted_link_body().replace("Title", "New"))
+    let frame = edit_envelope("chatItemUpdated", updated)
+    assert (try e.apply_edit(edit, frame.replace("hasLink\":false", "hasLink\":true"))) is .Err(.InvalidItem)
+    let .Updated(link) = e.apply_edit(edit, frame)? else { fail LocalError.InvalidItem }
+    assert !content_matches(link, .Some(.Link)) && link.content == .Some(.Link) && link.quote == old.quote
+    assert e.resolve_direct_quote(chat, 9)? == .Some(10)
+    validate_state(e.state)?
+    let plain = e.prepare_edit_at(chat, 9, "look", 0)?
+    assert (try plain.command(e)) is .Err(.InvalidRequest)
+    let .Updated(text) = e.apply_edit(plain, edit_envelope("chatItemUpdated", edited_note(entry)))? else { fail LocalError.InvalidItem }
+    assert text.content == .Some(.Text) && text.link_preview is .None && text.edit_revision == 2
+    assert e.resolve_direct_quote(chat, 9)? == .Some(10)
+    assert (try e.prepare_edit(chat, 9, "next")) is .Err(.InvalidRequest)
+    assert (try e.apply_edit(edit, frame)) is .Err(.InvalidItem)
+    assert e.text_versions(chat, 9)?[1].link_preview == link.link_preview
+    validate_state(e.state)?
+}
+
+test "direct link edit keeps a reduced reply and the original link filter after conversion to text" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let a = file_access(chat)
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(10)
+    let p = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+    let reduced = link_quote().replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+    let link = quoted_file_entry(sent_link_entry(12), reduced)
+    let _ = e.apply_messages(a, p, item_batch(link))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_edit_at(chat, 12, "plain", 0)?
+    let edit = raw.prepare_edit(e, chat, typed.command_at(e, 0)?, 0)?
+    let text = edited_note(link).replace(quoted_link_body(), r#"{"type":"text","text":"plain"}"#)
+        .replace("itemText\":\"look", "itemText\":\"plain")
+    let frame = edit_envelope("chatItemUpdated", text)
+    assert (try e.apply_edit(edit, frame.replace(reduced, link_quote()))) is .Err(_)
+    let .Updated(row) = e.apply_edit(edit, frame)? else { fail LocalError.InvalidItem }
+    assert content_matches(row, .Some(.Link)) && row.content == .Some(.Text) && row.link_preview is .None
+    assert e.resolve_direct_quote(chat, 12)? == .Some(10)
+    let info = e.prepare_item_info(chat, 12)?
+    let a1 = link_version(21, "Title")
+    let a2 = version_entry(22, "plain", "2026-01-01T00:00:01Z")
+    assert e.record_item_info(info, info_response(text, "$a2,$a1"))? is .Versions(_)
+    let back = e.prepare_link_edit(chat, 12, "look", changed_preview("Title"), 0)?
+    assert e.apply_edit(back, edit_envelope("chatItemUpdated", edited_note(link)))? is .Updated(_)
+    assert (try e.apply_edit(edit, frame)) is .Err(.InvalidItem)
+    assert e.resolve_direct_quote(chat, 12)? == .Some(10)
+    validate_state(e.state)?
+}
+
+test "direct link edit rejects unreviewed links forwarded rows unknown output and file substitutions" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let forwarded = link_entry(11, REACTION_OPAQUE, PREVIEW)
+        .replace("hasLink\":true", "hasLink\":true,\"itemForwarded\":{\"type\":\"unknown\"}")
+    let missing = link_entry(12, "").replace(r#","itemSharedMsgId":"fake-12""#, "")
+    let event = e.decode_event(r, item_batch("$forwarded,$missing"))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    for id in [11i64, 12] {
+        assert (try e.review_received_link(r, chat, id, 0)) is .Err(_)
+        assert (try e.prepare_item_info(chat, id)) is .Err(_)
+    }
+    let prior = e.state.clone()
+    let opaque = sample_direct_link(.Some(.Unknown { tag: "extra", fingerprint: file_digest("fake") }))
+    assert (try e.prepare_link_edit(chat, 8, "look", opaque.preview, 0)) is .Err(.Unsupported)
+    let change = e.review_received_link(r, chat, 10, 0)?
+    let changed = changed_link(false, "New")
+    for bad in [changed.replace("mentions\":{}", "mentions\":{\"member\":1}"),
+        changed.replace("mentions\":{}", "mentions\":{},\"file\":{}"), changed.replace("type\":\"link", "type\":\"image"),
+        changed.replace("itemEdited\":true", "itemEdited\":true,\"itemLive\":true")] {
+        assert (try e.apply_received_edit(change, 0, edit_envelope("chatItemUpdated", bad))) is .Err(_)
+    }
+    assert e.state == prior && e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}

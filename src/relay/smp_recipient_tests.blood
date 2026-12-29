@@ -1,0 +1,118 @@
+namespace vena_core
+
+priv fn receipt_request(version: u16, command: RecipientCommand) -> RecipientRequest {
+    let nonce = std.bytes.Bytes.new()
+    nonce.resize(24, 2)
+    RecipientRequest { version, command: command.clone(), correlation: nonce.into_vec(), queue: [3, 4] }
+}
+
+priv fn fake_message_id() -> Vec<u8> {
+    let id = std.bytes.Bytes.new()
+    id.resize(24, 9)
+    id.into_vec()
+}
+
+priv fn sample_response(correlation: [u8], queue: [u8], command: [u8]) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0)
+    raw.push_byte(correlation.len.to_u8())
+    raw.push_bytes(correlation)
+    raw.push_byte(queue.len.to_u8())
+    raw.push_bytes(queue)
+    raw.push_bytes(command)
+    raw.into_vec()
+}
+
+test "SMP recipient signature covers the session and exact operation while omitting the binding on wire" {
+    provide { std.sys.Random.Live } {
+        let key = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move key)
+        let public = key.ed25519_public()
+        let finished = std.crypto.sha256("one")
+        let operations: Vec<RecipientCommand> = [.Subscribe, .Get, .Ack(fake_message_id()), .Suspend, .Delete]
+        let tags: Vec<str> = ["SUB", "GET", "ACK ", "OFF", "DEL"]
+        for version in [15u16, 16u16, 23u16] {
+            for i in 0..operations.len() {
+                let req = receipt_request(version, operations[i])
+                let wire = sign_recipient(req, finished, key)?
+                let start: u64 = if version == 15 { 65 } else { 66 }
+                assert wire[0] == 64
+                if version >= 16 { assert wire[65] == '0' }
+                let expected = std.bytes.Bytes.new()
+                expected.push_byte(32)
+                expected.push_bytes(finished)
+                expected.push_byte(24)
+                expected.push_bytes(req.correlation)
+                expected.push_byte(2)
+                expected.push_bytes(req.queue)
+                expected.push_str(tags[i])
+                if i == 2 {
+                    expected.push_byte(24)
+                    expected.push_bytes(fake_message_id())
+                }
+                let input = expected.into_vec()
+                assert std.crypto.ct_eq(wire[start..wire.len()], input[33..input.len()])
+                assert std.crypto.ed25519_verify_bytes(public, input, wire[1..65]) is .Valid
+                input[1] = input[1] ^ 1
+                assert std.crypto.ed25519_verify_bytes(public, input, wire[1..65]) is .Invalid
+            }
+        }
+    }
+}
+
+test "SMP recipient batch reserves tag space and rejects empty excess or trailing payloads" {
+    let item: Vec<u8> = [0, 0, 1, 17, 79, 75]
+    let pair = recipient_batch([item.clone(), item.clone()])?
+    assert pair == [2, 0, 6, 0, 0, 1, 17, 79, 75, 0, 6, 0, 0, 1, 17, 79, 75]
+    let parsed = parse_recipient_batch(pair)?
+    assert parsed.len() == 2 && parsed[1].reply == .Ok
+    for n in 0..pair.len() {
+        assert (try parse_recipient_batch(pair[0..n])) is .Err(_)
+    }
+    pair.push(0)
+    assert (try parse_recipient_batch(pair)) is .Err(.Malformed)
+    assert (try parse_recipient_batch([0])) is .Err(.Malformed)
+    assert (try recipient_batch([])) is .Err(.Malformed)
+    let max = std.bytes.Bytes.new()
+    max.resize(16363, 7)
+    let one = max.into_vec()
+    assert recipient_batch([one.clone()])?.len() == 16366
+    assert (try recipient_batch([one, item.clone()])) is .Err(.LimitExceeded)
+    let many: Vec<Vec<u8>> = []
+    for _ in 0..255 { many.push(item.clone()) }
+    assert parse_recipient_batch(recipient_batch(many)?)?.len() == 255
+    many.push(item)
+    assert (try recipient_batch(many)) is .Err(.LimitExceeded)
+}
+
+test "SMP recipient matches the exact queue and correlation and distinguishes next delivery" {
+    let req = receipt_request(23, .Ack(fake_message_id()))
+    let ok = parse_broker_item(sample_response(req.correlation, req.queue, "OK"))?
+    assert recipient_response(req, ok)? == .Ok
+    let err = parse_broker_item(sample_response(req.correlation, req.queue, "ERR AUTH"))?
+    assert recipient_response(req, err)? == .Error
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("MSG ")
+    msg.push_byte(24)
+    msg.push_bytes(fake_message_id())
+    msg.push_byte(8)
+    msg.push_byte(9)
+    let data = msg.into_vec()
+    let incoming = parse_broker_item(sample_response(req.correlation, req.queue, data))?
+    let .Message { message_id, encrypted } = recipient_response(req, incoming)? else { fail SmpError.InvalidMessage }
+    assert message_id == fake_message_id() && encrypted == [8, 9]
+    let other = receipt_request(23, .Delete)
+    assert (try recipient_response(other, incoming)) is .Err(.UnsupportedReply)
+    other.queue = [9]
+    assert (try recipient_response(other, ok)) is .Err(.UnrelatedReply)
+    other.queue = req.queue.clone()
+    other.correlation[1] = 5
+    assert (try recipient_response(other, ok)) is .Err(.UnrelatedReply)
+    let event = parse_broker_item(sample_response([], req.queue, "END"))?
+    assert (try recipient_response(req, event)) is .Err(.UnrelatedReply)
+    assert (try parse_broker_item(sample_response([], [], "OK"))) is .Err(.InvalidQueue)
+    assert (try parse_broker_item(sample_response([], req.queue, "OK "))) is .Err(.UnsupportedReply)
+    assert (try parse_broker_item(sample_response([], req.queue, data[0..29]))) is .Err(.InvalidMessage)
+    assert (try parse_broker_item([1,2])) is .Err(.UnexpectedAuth)
+    assert (try validate_recipient(receipt_request(23, .Ack([1])))) is .Err(.InvalidMessage)
+}

@@ -1,0 +1,100 @@
+namespace vena_core
+
+priv fn operator_info(membership: str, status: str) -> str fails { LocalError } {
+    channel_info("relay")?.replace("\"memberStatus\":\"connected\"", "\"memberStatus\":\"$membership\"")
+        .replace("useRelays\":true", "useRelays\":true,\"relayOwnStatus\":\"$status\"")
+}
+
+priv fn operator_result(tag: str, info: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"groupInfo\":$info")
+}
+
+test "relay allowance follows a reviewed channel departure without restoring membership" {
+    let e = LocalEngine.new()
+    let active = operator_info("connected", "active")?
+    let left = operator_info("left", "rejected")?
+    let inactive = operator_info("left", "inactive")?
+    let rows = channel_rows()
+    let room = peer_setup(mut e, active, rows)?
+    let lease = e.begin_receive(room.session)?
+    let raw = e.local_commands(lease)?
+    assert (try e.prepare_relay_allowance(room)) is .Err(.Unauthorized)
+    let leave = raw.prepare_leave(e, room, "/_leave #42")?
+    assert (try e.record_group_transition(leave, operator_result("leftMemberUser", inactive))) is .Err(.InvalidItem)
+    assert e.record_group_transition(leave, operator_result("leftMemberUser", left))? == .Applied
+    assert (try e.prepare_relay_allowance(room)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, room.session, left, rows)?
+    assert (try e.public_group_view(room)) is .Err(.Unauthorized)
+    assert (try e.saved_member(room, 19)) is .Err(.Unauthorized)
+    let pending = raw.prepare_relay_allowance(e, room, "/group allow #Room")?
+    assert pending.command(e)? == "/_relay allow #42"
+    let numeric = raw.prepare_relay_allowance(e, room, "/_relay allow #42")?
+    for text in ["/_relay allow #043", "/group allow #Other", "/_relay allow #42(_support)", "/_relay allow #42\n/_leave #42"] {
+        assert (try raw.prepare_relay_allowance(e, room, text)) is .Err(.InvalidRequest)
+    }
+    let answer = operator_result("relayGroupAllowed", inactive)
+    assert e.apply_relay_allowance(pending, answer)? == .Applied
+    assert e.apply_relay_allowance(pending, answer)? == .Replay
+    assert (try numeric.command(e)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, room.session, inactive, rows)?
+    assert (try e.apply_relay_allowance(pending, answer)) is .Err(.StaleSession)
+    assert (try e.prepare_relay_allowance(room)) is .Err(.Unauthorized)
+    assert (try e.saved_roster(room)) is .Err(.Unauthorized)
+    let .Some(saved) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    let .Group(actor) = saved.subject else { fail LocalError.InvalidItem }
+    assert actor.status == "left" && saved.public_group is .Some(PublicGroupMetadata { own_relay_status: .Some(.Inactive), .. })
+    e.end_receive(lease)?
+}
+
+test "relay allowance refuses wrong groups, unreviewed transitions, unrelated users and stale aliases" {
+    let left = operator_info("left", "rejected")?
+    let answer = operator_result("relayGroupAllowed", operator_info("left", "inactive")?)
+    for bad in [channel_info("owner")?, operator_info("connected", "rejected")?, operator_info("left", "active")?,
+        left.replace("blockedByAdmin\":false", "blockedByAdmin\":true")] {
+        let other = LocalEngine.new()
+        let chat = peer_setup(mut other, bad, channel_rows())?
+        assert (try other.prepare_relay_allowance(chat)) is .Err(.Unauthorized)
+    }
+    let e = LocalEngine.new()
+    let room = peer_setup(mut e, left, channel_rows())?
+    let lease = e.begin_receive(room.session)?
+    let raw = e.local_commands(lease)?
+    e.end_receive(lease)?
+    assert (try raw.prepare_relay_allowance(e, room, "/group allow #Room")) is .Err(.InvalidReceiver)
+    let pending = e.prepare_relay_allowance(room)?
+    let original = e.state.clone()
+    for bad in [answer.replace("inactive", "active"), answer.replace("inactive", "rejected"), answer.replace("left", "connected"),
+        answer.replace("userId\":7", "userId\":8"), answer.replace("groupId\":42", "groupId\":43"),
+        answer.replace("agentUserId\":17", "agentUserId\":18"), answer.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        answer.replace("demo-channel-link", "different"), answer.replace("relayGroupAllowed", "leftMemberUser"),
+        answer.replace("memberContactId\":27", "memberContactId\":28"), answer.replace("9007199254740993", "10")] {
+        assert bad != answer && (try e.apply_relay_allowance(pending, bad)) is .Err(_)
+        assert e.state == original
+    }
+    assert e.apply_relay_allowance(pending, NO_ACTIVE_USER)? == .ApiError(.Chat)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, room.session, left, channel_rows())?
+    let next = e.prepare_relay_allowance(room)?
+    assert e.apply_relay_allowance(next, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert (try next.command(e)) is .Err(.StaleSession)
+}
+
+test "channel departure preserves public history and requires the exact actor and profile" {
+    for role in ["owner", "moderator", "member", "observer"] {
+        let e = LocalEngine.new()
+        let info = channel_info(role)?
+        let room = peer_setup(mut e, info, channel_rows())?
+        let _ = e.append(room, local_row(5, .ChannelReceived, true))?
+        let pending = e.prepare_leave(room)?
+        let left = info.replace("\"connected\"", "\"left\"")
+        let answer = operator_result("leftMemberUser", left)
+        assert (try e.record_group_transition(pending, answer.replace(PUBLIC_ID_A, PUBLIC_ID_B))) is .Err(.Unauthorized)
+        assert e.record_group_transition(pending, answer)? == .Applied
+        assert e.record_group_transition(pending, answer)? == .Replay
+        assert e.item(room, 5)?.direction == .ChannelReceived
+        let _ = refresh_support(mut e, room.session, left, channel_rows())?
+        assert (try e.saved_roster(room)) is .Err(.Unauthorized)
+        assert (try e.prepare_relay_allowance(room)) is .Err(.Unauthorized)
+        assert (try refresh_support(mut e, room.session, info, channel_rows())) is .Err(.StaleSession)
+    }
+}

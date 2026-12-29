@@ -1,0 +1,97 @@
+namespace vena_core
+
+priv fn check_saved_incoming(e: LocalEngine, chat: LocalChat) fails { LocalError } {
+    assert e.item(chat, 9)?.text == "sample" && e.item(chat, 8)?.content == .Some(.File)
+    assert e.file_jobs(chat)?.len() == 1 && e.file_transfer(chat, 8)?.file_id == 91
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7)
+}
+
+test "mixed receive reopen preserves the read deadline and pending cancellation on an exact replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-mixed-receive-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 941, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = first.engine.decode_event(r, mixed_incoming())?
+            let saved = std.sys.Fs.read(path)?
+            assert (try first.record_direct_messages(chat, event, AttachmentLimits { max_bytes: 32 })) is .Err(.LimitExceeded)
+            assert std.sys.Fs.read(path)? == saved
+            assert first.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [9, 8]
+            assert first.transaction { mut e => try e.mark_read_at(chat, [8, 9], 25) }? == 2
+            assert first.transaction { mut e => try e.cancel_file(r, chat, 8) }? == "/fcancel 91"
+            first.end_receive(r)?
+            event
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 941, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = opened.engine.decode_event(r, mixed_incoming())?
+            let saved = std.sys.Fs.read(path)?
+            assert (try opened.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let replay = opened.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert replay.replayed == [9, 8] && replay.inserted.is_empty() && replay.offers.is_empty()
+            assert saved == std.sys.Fs.read(path)?
+            check_saved_incoming(opened.engine, chat)?
+            assert opened.engine.next_direct_expiry(chat)? == .Some(30000025)
+            assert opened.engine.file_transfer(chat, 8)?.cancel_pending && opened.engine.item(chat, 8)?.viewed
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "mixed receive interruptions restore the old history or the text quote and unapproved offer together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 941, key, .Create)?
+                {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                    let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let event = first.engine.decode_event(r, mixed_incoming())?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(fault) = try first.record_direct_messages(chat, event, FILE_LIMIT) else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.file_jobs(chat)?.is_empty() && (try first.engine.item(chat, 9)) is .Err(.UnknownItem)
+                    if fault == LocalError.CommitUncertain {
+                        uncertain += 1
+                        assert (try first.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                    } else { assert fault == LocalError.StoreFailure }
+                    first.end_receive(r)?
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let recovered = LocalStore.open(".", 941, key, .Existing)?
+                defer LocalStore.release(move recovered)
+                let chat = text_chat(recovered.transaction { mut e => try startup(mut e) }?)
+                let page = recovered.engine.history(read_page(chat, .Last(5)))?
+                if page.items.len() == 1 {
+                    assert ids(page) == [7] && recovered.engine.file_jobs(chat)?.is_empty()
+                } else {
+                    committed += 1
+                    assert page.items.len() == 3
+                    check_saved_incoming(recovered.engine, chat)?
+                    assert recovered.engine.item(chat, 9)?.unread && recovered.engine.item(chat, 8)?.unread
+                    assert recovered.engine.file_transfer(chat, 8)?.phase == .Offered
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

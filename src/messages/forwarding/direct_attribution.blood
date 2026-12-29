@@ -1,0 +1,197 @@
+namespace vena_core
+
+/// GroupName, GroupLink and GroupReference describe received reports.
+/// Only a separately reviewed local copy can carry an original lookup anchor.
+@derive(Eq, std.Json)
+pub enum DirectAttribution {
+    Unknown
+    GroupName { chat_name: str }
+    GroupLink { report: RemoteGroupLink }
+    GroupReference {
+        chat_name: str
+        kind: Option<PublicGroupKind>
+        group_fingerprint: str
+        member_fingerprint: Option<str>
+        shared_fingerprint: str
+    }
+    Contact { chat_name: str, sent: bool, contact_id: i64, item_id: i64 }
+    Group {
+        chat_name: str
+        sent: bool
+        group_id: i64
+        item_id: i64
+        member_fingerprint: str
+        shared_fingerprint: Option<str>
+    }
+    PublicGroup {
+        chat_name: str
+        sent: bool
+        group_id: i64
+        item_id: i64
+        member_fingerprint: Option<str>
+        shared_fingerprint: Option<str>
+        kind: Option<PublicGroupKind>
+    }
+}
+
+/// A preview-only image has no transferable file. The digest binds
+/// subsequent observations without retaining the encoded image.
+@derive(Eq, std.Json)
+pub enum ForwardMedia {
+    File { file_id: i64 }
+    Preview { digest: str }
+}
+
+priv fn validate_attribution(target: ChatRef, row: LocalItem) fails { LocalError } {
+    if row.forward_mentions is .Some(proof) {
+        if !valid_digest(proof.source) || (row.direction == .GroupSent && row.user_mention) { fail .InvalidItem }
+        if proof.retained is .None && (row.forwarded is .None || row.forwarded is .Some(.Unknown) ||
+            (remote_origin(row.forwarded) && receiving(row.direction))) {
+            if !(target is .Group(_)) || !(row.direction is .GroupReceived(_) | .GroupSent | .ChannelReceived) ||
+                row.user_mention || !row.text.contains("@") || proof.source != mention_digest(row.text, []) { fail .InvalidItem }
+        } else if row.direction is .GroupReceived(_) | .ChannelReceived || (row.direction == .GroupSent && row.forwarded is .None) {
+            if !(target is .Group(_)) || !row.text.contains("@") || proof.retained != .Some(proof.source.clone()) ||
+                proof.source == mention_digest(row.text, []) { fail .InvalidItem }
+        } else {
+            if proof.retained is .Some(digest) {
+                let group_id = match row.forwarded {
+                    .Some(.Group { group_id, .. }) => group_id
+                    .Some(.PublicGroup { group_id, .. }) => {
+                        if row.public_post is .None { fail .InvalidItem }
+                        group_id
+                    }
+                    .Some(.GroupLink(_) | .GroupName(_) | .GroupReference { .. }) => {
+                        // The reviewed local pair controls mention retention.
+                        // Remote attribution never names the receiving group.
+                        let .Group(id) = target else { fail .InvalidItem }
+                        id
+                    }
+                    _ => fail .InvalidItem
+                }
+                if target != .Group(group_id) || row.direction != .GroupSent || !valid_digest(digest) { fail .InvalidItem }
+            } else if !(row.forwarded is .Some(.Group { .. } | .PublicGroup { .. })) &&
+                !remote_origin(row.forwarded) { fail .InvalidItem }
+        }
+    }
+    if row.forward_anchor is .Some(digest) {
+        if !valid_digest(digest) { fail .InvalidItem }
+        let .Some(known) = row.forwarded else { fail .InvalidItem }
+        if known is .Unknown || remote_origin(row.forwarded) { fail .InvalidItem }
+    }
+    if row.forwarded is .None && row.forward_media is .None { return }
+    if !(target is .Direct(_) | .Local(_) | .Group(_)) || row.quote is .Some(_) { fail .InvalidItem }
+    if target is .Group(_) && !(row.direction is .GroupSent | .GroupReceived(_) | .ChannelReceived) { fail .InvalidItem }
+    if row.edit_revision != 0 && (row.direction != .LocalSent || row.forwarded is .Some(_)) { fail .InvalidItem }
+    if target is .Local(_) && row.shared_msg_id is .Some(_) { fail .InvalidItem }
+    match row.forward_media {
+        .None => { if row.content != .Some(.Text) && row.link_preview is .None { fail .InvalidItem } }
+        .Some(.Preview(digest)) => {
+            if row.content != .Some(.Image) || !valid_digest(digest) { fail .InvalidItem }
+        }
+        .Some(.File(id)) => {
+            if id < 0 || !(row.content is .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)) { fail .InvalidItem }
+        }
+    }
+    // Notes and copies of ordinary notes can have a file or preview
+    // without a contact. They still need the same journal/digest checks.
+    let .Some(origin) = row.forwarded else {
+        if !(row.direction is .LocalSent | .DirectSent | .GroupSent) { fail .InvalidItem }
+        return
+    }
+    if row.editable { fail .InvalidItem }
+    if remote_origin(row.forwarded) && (row.direction == .LocalReceived ||
+        (row.direction == .ChannelReceived && row.public_post is .None)) { fail .InvalidItem }
+    match origin {
+        .GroupLink(report) => validate_remote_link(report)?
+        .GroupName(name) => check_remote_name(name)?
+        .GroupReference { chat_name, group_fingerprint, member_fingerprint, shared_fingerprint, .. } => {
+            check_remote_name(chat_name)?
+            if !valid_digest(group_fingerprint) || !valid_digest(shared_fingerprint) { fail .InvalidItem }
+            if member_fingerprint is .Some(digest) && !valid_digest(digest) { fail .InvalidItem }
+        }
+        .Unknown => { if !(row.direction is .DirectReceived | .LocalReceived | .GroupReceived(_) | .ChannelReceived) { fail .InvalidItem } }
+        .Contact { chat_name, contact_id, item_id, .. } => {
+            if !(row.direction is .DirectSent | .LocalSent | .GroupSent) || contact_id < 0 || item_id < 0 { fail .InvalidItem }
+            if chat_name.is_empty() || chat_name.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+            if target == .Direct(contact_id) && row.item_id == item_id { fail .InvalidItem }
+        }
+        .Group { chat_name, group_id, item_id, member_fingerprint, shared_fingerprint, .. } => {
+            if !(row.direction is .DirectSent | .LocalSent | .GroupSent) || group_id < 0 || item_id < 0 { fail .InvalidItem }
+            if chat_name.is_empty() || chat_name.len() > MAX_LOCAL_TEXT_BYTES || !valid_digest(member_fingerprint) { fail .InvalidItem }
+            if target == .Group(group_id) && row.item_id == item_id { fail .InvalidItem }
+            if shared_fingerprint is .Some(digest) {
+                if !valid_digest(digest) { fail .InvalidItem }
+            } else if row.forward_anchor is .Some(_) { fail .InvalidItem }
+        }
+        .PublicGroup { chat_name, group_id, item_id, member_fingerprint, shared_fingerprint, kind, .. } => {
+            if !(row.direction is .DirectSent | .LocalSent | .GroupSent) || group_id < 0 || item_id < 0 { fail .InvalidItem }
+            if chat_name.is_empty() || chat_name.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+            if target == .Group(group_id) && row.item_id == item_id { fail .InvalidItem }
+            if member_fingerprint is .Some(token) && !valid_digest(token) { fail .InvalidItem }
+            if shared_fingerprint is .Some(digest) {
+                if kind is .None || !valid_digest(digest) { fail .InvalidItem }
+            } else if kind is .Some(_) || member_fingerprint is .Some(_) || row.forward_anchor is .Some(_) { fail .InvalidItem }
+        }
+    }
+}
+
+priv fn direct_attribution(meta: std.json.Value) -> Option<DirectAttribution> fails { LocalError } {
+    let .Some(value) = meta.get_view("itemForwarded") else { return .None }
+    let tag = nested_label(value, ["type"])?
+    match tag {
+        "groupLink" => .Some(read_remote_origin(value, true)?)
+        "unknown" => {
+            if value.len() != 1 { fail .InvalidItem }
+            .Some(.Unknown)
+        }
+        "contact" | "group" => {
+            if tag == "group" && value.get_view("chatItemId") is .None {
+                return .Some(read_remote_origin(value, false)?)
+            }
+            let .Some(id) = value.get_view("chatItemId") else { fail .InvalidItem }
+            let .Some(item_id) = id.as_i64() else { fail .InvalidItem }
+            let sent = match nested_label(value, ["msgDir"])? {
+                "snd" => true
+                "rcv" => false
+                _ => fail .InvalidItem
+            }
+            let chat_name = nested_label(value, ["chatName"])?
+            if tag == "contact" {
+                if value.len() != 5 { fail .InvalidItem }
+                let .Some(contact) = value.get_view("contactId") else { fail .InvalidItem }
+                let .Some(contact_id) = contact.as_i64() else { fail .InvalidItem }
+                return .Some(.Contact { chat_name, sent, contact_id, item_id })
+            }
+            let .Some(group) = value.get_view("groupId") else { fail .InvalidItem }
+            let .Some(group_id) = group.as_i64() else { fail .InvalidItem }
+            let member = shared_id(value, "memberId")?
+            validate_shared_id(member)?
+            let shared = shared_id(value, "sharedMsgId_")?
+            validate_shared_id(shared)?
+            let fields: u64 = 5
+            if shared is .Some(_) { fields += 1 }
+            if member is .Some(_) { fields += 1 }
+            let kind: Option<PublicGroupKind> = .None
+            if value.get_view("groupType") is .Some(_) {
+                if shared is .None { fail .InvalidItem }
+                fields += 1
+                kind = .Some(match nested_label(value, ["groupType"])? {
+                    "channel" => .Channel
+                    "group" => .Group
+                    _ => fail .Unsupported
+                })
+            }
+            if value.len() != fields { fail .Unsupported }
+            // A named post without a shared ID has the ordinary wire shape.
+            if kind is .Some(_) || member is .None {
+                if shared is .Some(_) && kind is .None { fail .InvalidItem }
+                return .Some(.PublicGroup { chat_name, sent, group_id, item_id, kind
+                    member_fingerprint: group_shared_fingerprint(member), shared_fingerprint: group_shared_fingerprint(shared) })
+            }
+            let .Some(token) = member else { fail .InvalidItem }
+            .Some(.Group { chat_name, sent, group_id, item_id, member_fingerprint: file_digest(token)
+                shared_fingerprint: group_shared_fingerprint(shared) })
+        }
+        _ => fail .Unsupported
+    }
+}

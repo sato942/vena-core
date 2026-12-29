@@ -1,0 +1,140 @@
+namespace vena_core
+
+priv fn group_caption_entry(info: str, kind: MsgContentTag, body: str, edited: bool) -> str {
+    ordinary_reply(info, direct_caption_entry(kind, body, edited))
+}
+
+priv fn group_caption_setup(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let p = e.prepare_attachments(a, note_files(), FILE_LIMIT)?
+    let entries = ""
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        if !entries.is_empty() { entries.push(",") }
+        entries.push(group_caption_entry(info, kind, "caption", false))
+    }
+    let _ = e.apply_attachments(a, p, support_batch(entries))?
+    group
+}
+
+test "group caption edits retain all four original transfers through raw updates version reads and clearing" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_caption_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let jobs = e.file_jobs(group)?
+    let inputs = note_files()
+    let now = GROUP_EDIT_TIME
+    let i: u64 = 0
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let content = inputs[i].content
+        let original = group_caption_entry(info, kind, "caption", false)
+        let row = e.item(group, id)?
+        assert row.editable && row.group_edit_origin is .Some(_)
+        assert (try e.prepare_group_edit(group, id, "new", [], now)) is .Err(.Unsupported)
+        let same = e.prepare_group_caption(group, id, "caption", content, [], now)?
+        let unchanged = profile_observation(edit_envelope("chatItemNotChanged", original))
+        assert e.apply_edit(same, unchanged)? == .Unchanged(row.clone())
+        let p = e.prepare_group_caption(group, id, "new", content, [], now)?
+        let line = p.command_at(e, now)?
+        assert line.starts_with("/_update item #42 $id json ") && !line.contains("fileSource") && !line.contains("demo.bin")
+        assert (try p.command_at(e, now + 86400000000)) is .Err(.Unauthorized)
+        assert (try raw.prepare_edit(e, group, line.replace("msgContent", "fileSource"), now)) is .Err(_)
+        let parsed = raw.prepare_edit(e, group, line, now)?
+        let changed = group_caption_entry(info, kind, "new", true)
+        let answer = group_change(changed)
+        let before = e.state.clone()
+        for bad in [answer.replace("folder/", "elsewhere/"), answer.replace("fileSize\":33", "fileSize\":35"),
+            answer.replace("sndStored", "sndComplete"), answer.replace("fileId\":", "missing\":")] {
+            assert bad != answer && (try e.apply_edit(p, bad)) is .Err(_)
+            assert e.state == before
+        }
+        assert e.apply_edit(parsed, answer)? is .Updated(_)
+        assert e.apply_edit(p, answer)? is .Replay(_)
+        let read = e.prepare_group_item_info(group, id)?
+        let frame = profile_observation(caption_info(changed, kind, "new"))
+        let display = profile_observation(displayed_captions(changed, kind, "new"))
+        assert e.record_group_item_info(read, display)? is .Success(_)
+        let .Success(details) = e.record_group_item_info(read, frame)? else { fail LocalError.InvalidItem }
+        assert details.versions.len() == 2 && details.versions[1].text == row.text
+        let clear = e.prepare_group_caption(group, id, "", content, [], now)?
+        let .Updated(blank) = e.apply_edit(clear, group_change(group_caption_entry(info, kind, "", true)))? else {
+            fail LocalError.InvalidItem
+        }
+        if kind == .Voice { assert blank.text == "voice message (01:05)" }
+        else { assert blank.text.is_empty() }
+        let versions = e.text_versions(group, id)?
+        assert versions[1].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert versions[2].text == row.text && e.file_jobs(group)? == jobs
+        i += 1
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group caption edits reject media substitutions stale jobs and a different member in a voice caption" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_caption_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    let other = AttachmentContent.Video { preview: "data:image/jpg;base64,/9j/", seconds: 20 }
+    assert (try e.prepare_group_caption(group, 13, "next", other, [], now)) is .Err(.InvalidItem)
+    assert (try e.prepare_group_caption(group, 14, "next", .Voice(66), [], now)) is .Err(.InvalidItem)
+    let r = e.begin_receive(group.session)?
+    let p = e.prepare_group_caption(group, 14, "@New", .Voice(65), [pick_mention("New", 18)], now)?
+    let line = p.command_at(e, now)?
+    let parsed = e.local_commands(r)?.prepare_edit(e, group, line, now)?
+    let entry = editable_group_entry(addressed_media_entry(info, 14, 104, .Voice, 18), true)
+    let other_member = editable_group_entry(addressed_media_entry(info, 14, 104, .Voice, 19), true)
+    assert (try e.apply_edit(parsed, group_change(other_member))) is .Err(.InvalidItem)
+    assert e.apply_edit(parsed, group_change(entry))? is .Updated(_)
+    let next = e.prepare_group_caption(group, 14, "next", .Voice(65), [], now)?
+    let pending = e.prepare_group_item_info(group, 14)?
+    let complete = entry.replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("91", "104")
+    let event = profile_observation(transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, event.replace("itemEdited\":true", "itemEdited\":false"))) is .Err(_)
+    assert e.observe_file(r, group, 14, .Event, event)?
+    assert (try next.command_at(e, now)) is .Err(.StaleSession)
+    assert (try e.apply_edit(p, group_change(entry))) is .Err(.StaleSession)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let current = e.prepare_group_caption(group, 14, "next", .Voice(65), [], now)?
+    let changed = group_change(group_caption_entry(info, .Voice, "next", true)).replace("sndStored", "sndComplete")
+    assert e.apply_edit(current, changed)? is .Updated(_)
+    assert e.file_transfer(group, 14)?.phase == .Completed
+    let _ = e.cancel_file(r, group, 11)?
+    assert (try e.prepare_group_caption(group, 11, "next", .File, [], now)) is .Err(.PendingWork)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group caption edits preserve copies and require the matching earlier caption for an original read" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_caption_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    e.register(chat, .None)?
+    let observation = support_batch(group_caption_entry(info, .File, "caption", false))
+    let base = e.group_forward_access(group, chat, 1, true, [11], observation)?
+    let pair = media_pair(e, base, [11], true)?
+    let plan = profile_frame("forwardPlan", SIMPLE_PROFILE, r#","itemsCount":1,"chatItemIds":[11]"#)
+    let p = approve_media(e, pair, [11], plan)?
+    let copy = origin_media_copy(11, .File)
+    let result = support_batch(copy)
+    assert e.apply_forward(pair, p, 0, result)? == .Accepted([31])
+    let prior = e.prepare_forward_info(chat, 31, group, 0)?
+    let change = e.prepare_group_caption(group, 11, "new", .File, [], GROUP_EDIT_TIME)?
+    let source = group_caption_entry(info, .File, "new", true)
+    assert e.apply_edit(change, group_change(source))? is .Updated(_)
+    assert (try prior.command(e, 0)) is .Err(_)
+    assert (try e.apply_forward(pair, p, 0, result)) is .Err(_)
+    let frame = profile_observation(media_info_frame(copy, source, 31, .File, ""))
+    let read = e.prepare_forward_info(chat, 31, group, 0)?
+    let .Media { original, copy: saved, .. } = e.decode_forward_info(read, 0, frame)? else { fail LocalError.InvalidItem }
+    assert original.text == "new" && saved.text == "caption"
+    let i = locate_chat(e, group)?
+    e.state.chats[i].edits[0].prior[0].text = "unrelated"
+    assert (try e.prepare_forward_info(chat, 31, group, 0)) is .Err(.Unauthorized)
+}

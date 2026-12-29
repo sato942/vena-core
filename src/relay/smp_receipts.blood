@@ -1,0 +1,169 @@
+namespace vena_core
+
+/// Exact destination selected by the application. It is never inferred from
+/// a response, and a reconnect cannot silently move work to another endpoint.
+@derive(Eq, std.Json)
+priv struct ReceiptRoute {
+    endpoint: SmpEndpoint
+    queue: Vec<u8>
+}
+
+@derive(Eq)
+priv struct ReceiptSession {
+    chat: LocalChat
+    route: ReceiptRoute
+    version: u16
+    finished: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+priv struct Receipt {
+    version: u16
+    route: ReceiptRoute
+    message_id: Vec<u8>
+}
+
+priv struct AckAttempt {
+    link: ReceiptSession
+    work: PendingItem
+    request: RecipientRequest
+}
+
+priv fn validate_receipt(receipt: Receipt) fails { LocalError } {
+    let route = receipt.route
+    if receipt.version != 1 || route.endpoint.fingerprint.len() != 32 || !dns_host(route.endpoint.host) ||
+        route.endpoint.port == 0 || route.queue.is_empty() || route.queue.len() > 255 {
+        fail .InvalidRoute
+    }
+    if receipt.message_id.len() < 24 || receipt.message_id.len() > 255 { fail .InvalidItem }
+}
+
+// Versioned local headers for the two sides of the durable agent queue.
+// A pending receipt contains no session material or reusable signature.
+priv fn receipt_work(receipt: Receipt, logical_id: i64, encrypted: [u8]) -> PendingItem fails { LocalError } {
+    validate_receipt(receipt)?
+    if logical_id < 0 || encrypted.len > SMP_PAYLOAD_LIMIT { fail .InvalidItem }
+    let header = std.json.encode(receipt)
+    if header.len() > 4096 { fail .LimitExceeded }
+    let out = std.bytes.Bytes.new()
+    let side = if encrypted.len == 0 { QueueSide.Outbox } else { QueueSide.Inbox }
+    if side == .Outbox { out.push_str("ACK1") } else { out.push_str("MSG1") }
+    out.push_u16_be(header.len().to_u16())
+    out.push_str(header)
+    out.push_bytes(encrypted)
+    PendingItem { logical_id, side, body: out.into_vec(), source: .Relay }
+}
+
+priv fn read_receipt(work: PendingItem) -> Receipt fails { LocalError } {
+    if work.source != .Relay { fail .InvalidItem }
+    let cursor = std.bytes.Reader.new(work.body)
+    let .Some(tag) = cursor.take(4) else { fail .InvalidItem }
+    if work.side == .Outbox {
+        if !std.crypto.ct_eq(tag, "ACK1") { fail .InvalidItem }
+    } else if !std.crypto.ct_eq(tag, "MSG1") { fail .InvalidItem }
+    let .Some(count) = cursor.u16_be() else { fail .InvalidItem }
+    if count > 4096 { fail .InvalidItem }
+    let .Some(bytes) = cursor.take(count.to_u64()) else { fail .InvalidItem }
+    let header = std.bytes.Bytes.new()
+    header.push_bytes(bytes)
+    let json = header.to_str() catch { _ => fail .InvalidItem }
+    let receipt = std.json.decode<Receipt>(json) catch { _ => fail .InvalidItem }
+    validate_receipt(receipt)?
+    if std.json.encode(receipt) != json { fail .InvalidItem }
+    if (work.side == .Outbox) != cursor.is_empty() || cursor.remaining() > SMP_PAYLOAD_LIMIT { fail .InvalidItem }
+    receipt
+}
+
+priv fn queue_receipt(mut engine: LocalEngine, chat: LocalChat, id: i64, receipt: Receipt) -> bool fails { LocalError } {
+    let item = engine.item(chat, id)?
+    if chat.target is .Local(_) || !received_by_chat(item) { fail .InvalidItem }
+    let index = locate_chat(engine, chat)?
+    for prior in engine.state.chats[index].queue {
+        if prior.source == .Relay && prior.side == .Outbox && prior.logical_id != id && read_receipt(prior)? == receipt {
+            fail .AlreadyExists
+        }
+    }
+    enqueue_work(mut engine, chat, receipt_work(receipt, id, [])?)?
+}
+
+priv fn pending_receipt(engine: LocalEngine, chat: LocalChat, id: i64) -> PendingItem fails { LocalError } {
+    let index = locate_chat(engine, chat)?
+    for item in engine.state.chats[index].queue {
+        if item.source == .Relay && item.side == .Outbox && item.logical_id == id { return item.clone() }
+    }
+    fail .UnknownItem
+}
+
+/// SUB redelivery and a response to ACK can carry the same message under
+/// different local IDs. Preserve the first ID and compare pending ciphertext.
+priv fn delivery_pending(chat: StoredChat, receipt: Receipt, next: PendingItem) -> bool fails { LocalError } {
+    let found = false
+    for work in chat.queue {
+        if work.source != .Relay { continue }
+        if read_receipt(work)? == receipt {
+            if work.side == .Inbox && work.body != next.body { fail .InvalidResponse }
+            found = true
+        }
+    }
+    found
+}
+
+/// The retiring receipt already owns one slot. Check for conflicts first,
+/// then reuse the slot even when the combined inbox and outbox are full.
+priv fn replace_receipt(mut engine: LocalEngine, chat: LocalChat, old: PendingItem, receipt: Receipt, next: PendingItem) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let duplicate = delivery_pending(engine.state.chats[i], receipt, next)?
+    if !duplicate {
+        for item in engine.state.chats[i].queue {
+            if item.side == next.side && item.logical_id == next.logical_id { fail .AlreadyExists }
+        }
+    }
+    if !remove_work(mut engine, chat, .Outbox, old.logical_id, .Relay)? { fail .UnknownItem }
+    if !duplicate { engine.state.chats[i].queue.push(next.clone()) }
+}
+
+/// Retry the saved relay message ID using the current transport identity.
+/// A new attempt always needs fresh correlation bytes and a new signature.
+priv fn plan_ack(engine: LocalEngine, link: ReceiptSession, id: i64, correlation: Vec<u8>) -> AckAttempt fails { LocalError } {
+    let work = pending_receipt(engine, link.chat, id)?
+    let receipt = read_receipt(work)?
+    if receipt.route != link.route || link.finished.len() != 32 { fail .InvalidRoute }
+    let request = RecipientRequest {
+        version: link.version
+        queue: link.route.queue.clone()
+        correlation: correlation.clone()
+        command: .Ack(receipt.message_id.clone())
+    }
+    validate_recipient(request) catch { _ => fail .InvalidRequest }
+    AckAttempt { link: link.clone(), work, request }
+}
+
+/// Private entry for a future authenticated transport. No network code calls
+/// this yet. Run inside one LocalStore transaction so that the next message
+/// and removal of the previous receipt are published at the same boundary.
+priv fn settle_ack(mut engine: LocalEngine, link: ReceiptSession, attempt: AckAttempt, response: BrokerTransmission, next_id: Option<i64>) -> bool fails { LocalError } {
+    if link != attempt.link { fail .InvalidRoute }
+    let id = attempt.work.logical_id
+    if pending_receipt(engine, link.chat, id)? != attempt.work { fail .InvalidItem }
+    let index = locate_chat(engine, link.chat)?
+    if engine.state.chats[index].recipient is .Some(_) {
+        let _ = bound_receiver(engine, link)?
+    }
+    let reply = recipient_response(attempt.request, response) catch { _ => fail .InvalidResponse }
+    match reply {
+        .Ok => {
+            if next_id is .Some(_) { fail .InvalidResponse }
+            if !remove_work(mut engine, link.chat, .Outbox, id, .Relay)? { fail .UnknownItem }
+            true
+        }
+        .Message { message_id, encrypted } => {
+            let .Some(local_id) = next_id else { fail .InvalidResponse }
+            if local_id == id || message_id == read_receipt(attempt.work)?.message_id || encrypted.is_empty() { fail .InvalidResponse }
+            let next = Receipt { version: 1, route: link.route.clone(), message_id: message_id.clone() }
+            let work = receipt_work(next, local_id, encrypted)?
+            replace_receipt(mut engine, link.chat, attempt.work, next, work)?
+            false
+        }
+        .Error | .End | .Deleted => fail .InvalidResponse
+    }
+}

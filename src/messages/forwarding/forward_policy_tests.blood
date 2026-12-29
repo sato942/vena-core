@@ -1,0 +1,113 @@
+namespace vena_core
+
+test "forward files approvals cannot move between chats, expiry policies, permissions or file paths" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let other = LocalChat { session: pair.source.session, target: .Direct(44) }
+    e.register(other, .None)?
+    let third = e.forward_access(forward_contact(e, pair.source, "alias")?, other, 5, true)?
+    let a = media_pair(e, pair, [11], true)?
+    let b = media_pair(e, third, [11], true)?
+    let permission = AttachmentAccess { chat: pair.destination, revision: 2, allowed: true }
+    let input = forward_file_input(11, .Original("folder/demo.bin"))
+    let newer = e.forward_file_access(pair, permission, FILE_LIMIT, [input])?
+    let copy = forward_file_input(11, .Copy { path: "folder/demo.bin", leaf: "new.bin" })
+    let changed = e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT, [copy])?
+    let plan = forward_plan(1, "11")
+    let pending = e.prepare_forward(a, [11], .None, 0)?
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    for altered in [b, newer, changed] {
+        let next = e.prepare_forward(altered, [11], .None, 0)?
+        assert (try e.approve_file_forward(altered, next, 0, plan, answer)) is .Err(.StaleSession)
+    }
+    let timed = e.prepare_forward(a, [11], .Some(30), 0)?
+    assert (try e.approve_file_forward(a, timed, 0, plan, answer)) is .Err(.StaleSession)
+    let approved = e.approve_file_forward(a, timed, 0, plan, e.decode_forward_plan(a, timed, 0, plan)?)?
+    assert approved.command(e, a, 0)? == "/_forward @43 @42 11 ttl=30"
+    assert (try e.apply_forward(a, approved, 0, item_batch(forwarded_media(11, .File)))) is .Err(.InvalidItem)
+}
+
+test "forward files destination file and voice refusals invalidate outstanding reviews" {
+    for feature in ["files", "voice"] {
+        let e = LocalEngine.new()
+        let pair = forward_media_fixture(mut e)?
+        let a = media_pair(e, pair, [14], true)?
+        let ready = approve_media(e, a, [14], forward_plan(1, "14"))?
+        let metadata = reaction_metadata("always", "no", false, true).replace("reactions", feature)
+            .replace("42", "43")
+        record_initial(mut e, pair.destination, direct_info_frame(metadata))?
+        assert (try ready.command(e, a, 0)) is .Err(.StaleSession)
+        let fresh = fresh_forward_access(e, pair.source.session)?
+        assert (try media_pair(e, fresh, [14], true)) is .Err(.Unauthorized)
+        if feature == "voice" { let _ = media_pair(e, fresh, [11], true)? }
+        else { assert (try media_pair(e, fresh, [11], true)) is .Err(.Unauthorized) }
+    }
+}
+
+test "forward files inherit destination expiry and retain an active job until a matching completion" {
+    let e = LocalEngine.new()
+    let before = forward_media_fixture(mut e)?
+    let metadata = metadata_direct(30, "").replace("42", "43")
+    record_initial(mut e, before.destination, direct_info_frame(metadata))?
+    let pair = fresh_forward_access(e, before.source.session)?
+    let a = media_pair(e, pair, [11], true)?
+    let p = approve_media(e, a, [11], forward_plan(1, "11"))?
+    assert p.command(e, a, 0)? == "/_forward @43 @42 11"
+    let bare = forwarded_media(11, .File)
+    let entry = timed_entry(bare)
+    let result = item_batch(entry)
+    assert (try e.apply_forward(a, p, 0, item_batch(bare))) is .Err(.InvalidItem)
+    assert (try e.apply_forward(a, p, 0, result.replace("ttl\":30", "ttl\":40"))) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, result)? == .Accepted([31])
+    let r = e.begin_receive(pair.source.session)?
+    let due: i64 = 1767225630000000
+    assert (try e.expire_direct(pair.destination, due)) is .Err(.PendingWork)
+    let meta = SEND_META.replace("fileId\":91", "fileId\":201")
+    let complete = entry.replace("sndStored", "sndComplete")
+    let event = transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete")
+    for bad in [event.replace("chatItemId\":11", "chatItemId\":12"), event.replace("ttl\":30", "ttl\":40")] {
+        assert (try e.observe_file(r, pair.destination, 31, .Event, bad)) is .Err(.InvalidItem)
+    }
+    assert e.observe_file(r, pair.destination, 31, .Event, event)?
+    assert e.apply_forward(a, p, 0, result)? == .Replay([31])
+    assert e.file_transfer(pair.destination, 31)?.phase == .Completed
+    assert e.expire_direct(pair.destination, due)? == [31]
+    assert e.file_jobs(pair.destination)?.is_empty()
+    assert (try e.apply_forward(a, p, 0, result)) is .Err(.AlreadyExists)
+    assert e.file_transfer(pair.source, 11)?.phase == .Stored
+    e.end_receive(r)?
+}
+
+test "forward files completed receipts require the locally selected path and a safe independent copy name" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    offer_forward(mut e, r, 61, 161)?
+    let slot = check_receipt(e, r, pair.source, 61, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    let progress = receive_progress(1, 33).replace("fileId\":91", "fileId\":161")
+    assert e.observe_file(r, pair.source, 61, .Event, progress)?
+    let complete = inbound_media("rcvComplete").replace("itemId\":8", "itemId\":61").replace("fileId\":91", "fileId\":161")
+    assert e.observe_file(r, pair.source, 61, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))?
+    let permission = file_access(pair.destination)
+    let wrong = ForwardFileInput { item_id: 61, file_id: 161, location: .Original("private/demo.bin") }
+    assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [wrong])) is .Err(.Unauthorized)
+    for leaf in ["../out", "CON.txt", ".", "unsafe.", "bad:ads"] {
+        let unsafe = ForwardFileInput { item_id: 61, file_id: 161, location: .Copy { path: "private/selected.bin", leaf: leaf.clone() } }
+        assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [unsafe])) is .Err(_)
+    }
+    let input = ForwardFileInput { item_id: 61, file_id: 161, location: .Copy { path: "private/selected.bin", leaf: "demo_1.bin" } }
+    let a = e.forward_file_access(pair, permission, FILE_LIMIT, [input.clone()])?
+    let p = approve_media(e, a, [61], forward_plan(1, "61"))?
+    let sent = media_copy(media_entry(71, 261, "sndStored"), 61, "rcv")
+    let reply = item_batch(sent.replace("folder/demo.bin", "demo_1.bin").replace("demo.bin", "demo_1.bin"))
+    assert (try e.apply_forward(a, p, 0, item_batch(sent))) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([71])
+    assert e.apply_forward(a, p, 0, reply)? == .Replay([71])
+    assert (try p.command(e, a, 0)) is .Err(.AlreadyExists)
+    assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [input])) is .Err(.AlreadyExists)
+    let conflict = reply.replace("itemId\":71", "itemId\":72").replace("fileId\":261", "fileId\":262")
+    assert (try e.apply_forward(a, p, 0, conflict)) is .Err(.AlreadyExists)
+    assert !std.json.encode(e.state).contains("private/selected.bin")
+    e.end_receive(r)?
+}

@@ -1,0 +1,146 @@
+namespace vena_core
+
+test "group link edit reopens the observed previews and version stamps and accepts a fresh later edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-link-edit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = group_change(edited_room_link(info, "Next"))
+        let detail = room_link_versions(info, "Next", false)
+        let first = LocalStore.open(dir, 921, key, .Create)?
+        let (pending, old_read, history) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try editable_room_link(mut e, info) }?
+            let p = first.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], GROUP_EDIT_TIME)?
+            assert first.apply_edit(p, frame)? is .Updated(_)
+            let read = first.engine.prepare_group_item_info(group, 10)?
+            assert first.record_group_item_info(read, detail)? is .Success(_)
+            let saved = std.sys.Fs.read(path)?
+            assert first.apply_edit(p, frame)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == saved
+            (p, read, first.engine.text_versions(group, 10)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 921, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let at = GROUP_EDIT_TIME
+            assert (try second.apply_edit(pending, frame)) is .Err(.StaleSession)
+            assert (try old_read.command(second.engine)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_group_edit(group, 10, "new", [], at)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let saved = std.sys.Fs.read(path)?
+            assert second.engine.text_versions(group, 10)? == history
+            let read = second.engine.prepare_group_item_info(group, 10)?
+            assert second.record_group_item_info(read, detail)? is .Success(_)
+            assert (try second.record_group_item_info(read, detail.replace("VersionId\":18", "VersionId\":20"))) is .Err(.InvalidItem)
+            let same = second.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], at)?
+            assert second.apply_edit(same, frame.replace("chatItemUpdated", "chatItemNotChanged"))? is .Unchanged(_)
+            assert std.sys.Fs.read(path)? == saved
+            let next = second.engine.prepare_group_edit(group, 10, "look", [], at)?
+            assert second.apply_edit(next, group_change(room_link_as_text(info, "look")))? is .Updated(_)
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 921, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = last.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let versions = last.engine.text_versions(group, 10)?
+            assert versions.len() == 3 && versions[0].link_preview is .None && versions[0].stamp is .None
+            assert versions[1] == history[0] && versions[2] == history[1]
+            let row = last.engine.item(group, 10)?
+            assert row.has_link && row.content == .Some(.Text) && last.engine.file_jobs(group)?.is_empty()
+            let next = last.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Third"), [], GROUP_EDIT_TIME)?
+            assert last.apply_edit(next, group_change(edited_room_link(info, "Third")))? is .Updated(_)
+        }
+        close_clean(move last)?
+    }
+}
+
+test "group link edit reopens an originally plain item with a changed preview and selected member" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-link-member-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let first = LocalStore.open(dir, 922, key, .Create)?
+        let (row, history) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try group_edit_setup(mut e, info) }?
+            let old = first.engine.item(group, 8)?
+            let p = first.engine.prepare_group_link_edit(group, 8, "Hi @New!", changed_preview("Title"),
+                [pick_mention("New", 18)], GROUP_EDIT_TIME)?
+            let entry = edited_note(addressed_link_entry(info)).replace("itemId\":10", "itemId\":8")
+                .replace("fake-10", "file-8").replace("hasLink\":true", "hasLink\":false")
+            let .Updated(row) = first.apply_edit(p, group_change(entry))? else { fail LocalError.InvalidItem }
+            assert !row.has_link && row.link_preview is .Some(_) && row.group_edit_origin == old.group_edit_origin
+            let json = std.json.encode(first.engine.state)
+            assert !json.contains(SAMPLE_URI) && !json.contains(PREVIEW) && !json.contains("private-alias")
+            (row, first.engine.text_versions(group, 8)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 922, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let _ = next.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let group = roster_room(s)
+            assert next.engine.item(group, 8)? == row && next.engine.text_versions(group, 8)? == history
+            assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+            let p = next.engine.prepare_group_edit(group, 8, "mine", [], GROUP_EDIT_TIME)?
+            assert next.apply_edit(p, group_change(group_edit_entry(info, "mine", true)))? is .Updated(_)
+        }
+        close_clean(move next)?
+    }
+}
+
+test "group link edit refuses damaged prior previews original identity and missing logs without rewriting a snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-link-history-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let first = LocalStore.open(dir, 923, key, .Create)?
+        let (saved, row, log) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try editable_room_link(mut e, info) }?
+            let p = first.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], GROUP_EDIT_TIME)?
+            let _ = first.apply_edit(p, group_change(edited_room_link(info, "Next")))?
+            let read = first.engine.prepare_group_item_info(group, 10)?
+            let _ = first.record_group_item_info(read, room_link_versions(info, "Next", false))?
+            let chat = first.engine.state.chats[locate_chat(first.engine, group)?]
+            (std.json.encode(first.engine.state), first.engine.item(group, 10)?, chat.edits[0].clone())
+        }
+        close_clean(move first)?
+        let .Some(origin) = row.group_edit_origin else { fail LocalError.InvalidItem }
+        let .Some(preview) = row.group_preview_origin else { fail LocalError.InvalidItem }
+        let text = log.clone()
+        text.prior[0].link_preview = .None
+        text.prior[0].display_only = true
+        let original = std.json.encode(log)
+        for bad in [saved.replace("Title", "Other"), saved.replace("Next", "Other"), saved.replace("Title", "Next"),
+            saved.replace(preview, file_digest("other")), saved.replace(origin, file_digest("wrong")),
+            saved.replace("has_link\":true", "has_link\":false"), saved.replace("fake-10", "fake-11"),
+            saved.replace(original, std.json.encode(text)), saved.replace(original, ""),
+            saved.replace("edit_revision\":1", "edit_revision\":2")] {
+            assert bad != saved
+            publish_snapshot(path, 923, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 923, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

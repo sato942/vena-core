@@ -1,0 +1,128 @@
+namespace vena_core
+
+test "direct link edit preserves counts on unchanged input and requires the matching counts on changes" {
+    let e = LocalEngine.new()
+    let chat = reacted_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let original = e.item(chat, 10)?
+    let review = e.review_received_link(r, chat, 10, 0)?
+    let unchanged = edit_envelope("chatItemNotChanged", reaction_link_entry(false))
+    assert e.apply_received_edit(review, 0, unchanged)? == .Unchanged(original.clone())
+    let sent = e.prepare_link_edit(chat, 8, "changed", changed_preview("New"), 0)?
+    let outgoing = changed_link(true, "New").replace("look", "changed")
+    let incoming = changed_link(false, "New")
+    let prior = e.state.clone()
+    assert (try e.apply_edit(sent, edit_envelope("chatItemUpdated", outgoing))) is .Err(.InvalidItem)
+    assert (try e.apply_received_edit(review, 0, edit_envelope("chatItemUpdated", incoming))) is .Err(.InvalidItem)
+    assert (try e.apply_received_delete(review, 0, peer_delete(remove_entry(reaction_link_entry(false))))) is .Err(.Unsupported)
+    let counts = reaction_count("❤", false, 1)
+    let peer = edit_envelope("chatItemUpdated", with_counts(incoming, counts))
+    for bad in [peer.replace("hasLink\":true", "hasLink\":false"), peer.replace("itemEdited\":true", "itemEdited\":false"),
+        peer.replace("fake-10", "changed"), peer.replace("rcvNew", "rcvRead"), peer.replace("source", "old"),
+        peer.replace("directRcv", "directSnd"), peer.replace("contactId\":42", "contactId\":43"),
+        peer.replace("chatItemUpdated", "chatItemNotChanged"), peer.replace("userId\":7", "userId\":9")] {
+        assert (try e.apply_received_edit(review, 0, bad)) is .Err(_)
+    }
+    assert e.state == prior
+    let local = edit_envelope("chatItemUpdated", with_counts(outgoing, reaction_count("✅", true, 1)))
+    assert e.apply_edit(sent, local)? is .Updated(_)
+    let .Updated(row) = e.apply_received_edit(review, 0, peer)? else { fail LocalError.InvalidItem }
+    assert row.reactions == original.reactions && row.unread && row.received_quote == original.received_quote
+    assert e.apply_received_edit(review, 0, peer)? == .Replay(row)
+    assert e.item(chat, 8)?.reaction_revision == 1 && e.item(chat, 8)?.text == "changed"
+    e.end_receive(r)?
+    assert (try e.apply_received_edit(review, 0, peer)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct link edit checks time identity and contact replacements on both sides" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let old = e.prepare_link_edit(chat, 8, "look", changed_preview("New"), 0)?
+    let review = e.review_received_link(r, chat, 10, 0)?
+    let card = delete_preferences(false)
+    record_initial(mut e, chat, direct_info_frame(card))?
+    let local = edit_envelope("chatItemUpdated", changed_link(true, "New"))
+    let peer = edit_envelope("chatItemUpdated", changed_link(false, "New"))
+    assert (try e.apply_edit(old, local)) is .Err(.StaleSession)
+    assert (try e.apply_received_edit(review, 0, peer)) is .Err(.StaleSession)
+    assert (try e.prepare_link_edit(chat, 10, "look", changed_preview("New"), 0)) is .Err(.Unauthorized)
+    assert (try e.review_received_link(r, chat, 8, 0)) is .Err(.Unauthorized)
+    assert (try e.prepare_link_edit(chat, 8, "look", changed_preview("New"), 1767312000000000)) is .Err(.Unauthorized)
+    let p = e.prepare_link_edit(chat, 8, "look", changed_preview("New"), 0)?
+    let current = e.review_received_link(r, chat, 10, 0)?
+    let other = card.replace("connId\":11", "connId\":12")
+    let reduced = r#"{"contactId":42}"#
+    assert (try e.apply_edit(p, local.replace(reduced, other))) is .Err(.StaleSession)
+    assert (try e.apply_received_edit(current, 0, peer.replace(reduced, other))) is .Err(.StaleSession)
+    let incoming = e.decode_event(r, item_batch(timed_link(11)))?
+    let _ = e.record_direct_messages(chat, incoming, FILE_LIMIT)?
+    assert e.mark_read_at(chat, [11], 0)? == 1
+    let timed = e.review_received_link(r, chat, 11, 29999999)?
+    assert (try e.apply_received_edit(timed, 30000000, peer)) is .Err(.Unauthorized)
+    let collision = e.decode_event(r, item_batch(received_text(12, "second").replace("fake-12", "fake-8")))?
+    let _ = e.record_direct_messages(chat, collision, FILE_LIMIT)?
+    assert (try p.command_at(e, 0)) is .Err(.AlreadyExists)
+    assert (try e.apply_edit(p, local)) is .Err(.AlreadyExists)
+    assert e.apply_received_edit(current, 0, peer.replace(reduced, card))? is .Updated(_)
+    validate_state(e.state)?
+}
+
+test "direct link edit recovers delayed preview only changes from an exact version sequence" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let review = e.review_received_link(r, chat, 10, 0)?
+    let current = changed_link(false, "Last")
+    let _ = e.apply_received_edit(review, 0, edit_envelope("chatItemUpdated", current))?
+    let middle = edit_envelope("chatItemUpdated", changed_link(false, "Middle"))
+    let after = e.review_received_link(r, chat, 10, 0)?
+    let raw = e.local_commands(r)?
+    let check = raw.prepare_received_edit_check(e, after, 0, middle, "/_get item info @42 10")?
+    let a = link_version(11, "Title")
+    let b = link_version(12, "Middle")
+    let c = link_version(13, "Last")
+    let detail = info_response(current, "$c,$b,$a")
+    let prior = e.state.clone()
+    for bad in [detail.replace("Middle", "Last"), detail.replace("Middle", "Wrong"), detail.replace("Title", "Wrong"),
+        detail.replace(b, b.replace(PREVIEW, "")), detail.replace("VersionId\":12", "VersionId\":10")] {
+        assert (try e.record_received_edit_check(check, 0, bad)) is .Err(_)
+    }
+    assert e.state == prior
+    assert e.record_received_edit_check(check, 0, detail)? is .Success(.Recovered(_))
+    let versions = e.text_versions(chat, 10)?
+    assert versions.len() == 3 && versions[0].stamp is .Some(_) && versions[2].stamp is .Some(_)
+    assert versions[1].link_preview == .Some(reviewed_preview(changed_preview("Middle"), FILE_LIMIT)?)
+    let fresh = e.review_received_link(r, chat, 10, 0)?
+    let late = e.prepare_received_edit_check(fresh, 0, middle)?
+    assert e.record_received_edit_check(late, 0, detail)? is .Success(.Superseded(_))
+    assert e.text_versions(chat, 10)? == versions
+    validate_state(e.state)?
+}
+
+test "direct link edit retains opaque numeric identities on a received transition and across a paired read" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let first = e.review_received_text(r, chat, 8, 0)?
+    let extension = r#"{"type":"future","v":9007199254740993}"#
+    let entry = edited_note(link_entry(8, extension, PREVIEW)).replace("hasLink\":true", "hasLink\":false")
+    let frame = edit_envelope("chatItemUpdated", entry)
+    let check = e.prepare_received_edit_check(first, 0, frame)?
+    let a = version_entry(12, "first", "2026-01-01T00:00:00Z")
+    let b = link_version(13, "Title", extension)
+    let detail = info_response(entry, "$b,$a")
+    let changed = b.replace("9007199254740993", "9007199254740992")
+    assert (try e.record_received_edit_check(check, 0, detail.replace(b, changed))) is .Err(.InvalidItem)
+    assert e.record_received_edit_check(check, 0, detail)? is .Success(.Updated(_))
+    let review = e.review_received_link(r, chat, 8, 0)?
+    let next = frame.replace("9007199254740993", "9007199254740992")
+    assert e.apply_received_edit(review, 0, next)? is .Updated(_)
+    let fresh = e.review_received_link(r, chat, 8, 0)?
+    assert e.apply_received_edit(fresh, 0, direct_update("look"))? is .Updated(_)
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 4 && history[1].link_preview != history[2].link_preview
+    assert history[1].text == history[2].text && history[0].link_preview is .None && !e.item(chat, 8)?.has_link
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}

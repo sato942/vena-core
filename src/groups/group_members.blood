@@ -1,0 +1,175 @@
+namespace vena_core
+
+priv const MAX_GROUP_MEMBERS: u64 = 4096
+
+/// A selected member record. No raw member token, address, key or support
+/// preview is retained. The containing public chat supplies the user scope.
+@derive(Eq, std.Json)
+pub struct MemberRecord {
+    pub member_id: i64
+    pub group_id: i64
+    pub profile_id: i64
+    pub category: str
+    pub role: GroupRole
+    pub status: str
+    pub blocked: bool
+    pub contact_id: Option<i64>
+    pub connection_id: Option<i64>
+    pub connection_status: Option<ContactConnectionStatus>
+    pub created_at: i64
+    pub updated_at: i64
+    priv fingerprint: str
+}
+
+@derive(Eq, std.Json)
+priv struct RetiredMember {
+    member_id: i64
+    fingerprint: str
+}
+
+@derive(Eq, std.Json)
+priv struct StoredRoster {
+    user_id: i64
+    group_id: i64
+    revision: u64
+    identity: Option<UserIdentity>
+    // Zero means the membership needs a fresh list, including after an event.
+    metadata_revision: u64
+    members: Vec<MemberRecord> = []
+    retired: Vec<RetiredMember> = []
+    versions: Vec<MemberVersion> = []
+    sent: Vec<SentInvite> = []
+    host: Option<InvitationHost> = .None
+    links: Option<StoredGroupLinks> = .None
+    member_chats: Vec<MemberContactEntry> = []
+    channel_generation: Option<u64> = .None
+}
+
+priv fn removed_member(status: str) -> bool {
+    match status {
+        "rejected" | "removed" | "left" | "deleted" => true
+        _ => false
+    }
+}
+
+// The core distinguishes memberCurrent from memberActive. In particular
+// an introduced member is current and a pending reviewer is not.
+priv fn member_state(status: str) -> Membership {
+    match status {
+        "invited" => .Invited
+        "pending_approval" => .PendingApproval
+        "pending_review" => .PendingReview
+        "introduced" | "intro-inv" | "accepted" | "announced" | "connected" | "complete" | "creator" => .Current
+        _ => .Inactive
+    }
+}
+
+priv fn member_participant(row: MemberRecord) -> GroupParticipant {
+    let can_approve = row.status == "pending_approval" && row.category == "invitee" &&
+        row.connection_status is .Some(.Ready | .SendReady)
+    GroupParticipant { member_id: row.member_id, role: row.role, state: member_state(row.status), can_approve }
+}
+
+priv fn member_record(group_id: i64, node: std.json.DocNode) -> MemberRecord fails { LocalError } {
+    if contact_id_field(node, "groupId")? != group_id { fail .Unauthorized }
+    let .Some(profile) = node.get("memberProfile") else { fail .InvalidItem }
+    let token = contact_string(node, "memberId")?
+    if token.is_empty() { fail .InvalidItem }
+    let member_id = contact_id_field(node, "groupMemberId")?
+    let connection_id: Option<i64> = .None
+    let connection_status: Option<ContactConnectionStatus> = .None
+    if node.get("activeConn") is .Some(conn) {
+        if contact_string(conn, "connType")? != "member" { fail .Unauthorized }
+        if optional_contact_id(conn, "entityId")? is .Some(owner) && owner != member_id { fail .Unauthorized }
+        connection_id = .Some(contact_id_field(conn, "connId")?)
+        connection_status = .Some(decode_contact_status(conn, "connStatus")?)
+    }
+    MemberRecord {
+        group_id, member_id, fingerprint: file_digest(token)
+        profile_id: contact_id_field(profile, "profileId")?, category: contact_string(node, "memberCategory")?
+        role: GroupRole.observed(contact_string(node, "memberRole")?)?, status: contact_string(node, "memberStatus")?
+        blocked: contact_flag(node, "blockedByAdmin")?, contact_id: optional_contact_id(node, "memberContactId")?
+        connection_id, connection_status, created_at: text_micros(contact_string(node, "createdAt")?)?
+        updated_at: text_micros(contact_string(node, "updatedAt")?)?
+    }
+}
+
+priv fn validate_roster(user_id: i64, target: ChatRef, metadata: Option<ChatMetadata>, roster: StoredRoster)
+    fails { LocalError } {
+    if roster.user_id != user_id || target != .Group(roster.group_id) || roster.revision == 0 { fail .InvalidItem }
+    if roster.identity is .Some(identity) && identity.user_id != user_id { fail .InvalidProfile }
+    if roster.channel_generation is .Some(generation) {
+        let .Some(data) = metadata else { fail .InvalidItem }
+        if generation == 0 || data.public_group is .None { fail .InvalidItem }
+        public_identity(data, roster.identity)?
+    } else if roster.metadata_revision != 0 && metadata is .Some(data) && data.public_group is .Some(_) {
+        fail .InvalidItem
+    }
+    if roster.members.len() > MAX_GROUP_MEMBERS || roster.retired.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let ids: Map<i64, bool> = Map.new()
+    let tokens: Map<str, bool> = Map.new()
+    if metadata is .Some(data) {
+        let .Group(actor) = data.subject else { fail .InvalidItem }
+        if roster.metadata_revision != 0 && roster.metadata_revision != data.revision { fail .StaleSession }
+        ids.insert(actor.member_id, true)
+        tokens.insert(actor.member_fingerprint.clone(), true)
+    } else if roster.metadata_revision != 0 || !roster.members.is_empty() || !roster.retired.is_empty() {
+        fail .InvalidItem
+    }
+    for old in roster.retired {
+        if old.member_id < 0 || ids.contains(old.member_id) || tokens.contains(old.fingerprint) ||
+            !valid_digest(old.fingerprint) { fail .InvalidItem }
+        ids.insert(old.member_id, true)
+        tokens.insert(old.fingerprint.clone(), true)
+    }
+    let previous: i64 = -1
+    for row in roster.members {
+        if row.group_id != roster.group_id || row.member_id <= previous || row.profile_id < 0 ||
+            !valid_digest(row.fingerprint) || ids.contains(row.member_id) || tokens.contains(row.fingerprint) { fail .InvalidItem }
+        if !known_membership(row.status) { fail .Unsupported }
+        match row.category {
+            "invitee" | "host" | "pre" | "post" => {}
+            "user" => fail .Unauthorized
+            _ => fail .Unsupported
+        }
+        if row.contact_id is .Some(contact) && contact < 0 { fail .InvalidItem }
+        if row.connection_id is .Some(connection) && connection < 0 { fail .InvalidItem }
+        if (row.connection_id is .Some(_)) != (row.connection_status is .Some(_)) { fail .InvalidItem }
+        previous = row.member_id
+        tokens.insert(row.fingerprint.clone(), true)
+    }
+    validate_invitation_routes(roster, metadata)?
+    validate_member_chats(roster)?
+    if roster.links is .Some(links) {
+        let .Some(data) = metadata else { fail .InvalidItem }
+        validate_group_links(links, roster, data)?
+    }
+}
+
+priv fn same_member_identity(old: MemberRecord, now: MemberRecord) -> bool {
+    old.group_id == now.group_id && old.member_id == now.member_id && old.fingerprint == now.fingerprint &&
+        old.profile_id == now.profile_id && old.created_at == now.created_at
+}
+
+// The list query does not specify an order. Merge two sorted sets so that
+// reordering alone cannot invalidate a review or manufacture a new revision.
+priv fn reconcile_members(mut candidate: StoredRoster, prior: StoredRoster) fails { LocalError } {
+    candidate.retired = prior.retired.clone()
+    candidate.links = prior.links.clone()
+    candidate.member_chats = prior.member_chats.clone()
+    let at: u64 = 0
+    for old in prior.members {
+        while at < candidate.members.len() && candidate.members[at].member_id < old.member_id { at += 1 }
+        if at == candidate.members.len() || candidate.members[at].member_id != old.member_id {
+            if candidate.retired.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+            candidate.retired.push(RetiredMember { member_id: old.member_id, fingerprint: old.fingerprint.clone() })
+            continue
+        }
+        let now = candidate.members[at]
+        if !same_member_identity(old, now) { fail .Unauthorized }
+        if now.updated_at < old.updated_at || (removed_member(old.status) && !removed_member(now.status)) {
+            fail .StaleSession
+        }
+    }
+    keep_invitation_routes(mut candidate, prior)?
+}

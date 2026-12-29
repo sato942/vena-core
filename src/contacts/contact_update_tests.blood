@@ -1,0 +1,178 @@
+namespace vena_core
+
+priv fn updated_contact_frame(before: str, after: str) -> str {
+    transfer_frame("contactUpdated", "\"fromContact\":$before,\"toContact\":$after")
+}
+
+priv fn peer_time(seconds: i64) -> str {
+    let peer = "{\"allow\":\"yes\",\"ttl\":$seconds}"
+    metadata_direct(seconds, "")
+        .replace("\"profileId\":5", "\"profileId\":5,\"preferences\":{\"timedMessages\":$peer}")
+        .replace(r#""contactPreference":{"allow":"yes"}"#, "\"contactPreference\":$peer")
+}
+
+priv fn contact_change_setup(mut e: LocalEngine) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    record_initial(mut e, chat, direct_info_frame(peer_time(30)))?
+    let r = e.begin_receive(chat.session)?
+    (chat, r)
+}
+
+test "contact refresh allows a cleared duration and a peer refusal while retaining the local allow choice" {
+    let e = LocalEngine.new()
+    let (chat, r) = contact_change_setup(mut e)?
+    let original = peer_time(30)
+    let no_ttl = original.replace(",\"ttl\":30", "")
+    let clear = e.decode_event(r, updated_contact_frame(original, no_ttl))?
+    assert e.record_contact_update(chat, clear)? == .Applied
+    let prior = e.saved_contact(chat)?
+    assert prior.timing is .Some(DirectTiming { ttl_seconds: .None, for_user: true, .. })
+    let disabled = no_ttl.replace(r#""preferences":{"timedMessages":{"allow":"yes"}}"#, r#""preferences":{"timedMessages":{"allow":"no"}}"#)
+        .replace(r#""contactPreference":{"allow":"yes"}"#, r#""contactPreference":{"allow":"no"}"#)
+        .replace("forUser\":true,\"forContact\":true", "forUser\":false,\"forContact\":false")
+    let event = e.decode_event(r, updated_contact_frame(no_ttl, disabled))?
+    let texts: Vec<DirectText> = [DirectText { text: "test" }]
+    let pending = e.prepare_contact_text(prior, texts, .Some(5))?
+    assert e.record_contact_update(chat, event)? == .Applied
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let contact = e.saved_contact(chat)?
+    assert (try e.prepare_contact_text(contact, texts, .Some(5))) is .Err(.Unauthorized)
+    let send = e.prepare_contact_text(contact, texts, .None)?
+    assert e.apply_text(send, item_batch(text_entry(9, "test")))? == .Accepted([9])
+    let name = disabled.replace("displayName\":\"test", "displayName\":\"changed")
+        .replace("localDisplayName\":\"local", "localDisplayName\":\"changed_1")
+    let rename = e.decode_event(r, updated_contact_frame(disabled, name))?
+    assert e.record_contact_update(chat, rename)? == .Applied
+    assert e.saved_contact(chat)?.display_name == "changed" && e.saved_contact(chat)?.local_name == "changed_1"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "contact refresh accepts a mirrored default with an unchanged timestamp and preserves a running deadline" {
+    let e = LocalEngine.new()
+    let (chat, r) = contact_change_setup(mut e)?
+    let previous = e.saved_contact(chat)?
+    let messages: Vec<DirectText> = [DirectText { text: "next" }]
+    let pending = e.prepare_contact_text(previous, messages, .None)?
+    let read = e.prepare_metadata(chat)?
+    let entry = e.decode_event(r, item_batch(received_timed(8)))?
+    let _ = e.record_direct_text(chat, entry)?
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    let before = e.state.clone()
+    let frame = updated_contact_frame(peer_time(30), peer_time(60))
+    let event = e.decode_event(r, frame)?
+    let other = e.decode_event(r, updated_contact_frame(peer_time(30), peer_time(90)))?
+    assert event.targets() == [chat.target] && event.items().is_empty()
+    assert e.state == before
+    assert e.record_contact_update(chat, event)? == .Applied
+    let updated = e.saved_contact(chat)?
+    assert updated.updated_at == previous.updated_at && updated.timing is .Some(DirectTiming { ttl_seconds: .Some(60), .. })
+    assert e.next_direct_expiry(chat)? == .Some(30000000)
+    let applied = e.state.clone()
+    assert e.record_contact_update(chat, event)? == .Replay
+    assert (try e.record_contact_update(chat, other)) is .Err(.StaleSession)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_contact_text(previous, messages, .None)) is .Err(.StaleSession)
+    let repeated = e.decode_event(r, frame)?
+    assert (try e.record_contact_update(chat, repeated)) is .Err(.StaleSession)
+    let same = e.decode_event(r, updated_contact_frame(peer_time(60), peer_time(60)))?
+    assert e.record_contact_update(chat, same)? == .Unchanged
+    let next = e.prepare_contact_text(updated, messages, .None)?
+    assert !next.command(e)?.contains("ttl=")
+    let old = timed_entry(item_batch(text_entry(9, "next")))
+    assert (try e.apply_text(pending, old)) is .Err(.StaleSession)
+    assert (try e.apply_text(next, old)) is .Err(.InvalidItem)
+    assert e.state == applied
+    let fresh = old.replace("ttl\":30", "ttl\":60").replace("00:00:30Z", "00:01:00Z")
+    assert e.apply_text(next, fresh)? == .Accepted([9])
+    assert e.item(chat, 9)?.timer is .Some(DirectTimer { ttl_seconds: 60, .. })
+    assert e.expire_direct(chat, 30000000)? == [8] && e.item(chat, 9)?.text == "next"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "contact refresh rejects unrelated local fields substituted identities reduced events and wrong owners" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let a = peer_time(30)
+    let b = peer_time(60)
+    let frame = updated_contact_frame(a, b)
+    let early = e.decode_event(r, frame)?
+    record_initial(mut e, chat, direct_info_frame(a))?
+    assert (try e.record_contact_update(chat, early)) is .Err(.Unavailable)
+    let valid = e.decode_event(r, frame)?
+    let before = e.state.clone()
+    let partial = r#"{"contactId":42}"#
+    for bad in [updated_contact_frame(partial, partial), updated_contact_frame(a, partial), updated_contact_frame(partial, b),
+        updated_contact_frame(peer_time(5), b), updated_contact_frame(a, b.replace("alias", "changed")),
+        updated_contact_frame(a, b.replace("connId\":11", "connId\":12")),
+        updated_contact_frame(a, b.replace("connId\":11", "connId\":11,\"customUserProfileId\":1")),
+        updated_contact_frame(a, b.replace("chatDeleted\":false", "chatDeleted\":true")),
+        updated_contact_frame(a, b.replace("00:00:01Z", "00:00:00Z")),
+        updated_contact_frame(a, b.replace("forContact\":true", "forContact\":false")),
+        updated_contact_frame(a, b.replace("localDisplayName\":\"local", "localDisplayName\":\"new")),
+        updated_contact_frame(a, b.replace("contactId\":42,", "contactId\":42,\"customData\":{\"n\":1},")),
+        updated_contact_frame(a, metadata_direct(60, "")),
+        updated_contact_frame(a, b.replace(r#""contactPreference":{"allow":"yes","ttl":60}"#, r#""contactPreference":{"allow":"yes","ttl":20}"#)),
+        updated_contact_frame(a, b.replace(r#""allow":"yes""#, r#""allow":"always""#))] {
+        assert bad != frame
+        let observed = e.decode_event(r, bad)?
+        assert (try e.record_contact_update(chat, observed)) is .Err(_)
+        assert e.state == before
+    }
+    assert (try e.decode_event(r, updated_contact_frame(a, b.replace("profileId\":5", "profileId\":6")))) is .Err(_)
+    assert (try e.decode_event(r, frame.replace("userId\":7", "userId\":8"))) is .Err(_)
+    assert (try e.record_contact_update(roster_room(chat.session), valid)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    let later = e.begin_receive(chat.session)?
+    assert (try e.record_contact_update(chat, valid)) is .Err(.InvalidReceiver)
+    assert e.state == before
+    e.end_receive(later)?
+}
+
+test "contact refresh checks inherited timing against the bound profile before creating a local duration" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let inherited = metadata_direct(30, "").replace(r#""userPreferences":{"timedMessages":{"allow":"yes","ttl":30}}"#, r#""userPreferences":{}"#)
+        .replace(r#""type":"contact","preference":{"allow":"yes","ttl":30}"#, r#""type":"user","preference":{"allow":"yes"}"#)
+    let frame = updated_contact_frame(inherited, peer_time(60))
+    record_initial(mut e, chat, direct_info_frame(inherited))?
+    let r = e.begin_receive(chat.session)?
+    let unknown = e.decode_event(r, frame)?
+    assert (try e.record_contact_update(chat, unknown)) is .Err(.Unavailable)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    assert (try e.record_contact_update(chat, unknown)) is .Err(.StaleSession)
+    let event = e.decode_event(r, profile_observation(frame))?
+    assert e.record_contact_update(chat, event)? == .Applied
+    assert e.saved_contact(chat)?.timing is .Some(DirectTiming { source: .Contact, ttl_seconds: .Some(60), .. })
+    let update = e.decode_event(r, profile_observation(updated_contact_frame(peer_time(60), peer_time(90))))?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))?
+    assert (try e.record_contact_update(chat, update)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "contact refresh verifies peer permissions without changing local consent or authorizing a new connection" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let old = reaction_metadata("always", "yes", true, true)
+        .replace(r#""contactPreference":{"allow":"yes"}}}"#, r#""contactPreference":{"allow":"yes","ttl":30}}}"#)
+        .replace("\"profileId\":5", "\"profileId\":5,\"preferences\":$TIMING_30")
+    let updated = old.replace(r#""forUser":true,"forContact":true},"userPreference":{"type":"user""#, r#""forUser":false,"forContact":true},"userPreference":{"type":"user""#)
+        .replace(r#""contactPreference":{"allow":"yes"}},"timedMessages""#, r#""contactPreference":{"allow":"no"}},"timedMessages""#)
+        .replace("\"preferences\":{", "\"preferences\":{\"reactions\":{\"allow\":\"no\"},")
+    record_initial(mut e, chat, direct_info_frame(old))?
+    let access = ReactionAccess { chat, enabled: true }
+    let pending = e.prepare_reaction(access, 8, .Heart, true)?
+    let observed = e.decode_event(r, updated_contact_frame(old, updated))?
+    assert e.record_contact_update(chat, observed)? == .Applied
+    // The current permission is checked before the saved revision.
+    assert (try pending.command(e, access)) is .Err(.Unauthorized)
+    assert (try e.prepare_reaction(access, 8, .Heart, true)) is .Err(.Unauthorized)
+    let _ = e.review_received_reaction(r, chat, 8, 0)?
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

@@ -1,0 +1,100 @@
+namespace vena_core
+
+test "outgoing group link reopens complete and partial batches with a fresh roster and no replay write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        for partial in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-group-preview-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let result = group_link_reply(info, partial)
+            let first = LocalStore.open(dir, 915, key, .Create)?
+            let (old, pending, saved) = {
+                errdefer LocalStore.release(move first)
+                let group = first.transaction { mut e => try peer_setup(mut e, info, mention_roster("New")) }?
+                let r = first.transaction { mut e => try e.begin_receive(group.session) }?
+                let a = file_access(group)
+                let p = first.engine.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+                if partial {
+                    assert first.apply_messages(a, p, result)? is .Incomplete { .. }
+                    assert first.reconcile_messages(r, a, p, result, STORE_EVENT)? is .Applied { .. }
+                } else { assert first.apply_messages(a, p, result)? is .Accepted(_) }
+                let row = first.engine.item(group, 10)?
+                assert !std.json.encode(first.engine.state).contains("folder/")
+                first.end_receive(r)?
+                (a, p, row)
+            }
+            close_clean(move first)?
+            let next = LocalStore.open(dir, 915, key, .Existing)?
+            {
+                errdefer LocalStore.release(move next)
+                let s = next.transaction { mut e => try startup(mut e) }?
+                let group = roster_room(s)
+                let a = file_access(group)
+                assert next.engine.item(group, 10)? == saved && next.engine.file_transfer(group, 8)?.file_id == 91
+                assert ((try next.engine.item(group, 11)) is .Ok(_)) == !partial
+                assert (try next.apply_messages(old, pending, result)) is .Err(.StaleSession)
+                assert (try next.engine.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)) is .Err(.Unavailable)
+                let _ = next.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                let r = next.transaction { mut e => try e.begin_receive(s) }?
+                let p = next.engine.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+                let prior = std.sys.Fs.read(path)?
+                let changed = result.replace("Summary", "Changed")
+                assert (try next.apply_messages(a, p, changed)) is .Err(.InvalidItem)
+                if partial {
+                    let batch = SentBatch { item_ids: [10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+                    assert next.reconcile_messages(r, a, p, result, STORE_EVENT)? ==
+                        .Replay { batch, missing_indexes: [0], errors: [.Store] }
+                } else { assert next.apply_messages(a, p, result)? is .Replay(_) }
+                assert std.sys.Fs.read(path)? == prior && next.engine.item(group, 10)? == saved
+                next.end_receive(r)?
+            }
+            close_clean(move next)?
+        }
+    }
+}
+
+test "outgoing group link rejects changed sender body preview shared ID and edit evidence on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sent-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let first = LocalStore.open(dir, 916, key, .Create)?
+        let (original, row) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try peer_setup(mut e, info, mention_roster("New")) }?
+            let a = file_access(group)
+            let p = first.engine.prepare_messages(a, [.Link(addressed_link())], FILE_LIMIT, .None)?
+            assert first.apply_messages(a, p, support_batch(addressed_link_entry(info)))? is .Accepted(_)
+            (std.json.encode(first.engine.state), first.engine.item(group, 10)?)
+        }
+        close_clean(move first)?
+        let .Some(origin) = row.group_preview_origin else { fail LocalError.InvalidItem }
+        let .Some(binding) = row.forward_mentions else { fail LocalError.InvalidItem }
+        assert !original.contains(SAMPLE_URI) && !original.contains(PREVIEW) && !original.contains("private-alias")
+        let readonly = row.clone()
+        readonly.editable = false
+        readonly.group_edit_origin = .None
+        let received = readonly.clone()
+        received.direction = .GroupReceived(17)
+        for bad in [original.replace("Hi @New!", "Bye @New!"), original.replace("fake-10", "fake-11"),
+            original.replace("Summary", "Other"), original.replace(file_digest(SAMPLE_URI), file_digest("another")),
+            original.replace(origin, file_digest("forged")), original.replace(binding.source, file_digest("other")),
+            original.replace(std.json.encode(row), std.json.encode(readonly)),
+            original.replace(std.json.encode(row), std.json.encode(received)),
+            original.replace("viewed\":true", "viewed\":false"), original.replace("has_link\":true", "has_link\":false")] {
+            assert bad != original
+            publish_snapshot(path, 916, key.expose_bytes(), bad)?
+            let saved = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 916, key, .Existing)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == saved
+        }
+    }
+}

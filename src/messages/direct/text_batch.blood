@@ -1,0 +1,358 @@
+namespace vena_core
+
+pub const MAX_TEXT_BATCH_SIZE: u64 = 128
+pub const MAX_TEXT_COMMAND_BYTES: u64 = 1048576
+
+/// An in-memory request. Neither preparation nor formatting changes the outbox.
+pub struct PendingTextBatch {
+    priv chat: LocalChat
+    priv messages: Vec<ReviewedText>
+    priv source: Option<QuoteReview>
+    priv ttl: Option<i64>
+    priv require_untimed: bool = false
+    priv users: Option<UserRead> = .None
+    priv raw_owner: Option<Receiver> = .None
+    priv contact_revision: Option<u64> = .None
+    priv support: Option<MetadataRead> = .None
+    priv group: Option<GroupSendPolicy> = .None
+    priv command_text: str
+}
+
+/// Only Accepted adds history. No variant asserts delivery to a peer.
+@derive(Eq)
+pub enum TextBatchResult {
+    Accepted { item_ids: Vec<i64> }
+    Replay { item_ids: Vec<i64> }
+    Incomplete { requested: u64, returned: u64 }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+/// Plain text convenience path for an unquoted batch.
+pub fn LocalEngine.prepare_text(engine: LocalEngine, chat: LocalChat, messages: Vec<str>) -> PendingTextBatch fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    plain_text(engine, chat, messages, .None)?
+}
+
+/// Plain, unquoted support text requires a current reviewed group.
+pub fn LocalEngine.prepare_support_text(engine: LocalEngine, chat: LocalChat, messages: Vec<str>)
+    -> PendingTextBatch fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    if !is_support(chat.target) { fail .Unauthorized }
+    let review = support_send_review(engine, chat, .Message)?
+    if review is .None { fail .Unavailable }
+    plain_text(engine, chat, messages, move review)?
+}
+
+priv fn plain_text(engine: LocalEngine, chat: LocalChat, messages: Vec<str>, move support: Option<MetadataRead>)
+    -> PendingTextBatch fails { LocalError } {
+    if messages.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let composed: Vec<DirectText> = []
+    let bytes: u64 = 0
+    for text in messages {
+        if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        bytes += text.len()
+        if bytes > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+        composed.push(DirectText { text: text.clone() })
+    }
+    build_text(engine, chat, composed, .None, move support, .None)?
+}
+
+priv fn push_text_fields(mut out: std.bytes.Bytes, text: str, mentions: Vec<GroupMention>) fails { LocalError } {
+    if text.is_empty() { fail .InvalidRequest }
+    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let options = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str(r#"{"msgContent": {"type": "text", "text": "#)
+    std.json.push_str_with(mut out, text, options)
+    out.push_str("}")
+    put_mentions(mut out, mentions)?
+}
+
+priv struct ReviewedText {
+    text: str
+    quoted_item_id: Option<i64>
+    binding: Option<ForwardMentions>
+}
+
+priv fn put_text_message(mut out: std.bytes.Bytes, engine: LocalEngine, chat: LocalChat, message: DirectText)
+    -> ReviewedText fails { LocalError } {
+    push_text_fields(mut out, message.text, message.mentions)?
+    let binding = review_send_mentions(engine, chat, message.text, message.text, message.mentions)?
+    ReviewedText { text: message.text.clone(), quoted_item_id: message.quoted_item_id, binding }
+}
+
+/// Match api_send_text_message key order and json.dumps default escaping.
+/// The pinned multi-send path permits at most one quoted item in the batch.
+pub fn LocalEngine.prepare_composed_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>) -> PendingTextBatch fails { LocalError } {
+    compose_text(engine, chat, messages, .None)?
+}
+
+/// A positive TTL applies to every item. Reject results that omit or change it.
+pub fn LocalEngine.prepare_timed_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>, ttl_seconds: i64) -> PendingTextBatch fails { LocalError } {
+    compose_text(engine, chat, messages, .Some(ttl_seconds))?
+}
+
+priv fn compose_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>, ttl: Option<i64>) -> PendingTextBatch fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    build_text(engine, chat, messages, ttl, .None, .None)?
+}
+
+priv fn build_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>, ttl: Option<i64>,
+    move support: Option<MetadataRead>, post: Option<PublicSend>) -> PendingTextBatch fails { LocalError } {
+    if messages.is_empty() { fail .InvalidRequest }
+    if messages.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let out = std.bytes.Bytes.new()
+    let op = if chat.target is .Local(_) { "/_create" } else { "/_send" }
+    let arg = send_argument(chat, post)?
+    out.push_str("$op $arg")
+    if ttl is .Some(seconds) {
+        let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
+        out.push_str(" ttl=$seconds")
+    }
+    out.push_str(" json [")
+    let source: Option<QuoteReview> = .None
+    let reviewed: Vec<ReviewedText> = []
+    for i in 0..messages.len() {
+        let message = messages[i]
+        if i > 0 { out.push_str(", ") }
+        reviewed.push(put_text_message(mut out, engine, chat, message)?)
+        if message.quoted_item_id is .Some(id) {
+            if source is .Some(_) { fail .InvalidRequest }
+            source = .Some(review_quote(engine, chat, id)?)
+            out.push_str(r#", "quotedItemId": "#)
+            out.push_i64(id)
+        }
+        out.push_str("}")
+        if out.len() >= MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    }
+    out.push_str("]")
+    let command_text = out.to_str() catch { _ => fail .InvalidRequest }
+    let pending = PendingTextBatch { chat, messages: move reviewed, source, ttl, command_text, support: move support }
+    if pending.source is .Some(original) && original.snapshot.link_preview is .Some(_) {
+        let i = locate_chat(engine, chat)?
+        let stored = engine.state.chats[i]
+        check_saved_timing(engine, chat, stored)?
+        let (expected, _) = direct_send_timing(stored, ttl)?
+        pending.ttl = expected
+        pending.require_untimed = expected is .None
+        pending.contact_revision = .Some(metadata_revision(stored))
+        pending.users = .Some(engine.prepare_user_read()?)
+    }
+    pending
+}
+
+/// Sensitive controller text. Recheck the scope even when formatting a retry.
+pub fn PendingTextBatch.command(batch: PendingTextBatch, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = check_pending_text(batch, engine)?
+    batch.command_text.clone()
+}
+
+priv fn text_micros(value: str) -> i64 fails { LocalError } {
+    let stamp = std.time.parse_rfc3339(value) catch { _ => fail .InvalidItem }
+    // Round down to the containing microsecond on both sides of the epoch.
+    let us = stamp.ns / 1000
+    if stamp.ns < 0 && stamp.ns % 1000 != 0 { us - 1 } else { us }
+}
+
+// New sends start at revision zero. Edits retain the original quote and
+// can carry later outgoing statuses without authorizing any receipt effect.
+priv fn project_text(entry: ClientItem, source: Option<TextQuote>, edit: Option<u64>) -> LocalItem fails { LocalError } {
+    project_direct_text(entry, source, edit, .Send)?
+}
+
+@derive(Copy, Eq)
+priv enum TextProjection { Send, Receive, Forward }
+
+priv fn project_direct_text(entry: ClientItem, source: Option<TextQuote>, edit: Option<u64>, mode: TextProjection) -> LocalItem fails { LocalError } {
+    project_direct_content(entry, source, edit, mode, .None)?
+}
+
+priv fn project_direct_content(entry: ClientItem, source: Option<TextQuote>, edit: Option<u64>, mode: TextProjection,
+    preview: Option<str>, link_preview: Option<ReceivedLinkPreview> = .None) -> LocalItem fails { LocalError } {
+    let item = entry.item
+    let incoming = mode == .Receive
+    let group = !incoming && is_group(entry.chat.target)
+    let direction: HistoryDirection = if incoming { .DirectReceived } else if group { .GroupSent }
+        else if entry.chat.target is .Local(_) { .LocalSent } else { .DirectSent }
+    let kind: MsgContentTag = if link_preview is .Some(_) { .Link } else if preview is .Some(_) { .Image } else { .Text }
+    if entry.message_type != .Some(content_token(kind)) || item.direction != direction { fail .InvalidItem }
+    if kind == .Text {
+        let .Some(content) = item.record.get_view("content") else { fail .InvalidItem }
+        let .Some(message) = content.get_view("msgContent") else { fail .InvalidItem }
+        if message.len() != 2 { fail .Unsupported }
+    }
+    let .Some(body) = entry.message_text else { fail .InvalidItem }
+    if body != item.text { fail .InvalidItem }
+    if incoming {
+        if item.status != "rcvNew" && item.status != "rcvRead" { fail .InvalidItem }
+    } else if item.status != "sndNew" && (edit is .None || (item.status != "sndSent" && item.status != "sndRcvd")) {
+        fail .Unsupported
+    }
+    let meta = item.record.get("meta") catch { _ => fail .InvalidItem }
+    let revision = edit.unwrap_or(0)
+    if meta.get_view("itemEdited") is .Some(flag) {
+        if flag.as_bool() != .Some(revision > 0) { fail .Unsupported }
+    } else if edit is .Some(_) { fail .InvalidItem }
+    let editable = false
+    if meta.get_view("editable") is .Some(flag) {
+        let .Some(allowed) = flag.as_bool() else { fail .InvalidItem }
+        editable = allowed
+    }
+    if meta.get_view("itemDeleted") is .Some(_) { fail .Unsupported }
+    if mode == .Send && meta.get_view("itemForwarded") is .Some(_) { fail .Unsupported }
+    let forwarded = direct_attribution(meta)?
+    if group && editable && forwarded is .Some(_) { fail .InvalidItem }
+    // An ordinary note supplies no attribution. Forward matching checks
+    // the exact expected attribution for every source, including absence.
+    for key in ["userMention", "itemLive"] {
+        if meta.get_view(key) is .Some(flag) {
+            if flag.as_bool() != .Some(false) { fail .Unsupported }
+        }
+    }
+    if item.record.get_view("file") is .Some(_) { fail .Unsupported }
+    let .Some(mentions) = item.record.get_view("mentions") else { fail .InvalidItem }
+    if mentions.len() != 0 && !(entry.chat.target is .Group(_) && direction == .GroupSent) { fail .Unsupported }
+    let reactions = reaction_counts(item.record)?
+    if edit is .None && !reactions.is_empty() { fail .Unsupported }
+    let .Some(created) = meta.get_view("createdAt") else { fail .InvalidItem }
+    let .Some(time) = created.as_str() else { fail .InvalidItem }
+    let .Some(link) = meta.get_view("hasLink") else { fail .InvalidItem }
+    let .Some(has_link) = link.as_bool() else { fail .InvalidItem }
+    LocalItem {
+        item_id: item.item_id, direction, text: body.clone()
+        created_at: text_micros(time)?, item_ts: text_micros(item.timestamp)?
+        content: .Some(kind), has_link, viewed: !incoming, unread: incoming && item.status == "rcvNew"
+        shared_msg_id: shared_id(meta, "itemSharedMsgId")?
+        quote: if incoming { .None } else { project_quote(item, source)? }
+        received_quote: if incoming { incoming_quote(item)? } else { .None }
+        editable: editable && !group, edit_revision: revision
+        reactions, timer: direct_timer(meta)?, forwarded, link_preview: link_preview.clone()
+        forward_media: if preview is .Some(digest) { .Some(.Preview(digest.clone())) } else { .None }
+        forward_mentions: if mode == .Forward || mentions.len() != 0 { .None } else { literal_mentions(entry.chat, body) }
+    }
+}
+
+priv fn text_matches(message: ReviewedText, row: LocalItem) -> bool {
+    let quoted: Option<i64> = match row.quote {
+        .Some(snapshot) => .Some(snapshot.item_id)
+        .None => .None
+    }
+    message.text == row.text && message.quoted_item_id == quoted && message.binding == row.forward_mentions
+}
+
+priv fn text_rows(engine: LocalEngine, batch: PendingTextBatch, result: std.json.DocNode) -> (Vec<LocalItem>, Vec<u64>) fails { LocalError } {
+    let chat = batch.chat
+    if batch.support is .Some(_) { metadata_user(engine, chat.session, result)? }
+    if batch.users is .Some(_) || batch.group is .Some(_) {
+        metadata_user(engine, chat.session, result)?
+        if result.len() != 3 { fail .InvalidItem }
+    }
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > batch.messages.len() { fail .InvalidItem }
+    let items = sent_items(engine, chat, result, batch.group, true)?
+    if batch.source is .Some(original) && original.snapshot.link_preview is .Some(_) {
+        let _ = batch_link_previews(engine, chat, list, items, AttachmentLimits { max_bytes: 0 }, .DirectSent)?
+    }
+    let messages = batch.messages
+    let source: Option<TextQuote> = match batch.source {
+        .Some(review) => .Some(review.snapshot.clone())
+        .None => .None
+    }
+    let rows: Vec<LocalItem> = []
+    let positions: Vec<u64> = []
+    let seen: Map<i64, bool> = Map.new()
+    // Partial results retain the order of the successful inputs. Never
+    // assign a partial result to a particular occurrence of repeated text.
+    let next: u64 = 0
+    for i in 0..items.len() {
+        let row = project_text(items[i], source, .None)?
+        bind_sent_mentions(engine, items[i], mut row)?
+        bind_group_edit(engine, items[i], mut row, batch.group, .None)?
+        bind_public_send(engine, items[i], mut row, batch.group)?
+        if chat.target is .Local(_) {
+            check_new_note(items[i], row)?
+            if !rows.is_empty() && rows[0].created_at != row.created_at { fail .InvalidItem }
+        }
+        if batch.require_untimed && row.timer is .Some(_) { fail .InvalidItem }
+        if batch.ttl is .Some(seconds) {
+            let .Some(timer) = row.timer else { fail .InvalidItem }
+            if timer.ttl_seconds != seconds { fail .InvalidItem }
+        }
+        while next < messages.len() && !text_matches(messages[next], row) { next += 1 }
+        if next == messages.len() { fail .InvalidItem }
+        positions.push(next)
+        next += 1
+        validate_local_item(chat.target, row)?
+        if seen.contains(row.item_id) { fail .InvalidItem }
+        seen.insert(row.item_id, true)
+        rows.push(move row)
+    }
+    (rows, positions)
+}
+
+// Validate every collision before the first write. Index only the bounded
+// response and scan the stored history once, even for a full replay.
+priv fn insert_rows(mut stored: StoredChat, move rows: Vec<LocalItem>) -> TextBatchResult fails { LocalError } {
+    let indexes: Map<i64, u64> = Map.new()
+    let incoming: Map<str, bool> = Map.new()
+    let ids: Vec<i64> = []
+    for i in 0..rows.len() {
+        if !stored.retired_direct.is_empty() && rows[i].direction == .DirectReceived &&
+            rows[i].shared_msg_id is .Some(id) { incoming.insert(file_digest(id), true) }
+        indexes.insert(rows[i].item_id, i)
+        ids.push(rows[i].item_id)
+    }
+    for id in stored.retired_ids {
+        if indexes.contains(id) { fail .AlreadyExists }
+    }
+    check_retired_shared(stored, incoming, false)?
+    let found: u64 = 0
+    for old in stored.rows {
+        if indexes.lookup(old.item_id) is .Some(index) {
+            if old != rows[index] { fail .AlreadyExists }
+            found += 1
+        }
+    }
+    if found == rows.len() { return .Replay(ids) }
+    if found > 0 { fail .AlreadyExists }
+    if stored.rows.len() + rows.len() > MAX_CHAT_ROWS { fail .LimitExceeded }
+    let reorder = false
+    for row in move rows {
+        let n = stored.rows.len()
+        if n > 0 && earlier(stored.target, row, stored.rows[n - 1]) { reorder = true }
+        stored.rows.push(move row)
+    }
+    if reorder { sort_rows(mut stored) }
+    .Accepted(ids)
+}
+
+/// Supply the synchronous response for this request. A partial core result
+/// cannot identify which inputs failed, especially when text is repeated.
+pub fn LocalEngine.apply_text(mut engine: LocalEngine, batch: PendingTextBatch, envelope: str) -> TextBatchResult fails { LocalError } {
+    let chat = batch.chat
+    let i = check_pending_text(batch, engine)?
+    let doc = direct_document(envelope)?
+    let strict = batch.users is .Some(_) || batch.group is .Some(_)
+    if strict && doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "newChatItems") catch {
+        DirectFailure.Command(kind) => {
+            if strict { check_command_refusal(engine, chat.session, doc.root())? }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let (rows, _) = text_rows(engine, batch, result)?
+    if rows.len() < batch.messages.len() {
+        return .Incomplete { requested: batch.messages.len(), returned: rows.len() }
+    }
+    insert_rows(mut engine.state.chats[i], move rows)?
+}
+
+/// Expose success only after the whole local transaction has committed.
+pub fn LocalStore.apply_text(mut store: LocalStore, batch: PendingTextBatch, envelope: str) -> TextBatchResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_text(batch, envelope) }?
+}

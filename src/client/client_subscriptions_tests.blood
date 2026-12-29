@@ -1,0 +1,103 @@
+namespace vena_core
+
+test "subscribers share a bounded backlog, preserve waiter-owned messages and block before consuming new work" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let all = client.subscribe(engine, .None, 2)?
+    let messages = client.subscribe(engine, .Some("newChatItems"), 1)?
+    let first = client.wait_for(engine, .Reply(42), 10)?
+    let second = client.wait_for(engine, .Reply(42), 10)?
+    client.accepted(engine, first, 1)?
+    client.accepted(engine, second, 1)?
+    let frame = item_batch(received_entry("first"))
+    let result = deliver_sample(mut client, mut engine, delivery_input(r, frame, 2))?
+    assert result.report.claimed == 1 && client.buffered_bytes == frame.len()
+    assert client.buffer.len() == 1 && client.buffer[0].readers.len() == 2
+    let another = delivery_input(r, frame.replace("first", "next"), 3)
+    assert (try deliver_sample(mut client, mut engine, another)) is .Err(.PendingWork)
+    let connect = delivery_input(r, CONNECTED_EVENT, 3)
+    let _ = deliver_sample(mut client, mut engine, connect)?
+    assert client.buffer.len() == 2
+    client.pause(true)
+    let .Some(copy) = client.next_delivery(engine, all)? else { fail LocalError.UnknownItem }
+    assert copy.item(0)?.message_text == .Some("first")
+    let .Some(other) = client.next_delivery(engine, messages)? else { fail LocalError.UnknownItem }
+    assert other.envelope() == frame
+    assert client.buffered_bytes == CONNECTED_EVENT.len()
+    assert client.next_delivery(engine, messages)? is .None
+    assert (try deliver_sample(mut client, mut engine, another)) is .Err(.PendingWork)
+    client.pause(false)
+    assert (try client.dispatch(engine, copy, 3, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    assert (try client.dispatch(engine, result.event, 3, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    let observed: Vec<WaitTicket> = []
+    let accepted = client.receive(mut engine, another) { _, call =>
+        if call is .Candidate { wait, .. } { observed.push(wait.ticket) }
+        .Continue
+    }?
+    assert observed == [second] && accepted.report.claimed == 1
+    let .Some(connected) = client.next_delivery(engine, all)? else { fail LocalError.UnknownItem }
+    assert connected.tag() == "contactConnected"
+    assert client.unsubscribe(messages)? == 1
+    assert client.buffered_bytes == another.envelope.len()
+    assert client.unsubscribe(all)? == 1
+    assert client.buffer.is_empty() && client.buffered_bytes == 0
+    assert (try client.unsubscribe(all)) is .Err(.UnknownItem)
+    assert client.finish(mut engine)?.is_empty()
+}
+
+test "subscriber pressure preserves a service slot and a revoked private thread blocks the entire queued batch" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    let sub = client.subscribe(e, .None, 1)?
+    let private_item = item_entry(MEMBER, RECEIVED.replace("DIRECTION", r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#))
+    let entry = received_entry("plain")
+    let batch = e.decode_event(r, item_batch("$entry,$private_item"))?
+    let _ = client.dispatch(e, batch, 0) { _, _ => .Continue }?
+    let input = delivery_input(r, SERVICE_REQUEST, 1)
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.PendingWork)
+    let thread = LocalChat { session: r.session, target: .MemberSupport { group_id: 42, member_id: 17 } }
+    e.set_available(thread, false)?
+    assert (try client.next_delivery(e, sub)) is .Err(.Unavailable)
+    assert client.unsubscribe(sub)? == 1
+    let other = client.subscribe(e, .Some("serviceRequest"), 4)?
+    let _ = deliver_sample(mut client, mut e, input)?
+    let .Some(received) = client.next_delivery(e, other)? else { fail LocalError.UnknownItem }
+    let .Service(request) = received.effect() else { fail LocalError.InvalidRequest }
+    assert client.service_command(e, request, "{}")? == "/_service_response 7 r1 {}"
+    let _ = deliver_sample(mut client, mut e, delivery_input(r, SERVICE_REQUEST.replace("r1", "r2"), 2))?
+    let _ = client.finish(mut e)?
+    assert client.buffer.is_empty() && client.buffered_bytes == 0 && client.subscribers.is_empty()
+    let next = e.start_dispatch(r.session)?
+    assert (try next.next_delivery(e, other)) is .Err(.InvalidReceiver)
+    let _ = next.finish(mut e)?
+}
+
+test "subscriber count, retained envelope bytes and total events have independent limits" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    assert (try client.subscribe(e, .None, 0)) is .Err(.InvalidRequest)
+    assert (try client.subscribe(e, .None, 129)) is .Err(.InvalidRequest)
+    assert (try client.subscribe(e, .Some("notAnEvent"), 1)) is .Err(.Unsupported)
+    let first = client.subscribe(e, .Some("messageError"), 128)?
+    for _ in 1..32 { let _ = client.subscribe(e, .Some("contactConnected"), 128)? }
+    assert (try client.subscribe(e, .None, 8)) is .Err(.LimitExceeded)
+    let large = "sample"
+    for _ in 0..17 {
+        let part = large.clone()
+        large.push(part)
+    }
+    let alert = transfer_frame("messageError", "\"severity\":\"warn\",\"errorMessage\":\"$large\"")
+    let input = delivery_input(r, alert, 1)
+    for _ in 0..5 { let _ = deliver_sample(mut client, mut e, input)? }
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.PendingWork)
+    assert client.unsubscribe(first)? == 5 && client.buffered_bytes == 0
+    let another = client.subscribe(e, .Some("messageError"), 1)?
+    let connected = delivery_input(r, CONNECTED_EVENT, 1)
+    for _ in 0..128 { let _ = deliver_sample(mut client, mut e, connected)? }
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.PendingWork)
+    assert client.unsubscribe(another)? == 0
+    let _ = client.finish(mut e)?
+}

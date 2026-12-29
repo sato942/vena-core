@@ -1,0 +1,346 @@
+namespace vena_core
+
+/// The pinned JSON command parser accepts one known Unicode scalar.
+@derive(Copy, Eq, std.Json)
+pub enum DirectReaction { ThumbsUp, ThumbsDown, Smile, Laugh, Sad, Heart, Rocket, Check }
+
+pub fn DirectReaction.emoji(value: DirectReaction) -> str {
+    match value {
+        .ThumbsUp => "👍"
+        .ThumbsDown => "👎"
+        .Smile => "😀"
+        .Laugh => "😂"
+        .Sad => "😢"
+        .Heart => "❤"
+        .Rocket => "🚀"
+        .Check => "✅"
+    }
+}
+
+pub fn DirectReaction.parse(text: str) -> DirectReaction fails { LocalError } {
+    match text {
+        "👍" => .ThumbsUp
+        "👎" => .ThumbsDown
+        "😀" => .Smile
+        "😂" => .Laugh
+        "😢" => .Sad
+        "❤" => .Heart
+        "🚀" => .Rocket
+        "✅" => .Check
+        _ => fail .Unsupported
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DirectReactionCount {
+    pub reaction: DirectReaction
+    pub user_reacted: bool
+    pub total: u64
+}
+
+priv fn validate_reactions(counts: Vec<DirectReactionCount>) fails { LocalError } {
+    if counts.len() > 8 { fail .InvalidItem }
+    let own: u64 = 0
+    let peer: u64 = 0
+    for i in 0..counts.len() {
+        let count = counts[i]
+        if count.total == 0 || count.total > 2 || (!count.user_reacted && count.total == 2) { fail .InvalidItem }
+        if count.user_reacted { own += 1 }
+        if !count.user_reacted || count.total == 2 { peer += 1 }
+        for j in 0..i {
+            if counts[j].reaction == count.reaction { fail .InvalidItem }
+        }
+    }
+    if own > 3 || peer > 3 { fail .InvalidItem }
+}
+
+priv fn reaction_value(node: std.json.Value) -> DirectReaction fails { LocalError } {
+    if node.len() != 2 || nested_label(node, ["type"])? != "emoji" { fail .Unsupported }
+    DirectReaction.parse(nested_label(node, ["emoji"])?)?
+}
+
+priv fn reaction_counts(record: std.json.Value) -> Vec<DirectReactionCount> fails { LocalError } {
+    let .Some(list) = record.get_view("reactions") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > 8 { fail .InvalidItem }
+    let counts: Vec<DirectReactionCount> = []
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { fail .InvalidItem }
+        if entry.len() != 3 { fail .InvalidItem }
+        let .Some(reaction) = entry.get_view("reaction") else { fail .InvalidItem }
+        let .Some(mine) = entry.get_view("userReacted") else { fail .InvalidItem }
+        let .Some(number) = entry.get_view("totalReacted") else { fail .InvalidItem }
+        let .Some(user_reacted) = mine.as_bool() else { fail .InvalidItem }
+        let .Some(total) = number.as_u64() else { fail .InvalidItem }
+        counts.push(DirectReactionCount { reaction: reaction_value(reaction)?, user_reacted, total })
+    }
+    validate_reactions(counts)?
+    counts.sort_by { a, b => a.reaction.emoji().cmp(b.reaction.emoji()) }
+    counts
+}
+
+/// The trusted application supplies the current direct contact preference.
+@derive(Copy, Eq)
+pub struct ReactionAccess {
+    pub chat: LocalChat
+    pub enabled: bool
+}
+
+priv struct ReactionReview {
+    contact_revision: u64
+    users: UserRead
+    chat: LocalChat
+    original: LocalItem
+    file: Option<FileTransfer>
+}
+
+@derive(Copy, Eq)
+priv struct ReactionChoice {
+    reaction: DirectReaction
+    add: bool
+}
+
+pub struct PendingReaction {
+    priv review: ReactionReview
+    priv choice: ReactionChoice
+    priv raw_owner: Option<Receiver> = .None
+}
+
+@derive(Eq)
+pub enum DirectReactionResult {
+    Applied { item: LocalItem, sent_at: i64 }
+    Replay { item: LocalItem, sent_at: i64 }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn user_reacted(counts: Vec<DirectReactionCount>, reaction: DirectReaction) -> bool {
+    for count in counts {
+        if count.reaction == reaction { return count.user_reacted }
+    }
+    false
+}
+
+priv fn check_reaction_permission(engine: LocalEngine, chat: LocalChat, contact: DirectMetadata, by_user: bool)
+    fails { LocalError } {
+    if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+    if direct_actor_permission(engine, chat, contact, "reactions", by_user)? == .Some(false) { fail .Unauthorized }
+}
+
+priv fn reaction_chat(engine: LocalEngine, chat: LocalChat, by_user: bool) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    if engine.state.chats[i].metadata is .Some(data) && data.subject is .Direct(contact) {
+        check_reaction_permission(engine, chat, contact, by_user)?
+    }
+    i
+}
+
+priv fn reaction_time(row: LocalItem, now: Option<i64>) fails { LocalError } {
+    if row.timer is .Some(timer) && timer.delete_at is .Some(at) {
+        let .Some(clock) = now else { fail .InvalidRequest }
+        if clock >= at { fail .Unauthorized }
+    }
+}
+
+priv fn reaction_job(stored: StoredChat, row: LocalItem) -> Option<FileTransfer> fails { LocalError } {
+    let index = find_transfer(stored, row.item_id)
+    if row.direct_caption_origin is .Some(_) { check_direct_shared(stored, row)? }
+    if row.link_preview is .None { return mutation_file(stored, index, row)? }
+    if index is .Some(_) { fail .InvalidItem }
+    check_direct_shared(stored, row)?
+    .None
+}
+
+priv fn check_direct_shared(stored: StoredChat, row: LocalItem) fails { LocalError } {
+    // Direct changes address a shared message within this contact.
+    // A later row in the opposite direction could make that ambiguous.
+    let .Some(shared) = row.shared_msg_id else { fail .InvalidItem }
+    for other in stored.rows {
+        if other.item_id != row.item_id && other.shared_msg_id == row.shared_msg_id { fail .AlreadyExists }
+    }
+    if !stored.retired_direct.is_empty() {
+        let ids: Map<str, bool> = Map.new()
+        ids.insert(file_digest(shared), true)
+        check_retired_shared(stored, ids, false)?
+    }
+}
+
+priv fn review_reaction(engine: LocalEngine, chat: LocalChat, id: i64, by_user: bool, now: Option<i64>)
+    -> ReactionReview fails { LocalError } {
+    let i = reaction_chat(engine, chat, by_user)?
+    let original = engine.item(chat, id)?
+    if original.deleted_at is .Some(_) || original.shared_msg_id is .None { fail .InvalidItem }
+    if original.reaction_revision == std.u64.MAX { fail .LimitExceeded }
+    reaction_time(original, now)?
+    let file = reaction_job(engine.state.chats[i], original)?
+    ReactionReview { chat, original, file, users: engine.prepare_user_read()?
+        contact_revision: metadata_revision(engine.state.chats[i]) }
+}
+
+priv fn check_reaction_review(engine: LocalEngine, review: ReactionReview, by_user: bool)
+    -> (u64, u64) fails { LocalError } {
+    let i = reaction_chat(engine, review.chat, by_user)?
+    check_user_read(engine, review.users)?
+    let stored = engine.state.chats[i]
+    let j = find_row(stored, review.original.item_id)?
+    if review.contact_revision != metadata_revision(stored) || reaction_job(stored, stored.rows[j])? != review.file {
+        fail .StaleSession
+    }
+    (i, j)
+}
+
+pub fn LocalEngine.prepare_reaction(engine: LocalEngine, access: ReactionAccess, id: i64, reaction: DirectReaction,
+    add: bool) -> PendingReaction fails { LocalError } {
+    prepare_choice(engine, access, id, reaction, add, .None)?
+}
+
+/// A running expiration deadline requires the caller's clock at both
+/// preparation and formatting. Reacting never starts an unread timer.
+pub fn LocalEngine.prepare_reaction_at(engine: LocalEngine, access: ReactionAccess, id: i64, reaction: DirectReaction,
+    add: bool, now_us: i64) -> PendingReaction fails { LocalError } {
+    prepare_choice(engine, access, id, reaction, add, .Some(now_us))?
+}
+
+priv fn prepare_choice(engine: LocalEngine, access: ReactionAccess, id: i64, reaction: DirectReaction,
+    add: bool, now: Option<i64>) -> PendingReaction fails { LocalError } {
+    if !access.enabled { fail .Unauthorized }
+    let review = review_reaction(engine, access.chat, id, true, now)?
+    if user_reacted(review.original.reactions, reaction) == add { fail .InvalidRequest }
+    let own: u64 = 0
+    for count in review.original.reactions { if count.user_reacted { own += 1 } }
+    if add && own >= 3 { fail .LimitExceeded }
+    PendingReaction { review, choice: ReactionChoice { reaction, add } }
+}
+
+priv fn check_pending_reaction(engine: LocalEngine, access: ReactionAccess, pending: PendingReaction)
+    -> (u64, u64) fails { LocalError } {
+    if !access.enabled || access.chat != pending.review.chat { fail .Unauthorized }
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    check_reaction_review(engine, pending.review, true)?
+}
+
+pub fn PendingReaction.command(pending: PendingReaction, engine: LocalEngine, access: ReactionAccess) -> str fails { LocalError } {
+    reaction_command(pending, engine, access, .None)?
+}
+
+pub fn PendingReaction.command_at(pending: PendingReaction, engine: LocalEngine, access: ReactionAccess, now_us: i64)
+    -> str fails { LocalError } {
+    reaction_command(pending, engine, access, .Some(now_us))?
+}
+
+priv fn reaction_command(pending: PendingReaction, engine: LocalEngine, access: ReactionAccess, now: Option<i64>)
+    -> str fails { LocalError } {
+    let (i, j) = check_pending_reaction(engine, access, pending)?
+    let original = pending.review.original
+    if engine.state.chats[i].rows[j] != original { fail .InvalidItem }
+    reaction_time(original, now)?
+    let flag = if pending.choice.add { "on" } else { "off" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("/_reaction ${access.chat.target.command_arg()} ${original.item_id} $flag ")
+    out.push_str(r#"{"type": "emoji", "emoji": "#)
+    std.json.push_str_with(mut out, pending.choice.reaction.emoji(), std.json.PutStrOptions { escape_non_ascii: true })
+    out.push_str("}")
+    out.to_str() catch { _ => fail .InvalidRequest }
+}
+
+priv fn peer_reacted(counts: Vec<DirectReactionCount>, reaction: DirectReaction) -> bool {
+    for count in counts {
+        if count.reaction == reaction { return !count.user_reacted || count.total == 2 }
+    }
+    false
+}
+
+// A command result can refresh the peer totals. An incoming event has
+// authority over exactly one peer choice and no local choices.
+priv fn check_reaction_change(old: Vec<DirectReactionCount>, counts: Vec<DirectReactionCount>,
+    choice: ReactionChoice, by_user: bool) fails { LocalError } {
+    for reaction in [DirectReaction.ThumbsUp, .ThumbsDown, .Smile, .Laugh, .Sad, .Heart, .Rocket, .Check] {
+        let mine = user_reacted(old, reaction)
+        let theirs = peer_reacted(old, reaction)
+        let local_change = by_user && reaction == choice.reaction
+        let peer_change = !by_user && reaction == choice.reaction
+        if local_change && mine == choice.add { fail .InvalidItem }
+        if peer_change && theirs == choice.add { fail .InvalidItem }
+        let expected = if local_change { choice.add } else { mine }
+        if user_reacted(counts, reaction) != expected { fail .InvalidItem }
+        if !by_user {
+            let peer = if peer_change { choice.add } else { theirs }
+            if peer_reacted(counts, reaction) != peer { fail .InvalidItem }
+        }
+    }
+}
+
+pub fn LocalEngine.apply_reaction(mut engine: LocalEngine, access: ReactionAccess, pending: PendingReaction, envelope: str)
+    -> DirectReactionResult fails { LocalError } {
+    let indexes = check_pending_reaction(engine, access, pending)?
+    apply_reaction_result(mut engine, pending.review, indexes, .Some(pending.choice), envelope)?
+}
+
+priv fn apply_reaction_result(mut engine: LocalEngine, review: ReactionReview, indexes: (u64, u64),
+    requested: Option<ReactionChoice>, envelope: str) -> DirectReactionResult fails { LocalError } {
+    let (i, j) = indexes
+    let chat = review.chat
+    let current = engine.state.chats[i].rows[j]
+    let by_user = requested is .Some(_)
+    let replay = current != review.original
+    if replay && current.reaction_revision != review.original.reaction_revision + 1 { fail .InvalidItem }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "chatItemReaction") catch {
+        DirectFailure.Command(kind) => {
+            if replay || !by_user { fail .InvalidItem }
+            check_command_refusal(engine, chat.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if replay || !by_user { fail .InvalidItem }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(added) = result.get("added") else { fail .InvalidItem }
+    let .Some(add) = added.as_bool() else { fail .InvalidItem }
+    let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
+    only_fields(wrapper, ["chatInfo", "chatReaction"])?
+    if supplied_direct_contact(engine, chat, wrapper)? is .Some(contact) {
+        check_reaction_permission(engine, chat, contact, by_user)?
+    }
+    if review.original.link_preview is .Some(_) {
+        let _ = direct_contact_identity(engine, chat, wrapper, .None)?
+    }
+    if review.original.direct_caption_origin is .Some(_) { require_caption_identity(engine, chat, wrapper)? }
+    let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
+    only_fields(details, ["chatDir", "chatItem", "sentAt", "reaction"])?
+    let .Some(direction) = details.get("chatDir") else { fail .InvalidItem }
+    let actor = decode_direction(direction, chat.target) catch { _ => fail .InvalidItem }
+    let expected = if by_user { HistoryDirection.DirectSent } else { HistoryDirection.DirectReceived }
+    if direction.len() != 1 || actor != expected { fail .InvalidItem }
+    let .Some(value) = details.get("reaction") else { fail .InvalidItem }
+    let choice = ReactionChoice { reaction: reaction_value(value.to_value())?, add }
+    if requested is .Some(wanted) && choice != wanted { fail .InvalidItem }
+    let sent_at = text_micros(file_text(details, "sentAt")?)?
+    if by_user { reaction_time(review.original, .Some(sent_at))? }
+    let item = direct_record(details, chat)?
+    let counts = reaction_counts(item.record)?
+    check_reaction_change(review.original.reactions, counts, choice, by_user)?
+    let updated = review.original.clone()
+    updated.reactions = counts
+    updated.reaction_revision += 1
+    updated.last_reaction_at = .Some(sent_at)
+    if updated.link_preview is .Some(_) { check_link_record(details, item, updated)? }
+    else { check_stored_content(details, item, updated, review.file)? }
+    if replay {
+        if current != updated { fail .InvalidItem }
+        return .Replay { item: updated, sent_at }
+    }
+    validate_local_item(chat.target, updated)?
+    engine.state.chats[i].rows[j] = updated.clone()
+    .Applied { item: updated, sent_at }
+}
+
+pub fn LocalStore.apply_reaction(mut store: LocalStore, access: ReactionAccess, pending: PendingReaction, envelope: str) -> DirectReactionResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_reaction(access, pending, envelope) }?
+}

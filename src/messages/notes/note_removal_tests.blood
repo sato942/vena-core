@@ -1,0 +1,177 @@
+namespace vena_core
+
+test "note removal all four SDK tokens mean removal and never a mark under the explicit folder API" {
+    let modes: Vec<DirectDeleteMode> = [.Internal, .InternalMark, .Broadcast, .History]
+    let tokens = ["internal", "internalMark", "broadcast", "history"]
+    for i in 0..modes.len() {
+        let e = LocalEngine.new()
+        let folder = plain_notes(mut e)?
+        let r = e.begin_receive(folder.session)?
+        let raw = e.local_commands(r)?
+        let cmd = "/_delete item *42 11,13 ${tokens[i]}"
+        let p = e.prepare_note_removal(folder, [11, 13], modes[i])?
+        assert p.command(e, std.i64.MAX)? == cmd
+        let parsed = raw.prepare_note_removal(e, folder, cmd)?
+        assert parsed.command(e, 0)? == cmd
+        if modes[i] == .Internal {
+            assert raw.prepare_delete(e, folder, cmd, 0)?.command(e, 0)? == cmd
+        } else {
+            assert (try e.prepare_delete(folder, [11, 13], modes[i], 0)) is .Err(.Unsupported)
+            assert (try raw.prepare_delete(e, folder, cmd, 0)) is .Err(.Unsupported)
+        }
+        assert (try e.prepare_note_removal(text_chat(folder.session), [11], modes[i])) is .Err(.Unsupported)
+        assert (try raw.execute(mut e, cmd)) is .Err(.Unsupported)
+        let one = note_entry(11, "same")
+        let last = note_entry(13, "same")
+        let a = remove_entry(one)
+        let b = remove_entry(last)
+        let before = e.state.clone()
+        let response = deletion_response("$a,$b")
+        assert e.apply_delete(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.apply_delete(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        for bad in [deletion_response("$b,$a"), deletion_response("$a,$a"), deletion_response(mark_entry(one)),
+            deletion_response(remove_entry(text_entry(11, "same"))), response.replace("byUser\":true", "byUser\":false"),
+            response.replace("timed\":false", "timed\":true"), response.replace("userId\":7", "userId\":8"),
+            response.replace("noteFolderId\":42", "noteFolderId\":50"), response.replace("localSnd", "localRcv"),
+            response.replace("itemEdited\":false", "itemEdited\":true"), response.replace("same", "changed"),
+            response.replace("deletedChatItem\":", "toChatItem\":null,\"deletedChatItem\":"),
+            response.replace("byUser\":", "extra\":1,\"byUser\":")] {
+            assert bad != response && (try e.apply_delete(parsed, bad)) is .Err(_)
+            assert before == e.state
+        }
+        assert e.apply_delete(parsed, response)? == .Applied([.Removed(11), .Removed(13)])
+        assert e.apply_delete(p, response)? == .Replay { changes: [.Removed(11), .Removed(13)], missing: [] }
+        assert (try p.command(e, 0)) is .Err(.UnknownItem)
+        assert ids(e.history(read_page(folder, .Last(5)))?) == [12]
+        assert (try e.apply_text(e.prepare_notes(folder, ["same"])?, item_batch(one))) is .Err(.AlreadyExists)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "note removal validates both error batches before committing an ordered subset of edited text and media" {
+    let e = LocalEngine.new()
+    let folder = caption_folder(mut e)?
+    let r = e.begin_receive(folder.session)?
+    let edit = e.prepare_edit(folder, 18, "new")?
+    let _ = e.apply_edit(edit, note_update(18, "new"))?
+    let file = e.prepare_note_caption(folder, 8, "file caption", .File)?
+    let entry = caption_entry(8, 91, .File, "file caption")
+    let _ = e.apply_edit(file, edit_envelope("chatItemUpdated", entry))?
+    let p = e.prepare_delete(folder, [18, 13, 8, 14], .Internal, 0)?
+    let one = remove_entry(edited_note(note_entry(18, "new")))
+    let two = remove_entry(entry)
+    let three = remove_entry(note_file_entry(13, 93, .Image))
+    let reply = deletion_response("$one,$two")
+    let both: Vec<str> = [STORE_EVENT, AGENT_EVENT]
+    let before = e.state.clone()
+    for bad in [reply.replace("fileId\":91", "fileId\":95"), reply.replace("fileSize\":33", "fileSize\":31"),
+        reply.replace("folder/", "other/"), reply.replace("LOCAL", "XFTP"), reply.replace("sndStored", "sndComplete"),
+        reply.replace(entry, edited_note(note_entry(8, "file caption"))), reply.replace(entry, note_file_entry(8, 91, .File)),
+        reply.replace("file caption", "other caption")] {
+        assert bad != reply && (try e.reconcile_delete(r, p, bad, both)) is .Err(_)
+    }
+    assert (try e.reconcile_delete(r, p, reply, [STORE_EVENT])) is .Err(.InvalidItem)
+    assert (try e.reconcile_delete(r, p, reply, [FILE_ERRORS, AGENT_EVENT])) is .Err(.InvalidItem)
+    assert (try e.reconcile_delete(r, p, reply, [STORE_EVENT, AGENT_EVENT, STORE_EVENT])) is .Err(.InvalidRequest)
+    assert e.state == before
+    let result = e.reconcile_delete(r, p, reply, both)?
+    assert result.result == .Partial { changes: [.Removed(18), .Removed(8)], missing: [13, 14] }
+    assert result.errors == [.Store, .Agent]
+    assert e.reconcile_delete(r, p, reply, [FILE_ERRORS])?.result is .Replay { .. }
+    assert (try e.apply_delete(p, deletion_response("$one,$three,$two"))) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, MUTATION_COMMAND_ERROR)) is .Err(.InvalidItem)
+    let stored = e.state.chats[locate_chat(e, folder)?]
+    assert stored.edits.is_empty() && stored.retired_files == [91] && stored.retired_ids == [18, 8]
+    assert e.file_jobs(folder)?.len() == 3 && e.file_transfer(folder, 13)?.file_id == 93
+    let remaining = e.prepare_note_removal(folder, [13, 14], .History)?
+    let no_items = e.reconcile_delete(r, remaining, deletion_response(""), [FILE_ERRORS])?
+    assert no_items.result == .Partial { changes: [], missing: [13, 14] }
+    let a = file_access(folder)
+    let another = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    assert (try e.apply_attachments(a, another, item_batch(note_file_entry(60, 91, .File)))) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "note removal releases only the folder copy and never mutates the direct original or its file" {
+    let e = LocalEngine.new()
+    let pair = save_file_source(mut e)?
+    let access = media_pair(e, direct_notes(e, pair.source)?, [11], true)?
+    let ready = approve_media(e, access, [11], forward_plan(1, "11"))?
+    let _ = e.apply_forward(access, ready, 0, item_batch(saved_file_entry()))?
+    let folder = access.destination
+    let copy = e.prepare_forward_info(folder, 31, pair.source, 0)?
+    let original = e.item(pair.source, 11)?
+    let job = e.file_transfer(pair.source, 11)?
+    assert (try e.prepare_note_caption(folder, 31, "edit", .File)) is .Err(.Unauthorized)
+    let p = e.prepare_note_removal(folder, [31], .Broadcast)?
+    let result = deletion_response(remove_entry(saved_file_entry()))
+    assert (try e.apply_delete(p, result.replace("alias", "other"))) is .Err(.InvalidItem)
+    assert e.apply_delete(p, result)? == .Applied([.Removed(31)])
+    assert e.file_jobs(folder)?.is_empty()
+    assert e.item(pair.source, 11)? == original && e.file_transfer(pair.source, 11)? == job
+    assert (try copy.command(e, 0)) is .Err(.UnknownItem)
+    assert (try e.apply_forward(access, ready, 0, item_batch(saved_file_entry()))) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "note removal checks receive direction and read status even when local and direct IDs coincide" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let folder = note_folder(chat.session)
+    let row = LocalItem { item_id: 8, direction: .LocalReceived, text: "in", content: .Some(.Text),
+        item_ts: 1767225600000000, created_at: 1767225600000123, unread: true }
+    let _ = e.append(folder, row)?
+    let entry = as_note(text_entry(8, "in")).replace("localSnd", "localRcv").replace("sndNew", "rcvNew")
+        .replace("sndMsgContent", "rcvMsgContent")
+    let p = e.prepare_delete(folder, [8], .Internal, 0)?
+    let good = deletion_response(remove_entry(entry))
+    assert (try e.apply_delete(p, good.replace("rcvNew", "rcvRead"))) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, deletion_response(remove_entry(old_entry())))) is .Err(.InvalidItem)
+    assert e.apply_delete(p, good)? == .Applied([.Removed(8)])
+    assert e.item(chat, 8)?.text == "before" && e.history(read_page(folder, .Last(1)))?.items.is_empty()
+}
+
+test "note removal checks pending work bounds and stale reviews before command and result" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let p = e.prepare_note_removal(folder, [11], .Internal)?
+    let result = deletion_response(remove_entry(note_entry(11, "same")))
+    let invalid: Vec<Vec<i64>> = [[], [-1], [11, 11]]
+    for ids in invalid { assert (try e.prepare_note_removal(folder, ids, .Internal)) is .Err(.InvalidRequest) }
+    let ids: Vec<i64> = []
+    for _ in 0..=MAX_HISTORY_COUNT { ids.push(11) }
+    assert (try e.prepare_note_removal(folder, ids, .Internal)) is .Err(.LimitExceeded)
+    assert (try e.prepare_note_removal(folder, [11, 100], .Internal)) is .Err(.UnknownItem)
+    assert e.enqueue(folder, PendingItem { side: .Inbox, logical_id: 4, body: [1] })?
+    assert (try p.command(e, 0)) is .Err(.PendingWork)
+    assert (try e.apply_delete(p, result)) is .Err(.PendingWork)
+    assert e.acknowledge(folder, .Inbox, 4)?
+    e.delete_item(folder, 11)?
+    assert (try e.apply_delete(p, result)) is .Err(.InvalidItem)
+    let _ = e.activate(7)?
+    assert (try e.apply_delete(p, result)) is .Err(.StaleSession)
+}
+
+test "note removal rejects stale file reviews and partial overlap with another committed removal" {
+    let e = LocalEngine.new()
+    let folder = plain_media_notes(mut e)?
+    let p = e.prepare_note_removal(folder, [11, 12], .Internal)?
+    let one = remove_entry(note_file_entry(11, 101, .File))
+    let two = remove_entry(note_file_entry(12, 102, .Image))
+    let both = deletion_response("$one,$two")
+    let i = locate_chat(e, folder)?
+    let changed = e.clone()
+    changed.state.chats[i].files[0].size = 24
+    assert (try p.command(changed, 0)) is .Err(.StaleSession)
+    assert (try changed.apply_delete(p, both)) is .Err(.StaleSession)
+    assert changed.file_jobs(folder)?.len() == 2
+    let first = e.prepare_delete(folder, [11], .Internal, 0)?
+    assert e.apply_delete(first, deletion_response(one))? is .Applied(_)
+    let before = e.state.clone()
+    assert (try e.apply_delete(p, both)) is .Err(.InvalidItem)
+    assert before == e.state
+    assert (try e.apply_delete(p, deletion_response(two))) is .Err(.InvalidItem)
+    assert e.file_transfer(folder, 12)?.file_id == 102
+}

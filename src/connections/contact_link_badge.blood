@@ -1,0 +1,114 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum BadgeKind { Supporter, Legend, Investor }
+
+/// The reporting controller's classification. Never use this observation
+/// to authenticate a profile, grant a file limit or issue a credential.
+@derive(Copy, Eq)
+pub enum ReportedBadgeStatus { Active, Expired, ExpiredOld, Failed, UnknownKey }
+
+@derive(Eq)
+pub struct BadgeInfo {
+    pub kind: BadgeKind
+    pub expiry_ns: i64
+    pub extra: str
+}
+
+@derive(Eq)
+pub struct ReportedBadge {
+    pub info: BadgeInfo
+    pub status: ReportedBadgeStatus
+}
+
+/// An advertised presentation can be present without a display badge.
+/// Its opaque proof and header are intentionally absent from this view.
+@derive(Eq)
+pub struct LinkBadge {
+    pub info: BadgeInfo
+    pub key_index: i64
+    pub status: Option<ReportedBadgeStatus>
+}
+
+priv fn badge_info(node: std.json.DocNode) -> BadgeInfo fails { LocalError } {
+    only_fields(node, ["badgeType", "badgeExpiry", "badgeExtra"])?
+    let kind: BadgeKind = match contact_string(node, "badgeType")? {
+        "supporter" => .Supporter
+        "legend" => .Legend
+        "investor" => .Investor
+        _ => fail .Unsupported
+    }
+    let expiry = contact_string(node, "badgeExpiry")?
+    let instant = std.time.parse_rfc3339(expiry) catch { _ => fail .InvalidItem }
+    BadgeInfo { kind, expiry_ns: instant.ns, extra: contact_string(node, "badgeExtra")? }
+}
+
+priv fn reported_badge(node: std.json.DocNode) -> Option<ReportedBadge> fails { LocalError } {
+    let .Some(local) = node.get("localBadge") else { return .None }
+    only_fields(local, ["badge", "status"])?
+    let .Some(info) = local.get("badge") else { fail .InvalidItem }
+    let status: ReportedBadgeStatus = match contact_string(local, "status")? {
+        "active" => .Active
+        "expired" => .Expired
+        "expiredOld" => .ExpiredOld
+        "failed" => .Failed
+        "unknownKey" => .UnknownKey
+        _ => fail .Unsupported
+    }
+    .Some(ReportedBadge { info: badge_info(info)?, status })
+}
+
+priv fn contact_link_badge(details: std.json.DocNode, link: ConnectionLink) -> Option<LinkBadge> fails { LocalError } {
+    let .Some(data) = details.get("contactSLinkData_") else { return .None }
+    let .Some(profile) = data.get("profile") else { fail .InvalidItem }
+    if profile.get("localBadge") is .Some(_) || data.get("badge") is .Some(_) { fail .InvalidItem }
+    let shown = reported_badge(data)?
+    let .Some(proof) = profile.get("badge") else {
+        if shown is .Some(_) { fail .InvalidItem }
+        return .None
+    }
+    if link.short is .None { fail .InvalidItem }
+    only_fields(proof, ["badgeKeyIdx", "presHeader", "proof", "badgeInfo"])?
+    let index = contact_id_field(proof, "badgeKeyIdx")?
+    let _ = public_token(proof, "presHeader")?
+    let _ = public_token(proof, "proof")?
+    let .Some(advertised) = proof.get("badgeInfo") else { fail .InvalidItem }
+    let info = badge_info(advertised)?
+    let status: Option<ReportedBadgeStatus> = .None
+    if shown is .Some(local) {
+        if local.info != info { fail .InvalidItem }
+        status = .Some(local.status)
+    }
+    .Some(LinkBadge { info, key_index: index, status })
+}
+
+// Strip only the field validated on this side of the preview. Keep the
+// persistence and profile-edit allowlists unchanged.
+priv fn link_profile_fields(profile: std.json.DocNode, local: bool) -> str fails { LocalError } {
+    let key = if local { "localBadge" } else { "badge" }
+    if profile.get(key) is .None { return profile_fields(profile, local)? }
+    let clean = std.json.object()
+    let fields = profile.fields()
+    while fields.next(profile) is .Some(entry) {
+        if entry.key_str() != key { clean.push(entry.key_str(), entry.value.to_value()) }
+    }
+    let doc = direct_document(clean.finish().encode())?
+    profile_fields(doc.root(), local)?
+}
+
+// The two observations can straddle an expiry threshold. Require a
+// fresh plan on renewal, changed issuer knowledge or verification outcome.
+priv fn prepared_badge(link: Option<LinkBadge>, profile: std.json.DocNode)
+    -> Option<ReportedBadge> fails { LocalError } {
+    let shown = reported_badge(profile)?
+    if link is .Some(advertised) && advertised.status is .Some(before) {
+        let .Some(after) = shown else { fail .InvalidItem }
+        if after.info != advertised.info { fail .InvalidItem }
+        if after.status != before {
+            let aged = (before == .Active && (after.status == .Expired || after.status == .ExpiredOld)) ||
+                (before == .Expired && after.status == .ExpiredOld)
+            if !aged { fail .InvalidItem }
+        }
+    } else if shown is .Some(_) { fail .InvalidItem }
+    shown
+}

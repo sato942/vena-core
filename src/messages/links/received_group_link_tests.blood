@@ -1,0 +1,303 @@
+namespace vena_core
+
+priv fn room_preview(info: str, id: i64, body: str, kind: str = SAMPLE_VIDEO, image: str = PREVIEW) -> str {
+    let entry = link_entry(id, kind, image).replace("directRcv", "groupSnd").replace("\"look\"", std.json.encode(body))
+    origin_member(ordinary_reply(info, entry))
+}
+
+priv fn addressed_preview(info: str) -> str {
+    let entry = room_preview(info, 10, "See @Old!")
+    let part = mention_part("Old", "@Old")
+    with_mentions(entry, mention_key("Old", 18, "New"), "{\"text\":\"See \"},$part,{\"text\":\"!\"}")
+}
+
+priv fn group_preview_batch(info: str) -> str {
+    let link = addressed_preview(info)
+    let text = origin_text(info, false)
+    let offer = mention_offer(info, .Voice)
+    support_batch("$link,$text,$offer")
+}
+
+test "group preview keeps all content variants distinct from URL text and gives no file approval" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let plain = origin_text(info, false).replace("theirs", SAMPLE_URI).replace("hasLink\":false", "hasLink\":true")
+    let none = room_preview(info, 8, "", "", "")
+    let page = room_preview(info, 9, "page", r#"{"type":"page"}"#, "")
+    let image = room_preview(info, 10, "image", r#"{"type":"image"}"#)
+    let movie = room_preview(info, 11, "movie", r#"{"type":"video"}"#, "")
+    let clip = room_preview(info, 12, "clip")
+    let frame = support_batch("$plain,$none,$page,$image,$movie,$clip")
+    let event = e.decode_event(r, frame)?
+    assert event.items()[3].message_type == .Some("link")
+    assert (try event.file_offer(e, 3)) is .Err(_)
+    let saved = e.record_group_messages(chat, event, AttachmentLimits { max_bytes: 0 })?
+    assert saved.inserted == [7, 8, 9, 10, 11, 12] && saved.offers.is_empty()
+    let filter = read_page(chat, .Last(20))
+    filter.content = .Some(.Link)
+    let history = e.history(filter)?
+    assert ids(history) == saved.inserted && history.stats.unread_count == 0
+    assert e.history(read_page(chat, .Initial(20)))?.stats.unread_count == 6
+    assert history.items[0].content == .Some(.Text) && history.items[0].link_preview is .None
+    let kinds: Vec<Option<LinkPreviewContent>> = [.None, .Some(.Page), .Some(.Image), .Some(.Video(.None)), .Some(.Video(.Some(19)))]
+    for i in 0..kinds.len() {
+        let row = history.items[i+1]
+        assert row.group_preview_origin is .Some(_) && row.group_edit_origin is .Some(_)
+        assert row.content == .Some(.Link) && row.has_link && row.direction == .GroupReceived(17)
+        let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+        assert preview.matches_uri(SAMPLE_URI) && preview.title == "Title" && preview.description == "Summary"
+        assert preview.content == kinds[i] && preview.has_image() == (i == 2 || i == 4)
+        assert e.text_versions(chat, row.item_id)?[0].link_preview == row.link_preview
+        assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+        assert (try check_receipt(e, r, chat, row.item_id, .Approve)) is .Err(_)
+    }
+    filter.content = .Some(.Text)
+    assert ids(e.history(filter)?) == [7] && e.file_jobs(chat)?.is_empty()
+    assert (try e.group_forward_access(chat, chat, 1, true, [12], frame)) is .Err(_)
+    assert (try e.prepare_group_edit(chat, 12, "mine", [], 1)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+test "group preview takes the original mixed batch through middleware replay reads and independent receipt" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let frame = group_preview_batch(info)
+    let event = e.decode_event(r, frame)?
+    let pipeline = MessagePipeline {}
+    forward_layer(mut pipeline, event, 0, .Some(r#"{"type":"text","text":"callback only"}"#), .None)?
+    assert pipeline.edited[0].items()[0].message_text == .Some("callback only")
+    let result = e.record_group_messages(chat, pipeline.edited[0], FILE_LIMIT)?
+    assert result.inserted == [10, 7, 14] && result.offers == [AttachmentId { item_id: 14, file_id: 104 }]
+    let row = e.item(chat, 10)?
+    assert row.text == "See @Old!" && row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    assert row.link_preview is .Some(_) && !requires_file_job(row)
+    assert e.record_file_offer(event, 2, FILE_LIMIT)? is .Replay(_)
+    let slot = check_receipt(e, r, chat, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "local/incoming.bin", .None)?
+    assert e.mark_read(chat, [10, 14])? == 2
+    let previous = e.state.clone()
+    let replay = e.record_group_messages(chat, event, FILE_LIMIT)?
+    assert replay.replayed == [10, 7, 14] && replay.offers.is_empty() && e.state == previous
+    assert e.file_transfer(chat, 14)?.phase == .Requested && !e.item(chat, 10)?.unread
+    let more = room_preview(info, 13, "more").replace("rcvNew", "rcvRead")
+    let link = addressed_preview(info)
+    let next = e.decode_event(r, support_batch("$more,$link"))?
+    let overlap = e.record_group_messages(chat, next, FILE_LIMIT)?
+    assert overlap.inserted == [13] && overlap.replayed == [10] && !e.item(chat, 13)?.unread
+    let raw = std.json.encode(e.state)
+    assert !raw.contains("callback only") && !raw.contains(SAMPLE_URI) && !raw.contains(PREVIEW)
+    assert !raw.contains("private-alias") && !raw.contains("demo-token-18")
+    e.end_receive(r)?
+    assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "group preview checks sender permissions for formatted and split connection links without excluding ordinary web pages" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"},"files":{"enable":"off"}"#)
+    let info = support_actor("owner", profile)?
+    let group = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(group.session)?
+    let page = room_preview(info, 9, "https://example.invalid/page")
+    let normal = e.decode_event(r, support_batch(page))?
+    assert e.record_group_messages(group, normal, FILE_LIMIT)?.inserted == [9]
+    let before = e.state.clone()
+    let masked = room_preview(info, 10, "shown").replace("\"mentions\":{}",
+        r#""mentions":{},"formattedText":[{"format":{"type":"simplexLink"},"text":"shown"}]"#)
+    let reported = page.replace("\"hasLink\":true", "\"hasLink\":true,\"itemForwarded\":$REPORTED_LINK")
+    let plain = origin_text(info, false).replace("theirs", "simplex:/contact#/?v=1")
+    let combination = e.decode_event(r, support_batch("$page,$plain"))?
+    assert (try e.record_group_messages(group, combination, FILE_LIMIT)) is .Err(.Unauthorized)
+    for bad in [masked.clone(), reported, room_preview(info, 10, "s i m p l e x :/"),
+        room_preview(info, 10, "https://example.invalid/cont act#/?v=1"),
+        room_preview(info, 10, "h\u{a0}t t ps://example.invalid/i/#test"),
+        room_preview(info, 10, "https://example.invalid/G#group"),
+        room_preview(info, 10, "https://example.invalid/a#contact")] {
+        let rejected = e.decode_event(r, support_batch(bad))?
+        assert (try e.record_group_messages(group, rejected, FILE_LIMIT)) is .Err(.Unauthorized)
+    }
+    assert before == e.state
+    let elevated = roster_row(17).replace("\"member\"", "\"admin\"")
+    let _ = refresh_support(mut e, group.session, info, elevated)?
+    let allowed = e.decode_event(r, support_batch(masked.replace(roster_row(17), elevated)))?
+    assert e.record_group_messages(group, allowed, FILE_LIMIT)?.inserted == [10]
+    assert (try e.record_group_messages(group, normal, FILE_LIMIT)) is .Err(.StaleSession)
+    let observer = roster_row(17).replace("\"member\"", "\"observer\"")
+    let _ = refresh_support(mut e, group.session, info, observer)?
+    let wrong = e.decode_event(r, support_batch(page.replace(roster_row(17), observer)))?
+    assert (try e.record_group_messages(group, wrong, FILE_LIMIT)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+priv const GROUP_UNKNOWN_PREVIEW: str = r#"{"type":"future","parts":[9007199254740993,1.2500,"private-extension",false]}"#
+
+test "group preview preserves opaque tokens in native and generated content and rejects a changed replay" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let one = room_preview(info, 8, "same", GROUP_UNKNOWN_PREVIEW)
+    let wrapped = "{\"type\":\"unknown\",\"tag\":\"future\",\"json\":$GROUP_UNKNOWN_PREVIEW}"
+    let two = room_preview(info, 9, "same", wrapped)
+    let frame = support_batch("$two,$one")
+    let event = e.decode_event(r, frame)?
+    assert e.record_group_messages(chat, event, FILE_LIMIT)?.inserted == [9, 8]
+    for id in [8i64, 9] {
+        let .Some(p) = e.item(chat, id)?.link_preview else { fail LocalError.InvalidItem }
+        let .Some(.Unknown { tag, fingerprint }) = p.content else { fail LocalError.InvalidItem }
+        assert tag == "future" && valid_digest(fingerprint)
+    }
+    assert !std.json.encode(e.state).contains("private-extension")
+    let reordered = r#"{"parts":[9007199254740993,1.2500,"priv\u0061te-extension",false],"type":"future"}"#
+    let replay = e.decode_event(r, frame.replace(GROUP_UNKNOWN_PREVIEW, reordered))?
+    assert e.record_group_messages(chat, replay, FILE_LIMIT)?.replayed == [9, 8]
+    let offer = mention_offer(info, .Image)
+    let before = e.state.clone()
+    for bad in [one.replace("9007199254740993", "9007199254740992"), one.replace("1.2500", "1.25"),
+        one.replace("private-extension", "other"), one.replace("future", "sound"),
+        one.replace(SAMPLE_URI, "https://example.invalid/different"), one.replace("Title", "Other"),
+        one.replace(PREVIEW, ""), one.replace("rcvNew", "rcvRead"), one.replace("fake-8", "changed"),
+        one.replace("itemId\":8", "itemId\":17"), one.replace("Summary", "different")] {
+        assert bad != one
+        let changed = e.decode_event(r, support_batch("$offer,$bad"))?
+        assert (try e.record_group_messages(chat, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert before == e.state
+    }
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "group preview rejects malformed limits identities and mixed attachments before publishing a single row" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let link = room_preview(info, 10, "look")
+    let offer = mention_offer(info, .Image)
+    let text = origin_text(info, false)
+    let before = e.state.clone()
+    let mixed = e.decode_event(r, support_batch("$offer,$link,$text"))?
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_group_messages(chat, mixed, small)) is .Err(.LimitExceeded)
+    let single = e.decode_event(r, support_batch(link))?
+    assert (try e.record_group_messages(chat, single, small)) is .Err(.LimitExceeded)
+    assert (try e.record_group_messages(chat, single, AttachmentLimits { max_bytes: -1 })) is .Err(.InvalidRequest)
+    let large = AttachmentLimits { max_bytes: 33, max_preview_bytes: MAX_FILE_PREVIEW_BYTES + 1 }
+    assert (try e.record_group_messages(chat, mixed, large)) is .Err(.InvalidRequest)
+    for bad in [link.replace("hasLink\":true", "hasLink\":false"), link.replace("itemEdited\":false", "itemEdited\":true"),
+        link.replace("userMention\":false", "userMention\":true"), link.replace("itemEdited\":false", "itemEdited\":false,\"itemLive\":true"),
+        link.replace("itemEdited\":false", "itemEdited\":false,\"editable\":true"),
+        link.replace("itemEdited\":false", "itemEdited\":false,\"itemTimed\":{\"ttl\":30}"),
+        link.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        link.replace("mentions\":{}", "mentions\":{},\"file\":{}"), quoted_file_entry(link, SOURCE_QUOTE),
+        link.replace("text\":\"look\",\"preview", "text\":\"other\",\"preview"),
+        link.replace("duration\":19", "duration\":2147483648"), link.replace(SAMPLE_URI, "two tokens"),
+        link.replace("Title", std.text.repeat("x", MAX_LOCAL_TEXT_BYTES + 1)),
+        link.replace(PREVIEW, "data:image/png;base64,%%%"), link.replace("uri\":", "unexpected\":"),
+        link.replace("itemId\":10", "itemId\":7"), link.replace("fake-10", "file-7"),
+        link.replace(SAMPLE_VIDEO, r#"{"type":"unknown","tag":"sound","json":[]}"#),
+        link.replace("demo-token-17", "swapped"), link.replace("blockedByAdmin\":false", "blockedByAdmin\":true")] {
+        assert bad != link
+        let event = e.decode_event(r, support_batch("$text,$offer,$bad"))?
+        assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        assert before == e.state
+    }
+    let duplicate = e.decode_event(r, support_batch("$link,$link"))?
+    assert (try e.record_group_messages(chat, duplicate, FILE_LIMIT)) is .Err(.InvalidItem)
+    let fields = link.replace("title\":", "title\":\"other\",\"title\":")
+    assert (try e.decode_event(r, support_batch(fields))) is .Err(.Malformed)
+    assert before == e.state
+    let exact = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() }
+    assert e.record_group_messages(chat, mixed, exact)?.inserted == [12, 10, 7]
+    validate_state(e.state)?
+}
+
+test "group preview binds visible mentions and author scoped identifiers through changes and local removal" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let link = addressed_preview(info)
+    let local = room_preview(info, 11, "@Local").replace("userMention\":false", "userMention\":true")
+    let mine = with_mentions(local, mention_key("Local", 3, "Local"), mention_part("Local", "@Local"))
+    let literal = room_preview(info, 12, "contact@example.invalid")
+    let event = e.decode_event(r, support_batch("$mine,$link,$literal"))?
+    assert e.record_group_messages(chat, event, FILE_LIMIT)?.inserted == [11, 10, 12]
+    assert e.item(chat, 11)?.user_mention && e.history(read_page(chat, .Initial(20)))?.stats.unread_mentions == 1
+    assert e.item(chat, 12)?.forward_mentions is .Some(ForwardMentions { retained: .None, .. })
+    let saved = e.state.clone()
+    for bad in [link.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19"),
+        link.replace("displayName\":\"New", "displayName\":\"changed"), link.replace("formattedText", "missing"),
+        link.replace("memberName\":\"Old", "memberName\":\"changed"), mine.replace("userMention\":true", "userMention\":false"),
+        link.replace(roster_row(17), named_peer(19, "New"))] {
+        assert bad != link && bad != mine
+        let changed = e.decode_event(r, support_batch(bad))?
+        assert (try e.record_group_messages(chat, changed, FILE_LIMIT)) is .Err(_)
+        assert e.state == saved
+    }
+    let another = room_preview(info, 13, "same ID different member").replace("fake-13", "fake-10")
+        .replace(roster_row(17), named_peer(19, "New"))
+    let allowed = e.decode_event(r, support_batch(another))?
+    assert e.record_group_messages(chat, allowed, FILE_LIMIT)?.inserted == [13]
+    e.delete_item(chat, 10)?
+    assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    let fresh = e.decode_event(r, support_batch(link))?
+    assert e.record_group_messages(chat, fresh, FILE_LIMIT)?.inserted == [10]
+    let _ = refresh_support(mut e, chat.session, info, named_peer(19, "New"))?
+    assert (try e.record_group_messages(chat, fresh, FILE_LIMIT)) is .Err(.StaleSession)
+    assert (try e.text_versions(chat, 10)) is .Err(_)
+    assert e.item(chat, 10)?.link_preview is .Some(_)
+    validate_state(e.state)?
+}
+
+test "group preview keeps reported origins and missing shared IDs read only without creating a new authority" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let one = room_preview(info, 10, "unscoped").replace(",\"itemSharedMsgId\":\"fake-10\"", "")
+    let two = room_preview(info, 11, "credit").replace("\"hasLink\":true", "\"hasLink\":true,\"itemForwarded\":$REPORTED_LINK")
+    let event = e.decode_event(r, support_batch("$one,$two"))?
+    assert e.record_group_messages(chat, event, FILE_LIMIT)?.inserted == [10, 11]
+    assert e.item(chat, 10)?.shared_msg_id is .None
+    assert e.item(chat, 11)?.forwarded is .Some(.GroupLink(_))
+    for id in [10i64, 11] {
+        let row = e.item(chat, id)?
+        assert row.group_preview_origin is .Some(_) && row.group_edit_origin is .None && row.forward_anchor is .None
+        assert (try e.text_versions(chat, id)) is .Err(.Unauthorized)
+    }
+    let saved = e.state.clone()
+    let altered = e.decode_event(r, support_batch(two.replace("reported-link", "another-link")))?
+    assert (try e.record_group_messages(chat, altered, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.state == saved && !std.json.encode(e.state).contains("reported-link")
+    validate_state(e.state)?
+}
+
+test "group preview isolates the active account public posts private support and unrelated direct items" {
+    let e = LocalEngine.new()
+    let info = support_actor("owner", GROUP_SIMPLE)?
+    let member = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, member)?
+    let chat = roster_room(s)
+    e.register(text_chat(s), .None)?
+    let r = e.begin_receive(s)?
+    let page = room_preview(info, 10, "look").replace(roster_row(17), member)
+    let support = page.replace(ordinary_info(info), support_info(info, .Some(member.clone())))
+    let direct = link_entry(11, SAMPLE_VIDEO)
+    let before = e.state.clone()
+    let mixed = e.decode_event(r, support_batch("$page,$direct"))?
+    assert (try e.record_group_messages(chat, mixed, FILE_LIMIT)) is .Err(.Unauthorized)
+    let private_event = e.decode_event(r, support_batch(support))?
+    assert (try e.record_group_messages(chat, private_event, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_group_messages(private_thread(s), private_event, FILE_LIMIT)) is .Err(.Unsupported)
+    let other = support_batch(page).replace("agentUserId\":17", "agentUserId\":18")
+    assert (try e.decode_event(r, other)) is .Err(.WrongUser)
+    assert before == e.state
+    let public = LocalEngine.new()
+    let channel = channel_info("observer")?
+    let target = public_setup(mut public, channel)?
+    let receiver = public.begin_receive(target.session)?
+    let story = public_entry(channel, direct.replace("directRcv", "directSnd"))
+    let event = public.decode_event(receiver, support_batch(story))?
+    let prior = public.state.clone()
+    assert (try public.record_group_messages(target, event, FILE_LIMIT)) is .Err(.Unsupported)
+    assert prior == public.state && public.file_jobs(target)?.is_empty()
+}

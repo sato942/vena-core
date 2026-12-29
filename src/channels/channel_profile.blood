@@ -1,0 +1,137 @@
+namespace vena_core
+
+/// Complete replacement, including the caller-supplied public identity
+/// and short link. Keep this and its command out of persistent state.
+pub struct PublicGroupProfile {
+    priv base: GroupProfile
+    priv public_fields: PublicProfileFields
+    priv fields: str
+}
+
+pub fn PublicGroupProfile.parse(json: str) -> PublicGroupProfile fails { LocalError } {
+    if json.len() > 131072 { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    let node = doc.root()
+    let .Some(public) = node.get("publicGroup") else { fail .InvalidItem }
+    check_group_profile_size(node)?
+    PublicGroupProfile {
+        base: channel_base_profile(node)?, public_fields: public_profile_fields(public)?, fields: settings_json(node)?
+    }
+}
+
+pub fn PublicGroupProfile.json(profile: PublicGroupProfile) -> str { profile.fields.clone() }
+
+/// Access-only replacement. Optional pages and domain claims are cleared
+/// when omitted. Proof material is opaque and comes only from the caller.
+pub struct PublicAccessUpdate {
+    priv access: PublicGroupAccess
+    priv fields: str
+}
+
+pub fn PublicAccessUpdate.parse(json: str) -> PublicAccessUpdate fails { LocalError } {
+    if json.len() > 131072 { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    check_group_profile_size(doc.root())?
+    PublicAccessUpdate { access: public_access(doc.root())?, fields: settings_json(doc.root())? }
+}
+
+pub struct PublicAccessSettings {
+    pub page: Option<str> = .None
+    pub domain: Option<str> = .None
+    pub domain_web_page: bool = false
+    pub allow_embedding: bool = false
+}
+
+pub fn PublicAccessUpdate.settings(settings: PublicAccessSettings) -> PublicAccessUpdate fails { LocalError } {
+    let json = "{"
+    if settings.page is .Some(url) {
+        check_link_token(url)?
+        json.push("\"groupWebPage\":${std.json.encode(url)},")
+    }
+    if settings.domain is .Some(name) {
+        check_link_token(name)?
+        json.push("\"groupDomainClaim\":{\"domain\":${std.json.encode(name)}},")
+    }
+    json.push("\"domainWebPage\":${settings.domain_web_page},\"allowEmbedding\":${settings.allow_embedding}}")
+    PublicAccessUpdate.parse(json)?
+}
+
+pub fn PublicAccessUpdate.json(update: PublicAccessUpdate) -> str { update.fields.clone() }
+
+priv struct PublicProfileEdit {
+    access_only: bool
+    fields: str
+    access: Option<PublicGroupAccess>
+    link_revision: u64
+}
+
+// No separate owner-link lookup is needed to compare the advertised
+// link. If one has been made, never use a superseded or disputed review.
+priv fn profile_link_revision(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(links) = roster.links else { return 0 }
+    if !(reviewed_link_state(roster, chat.session.generation) is .Available { .. }) { fail .StaleSession }
+    links.revision
+}
+
+pub fn LocalEngine.prepare_public_group_profile(engine: LocalEngine, chat: LocalChat, profile: PublicGroupProfile)
+    -> PendingGroupProfile fails { LocalError } {
+    let read = group_profile_owner(engine, chat, true)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Some(prior) = data.public_group else { fail .Unavailable }
+    let proposed = profile.public_fields
+    if prior.kind != proposed.kind || prior.identity != proposed.identity || prior.link_digest != proposed.link_digest {
+        fail .Unauthorized
+    }
+    let name = group_profile_name(profile.base)?
+    if name != data.display_name { group_display_name(name)? }
+    let edit = PublicProfileEdit {
+        access_only: false, fields: profile.fields.clone(), access: proposed.access.clone()
+        link_revision: profile_link_revision(engine, chat)?
+    }
+    PendingGroupProfile { read: move read, profile: profile.base.clone(), public_edit: .Some(move edit) }
+}
+
+pub fn LocalEngine.prepare_public_group_access(engine: LocalEngine, chat: LocalChat, update: PublicAccessUpdate)
+    -> PendingGroupProfile fails { LocalError } {
+    let read = group_profile_owner(engine, chat, true)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Some(prior) = data.public_group else { fail .Unavailable }
+    // The link is saved only as a digest. Reject impossible sizes here
+    // and check the complete profile once it is supplied in the result.
+    let base = direct_document(prior.profile.fields)?
+    let access = direct_document(update.fields)?
+    let overhead = r#","publicGroup":{"groupType":"","groupLink":"","publicGroupId":"","publicGroupAccess":}"#
+    let kind_size: u64 = if prior.kind == .Channel { 7 } else { 5 }
+    let min_size = base.to_value().encode().len() + access.to_value().encode().len() + overhead.len() + kind_size + 44 + 1
+    if min_size + GROUP_INFO_OVERHEAD.len() > GROUP_INFO_LIMIT { fail .LimitExceeded }
+    let edit = PublicProfileEdit {
+        access_only: true, fields: update.fields.clone(), access: .Some(update.access.clone())
+        link_revision: profile_link_revision(engine, chat)?
+    }
+    PendingGroupProfile { read: read.clone(), profile: prior.profile.clone(), public_edit: .Some(move edit) }
+}
+
+priv fn claimed_domain(access: Option<PublicGroupAccess>) -> Option<str> {
+    if access is .Some(settings) { return settings.domain.clone() }
+    .None
+}
+
+priv fn check_public_edit(edit: PublicProfileEdit, profile: GroupProfile, before: ChatMetadata,
+    after: ChatMetadata, to: std.json.DocNode) fails { LocalError } {
+    let .Some(raw) = to.get("groupProfile") else { fail .InvalidItem }
+    check_group_profile_size(raw)?
+    let .Some(prior) = before.public_group else { fail .Unavailable }
+    let .Some(next) = after.public_group else { fail .InvalidItem }
+    if !prior.same_link(next) { fail .Unauthorized }
+    if !same_group_profile(next.profile, profile)? || next.access != edit.access { fail .InvalidItem }
+    // Only a changed, nonempty claim in the access command causes the
+    // controller to resolve the name and report success in this result.
+    let domain = claimed_domain(edit.access)
+    let expected = prior.reported_domain_verified
+    if claimed_domain(prior.access) != domain {
+        expected = if edit.access_only && domain is .Some(_) { .Some(true) } else { .None }
+    }
+    if next.reported_domain_verified != expected { fail .InvalidItem }
+}

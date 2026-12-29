@@ -1,0 +1,213 @@
+namespace vena_core
+
+/// Image data is a bounded preview supplied by the application. The library
+/// validates framing and encoding. It never decodes pixels or opens a source.
+@derive(Eq)
+pub enum AttachmentContent {
+    File
+    Image { preview: str }
+    Video { preview: str, seconds: i64 }
+    Voice { seconds: i64 }
+}
+
+pub struct AttachmentInput {
+    pub file_path: str
+    pub size: i64
+    pub text: str
+    pub content: AttachmentContent
+    pub quoted_item_id: Option<i64> = .None
+    pub mentions: Vec<GroupMention> = []
+}
+
+priv fn preview_digest(preview: str, limits: AttachmentLimits) -> str fails { LocalError } {
+    if preview.len() > limits.max_preview_bytes || preview.len() > MAX_FILE_PREVIEW_BYTES { fail .LimitExceeded }
+    let pair = preview.split_once(",") catch { _ => fail .InvalidItem }
+    let png = pair.before == "data:image/png;base64"
+    if !png && pair.before != "data:image/jpg;base64" && pair.before != "data:image/jpeg;base64" { fail .Unsupported }
+    let bytes = std.enc.base64_decode_vec_with(pair.after, .Standard, .Strict) catch { _ => fail .InvalidItem }
+    if png {
+        if bytes.len() < 8 || !std.crypto.ct_eq(bytes[0..8], [137, 80, 78, 71, 13, 10, 26, 10]) { fail .InvalidItem }
+    } else if bytes.len() < 3 || !std.crypto.ct_eq(bytes[0..3], [255, 216, 255]) { fail .InvalidItem }
+    file_digest(preview)
+}
+
+priv fn checked_preview(preview: str, limits: AttachmentLimits) -> Option<str> fails { LocalError } {
+    if preview.len() > limits.max_preview_bytes { fail .LimitExceeded }
+    .Some(preview.clone())
+}
+
+priv fn split_content(content: AttachmentContent, limits: AttachmentLimits) -> (MsgContentTag, Option<str>, Option<i64>) fails { LocalError } {
+    match content {
+        .File => (.File, .None, .None)
+        .Image(preview) => (.Image, checked_preview(preview, limits)?, .None)
+        .Video { preview, seconds } => (.Video, checked_preview(preview, limits)?, .Some(seconds))
+        .Voice(seconds) => (.Voice, .None, .Some(seconds))
+    }
+}
+
+priv fn voice_part(value: i64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+priv fn attachment_text(kind: MsgContentTag, text: str, duration: Option<i64>) -> str fails { LocalError } {
+    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if duration is .Some(n) { if n < 0 { fail .InvalidItem } }
+    if kind != .Voice { return text.clone() }
+    let .Some(seconds) = duration else { fail .InvalidItem }
+    let label = "voice message (${voice_part(seconds / 60)}:${voice_part(seconds % 60)})"
+    if !text.is_empty() { label.push("; $text") }
+    if label.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    label
+}
+
+priv fn check_voice_display(body: str, duration: Option<i64>) fails { LocalError } {
+    let prefix = attachment_text(.Voice, "", duration)?
+    if body != prefix && (!body.starts_with("$prefix; ") || body.len() <= prefix.len() + 2) { fail .InvalidItem }
+}
+
+priv fn source_basename(path: str) -> str fails { LocalError } {
+    if path.is_empty() || path.ends_with("/") || path.ends_with("\\") { fail .InvalidRequest }
+    if path.len() > 4096 { fail .LimitExceeded }
+    for c in path.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    let name = std.path.file_name_in(.Posix, path.replace("\\", "/")) catch { _ => fail .InvalidRequest }
+    file_component(name)?
+    name
+}
+
+priv fn file_protocol(file: std.json.DocNode) -> FileProtocol fails { LocalError } {
+    match file_text(file, "fileProtocol")? {
+        "XFTP" => .Xftp
+        "SMP" => .Smp
+        "LOCAL" => .Local
+        _ => fail .Unsupported
+    }
+}
+
+priv fn source_fingerprint(file: std.json.DocNode) -> Option<str> fails { LocalError } {
+    let .Some(source) = file.get("fileSource") else { return .None }
+    if source.get("cryptoArgs") is .Some(_) { fail .Unsupported }
+    let path = file_text(source, "filePath")?
+    let _ = source_basename(path)?
+    .Some(file_digest(path))
+}
+
+priv fn projected_content(message: std.json.DocNode, limits: AttachmentLimits) -> (MsgContentTag, Option<str>, Option<i64>) fails { LocalError } {
+    let kind: MsgContentTag = match file_text(message, "type")? {
+        "file" => .File
+        "image" => .Image
+        "video" => .Video
+        "voice" => .Voice
+        _ => fail .Unsupported
+    }
+    let preview: Option<str> = .None
+    let duration: Option<i64> = .None
+    if kind is .Image | .Video {
+        preview = .Some(preview_digest(file_text(message, "image")?, limits)?)
+    } else if message.get("image") is .Some(_) { fail .InvalidItem }
+    if kind is .Video | .Voice {
+        duration = .Some(file_number(message, "duration")?)
+    } else if message.get("duration") is .Some(_) { fail .InvalidItem }
+    let fields: u64 = match kind {
+        .File => 2
+        .Image | .Voice => 3
+        .Video => 4
+        _ => fail .Unsupported
+    }
+    if message.len() != fields { fail .Unsupported }
+    (kind, preview, duration)
+}
+
+priv fn project_attachment(entry: ClientItem, outgoing: bool, forwarding: bool, limits: AttachmentLimits, source: Option<TextQuote>,
+    unseen: bool = false)
+    -> (LocalItem, FileTransfer) fails { LocalError } {
+    let item = entry.item
+    if outgoing {
+        if !(item.direction is .DirectSent | .GroupSent | .LocalSent) || item.status != "sndNew" { fail .InvalidItem }
+    } else if !receiving(item.direction) || !(item.status == "rcvNew" || item.status == "rcvRead") { fail .InvalidItem }
+    let doc = direct_document(item.record.encode())?
+    let record = doc.root()
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    let expected_content = if outgoing { "sndMsgContent" } else { "rcvMsgContent" }
+    if file_text(content, "type")? != expected_content { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    let .Some(file) = record.get("file") else { fail .InvalidItem }
+    let .Some(status) = file.get("fileStatus") else { fail .InvalidItem }
+    if file.get("fileProhibited") is .Some(_) { fail .Unauthorized }
+    let expected = if outgoing { "sndStored" } else { "rcvInvitation" }
+    if file_text(status, "type")? != expected || status.len() != 1 { fail .InvalidItem }
+    let protocol = file_protocol(file)?
+    let local = item.direction == .LocalSent
+    if (protocol == .Local) != local || (outgoing && !local && protocol != .Xftp) { fail .Unsupported }
+    let size = file_number(file, "fileSize")?
+    if !outgoing && size <= 0 { fail .InvalidItem }
+    check_size(size, limits)?
+    let (kind, preview_hash, duration) = projected_content(message, limits)?
+    let body = file_text(message, "text")?
+    if item.text != attachment_text(kind, body, duration)? { fail .InvalidItem }
+    if meta.get("itemDeleted") is .Some(_) || file.get("fileExpires") is .Some(_) { fail .Unsupported }
+    let quote: Option<TextQuote> = .None
+    let received_quote: Option<ReceivedQuote> = .None
+    if outgoing { quote = project_quote(item, source)? }
+    else if item.direction == .DirectReceived { received_quote = incoming_quote(item)? }
+    else if record.get("quotedItem") is .Some(_) { fail .Unsupported }
+    if meta.get("itemTimed") is .Some(_) && !(item.direction is .DirectSent | .DirectReceived) { fail .Unsupported }
+    let fields = meta.to_value()
+    let forwarded = direct_attribution(fields)?
+    if outgoing && !forwarding && forwarded is .Some(_) { fail .Unsupported }
+    let file_id = file_number(file, "fileId")?
+    let forward_media: Option<ForwardMedia> = .None
+    let editable = false
+    if forwarded is .Some(_) {
+        if meta.get("editable") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+    } else if (local || forwarding || item.direction == .DirectSent) && meta.get("editable") is .Some(flag) {
+        let .Some(value) = flag.as_bool() else { fail .InvalidItem }
+        editable = value && item.direction != .GroupSent
+    }
+    if forwarded is .Some(_) || local || forwarding {
+        forward_media = .Some(.File(file_id))
+    }
+    let group_offer = !outgoing && entry.chat.target is .Group(_) && item.direction is .GroupReceived(_) | .ChannelReceived
+    let user_mention = false
+    if meta.get("userMention") is .Some(flag) {
+        let .Some(mentioned) = flag.as_bool() else { fail .InvalidItem }
+        if mentioned && !group_offer { fail .Unsupported }
+        user_mention = mentioned
+    }
+    let direct_update = unseen && entry.chat.target is .Direct(_) && item.direction == .DirectReceived
+    if unseen {
+        if outgoing || forwarding || (!direct_update && (!group_offer || !(item.direction is .GroupReceived(_)))) {
+            fail .Unsupported
+        }
+        only_fields(file, ["fileId", "fileName", "fileSize", "fileStatus", "fileProtocol"])?
+        if meta.get("userMention") is .None || !contact_flag(meta, "itemEdited")? { fail .InvalidItem }
+        if meta.get("editable") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+        if forwarded is .Some(_) { fail .Unsupported }
+    }
+    if meta.get("itemEdited") is .Some(edited) && edited.as_bool() != .Some(unseen) { fail .Unsupported }
+    if meta.get("itemLive") is .Some(live) && live.as_bool() != .Some(false) { fail .Unsupported }
+    let .Some(mentions) = record.get("mentions") else { fail .InvalidItem }
+    let .Some(reactions) = record.get("reactions") else { fail .InvalidItem }
+    if !reactions.is_array() || (!direct_update && reactions.len() != 0) { fail .Unsupported }
+    if mentions.len() != 0 && !group_offer && !(outgoing && entry.chat.target is .Group(_)) { fail .Unsupported }
+    let path_hash = source_fingerprint(file)?
+    if outgoing != (path_hash is .Some(_)) { fail .InvalidItem }
+    let item_id = item.item_id
+    let row = LocalItem {
+        item_id, direction: item.direction, content: .Some(kind), text: item.text.clone()
+        item_ts: text_micros(item.timestamp)?, created_at: text_micros(file_text(meta, "createdAt")?)?
+        has_link: contact_flag(meta, "hasLink")?, unread: item.status == "rcvNew", viewed: outgoing, user_mention
+        shared_msg_id: shared_id(fields, "itemSharedMsgId")?, quote, received_quote, forwarded, forward_media, editable, timer: direct_timer(fields)?
+        forward_mentions: if forwarding || mentions.len() != 0 { .None } else { literal_mentions(entry.chat, item.text) }
+        original_unseen: unseen, edit_revision: if unseen { 1 } else { 0 }
+        reactions: if direct_update { reaction_counts(item.record)? } else { [] }
+    }
+    let job = FileTransfer {
+        item_id, file_id, name: file_text(file, "fileName")?, size, kind, protocol
+        duration, preview_hash, path_hash, phase: if outgoing { .Stored } else { .Offered }
+    }
+    // Bind the group author or recovered direct origin before validation.
+    if !group_offer && !direct_update { validate_local_item(entry.chat.target, row)? }
+    validate_transfer(job, row)?
+    (row, job)
+}

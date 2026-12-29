@@ -1,0 +1,219 @@
+namespace vena_core
+
+priv fn caption_without_file(entry: str, id: i64) -> str {
+    let field = r#""file":{"fileId":ID,"fileName":"demo.bin","fileSize":33,"fileStatus":{"type":"rcvInvitation"},"fileProtocol":"XFTP"},"#
+    let file_id = id + 90
+    edited_note(entry.replace(field.replace("ID", "$file_id"), ""))
+}
+
+priv fn unseen_caption(info: str, kind: MsgContentTag, caption: str, offer: bool = false) -> str {
+    let entry = group_edit_offer(info, kind, caption)
+    if kind == .Voice && caption.is_empty() { entry = entry.replace("voice message (01:05); ", "voice message (01:05)") }
+    if offer { edited_note(entry) } else { caption_without_file(entry, media_info_id(kind)) }
+}
+
+priv fn recreated_detail(entry: str, display: str) -> str {
+    profile_observation(info_response(entry, note_version(16, display, "2026-01-01T00:00:00Z")))
+}
+
+test "missing group caption recovers the four media kinds without a file and keeps captions editable by the original author only" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = unseen_caption(info, kind, "caption")
+        let event = e.decode_event(r, group_change(entry))?
+        let read = e.prepare_missing_group_edit(group, id, event)?
+        let display = if kind == .Voice { "voice message (01:05); caption" } else { "caption" }
+        let reply = recreated_detail(entry, display)
+        let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+        assert row.original_unseen && row.unread && !row.editable && row.edit_revision == 1 && row.content == .Some(kind)
+        let .Some(media) = row.caption_media else { fail LocalError.InvalidItem }
+        assert media.kind == kind && row.text == display && !requires_file_job(row)
+        assert e.text_versions(group, id)?[0].stamp is .Some(VersionStamp { version_id: 16, .. })
+        assert (try e.append(group, row)) is .Err(.InvalidRequest)
+        assert (try check_receipt(e, r, group, id, .Approve)) is .Err(_)
+        assert (try e.group_forward_access(group, group, 1, true, [id], support_batch(entry))) is .Err(_)
+        assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+        let second = unseen_caption(info, kind, "second")
+        let next = e.decode_event(r, group_change(second))?
+        let pending = e.prepare_group_edit_check(group, id, next)?
+        let detail = profile_observation(displayed_captions(second, kind, "second"))
+        assert e.record_group_edit_check(pending, detail)? is .Success(.Updated(_))
+        let old = e.decode_event(r, group_change(entry))?
+        let delayed = e.prepare_group_edit_check(group, id, old)?
+        assert e.record_group_edit_check(delayed, detail)? is .Success(.Superseded(_))
+        let blank = e.decode_event(r, group_change(unseen_caption(info, kind, "")))?
+        assert e.record_group_edit(group, id, blank)? is .Updated(_)
+        assert e.record_group_edit(group, id, blank)? is .Replay(_)
+        assert e.text_versions(group, id)?.len() == 3
+        assert e.item(group, id)?.caption_media == row.caption_media && e.file_jobs(group)?.is_empty()
+        assert (try read.command(e)) is .Err(.AlreadyExists)
+    }
+    assert !std.json.encode(e.state).contains(PREVIEW)
+    validate_state(e.state)?
+}
+
+test "missing group caption requires one media identity author and mention map across reviews and later edits" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let entry = caption_without_file(mention_offer(info, .Video), 13)
+    let frame = group_change(entry)
+    let event = e.decode_event(r, frame)?
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: 8 }
+    assert (try e.prepare_missing_group_edit(group, 13, event, .Some(small))) is .Err(.LimitExceeded)
+    let line = "/_get item info #42 13"
+    let read = e.local_commands(r)?.prepare_missing_group_edit(e, group, event, line)?
+    assert read.command(e)? == line
+    let reply = recreated_detail(entry, "@Old")
+    let other = "data:image/jpeg;base64,/9j/"
+    let before = e.state.clone()
+    for bad in [reply.replace(PREVIEW, other), reply.replace("duration\":20", "duration\":21"),
+        reply.replace("demo-token-17", "replaced"), reply.replace("file-13", "other"),
+        reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"server\"]"),
+        reply.replace(mention_key("Old", 18, "New"), mention_key("Old", 19, "New")),
+        reply.replace(entry, edited_note(mention_offer(info, .Video))),
+        reply.replace("itemEdited\":true", "itemEdited\":false"), reply.replace("rcvNew", "rcvRead")] {
+        assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+    }
+    assert before == e.state
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    assert e.item(group, 13)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    let saved = e.state.clone()
+    for bad in [frame.replace(PREVIEW, other), frame.replace("duration\":20", "duration\":21"),
+        group_change(unseen_caption(info, .Video, "new", true)), frame.replace("file-13", "new")] {
+        let change = e.decode_event(r, bad)?
+        assert (try e.record_group_edit(group, 13, change)) is .Err(_)
+    }
+    assert e.state == saved
+    validate_state(e.state)?
+}
+
+test "missing group caption checks rendered voice durations empty captions and rich historical observations" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let voice = unseen_caption(info, .Voice, "")
+    let first = note_version(16, "voice message (01:05); caption", "2026-01-01T00:00:00Z")
+    let last = note_version(19, "voice message (01:05)", "2026-01-01T00:00:01Z")
+    let reply = profile_observation(info_response(voice, "$last,$first"))
+    let event = e.decode_event(r, group_change(voice))?
+    let read = e.prepare_missing_group_edit(group, 14, event)?
+    let rich = note_media_version(16, .Voice, "caption", "2026-01-01T00:00:00Z")
+    for old in [first.replace("01:05", "01:04"), first.replace("; caption", "; "),
+        first.replace("voice message (01:05); ", ""), rich.replace("65", "66")] {
+        assert (try e.record_missing_group_edit(read, reply.replace(first, old))) is .Err(_)
+    }
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    assert e.record_missing_group_edit(read, reply.replace(first, rich))? is .Success(.Replay(_))
+    let blank = unseen_caption(info, .File, "")
+    let change = e.decode_event(r, group_change(blank))?
+    let p = e.prepare_missing_group_edit(group, 11, change)?
+    assert e.record_missing_group_edit(p, recreated_detail(blank, ""))? is .Success(.Inserted(_))
+    let text = unseen_caption(info, .File, "filled")
+    let update = e.decode_event(r, group_change(text))?
+    let pending = e.prepare_group_edit_check(group, 11, update)?
+    let detail = profile_observation(displayed_captions(text, .File, "filled")).replace("caption", "")
+    assert e.record_group_edit_check(pending, detail)? is .Success(.Updated(_))
+    assert e.text_versions(group, 11)?[1].text.is_empty()
+    validate_state(e.state)?
+}
+
+test "missing group caption accepts an explicit matching invitation with limits without granting consent" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = unseen_caption(info, kind, "second", true)
+        let event = e.decode_event(r, group_change(entry))?
+        assert (try e.prepare_missing_group_edit(group, id, event)) is .Err(.Unsupported)
+        assert (try e.prepare_missing_group_edit(group, id, event, .Some(AttachmentLimits { max_bytes: 32 }))) is .Err(.LimitExceeded)
+        let line = "/_get item info #42 $id"
+        let read = e.local_commands(r)?.prepare_missing_group_edit(e, group, event, line, .Some(FILE_LIMIT))?
+        let reply = profile_observation(displayed_captions(entry, kind, "second"))
+        let display = if kind == .Voice { "voice message (01:05); second" } else { "second" }
+        let before = e.state.clone()
+        for bad in [recreated_detail(entry, display), reply.replace("demo.bin", "other.bin"),
+            reply.replace("fileSize\":33", "fileSize\":32"), reply.replace("rcvInvitation", "rcvComplete"),
+            reply.replace("XFTP", "SMP"), reply.replace(entry, unseen_caption(info, kind, "second"))] {
+            assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+        }
+        assert e.state == before
+        let detail = reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"server.invalid\"]")
+        let .Success(.Inserted(row)) = e.record_missing_group_edit(read, detail)? else { fail LocalError.InvalidItem }
+        assert row.original_unseen && row.edit_revision == 2 && row.caption_media is .None && requires_file_job(row)
+        let job = e.file_transfer(group, id)?
+        assert job.phase == .Offered && job.file_id == id + 90 && job.path_hash is .None
+        assert e.record_missing_group_edit(read, detail)? is .Success(.Replay(_))
+        let update = e.decode_event(r, group_change(unseen_caption(info, kind, "later", true)))?
+        assert e.record_group_edit(group, id, update)? is .Updated(_)
+        assert e.file_transfer(group, id)? == job
+    }
+    assert e.file_jobs(group)?.len() == 4 && !std.json.encode(e.state).contains("server.invalid")
+    validate_state(e.state)?
+}
+
+test "missing group caption uses the sender's separate voice file and link permissions even when the viewer owns the group" {
+    for voice in [true, false] {
+        let e = LocalEngine.new()
+        let fields = if voice { r#""files":{"enable":"on","role":"admin"},"voice":{"enable":"on","role":"member"}"# }
+            else { r#""files":{"enable":"on","role":"member"},"voice":{"enable":"off"}"# }
+        let profile = send_profile("$fields,\"simplexLinks\":{\"enable\":\"on\",\"role\":\"admin\"}")
+        let info = support_actor("owner", profile)?
+        let (group, r) = missing_group_setup(mut e, info)?
+        for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+            for offered in [true, false] {
+                let id = media_info_id(kind)
+                let entry = unseen_caption(info, kind, "second", offered)
+                let event = e.decode_event(r, group_change(entry))?
+                let result = try e.prepare_missing_group_edit(group, id, event, .Some(FILE_LIMIT))
+                if voice != (kind == .Voice) {
+                    assert result is .Err(.Unauthorized)
+                    continue
+                }
+                let .Ok(read) = result else { fail LocalError.InvalidItem }
+                let bad = profile_observation(displayed_captions(entry, kind, "second")).replace("caption", "simplex:/")
+                assert (try e.record_missing_group_edit(read, bad)) is .Err(.Unauthorized)
+                let link = e.decode_event(r, group_change(entry.replace("second", "http://example.invalid")))?
+                assert (try e.prepare_missing_group_edit(group, id, link, .Some(FILE_LIMIT))) is .Err(.Unauthorized)
+            }
+        }
+        assert e.file_jobs(group)?.is_empty()
+        validate_state(e.state)?
+    }
+}
+
+test "missing group caption cannot reuse a live or retired file ID or reset a pending receipt" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let entry = unseen_caption(info, .Image, "second", true)
+    let frame = group_change(entry)
+    let reply = profile_observation(displayed_captions(entry, .Image, "second"))
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 12, event, .Some(FILE_LIMIT))?
+    let other = unseen_caption(info, .File, "second", true).replace("fileId\":101", "fileId\":102")
+    let conflict = e.decode_event(r, group_change(other))?
+    let rival = e.prepare_missing_group_edit(group, 11, conflict, .Some(FILE_LIMIT))?
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    assert (try rival.command(e)) is .Err(.AlreadyExists)
+    assert (try e.prepare_missing_group_edit(group, 11, conflict, .Some(FILE_LIMIT))) is .Err(.AlreadyExists)
+    assert (try e.delete_item(group, 12)) is .Err(.PendingWork)
+    let slot = check_receipt(e, r, group, 12, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/destination.bin", .None)?
+    let saved = e.state.clone()
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.StaleSession)
+    assert e.state == saved && e.file_transfer(group, 12)?.phase == .Requested
+    let complete = entry.replace("rcvInvitation", "rcvComplete")
+    let result = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert e.observe_file(r, group, 12, .Event, result)?
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.StaleSession)
+    assert e.file_transfer(group, 12)?.phase == .Completed
+    e.delete_item(group, 12)?
+    let fresh = e.decode_event(r, frame)?
+    assert (try e.prepare_missing_group_edit(group, 12, fresh, .Some(FILE_LIMIT))) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}

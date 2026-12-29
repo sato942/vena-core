@@ -1,0 +1,145 @@
+namespace vena_core
+
+priv fn original_direct_media(kind: MsgContentTag) -> str {
+    direct_caption_entry(kind, "caption", false)
+}
+
+priv fn marked_media(entry: str) -> str {
+    let changed = entry.replace(r#""editable":true"#, r#""editable":false"#)
+    if !changed.contains("\"editable\":") {
+        changed = changed.replace(r#""hasLink":false"#, r#""hasLink":false,"editable":false"#)
+    }
+    changed.replace(r#""hasLink":false"#, r#""hasLink":false,"deletable":false,"itemDeleted":{"type":"deleted","chatType":"direct","deletedTs":"1970-01-01T00:00:01Z"}"#)
+}
+
+priv fn media_mark(entry: str) -> str {
+    "{\"deletedChatItem\":$entry,\"toChatItem\":${marked_media(entry)}}"
+}
+
+test "direct media deletion mixes text and all four kinds and retires both identities" {
+    let e = LocalEngine.new()
+    let pair = sent_captions(mut e)?
+    let chat = pair.source
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let ids: Vec<i64> = [13, 8, 12, 14, 11]
+    let p = e.prepare_delete(chat, ids, .Internal, 0)?
+    let command = "/_delete item @42 13,8,12,14,11 internal"
+    assert p.command(e, 0)? == command
+    let parsed = raw.prepare_delete(e, chat, command, 0)?
+    assert (try raw.prepare_delete(e, chat, command.replace("@42", "@43"), 0)) is .Err(.Unauthorized)
+    assert (try raw.prepare_delete(e, chat, command.replace("internal", "history"), 0)) is .Err(.Unsupported)
+    let v = remove_entry(original_direct_media(.Video))
+    let t = remove_entry(old_entry())
+    let i = remove_entry(original_direct_media(.Image))
+    let a = remove_entry(original_direct_media(.Voice))
+    let f = remove_entry(original_direct_media(.File))
+    let response = deletion_response("$v,$t,$i,$a,$f")
+    let before = e.state.clone()
+    assert (try e.delete_item(chat, 13)) is .Err(.PendingWork)
+    assert (try e.clear_history(chat)) is .Err(.PendingWork)
+    assert e.apply_delete(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_delete(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [deletion_response("$v,$i,$t"), deletion_response("$i,$i"), response.replace("fileId\":101", "fileId\":102"),
+        response.replace("folder/", "else/"), response.replace("demo.bin", "else.bin"), response.replace("file-13", "file-14"),
+        response.replace("fileSize\":33", "fileSize\":31"), response.replace("duration\":65", "duration\":23"),
+        response.replace(PREVIEW, "data:image/jpg;base64,/9j/"), response.replace("sndStored", "sndCancelled"),
+        response.replace("XFTP", "SMP"), response.replace("contactId\":42", "contactId\":43"),
+        response.replace("fileStatus\":", "fileProhibited\":true,\"fileStatus\":"),
+        response.replace("deletedChatItem\":", "extra\":true,\"deletedChatItem\":"),
+        response.replace("timed\":false", "timed\":true"), response.replace("byUser\":true", "byUser\":false"),
+        response.replace("fileName\":", "fileExpires\":123,\"fileName\":")] {
+        assert response != bad && (try e.apply_delete(parsed, bad)) is .Err(_)
+        assert before == e.state
+    }
+    let effects: Vec<DeletionEffect> = [.Removed(13), .Removed(8), .Removed(12), .Removed(14), .Removed(11)]
+    assert e.apply_delete(parsed, response)? == .Applied(effects.clone())
+    assert e.apply_delete(p, response)? == .Replay { changes: effects, missing: [] }
+    assert (try p.command(e, 0)) is .Err(.UnknownItem)
+    assert e.file_jobs(chat)?.is_empty() && e.item(chat, 7)?.text == "source"
+    let stored = e.state.chats[locate_chat(e, chat)?]
+    assert stored.retired_ids == ids && stored.retired_files == [101, 102, 103, 104]
+    let other = file_access(pair.destination)
+    let send = e.prepare_attachments(other, [media_input(.File)], FILE_LIMIT)?
+    let reused = item_batch(media_entry(51, 101, "sndStored").replace("contactId\":42", "contactId\":43"))
+    assert (try e.apply_attachments(other, send, reused)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    assert (try e.apply_delete(parsed, response)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct media deletion marks stop active jobs and retain only the last caption until removal" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let pending = e.prepare_delete(chat, [12], .InternalMark, 0)?
+    let change = e.prepare_direct_caption(chat, 12, "new", .Image(PREVIEW), 0)?
+    let edited = direct_caption_entry(.Image, "new", true)
+    let reply = edit_envelope("chatItemUpdated", edited)
+    assert e.apply_edit(change, reply)? is .Updated(_)
+    let info = e.prepare_item_info(chat, 12)?
+    assert e.record_item_info(info, caption_info(edited, .Image, "new"))? is .Versions(_)
+    assert (try pending.command(e, 0)) is .Err(.InvalidItem)
+    let p = e.prepare_delete(chat, [12], .InternalMark, 0)?
+    let response = deletion_response(media_mark(edited))
+    let previous = e.state.clone()
+    let after = marked_media(edited)
+    for bad in [response.replace(after, after.replace("fileId\":102", "fileId\":104")),
+        response.replace(after, after.replace(PREVIEW, "data:image/jpg;base64,/9j/")),
+        response.replace(after, after.replace("sndStored", "sndCancelled")),
+        response.replace("editable\":false", "editable\":true"), response.replace("deletable\":false", "deletable\":true"),
+        response.replace("deletedTs", "other"), deletion_response(remove_entry(edited))] {
+        assert bad != response && (try e.apply_delete(p, bad)) is .Err(_)
+        assert previous == e.state
+    }
+    assert e.apply_delete(p, response)? == .Applied([.Marked { item_id: 12, deleted_at: 1000000 }])
+    assert e.apply_delete(p, response)? is .Replay { .. }
+    assert e.file_transfer(chat, 12)?.phase == .StoppedByDeletion
+    let marked = e.item(chat, 12)?
+    assert marked.deleted_at == .Some(1000000) && marked.text == "new" && marked.edit_revision == 1 && !marked.editable
+    assert e.state.chats[locate_chat(e, chat)?].edits.is_empty()
+    assert (try e.text_versions(chat, 12)) is .Err(.InvalidItem)
+    assert (try e.prepare_delete(chat, [12], .Broadcast, 0)) is .Err(.InvalidItem)
+    assert (try e.apply_edit(change, reply)) is .Err(_)
+    assert (try e.cancel_file(r, chat, 12)) is .Err(.Unavailable)
+    assert (try e.observe_file(r, chat, 12, .Event, send_progress(4, 33))) is .Err(.Unavailable)
+    assert (try e.prepare_reply(chat, 12, "later")) is .Err(.InvalidItem)
+    validate_state(e.state)?
+    let remove = e.prepare_delete(chat, [12], .Internal, 0)?
+    let stopped = after.replace("sndStored", "sndCancelled")
+    let gone = deletion_response(remove_entry(stopped))
+    assert e.apply_delete(remove, gone)? == .Applied([.Removed(12)])
+    assert e.apply_delete(remove, gone)? is .Replay { .. }
+    assert (try e.apply_delete(p, response)) is .Err(_)
+    assert e.file_jobs(chat)?.len() == 3
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "direct media deletion partial error pairing changes only the matching subsequence" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_delete(chat, [11, 8, 13, 14], .Broadcast, 0)?
+    let text = media_mark(old_entry())
+    let voice = media_mark(original_direct_media(.Voice))
+    let short = deletion_response("$text,$voice")
+    let before = e.state.clone()
+    let file = e.file_transfer(chat, 11)?
+    let mixed = deletion_response("$text,${remove_entry(original_direct_media(.Voice))}")
+    assert (try e.apply_delete(p, mixed)) is .Err(.InvalidItem)
+    assert (try e.reconcile_delete(r, p, short, [STORE_EVENT])) is .Err(.InvalidItem)
+    assert e.state == before
+    let applied = e.reconcile_delete(r, p, short, [STORE_EVENT, AGENT_EVENT])?
+    assert applied.errors == [.Store, .Agent]
+    let changes: Vec<DeletionEffect> = [.Marked { item_id: 8, deleted_at: 1000000 }, .Marked { item_id: 14, deleted_at: 1000000 }]
+    assert applied.result == .Partial { changes: changes.clone(), missing: [11, 13] }
+    assert e.apply_delete(p, short)? == .Replay { changes, missing: [11, 13] }
+    assert e.file_transfer(chat, 11)? == file && e.file_transfer(chat, 13)?.phase == .Stored
+    assert e.file_transfer(chat, 14)?.phase == .StoppedByDeletion
+    let longer = deletion_response("${media_mark(original_direct_media(.File))},$text,$voice")
+    assert (try e.apply_delete(p, longer)) is .Err(.InvalidItem)
+    assert e.item(chat, 11)?.deleted_at is .None
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

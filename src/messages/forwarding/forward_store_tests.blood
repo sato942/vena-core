@@ -1,0 +1,118 @@
+namespace vena_core
+
+priv fn fresh_forward_access(e: LocalEngine, session: HistorySession) -> ForwardAccess fails { LocalError } {
+    let other = LocalChat { session, target: .Direct(43) }
+    e.forward_access(forward_contact(e, text_chat(session), "alias")?, other, 5, true)?
+}
+
+test "forward attribution and stored direct history survive restart, replay and source cleanup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-forward-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = item_batch(first_forward())
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let (old, request) = {
+            errdefer LocalStore.release(move store)
+            let access = store.transaction { mut e => try forward_fixture(mut e) }?
+            let p = store.engine.prepare_forward(access, [8], .None, 0)?
+            assert store.apply_forward(access, p, 0, frame)? == .Accepted([21])
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.apply_forward(access, p, 0, frame)? == .Replay([21])
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            let edit = store.engine.prepare_edit(access.source, 8, "after")?
+            let _ = store.apply_edit(edit, edit_response("after"))?
+            let info = store.engine.prepare_item_info(access.source, 8)?
+            let _ = store.record_item_info(info, edited_info())?
+            let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+            let _ = store.record_item_info(info, edited_info())?
+            assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+            (access, p)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let session = opened.transaction { mut e => try startup(mut e) }?
+            let current = fresh_forward_access(opened.engine, session)?
+            assert (try opened.apply_forward(old, request, 0, frame)) is .Err(.StaleSession)
+            assert (try opened.apply_forward(current, request, 0, frame)) is .Err(.StaleSession)
+            let versions = opened.engine.text_versions(current.source, 8)?
+            assert versions.len() == 2 && versions[0].stamp is .Some(_) && versions[1].text == "before"
+            assert opened.engine.item(current.destination, 21)?.text == "before"
+            let _ = opened.transaction { mut e => try e.clear_history(current.source) }?
+            assert opened.engine.state.chats[locate_chat(opened.engine, current.source)?].edits.is_empty()
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let session = last.transaction { mut e => try startup(mut e) }?
+            let current = fresh_forward_access(last.engine, session)?
+            assert (try last.engine.text_versions(current.source, 8)) is .Err(.UnknownItem)
+            let forward = last.engine.item(current.destination, 21)?
+            assert forward.forwarded == .Some(.Contact { chat_name: "alias", sent: true, contact_id: 42, item_id: 8 })
+            assert forward.text == "before" && !forward.editable
+        }
+        close_clean(move last)?
+    }
+}
+
+test "schema six retains the file journal and migrates an explicit gap in local edit history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-forward-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(77)
+        let access = forward_fixture(mut e)?
+        let edit = e.prepare_edit(access.source, 8, "after")?
+        let _ = e.apply_edit(edit, edit_response("after"))?
+        let other = file_access(access.destination)
+        let send = e.prepare_attachments(other, [media_input(.File)], FILE_LIMIT)?
+        let _ = e.apply_attachments(other, send, file_batch().replace("contactId\":42", "contactId\":43"))?
+        let older = e.state.clone()
+        older.version = 6
+        older.chats[locate_chat(e, access.source)?].edits.clear()
+        let legacy = before_attribution(std.json.encode(older))
+        assert !legacy.contains("forwarded") && !legacy.contains("edits") && !legacy.contains("before")
+        publish_snapshot(path, 77, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 77, key, .Existing)? == LocalError.MigrationRequired
+        assert before == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 77, key, .Migrate)?
+        let encoded = {
+            errdefer LocalStore.release(move migrated)
+            let session = migrated.transaction { mut engine => try startup(mut engine) }?
+            let current = fresh_forward_access(migrated.engine, session)?
+            let versions = migrated.engine.text_versions(current.source, 8)?
+            assert versions.len() == 1 && versions[0].revision == 1 && versions[0].stamp is .None
+            assert migrated.engine.file_transfer(current.destination, 8)?.file_id == 91
+            let info = migrated.engine.prepare_item_info(current.source, 8)?
+            let _ = migrated.record_item_info(info, edited_info())?
+            assert migrated.engine.text_versions(current.source, 8)?.len() == 2
+            let p = migrated.engine.prepare_forward(current, [8], .None, 0)?
+            let _ = migrated.apply_forward(current, p, 0, item_batch(forwarded_entry(22, "after", 8, "snd")))?
+            std.json.encode(migrated.engine.state)
+        }
+        close_clean(move migrated)?
+        for invalid in [
+            encoded.replace("\"version\":$LOCAL_SCHEMA", r#""version":6"#),
+            encoded.replace(r#""edits":"#, r#""missing":"#),
+            encoded.replace(r#""forwarded":"#, r#""absent":"#),
+            encoded.replace(r#""revision":0"#, r#""revision":2"#),
+            encoded.replace(r#""version_id":17"#, r#""version_id":11"#),
+            encoded.replace(r#""contact_id":42"#, r#""contact_id":-1"#)
+        ] {
+            assert invalid != encoded
+            publish_snapshot(path, 77, key.expose_bytes(), invalid)?
+            assert cannot_open(dir, 77, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}

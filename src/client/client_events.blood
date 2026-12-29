@@ -1,0 +1,160 @@
+namespace vena_core
+
+/// One AChatItem. The nested message text can differ from the item preview.
+pub struct ClientItem {
+    pub chat: LocalChat
+    pub item: HistoryItem
+    pub chat_info: std.json.Value
+    pub message_type: Option<str>
+    pub message_text: Option<str>
+}
+
+/// This type only comes from the command response path.
+pub struct SendResult {
+    pub chat: LocalChat
+    pub items: Vec<ClientItem>
+}
+
+/// Retain the whole event for exact-tag handlers. A receiver lease binds
+/// decoded work to one poller, including when local contact IDs are reused.
+pub struct ClientEvent {
+    priv owner: Receiver
+    priv tag: str
+    priv payload: std.json.Value
+    priv envelope: str
+    priv targets: Vec<ChatRef> = []
+    priv support_epochs: Vec<u64> = []
+    priv effect: EventEffect = .Observed
+    priv delivered: bool = false
+    priv identity: Option<UserIdentity> = .None
+    priv overlay: Option<MessageOverlay> = .None
+    priv items: Vec<ClientItem> = []
+    priv connected: Option<LocalChat> = .None
+    priv group_edit: Result<GroupEditObservation, LocalError> = .Err(.Unavailable)
+    priv group_previews: Result<GroupPreviewScope, LocalError> = .Err(.Unavailable)
+    priv contact_read: Result<MetadataRead, LocalError> = .Err(.Unavailable)
+}
+
+pub fn ClientEvent.tag(event: ClientEvent) -> str { event.tag.clone() }
+pub fn ClientEvent.payload(event: ClientEvent) -> std.json.Value { event.payload.clone() }
+pub fn ClientEvent.items(event: ClientEvent) -> Vec<ClientItem> {
+    let items = event.items.clone()
+    if event.overlay is .Some(view) && view.content is .Some(content) {
+        items[view.index].message_type = .Some(content.kind.clone())
+        items[view.index].message_text = .Some(content.text.clone())
+    }
+    items
+}
+pub fn ClientEvent.targets(event: ClientEvent) -> Vec<ChatRef> { event.targets.clone() }
+pub fn ClientEvent.effect(event: ClientEvent) -> EventEffect { event.effect.clone() }
+
+/// Preserve number tokens for consumers that need exact 64-bit fields.
+/// The original envelope is private data, including on unscoped notices.
+pub fn ClientEvent.envelope(event: ClientEvent) -> str { event.envelope.clone() }
+
+priv fn client_document(text: str) -> std.json.Doc fails { HistoryError } {
+    if text.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    let options = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(text, options) catch { _ => fail .Malformed }
+    check_keys(doc.root())?
+    doc
+}
+
+priv fn client_envelope(root: std.json.DocNode) -> std.json.DocNode from { root } fails { HistoryError } {
+    if root.get("remoteHostId") is .Some(_) { fail .RemoteHost }
+    if root.get("error") is .Some(error) {
+        if root.get("result") is .Some(_) { fail .Malformed }
+        fail .ApiError(error_kind(error)?)
+    }
+    required(root, "result")?
+}
+
+priv fn check_client_user(result: std.json.DocNode, session: HistorySession) fails { HistoryError } {
+    let user = required(result, "user")?
+    if number(user, "userId")? != session.user_id { fail .WrongUser }
+    if required(user, "activeUser")?.as_bool() != .Some(true) { fail .WrongUser }
+}
+
+priv fn client_result(root: std.json.DocNode, session: HistorySession) -> std.json.DocNode from { root } fails { HistoryError } {
+    let result = client_envelope(root)?
+    check_client_user(result, session)?
+    result
+}
+
+priv fn scoped_result(root: std.json.DocNode, session: HistorySession, tag: str) -> std.json.DocNode from { root } fails { LocalError } {
+    let item = client_result(root, session) catch { _ => fail .InvalidItem }
+    let received = discriminator(item) catch { _ => fail .InvalidItem }
+    if tag != received { fail .InvalidItem }
+    item
+}
+
+priv fn client_item(engine: LocalEngine, session: HistorySession, entry: std.json.DocNode, sending: Option<ChatRef>) -> ClientItem fails { HistoryError } {
+    let info = required(entry, "chatInfo")?
+    let target = decode_target(info, session.user_id)?
+    let chat = LocalChat { session, target }
+    if sending is .Some(expected) {
+        if expected != target { fail .WrongTarget }
+    }
+    let chat_index = locate_chat(engine, chat) catch { _ => fail .WrongTarget }
+    if target is .Group(_) { check_event_group(engine.state.chats[chat_index], required(info, "groupInfo")?, false)? }
+    check_support_info(engine, chat, info) catch { _ => fail .WrongTarget }
+    if target is .Direct(_) && engine.state.chats[chat_index].metadata is .Some(saved) &&
+        saved.subject is .Direct(binding) {
+        let contact = required(info, "contact")?
+        if contact.get("profile") is .Some(profile) && number(profile, "profileId")? != binding.profile_id {
+            fail .WrongTarget
+        }
+    }
+    let record = required(entry, "chatItem")?
+    let item = decode_item(record, target)?
+    let content = required(record, "content")?
+    let kind = discriminator(content)?
+    if sending is .Some(_) && kind != "sndMsgContent" { fail .WrongTarget }
+    let message_type: Option<str> = .None
+    let message_text: Option<str> = .None
+    if kind == "rcvMsgContent" || kind == "sndMsgContent" {
+        let message = required(content, "msgContent")?
+        message_type = .Some(discriminator(message)?)
+        message_text = .Some(string_field(message, "text")?)
+    }
+    ClientItem { chat, item, chat_info: info.to_value(), message_type, message_text }
+}
+
+priv fn client_items(engine: LocalEngine, session: HistorySession, result: std.json.DocNode, sending: Option<ChatRef>) -> Vec<ClientItem> fails { HistoryError } {
+    for field in ["chatError", "chatErrors", "chatItem", "chatItem_"] {
+        if result.get(field) is .Some(_) { fail .Malformed }
+    }
+    let list = required(result, "chatItems")?
+    if !list.is_array() { fail .Malformed }
+    if list.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let items: Vec<ClientItem> = []
+    let elems = list.elems()
+    while elems.next(list) is .Some(entry) {
+        items.push(client_item(engine, session, entry, sending)?)
+    }
+    items
+}
+
+/// A local response is never evidence of a peer receipt.
+pub fn LocalEngine.decode_send(engine: LocalEngine, chat: LocalChat, text: str) -> SendResult fails { HistoryError } {
+    check_running(engine, chat.session) catch { _ => fail .StaleSession }
+    let _ = locate_chat(engine, chat) catch { _ => fail .WrongTarget }
+    let doc = client_document(text)?
+    let result = client_result(doc.root(), chat.session)?
+    if is_group(chat.target) || chat.target is .Local(_) { metadata_user(engine, chat.session, result) catch { _ => fail .WrongUser } }
+    if discriminator(result)? != "newChatItems" { fail .UnexpectedResult }
+    SendResult { chat, items: client_items(engine, chat.session, result, .Some(chat.target))? }
+}
+
+/// Caller selects the event path at the receive boundary. The wire tag
+/// alone cannot distinguish this path from a synchronous response.
+pub fn LocalEngine.decode_event(engine: LocalEngine, handle: Receiver, text: str) -> ClientEvent fails { HistoryError } {
+    if engine.receiver != .Some(handle) { fail .StaleSession }
+    check_running(engine, handle.session) catch { _ => fail .StaleSession }
+    let doc = client_document(text)?
+    let result = client_envelope(doc.root())?
+    if doc.root().len() != 1 { fail .Malformed }
+    let tag = event_tag(engine, handle, result)?
+    if specialized_event(tag) { fail .UnexpectedResult }
+    ordinary_event(engine, handle, text, result, tag)?
+}

@@ -1,0 +1,284 @@
+namespace vena_core
+
+priv const SAMPLE_URI: str = "https://example.invalid/preview"
+priv const SAMPLE_VIDEO: str = r#"{"type":"video","duration":19}"#
+
+priv fn link_entry(id: i64, kind: str, image: str = "") -> str {
+    let content = if kind.is_empty() { "" } else { ",\"content\":$kind" }
+    let preview = "{\"uri\":\"$SAMPLE_URI\",\"title\":\"Title\",\"description\":\"Summary\",\"image\":\"$image\"$content}"
+    let msg = "{\"type\":\"link\",\"text\":\"look\",\"preview\":$preview}"
+    received_text(id, "look").replace(r#"{"type":"text","text":"look"}"#, msg)
+        .replace("\"hasLink\":false", "\"hasLink\":true")
+}
+
+priv fn timed_link(id: i64) -> str {
+    link_entry(id, SAMPLE_VIDEO, PREVIEW).replace(r#""hasLink":true"#, r#""hasLink":true,"itemTimed":{"ttl":30}"#)
+}
+
+priv fn link_batch() -> str {
+    let link = timed_link(10)
+    let offer = quoted_offer("rcvInvitation")
+    let text = received_text(9, "last")
+    item_batch("$link,$offer,$text")
+}
+
+test "received link keeps distinct page image video and absent content with no file side effects" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let none = link_entry(7, "")
+    let page = link_entry(8, r#"{"type":"page"}"#)
+    let image = link_entry(9, r#"{"type":"image"}"#, PREVIEW)
+    let movie = link_entry(10, r#"{"type":"video"}"#)
+    let clip = link_entry(11, SAMPLE_VIDEO, PREVIEW)
+    let frame = item_batch("$none,$page,$image,$movie,$clip")
+    let event = e.decode_event(r, frame)?
+    assert event.items()[0].message_type == .Some("link")
+    assert (try event.file_offer(e, 2)) is .Err(_)
+    assert (try e.record_direct_text(chat, event)) is .Err(.Unsupported)
+    let outcome = e.record_direct_messages(chat, event, AttachmentLimits { max_bytes: 0 })?
+    assert outcome.inserted == [7, 8, 9, 10, 11] && outcome.offers.is_empty() && e.file_jobs(chat)?.is_empty()
+    let entries = e.history(read_page(chat, .Initial(10)))?
+    assert entries.stats.unread_count == 5 && entries.items.len() == 5
+    let kinds: Vec<Option<LinkPreviewContent>> = [.None, .Some(.Page), .Some(.Image), .Some(.Video(.None)), .Some(.Video(.Some(19)))]
+    for i in 0..entries.items.len() {
+        let row = entries.items[i]
+        let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+        assert row.content == .Some(.Link) && row.has_link && row.text == "look" && row.unread
+        assert preview.title == "Title" && preview.description == "Summary" && preview.content == kinds[i]
+        assert preview.has_image() == (i == 2 || i == 4)
+        assert preview.matches_uri(SAMPLE_URI) && !preview.matches_uri("other")
+        assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    }
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+    let plain = received_text(12, "look").replace("hasLink\":false", "hasLink\":true")
+    let other = received_text(13, "more")
+    let next = e.decode_event(r, item_batch("$plain,$other"))?
+    assert e.record_direct_text(chat, next)?.inserted == [12, 13]
+    let filter = read_page(chat, .Last(10))
+    filter.content = .Some(.Link)
+    assert ids(e.history(filter)?) == [7, 8, 9, 10, 11, 12]
+    assert e.item(chat, 12)?.link_preview is .None
+    filter.content = .Some(.Text)
+    assert ids(e.history(filter)?) == [12, 13]
+    validate_state(e.state)?
+}
+
+test "received link rejects a changed preview even when the text and item IDs match" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let entry = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+    let event = e.decode_event(r, item_batch(entry))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    let alternate = entry.replace(SAMPLE_VIDEO, r#"{"duration":19,"type":"video"}"#)
+        .replace(r#""title":"Title","description":"Summary""#, r#""description":"Summary","title":"Title""#)
+    assert alternate != entry
+    let repeat = e.decode_event(r, item_batch(alternate))?
+    assert e.record_direct_messages(chat, repeat, FILE_LIMIT)?.replayed == [10]
+    let prior = e.state.clone()
+    let also = received_text(11, "another")
+    for bad in [entry.replace("Title", "Changed"), entry.replace("Summary", "other"), entry.replace("duration\":19", "duration\":0"),
+        entry.replace(SAMPLE_URI, "https://example.invalid/elsewhere"), entry.replace(PREVIEW, ""),
+        entry.replace(PREVIEW, "data:image/jpeg;base64,/9j/"), entry.replace(SAMPLE_VIDEO, r#"{"type":"page"}"#),
+        entry.replace("fake-10", "different"), entry.replace("rcvNew", "rcvRead"), entry.replace("itemId\":10", "itemId\":12"),
+        received_text(10, "look").replace("hasLink\":false", "hasLink\":true")] {
+        let conflict = e.decode_event(r, item_batch("$also,$bad"))?
+        assert (try e.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert e.state == prior
+    }
+    validate_state(e.state)?
+}
+
+test "received link distinguishes opaque native extensions and the generated unknown wrapper without rounding numbers" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let future = r#"{"type":"sound","sample":{"count":9007199254740993,"parts":[true,"private",null]}}"#
+    let wrapper = "{\"type\":\"unknown\",\"tag\":\"sound\",\"json\":$future}"
+    let native = link_entry(8, future)
+    let generated = link_entry(9, wrapper)
+    let frame = item_batch("$native,$generated")
+    let event = e.decode_event(r, frame)?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [8, 9]
+    for id in [8i64, 9] {
+        let .Some(preview) = e.item(chat, id)?.link_preview else { fail LocalError.InvalidItem }
+        let .Some(.Unknown { tag, fingerprint }) = preview.content else { fail LocalError.InvalidItem }
+        assert tag == "sound" && valid_digest(fingerprint)
+    }
+    assert !std.json.encode(e.state).contains("private")
+    let same = r#"{"sample":{"parts":[true,"priv\u0061te",null],"count":9007199254740993},"type":"sound"}"#
+    let reordered = e.decode_event(r, frame.replace(future, same))?
+    assert e.record_direct_messages(chat, reordered, FILE_LIMIT)?.replayed == [8, 9]
+    let prior = e.state.clone()
+    for bad in [frame.replace("9007199254740993", "9007199254740992"), frame.replace("true,\"private\",null", "null,\"private\",true"),
+        frame.replace("sound", "other"), frame.replace("private", "changed")] {
+        assert bad != frame
+        let changed = e.decode_event(r, bad)?
+        assert (try e.record_direct_messages(chat, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+    }
+    assert e.state == prior
+    validate_state(e.state)?
+}
+
+test "received link mixed delivery preserves order local reads first deadlines and separate file approval" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let event = e.decode_event(lease, link_batch())?
+    let outcome = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert outcome.inserted == [10, 8, 9] && outcome.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    assert e.file_jobs(chat)?.len() == 1 && e.file_transfer(chat, 8)?.phase == .Offered
+    assert e.mark_read_at(chat, [10, 8], 12)? == 2 && e.next_direct_expiry(chat)? == .Some(30000012)
+    let link = timed_link(10)
+    let second = link_entry(11, "").replace("rcvNew", "rcvRead")
+    let file = quoted_offer("rcvInvitation")
+    let overlap = e.decode_event(lease, item_batch("$file,$second,$link"))?
+    let again = e.record_direct_messages(chat, overlap, FILE_LIMIT)?
+    assert again.inserted == [11] && again.replayed == [8, 10] && again.offers.is_empty()
+    let read = e.item(chat, 10)?
+    assert read.viewed && !read.unread && read.link_preview is .Some(_)
+    assert !e.item(chat, 11)?.viewed && !e.item(chat, 11)?.unread
+    assert e.expire_direct(chat, 30000011)?.is_empty()
+    assert e.expire_direct(chat, 30000012)? == [10]
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let reuse = e.decode_event(lease, item_batch(link.replace("itemId\":10", "itemId\":17")))?
+    assert (try e.record_direct_messages(chat, reuse, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.item(chat, 9)?.unread
+    validate_state(e.state)?
+}
+
+test "received link validates preview shape and byte limits before recording a mixed batch" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let entry = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+    let offer = quoted_offer("rcvInvitation")
+    let text = received_text(9, "other")
+    let prior = e.state.clone()
+    for bad in [entry.replace(SAMPLE_URI, ""), entry.replace(SAMPLE_URI, "space here"), entry.replace("uri\":", "other\":"),
+        entry.replace("description\":", "desc\":"), entry.replace("\"Title\"", "false"),
+        entry.replace(SAMPLE_VIDEO, "null"), entry.replace("duration\":19", "duration\":-1"),
+        entry.replace("duration\":19", "duration\":2147483648"), entry.replace("duration\":19", "duration\":\"19\""),
+        entry.replace(SAMPLE_VIDEO, r#"{"type":"image","duration":1}"#),
+        entry.replace(SAMPLE_VIDEO, r#"{"type":"unknown","tag":"other","json":[]}"#),
+        entry.replace(SAMPLE_VIDEO, r#"{"type":"unknown","tag":"other","json":{"type":"page"}}"#),
+        entry.replace(SAMPLE_VIDEO, r#"{"type":"unknown","tag":"video","json":{}}"#),
+        entry.replace(PREVIEW, "data:image/png;base64,YQ=="), entry.replace(PREVIEW, "data:text/plain;base64,YQ=="),
+        entry.replace(PREVIEW, "data:image/png;base64,%%%"), entry.replace("image\":", "thumbnail\":"),
+        entry.replace("Title", std.text.repeat("a", MAX_LOCAL_TEXT_BYTES + 1))] {
+        assert bad != entry
+        let event = e.decode_event(r, item_batch("$text,$offer,$bad"))?
+        assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        assert e.state == prior
+    }
+    let single = e.decode_event(r, item_batch(entry))?
+    let too_small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_direct_messages(chat, single, too_small)) is .Err(.LimitExceeded)
+    let too_big = AttachmentLimits { max_bytes: 0, max_preview_bytes: MAX_FILE_PREVIEW_BYTES + 1 }
+    assert (try e.record_direct_messages(chat, single, too_big)) is .Err(.InvalidRequest)
+    assert (try e.record_direct_messages(chat, single, AttachmentLimits { max_bytes: -1 })) is .Err(.InvalidRequest)
+    let duplicate = entry.replace("title\":", "title\":\"other\",\"title\":")
+    assert (try e.decode_event(r, item_batch(duplicate))) is .Err(.Malformed)
+    assert e.state == prior
+    let exact = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() }
+    assert e.record_direct_messages(chat, single, exact)?.inserted == [10]
+    validate_state(e.state)?
+}
+
+test "received link rejects conflicting metadata and sender targets while allowing a separate credit for a forwarded item" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let entry = link_entry(10, "")
+    let first = received_text(9, "before")
+    let prior = e.state.clone()
+    for bad in [entry.replace("itemText\":\"look", "itemText\":\"other"),
+        entry.replace("itemEdited\":false", "itemEdited\":true"), entry.replace("hasLink\":true", "hasLink\":false"),
+        entry.replace("hasLink\":true", "hasLink\":true,\"editable\":true"),
+        entry.replace("hasLink\":true", "hasLink\":true,\"itemLive\":true"),
+        entry.replace("hasLink\":true", "hasLink\":true,\"itemDeleted\":{}"),
+        entry.replace("hasLink\":true", "hasLink\":true,\"showGroupAsSender\":true"),
+        entry.replace("userMention\":false", "userMention\":true"), entry.replace("mentions\":{}", "mentions\":{\"a\":{}}"),
+        entry.replace("mentions\":{}", "mentions\":{},\"file\":{}"), entry.replace("fake-10", "fake-9"),
+        entry.replace("contactId\":42", "contactId\":43"),
+        entry.replace("rcvNew", "sndNew").replace("directRcv", "directSnd").replace("rcvMsgContent", "sndMsgContent")] {
+        assert bad != entry
+        let event = e.decode_event(r, item_batch("$first,$bad"))?
+        assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        assert e.state == prior
+    }
+    let duplicate = e.decode_event(r, item_batch("$entry,$entry"))?
+    assert (try e.record_direct_messages(chat, duplicate, FILE_LIMIT)) is .Err(.InvalidItem)
+    let forwarded = entry.replace("hasLink\":true", "hasLink\":true,\"itemForwarded\":{\"type\":\"unknown\"}")
+    let event = e.decode_event(r, item_batch(forwarded))?
+    assert (try e.record_direct_messages(other, event, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    assert e.item(chat, 10)?.forwarded == .Some(.Unknown)
+    let plain = e.decode_event(r, item_batch(entry))?
+    assert (try e.record_direct_messages(chat, plain, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+    validate_state(e.state)?
+}
+
+test "received link keeps its text quote and original preview when middleware replaces the callback view" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = quoted_file_entry(link_entry(10, SAMPLE_VIDEO), SOURCE_QUOTE)
+    let frame = item_batch(entry)
+    let event = e.decode_event(r, frame)?
+    let pipeline = MessagePipeline {}
+    forward_layer(mut pipeline, event, 0, .Some(WELCOME_TEXT), .None)?
+    let changed = pipeline.edited[0]
+    assert changed.items()[0].message_type == .Some("text") && changed.items()[0].message_text == .Some("test")
+    assert e.record_direct_messages(chat, changed, FILE_LIMIT)?.inserted == [10]
+    let row = e.item(chat, 10)?
+    assert row.text == "look" && row.link_preview is .Some(_) && e.resolve_direct_quote(chat, 10)? == .Some(7)
+    assert e.file_jobs(chat)?.is_empty() && !requires_file_job(row)
+    let replay = e.decode_event(r, frame.replace("source", "changed"))?
+    assert (try e.record_direct_messages(chat, replay, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let media = sent_quote(7, r#"{"type":"file","text":"source"}"#)
+    let invalid = e.decode_event(r, frame.replace(SOURCE_QUOTE, media))?
+    assert (try e.record_direct_messages(chat, invalid, FILE_LIMIT)) is .Err(.Unsupported)
+    assert e.prepare_item_info(chat, 10)?.command(e)? == "/_get item info @42 10"
+    validate_state(e.state)?
+}
+
+test "received link verifies full profile and contact observations and rejects stale work after replacement" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = link_entry(10, SAMPLE_VIDEO)
+    let frame = missing_card(item_batch(entry))
+    let event = e.decode_event(r, frame)?
+    let prior = e.state.clone()
+    for bad in [frame.replace("agentUserId\":17", "agentUserId\":18"), frame.replace("connId\":11", "connId\":12"),
+        frame.replace("chatDeleted\":false", "chatDeleted\":true")] {
+        assert bad != frame
+        if (try e.decode_event(r, bad)) is .Ok(invalid) {
+            assert (try e.record_direct_messages(chat, invalid, FILE_LIMIT)) is .Err(_)
+        }
+        assert e.state == prior
+    }
+    let changed = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut changed, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try changed.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    let f = LocalEngine.new()
+    let second = text_chat(client_fixture(mut f)?)
+    let lease = f.begin_receive(second.session)?
+    let other = missing_card(received_text(11, "other")).replace("connId\":11", "connId\":12")
+    let link = missing_card(entry)
+    let mixed = f.decode_event(lease, item_batch("$other,$link"))?
+    assert (try f.record_direct_messages(second, mixed, FILE_LIMIT)) is .Err(.StaleSession)
+    assert f.history(read_page(second, .Last(3)))?.items.is_empty()
+    validate_state(e.state)?
+}

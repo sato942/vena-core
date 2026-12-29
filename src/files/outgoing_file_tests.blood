@@ -1,0 +1,140 @@
+namespace vena_core
+
+priv const PREVIEW: str = "data:image/png;base64,iVBORw0KGgo="
+priv const FILE_LIMIT: AttachmentLimits = AttachmentLimits { max_bytes: 33 }
+
+priv fn media_input(content: AttachmentContent) -> AttachmentInput {
+    AttachmentInput { file_path: "folder/demo.bin", size: 33, text: "caption", content: content.clone() }
+}
+
+priv fn file_access(chat: LocalChat) -> AttachmentAccess {
+    AttachmentAccess { chat, revision: 1, allowed: true }
+}
+
+priv fn media_entry(id: i64, file_id: i64, state: str) -> str {
+    let fields = r#""file":{"fileId":ID,"fileName":"demo.bin","fileSize":33,"fileSource":{"filePath":"folder/demo.bin"},"fileStatus":{"type":"STATUS"},"fileProtocol":"XFTP"},"mentions":{}"#
+    text_entry(id, "caption").replace(r#""type":"text""#, r#""type":"file""#)
+        .replace(r#""mentions":{}"#, fields.replace("STATUS", state).replace("ID", "$file_id"))
+}
+
+priv fn inbound_media(state: str) -> str {
+    media_entry(8, 91, state).replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "")
+        .replace("directSnd", "directRcv").replace("sndMsgContent", "rcvMsgContent").replace("sndNew", "rcvNew")
+}
+
+priv fn file_batch() -> str { item_batch(media_entry(8, 91, "sndStored")) }
+
+test "attachments prepare bounded command text and correlate four distinct media variants" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let files: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW)),
+        media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))]
+    let p = e.prepare_attachments(a, files, FILE_LIMIT)?
+    let file = r#"{"fileSource": {"filePath": "folder/demo.bin"}, "msgContent": {"type": "file", "text": "caption"}, "mentions": {}}"#
+    let image = file.replace(r#""file""#, r#""image""#).replace(r#""caption""#, "\"caption\", \"image\": \"$PREVIEW\"")
+    let video = image.replace(r#""image", "#, r#""video", "#).replace(r#"}, "mentions""#, r#", "duration": 20}, "mentions""#)
+    let voice = file.replace(r#""file""#, r#""voice""#).replace(r#""caption""#, r#""caption", "duration": 65"#)
+    assert p.command(e, a)? == "/_send @42 json [$file, $image, $video, $voice]"
+    let one = media_entry(8, 91, "sndStored")
+    let two = media_entry(9, 92, "sndStored").replace(r#""type":"file""#, "\"type\":\"image\",\"image\":\"$PREVIEW\"")
+    let three = media_entry(10, 93, "sndStored").replace(r#""type":"file""#, "\"type\":\"video\",\"image\":\"$PREVIEW\",\"duration\":20")
+    let four = media_entry(11, 94, "sndStored").replace(r#""type":"file""#, r#""type":"voice","duration":65"#)
+        .replace(r#""itemText":"caption""#, r#""itemText":"voice message (01:05); caption""#)
+    assert e.apply_attachments(a, p, item_batch("$one,$three"))? == .Incomplete { requested: 4, returned: 2 }
+    assert e.file_jobs(chat)?.is_empty()
+    assert (try e.apply_attachments(a, p, item_batch("$one,$three,$two,$four"))) is .Err(.InvalidItem)
+    let response = item_batch("$one,$two,$three,$four")
+    let changed = response.replace(PREVIEW, "data:image/jpeg;base64,/9j/")
+    assert (try e.apply_attachments(a, p, changed)) is .Err(.InvalidItem)
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.apply_attachments(a, p, response)? is .Accepted(_)
+    assert e.apply_attachments(a, p, response)? is .Replay(_)
+    let jobs = e.file_jobs(chat)?
+    assert jobs.len() == 4 && jobs[1].kind == .Image && jobs[2].duration == .Some(20)
+    assert jobs[3].phase == .Stored && jobs[3].file_id == 94
+    assert e.item(chat, 11)?.text == "voice message (01:05); caption"
+    let snapshot = std.json.encode(e.state)
+    assert !snapshot.contains(PREVIEW) && !snapshot.contains("folder/")
+}
+
+test "attachment review enforces membership revision, limits, preview framing and local paths" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let p = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    a.revision += 1
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.apply_attachments(a, p, file_batch())) is .Err(.StaleSession)
+    a.allowed = false
+    assert (try e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)) is .Err(.Unauthorized)
+    a.allowed = true
+    assert (try e.prepare_attachments(a, [], FILE_LIMIT)) is .Err(.InvalidRequest)
+    let low = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_attachments(a, [media_input(.Image(PREVIEW))], low)) is .Err(.LimitExceeded)
+    let input = media_input(.File)
+    input.size = 34
+    assert (try e.prepare_attachments(a, [input], FILE_LIMIT)) is .Err(.LimitExceeded)
+    for path in ["", "folder/", "..", "demo\n.bin", "a\u{0}b"] {
+        let bad = media_input(.File)
+        bad.file_path = path.clone()
+        assert (try e.prepare_attachments(a, [bad], FILE_LIMIT)) is .Err(_)
+    }
+    for preview in ["data:image/png;base64,AAAA", "data:image/png;base64,%%", "text", "data:image/jpeg;base64,iVBORw0KGgo="] {
+        assert (try e.prepare_attachments(a, [media_input(.Image(preview.clone()))], FILE_LIMIT)) is .Err(_)
+    }
+    assert (try e.prepare_attachments(a, [media_input(.Voice(-1))], FILE_LIMIT)) is .Err(.InvalidItem)
+    assert e.file_jobs(chat)?.is_empty()
+    let large = media_input(.File)
+    large.size = 9007199254740993
+    let limits = AttachmentLimits { max_bytes: large.size }
+    let approved = e.prepare_attachments(a, [large], limits)?
+    let wide = file_batch().replace(r#""fileSize":33"#, r#""fileSize":9007199254740993"#)
+        .replace(r#""fileId":91"#, r#""fileId":9007199254740995"#)
+    assert e.apply_attachments(a, approved, wide)? is .Accepted(_)
+    let stored = e.file_transfer(chat, 8)?
+    assert stored.size == 9007199254740993 && stored.file_id == 9007199254740995
+}
+
+test "attachment rejection leaves no partial history or ambiguous file IDs across support scopes" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let p = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    let response = file_batch()
+    assert (try e.apply_attachments(a, p, timed_entry(response))) is .Err(.Unsupported)
+    let api = r#"{"error":{"type":"errorAgent","agentError":{"type":"other"}}}"#
+    let failure = r#"{"result":{"type":"chatCmdError","chatError":{"type":"errorStore","storeError":{"type":"other"}}}}"#
+    assert e.apply_attachments(a, p, api)? == .ApiError(.Agent)
+    assert e.apply_attachments(a, p, failure)? == .CommandError(.Store)
+    let r = e.begin_receive(chat.session)?
+    for field in ["chatError", "chatErrors", "chatItem", "chatItem_"] {
+        let invalid = response.replace(r#""chatItems":"#, "\"$field\":{},\"chatItems\":")
+        assert (try e.decode_event(r, invalid)) is .Err(.Malformed)
+        assert (try e.apply_attachments(a, p, invalid)) is .Err(.InvalidItem)
+    }
+    e.end_receive(r)?
+    for field in ["sndStored", "folder/", "demo.bin", "33", "caption", "XFTP", "sndNew", "42"] {
+        assert (try e.apply_attachments(a, p, response.replace(field, "12"))) is .Err(_)
+    }
+    for ext in [r#""fileProhibited":{},"#, r#""fileExpires":"unknown","#] {
+        assert (try e.apply_attachments(a, p, response.replace(r#""fileId""#, "$ext\"fileId\""))) is .Err(_)
+    }
+    let pair = e.prepare_attachments(a, [media_input(.File), media_input(.File)], FILE_LIMIT)?
+    let first = media_entry(8, 91, "sndStored")
+    let second = media_entry(9, 91, "sndStored")
+    assert (try e.apply_attachments(a, pair, item_batch("$first,$second"))) is .Err(.InvalidItem)
+    assert e.history(read_page(chat, .Last(1)))?.items.is_empty()
+    assert e.apply_attachments(a, p, response)? == .Accepted([AttachmentId { item_id: 8, file_id: 91 }])
+    let other = LocalChat { session: chat.session, target: .MemberSupport { group_id: 42, member_id: 17 } }
+    let access = file_access(other)
+    let sending = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    assert sending.command(e, access)?.starts_with("/_send #42(_support:17) json ")
+    let member = response.replace(DIRECT, MEMBER).replace("directSnd", "groupSnd")
+    assert (try e.apply_attachments(access, sending, member.replace(MEMBER, GROUP))) is .Err(.InvalidItem)
+    assert (try e.apply_attachments(access, sending, member)) is .Err(.AlreadyExists)
+    assert e.apply_attachments(access, sending, member.replace("91", "92"))? is .Accepted(_)
+    assert (try e.clear_history(chat)) is .Err(.PendingWork)
+    assert (try e.delete_item(other, 8)) is .Err(.PendingWork)
+    assert e.file_transfer(other, 8)?.file_id == 92
+}

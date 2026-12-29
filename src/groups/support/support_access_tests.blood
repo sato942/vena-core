@@ -1,0 +1,152 @@
+namespace vena_core
+
+priv fn support_info(info: str, member: Option<str>) -> str {
+    let scope = if member is .Some(row) { ",\"groupMember_\":$row" } else { "" }
+    "{\"type\":\"group\",\"groupInfo\":$info,\"groupChatScope\":{\"type\":\"memberSupport\"$scope}}"
+}
+
+priv fn support_entry(info: str, id: i64, body: str) -> str {
+    text_entry(id, body).replace(DIRECT, info).replace("directSnd", "groupSnd")
+}
+
+priv fn support_batch(items: str) -> str {
+    profile_frame("newChatItems", SIMPLE_PROFILE, ",\"chatItems\":[$items]")
+}
+
+priv fn support_page(info: str) -> str {
+    empty_page(info).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+}
+
+test "support history verifies both private targets across five pagination modes with the exact actor and member" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let row = roster_row(17)
+    let s = support_setup(mut e, info, row)?
+    let own = own_thread(s)
+    let named = private_thread(s)
+    let modes: Vec<ChatPagination> = [.Last(2), .Before { item_id: 8, count: 2 }, .After { item_id: 8, count: 2 },
+        .Around { item_id: 8, count: 2 }, .Initial(2)]
+    for chat in [own, named] {
+        let scope: Option<str> = if chat == own { .None } else { .Some(row.clone()) }
+        let selected = support_info(info, scope)
+        let opposite = if chat == own { support_info(info, .Some(row.clone())) } else { support_info(info, .None) }
+        let answer = support_page(selected)
+        for mode in modes {
+            let req = read_page(chat, mode)
+            let pending = e.prepare_support_history(req)?
+            assert pending.command(e)? == req.command()?
+            assert pending.decode(e, answer)? is .Page(_)
+            assert (try pending.decode(e, NO_ACTIVE_USER)) is .Err(.ApiError(_))
+            for bad in [support_page(opposite), support_page(GROUP), answer.replace("demo-creator", "other"),
+                answer.replace("profileId\":98", "profileId\":97"), answer.replace("memberContactId\":27", "memberContactId\":28"),
+                answer.replace("userId\":7", "userId\":6")] {
+                assert (try pending.decode(e, bad)) is .Err(_)
+            }
+            if chat == named {
+                assert (try pending.decode(e, answer.replace("demo-token-17", "replacement"))) is .Err(.WrongTarget)
+            }
+        }
+    }
+    let read = e.prepare_support_history(read_page(named, .Last(2)))?
+    let _ = refresh_support(mut e, s, info.replace("owner", "moderator"), row)?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try read.decode(e, support_page(support_info(info, .Some(row))))) is .Err(.StaleSession)
+}
+
+test "support text checks complete scoped results before atomic insert and never writes the public group" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let row = roster_row(17)
+    let mod = support_mod(21, "admin", 15)
+    let s = support_setup(mut e, info, "$row,$mod")?
+    for chat in [own_thread(s), private_thread(s)] {
+        let scope: Option<str> = if chat == own_thread(s) { .None } else { .Some(row.clone()) }
+        let selected = support_info(info, scope)
+        let pending = e.prepare_support_text(chat, ["Hi", "two"])?
+        let fields = r#"json [{"msgContent": {"type": "text", "text": "Hi"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "two"}, "mentions": {}}]"#
+        assert pending.command(e)? == "/_send ${chat.target.command_arg()} $fields"
+        let a = support_entry(selected, 1, "Hi")
+        let b = support_entry(selected, 2, "two")
+        let answer = support_batch("$a,$b")
+        assert e.apply_text(pending, NO_ACTIVE_USER)? is .ApiError(_)
+        assert e.apply_text(pending, support_batch(a))? == .Incomplete { requested: 2, returned: 1 }
+        for bad in [support_batch("$a,${support_entry(GROUP, 2, "two")}"), answer.replace("two", "other"),
+            answer.replace("demo-creator", "another"), answer.replace("memberContactId\":27", "memberContactId\":29"),
+            answer.replace("groupSnd", "directSnd"), answer.replace("agentUserId", "missing")] {
+            assert (try e.apply_text(pending, bad)) is .Err(_)
+        }
+        assert e.history(read_page(chat, .Last(2)))?.items.is_empty()
+        assert e.apply_text(pending, answer)? == .Accepted([1, 2])
+        assert e.apply_text(pending, answer)? == .Replay([1, 2])
+        assert e.item(chat, 2)?.text == "two" && e.item(chat, 1)?.direction == .GroupSent
+    }
+    assert e.history(read_page(roster_room(s), .Last(5)))?.items.is_empty()
+}
+
+test "support voice restrictions distinguish approval from review and recheck attachments at application" {
+    let e = LocalEngine.new()
+    let profile = r#"{"displayName":"Room","fullName":"","groupPreferences":{"voice":{"enable":"on","role":"owner"},"files":{"enable":"off"}}}"#
+    let info = support_actor("admin", profile)?
+    let pending = roster_row(17).replace("connected", "pending_approval")
+    let s = support_setup(mut e, info, pending)?
+    let chat = private_thread(s)
+    let access = file_access(chat)
+    let voice = media_input(.Voice(7))
+    let request = e.prepare_attachments(access, [voice.clone()], FILE_LIMIT)?
+    assert request.command(e, access)?.starts_with("/_send #42(_support:17) json ")
+    let moderator = support_actor("moderator", profile)?
+    let _ = refresh_support(mut e, s, moderator, pending)?
+    assert (try request.command(e, access)) is .Err(.StaleSession)
+    assert (try e.apply_attachments(access, request, NO_ACTIVE_USER)) is .Err(.StaleSession)
+    assert (try e.prepare_attachments(access, [voice.clone()], FILE_LIMIT)) is .Err(.Unauthorized)
+    let row = pending.replace("pending_approval", "pending_review")
+    let _ = refresh_support(mut e, s, info, row)?
+    assert (try e.prepare_attachments(access, [media_input(.File), voice], FILE_LIMIT)) is .Err(.Unauthorized)
+    let file = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    let entry = media_entry(8, 92, "sndStored").replace(DIRECT, support_info(info, .Some(row))).replace("directSnd", "groupSnd")
+    let reply = support_batch(entry)
+    assert (try e.apply_attachments(access, file, reply.replace("demo-token-17", "replacement"))) is .Err(.InvalidItem)
+    assert e.apply_attachments(access, file, reply)? is .Accepted(_)
+    assert e.file_transfer(chat, 8)?.file_id == 92
+    assert e.file_jobs(roster_room(s))?.is_empty()
+}
+
+test "support role events revoke pending reads, buffered messages and raw access even after role restoration" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let row = roster_row(17)
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let _ = e.append(chat, local_row(5, .GroupReceived(17), true))?
+    let send = e.prepare_support_text(chat, ["reply"])?
+    let client = e.start_dispatch(s)?
+    let sub = client.subscribe(e, .Some("newChatItems"), 2)?
+    let r = client.receiver()
+    let commands = e.local_commands(r)?
+    let history = "/_get chat #42(_support:17) count=1"
+    assert commands.execute(mut e, history)? is .Page(_)
+    let response = support_batch(support_entry(support_info(info, .Some(row.clone())), 7, "reply"))
+    let event = e.decode_event(r, response)?
+    let _ = client.dispatch(e, event, 1) { _, _ => .Continue }?
+    e.set_available(chat, false)?
+    assert !e.previews(s, 10)?.complete
+    e.set_available(chat, true)?
+    let updated = profile_frame("leftMember", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"member\":$row")
+    let _ = deliver_sample(mut client, mut e, delivery_input(r, updated, 2))?
+    assert (try e.item(chat, 5)) is .Err(.StaleSession)
+    assert (try client.next_delivery(e, sub)) is .Err(.StaleSession)
+    assert (try commands.execute(mut e, history)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, s, support_actor("member", GROUP_SIMPLE)?, row)?
+    assert e.next_event(r)? is .None
+    assert (try e.apply_text(send, response)) is .Err(_)
+    assert (try commands.execute(mut e, "/_read chat items #42(_support:17) 5")) is .Err(.Unauthorized)
+    assert (try e.decode_event(r, response)) is .Err(.WrongTarget)
+    let previews = e.previews(s, 12)?
+    for p in previews.chats { assert p.chat != chat }
+    let _ = refresh_support(mut e, s, info, row)?
+    assert e.item(chat, 5)?.unread
+    assert (try send.command(e)) is .Err(.StaleSession)
+    assert (try client.next_delivery(e, sub)) is .Err(.StaleSession)
+    assert client.unsubscribe(sub)? == 1
+    let _ = client.finish(mut e)?
+}

@@ -1,0 +1,156 @@
+namespace vena_core
+
+@derive(Eq)
+pub enum EditCheckResult {
+    Updated { item: LocalItem }
+    Recovered { item: LocalItem }
+    Confirmed { item: LocalItem }
+    Superseded { item: LocalItem }
+}
+
+priv fn earlier_edit_body(stored: StoredChat, id: i64, text: str, preview: Option<ReceivedLinkPreview> = .None) -> bool {
+    if edit_index(stored, id) is .Some(index) {
+        for prior in stored.edits[index].prior {
+            if !prior.display_only && prior.text == text && prior.link_preview == preview { return true }
+        }
+    }
+    false
+}
+
+priv fn same_version_body(a: DirectTextVersion, b: DirectTextVersion) -> bool {
+    a.text == b.text && a.link_preview == b.link_preview
+}
+
+// A text-only history cannot identify which of several equal displays
+// carried the event preview. Never attach it by guessing a position.
+priv fn check_edit_gap(versions: Vec<DirectTextVersion>, newer: u64, candidate: LocalItem) -> u64 fails { LocalError } {
+    let found: u64 = 0
+    for i in 1..=newer {
+        if versions[i].text == versions[0].text && (same_version_body(versions[i], versions[0]) ||
+            versions[i].link_preview is .None || versions[0].link_preview is .None) { fail .InvalidItem }
+        if versions[i].text == candidate.text && candidate.link_preview is .Some(_) && versions[i].link_preview is .None {
+            fail .InvalidItem
+        }
+        if versions[i].text == candidate.text && versions[i].link_preview == candidate.link_preview {
+            if found != 0 { fail .InvalidItem }
+            found = i
+        }
+    }
+    if found == 0 { fail .InvalidItem }
+    found
+}
+
+// The saved earlier bodies must be an exact suffix, including known stamps.
+// Only the current entry can establish mention bindings.
+priv fn reconcile_received_edit(mut engine: LocalEngine, read: PendingItemInfo, candidate: LocalItem, result: std.json.DocNode,
+    contact: Option<EditContact>)
+    -> EditCheckResult fails { LocalError } {
+    let chat = read.chat
+    let row = read.reviewed
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    only_fields(info, ["itemVersions", "fileXftpServers"])?
+    let _ = read_server_count(info, read.file)?
+    let .Some(list) = info.get("itemVersions") else { fail .InvalidItem }
+    let known = version_count(row)?
+    if !list.is_array() || list.len() < known { fail .InvalidItem }
+    if list.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let newer = list.len() - known
+    let observed = match chat.target {
+        .Group(_) => {
+            let _ = group_writer_result(engine, chat.session, result)?
+            received_edit_row(engine, chat, row, read.file, entry)?
+        }
+        .Direct(_) => {
+            let _ = edit_contact(engine, chat, entry, contact)?
+            received_direct_row(engine, chat, row, read.file, result, entry, true)?
+        }
+        _ => fail .Unauthorized
+    }
+    let different = candidate.text != row.text || candidate.link_preview != row.link_preview
+    let fill = newer > 0 && observed == row && different
+    let expected = if newer > 0 && !fill { candidate.clone() } else { row.clone() }
+    if newer == 0 && row.edit_revision == 0 { fail .InvalidItem }
+    expected.edit_revision = row.edit_revision + newer
+    observed.edit_revision = expected.edit_revision
+    if observed != expected { fail .InvalidItem }
+    let group = chat.target is .Group(_)
+    let group_bodies = group && !group_caption_item(row)
+    let links = if group { group_update_links(engine, chat, row)? } else { true }
+    let item = PendingItemInfo { chat, reviewed: expected.clone(), file: read.file.clone()
+        link_versions: group_bodies || (chat.target is .Direct(_) && !direct_caption_item(row)) }
+    let versions = ordered_versions(item, info, true, links)?
+    let rich = row.link_preview is .Some(_) || expected.link_preview is .Some(_) || edited_group_preview(row)
+    if item.link_versions {
+        for version in versions {
+            if version.link_preview is .Some(_) {
+                rich = true
+                if group { break }
+                let index = locate_chat(engine, chat)?
+                check_link_edit_scope(engine, chat, row, .Some(metadata_revision(engine.state.chats[index])))?
+                if expected.has_link != row.has_link { fail .InvalidItem }
+                break
+            }
+        }
+    }
+    if group { item.link_versions = rich }
+    check_version_history(engine, item, versions, newer, fill)?
+    let observed_gap: Option<u64> = if fill { .Some(check_edit_gap(versions, newer, candidate)?) } else { .None }
+    let offset: u64 = if fill { 1 } else { 0 }
+    if newer == 1 && !fill && !different { fail .InvalidItem }
+    for n in 0..newer {
+        let version = versions[n + offset]
+        let body = version.text
+        let adjacent = versions[n + offset + 1]
+        // For links, check_link_history compares the complete bodies
+        // after merging local observations with the returned displays.
+        if !rich && same_version_body(version, adjacent) { fail .InvalidItem }
+        if !rich && read.file is .None && row.caption_media is .None && body.is_empty() { fail .InvalidItem }
+        if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        if rich && group {
+            if !links && possible_connection_link(body)? { fail .Unauthorized }
+        } else { check_group_text_links(links, body)? }
+    }
+    let i = locate_chat(engine, chat)?
+    let j = find_row(engine.state.chats[i], row.item_id)?
+    if newer == 0 && candidate != row {
+        if !different { fail .InvalidItem }
+        if !earlier_edit_body(engine.state.chats[i], row.item_id, candidate.text, candidate.link_preview) { fail .InvalidItem }
+        return .Superseded(expected)
+    }
+    if versions.len() == 1 {
+        // A recovered first edit already has its one required stamp.
+        if newer != 0 || !expected.original_unseen { fail .InvalidItem }
+        return .Confirmed(expected)
+    }
+    let log = merged_history(engine, item, versions, observed_gap)?
+    if group && rich {
+        // A paired read can fill several gaps at once. Bind the merged
+        // history before publishing either the current row or its log.
+        expected.group_preview_origin = .Some(group_log_identity(expected, log)?)
+    }
+    validate_local_item(chat.target, expected)?
+    install_edit_log(mut engine.state.chats[i], move log)
+    if newer == 0 { return .Confirmed(expected) }
+    engine.state.chats[i].rows[j] = expected.clone()
+    if fill { return .Recovered(expected) }
+    .Updated(expected)
+}
+
+priv fn record_checked_edit(mut engine: LocalEngine, read: PendingItemInfo, candidate: LocalItem, envelope: str,
+    contact: Option<EditContact> = .None)
+    -> ConnectionResult<EditCheckResult> fails { LocalError } {
+    let session = read.chat.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    .Success(reconcile_received_edit(mut engine, read, candidate, result, contact)?)
+}

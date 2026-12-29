@@ -1,0 +1,183 @@
+namespace vena_core
+
+priv fn check_decision_privacy(state: LocalState) fails { LocalError } {
+    let doc = direct_document(std.json.encode(state))?
+    let .Some(entries) = doc.root().get("contact_decisions") else { fail .InvalidStore }
+    let text = entries.to_value().encode()
+    for sensitive in ["synthetic", "\"test\"", "agentInvitationId", "displayName", "/_accept", "/_reject",
+        "contactConnected", "receivedContactRequest", "contactsList", "activeConn", "contactRequestRejected"] {
+        if text.contains(sensitive) { fail .InvalidStore }
+    }
+}
+
+test "contact recovery reopens reservations and matching ready observations without restoring command authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for observed in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-contact-reservation-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let row = if observed { contact_entry(49) } else { decision_contact() }
+            let list = recovery_list(row)
+            let connected = decision_receipt("contactConnected", row)
+            let first = LocalStore.open(dir, 1015, key, .Create)?
+            let old = {
+                errdefer LocalStore.release(move first)
+                let s = first.transaction { mut e => try profile_setup(mut e) }?
+                let lease = first.transaction { mut e => try e.begin_receive(s) }?
+                let review = first.transaction { mut e => try e.review_contact_request(lease, decision_event(!observed)) }?
+                let before = std.sys.Fs.read(path)?
+                let pending = first.decide_contact(review, .Accept)?
+                assert std.sys.Fs.read(path)? != before && pending.command(first.engine)? == "/_accept 33"
+                if observed {
+                    let response = decision_receipt("acceptingContactRequest", row.replace("ready", "sndReady"))
+                    assert first.apply_contact_decision(pending, response)? is .Success(.Accepting { .. })
+                }
+                check_decision_privacy(first.engine.state)?
+                pending
+            }
+            first.release()
+            let second = LocalStore.open(dir, 1015, key, .Existing)?
+            let previous = {
+                errdefer LocalStore.release(move second)
+                let s = second.transaction { mut e => try startup(mut e) }?
+                let r = second.transaction { mut e => try e.begin_receive(s) }?
+                assert (try old.command(second.engine)) is .Err(.InvalidReceiver)
+                assert (try second.register_accepted_contact(old, connected)) is .Err(.InvalidReceiver)
+                let read = second.engine.contact_decision(r, 33)?
+                if observed { assert read.status() is .Accepting { contact_id: 49, connection_id: 11 } }
+                else { assert read.status() == .AwaitingResult }
+                let again = second.transaction { mut e => try e.review_contact_request(r, decision_event(!observed)) }?
+                assert (try second.decide_contact(again, .Reject)) is .Err(.AlreadyExists)
+                let before = std.sys.Fs.read(path)?
+                assert second.reconcile_contact_decision(read, recovery_list(""))? is .Success(.Unresolved)
+                assert std.sys.Fs.read(path)? == before
+                assert second.reconcile_contact_decision(read, list)? is .Success(.Ready { .. })
+                let after = std.sys.Fs.read(path)?
+                assert after != before && second.engine.state.chats.is_empty()
+                let ready = second.engine.contact_decision(r, 33)?
+                assert second.reconcile_contact_decision(ready, list)? is .Success(.Ready { .. })
+                assert std.sys.Fs.read(path)? == after
+                second.end_receive(r)?
+                ready
+            }
+            close_clean(move second)?
+            let third = LocalStore.open(dir, 1015, key, .Existing)?
+            {
+                errdefer LocalStore.release(move third)
+                let s = third.transaction { mut e => try startup(mut e) }?
+                let r = third.transaction { mut e => try e.begin_receive(s) }?
+                let chat = LocalChat { session: s, target: .Direct(49) }
+                let ready = third.engine.contact_decision(r, 33)?
+                assert ready.status() is .Ready { contact_id: 49, connection_id: 11 }
+                assert (try third.register_reconciled_contact(previous, chat, list, connected)) is .Err(.InvalidReceiver)
+                assert (try third.register_reconciled_contact(ready, chat, recovery_list(""), connected)) is .Err(.PendingWork)
+                assert third.engine.state.chats.is_empty()
+                assert third.register_reconciled_contact(ready, chat, list, connected)?
+                let after = std.sys.Fs.read(path)?
+                assert !third.register_reconciled_contact(ready, chat, list, connected)?
+                assert std.sys.Fs.read(path)? == after
+                third.end_receive(r)?
+            }
+            close_clean(move third)?
+            let final_store = LocalStore.open(dir, 1015, key, .Existing)?
+            defer LocalStore.release(move final_store)
+            let s = final_store.transaction { mut e => try startup(mut e) }?
+            let r = final_store.transaction { mut e => try e.begin_receive(s) }?
+            let saved = final_store.engine.contact_decision(r, 33)?
+            assert saved.status() is .Registered { contact_id: 49, connection_id: 11 }
+            assert (try saved.contacts_command(final_store.engine)) is .Err(.InvalidRequest)
+            assert final_store.engine.contact_info_command(LocalChat { session: s, target: .Direct(49) })? == "/_info @49"
+            assert final_store.engine.state.chats.len() == 1
+            check_decision_privacy(final_store.engine.state)?
+        }
+    }
+}
+
+test "contact recovery keeps explicit rejection and abandoned decisions distinct across restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for abandon in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-contact-reject-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let store = LocalStore.open(dir, 1016, key, .Create)?
+            {
+                errdefer LocalStore.release(move store)
+                let pending = store.transaction { mut e => try new_decision(mut e, .Reject, true) }?
+                let review = store.transaction { mut e => try recover_after_release(mut e, pending.review.receiver) }?
+                if abandon { store.abandon_contact_decision(review)? }
+                else { assert store.reconcile_contact_decision(review, rejection_receipt(true))? is .Success(.Rejected) }
+                store.end_receive(review.receiver)?
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 1016, key, .Existing)?
+            defer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let r = opened.transaction { mut e => try e.begin_receive(s) }?
+            let saved = opened.engine.contact_decision(r, 33)?
+            assert saved.status() == (if abandon { ContactDecisionStatus.Abandoned } else { .Rejected })
+            assert saved.decision() == .Reject && opened.engine.state.chats.is_empty()
+            let review = opened.transaction { mut e => try e.review_contact_request(r, decision_event(true)) }?
+            assert (try opened.decide_contact(review, .Accept)) is .Err(.AlreadyExists)
+            check_decision_privacy(opened.engine.state)?
+        }
+    }
+}
+
+test "contact recovery migrates schema nineteen explicitly and refuses missing or contradictory journal fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1017)
+        let _ = profile_setup(mut e)?
+        e.state.version = 19
+        let legacy = before_contact_decisions(std.json.encode(e.state))
+        publish_snapshot(path, 1017, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1017, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 1017, key, .Migrate)?
+        let state = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut engine => try startup(mut engine) }?
+            let r = store.transaction { mut engine => try engine.begin_receive(s) }?
+            assert store.engine.state.version == LOCAL_SCHEMA && store.engine.contact_decisions(r)?.is_empty()
+            assert profile_data(store.engine, s)?.user.identity.profile_id == 37
+            let review = store.transaction { mut engine => try engine.review_contact_request(r, decision_event(true)) }?
+            let _ = store.decide_contact(review, .Accept)?
+            store.end_receive(r)?
+            store.engine.state.clone()
+        }
+        close_clean(move store)?
+        let current = std.json.encode(state)
+        let duplicate = state.clone()
+        duplicate.contact_decisions.push(state.contact_decisions[0].clone())
+        let forged = state.clone()
+        forged.contact_decisions[0].status = .Registered { contact_id: 49, connection_id: 11 }
+        let inconsistent = state.clone()
+        inconsistent.contact_decisions[0].status = .Accepting { contact_id: 50, connection_id: 11 }
+        for bad in [
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":19"),
+            current.replace("contact_decisions", "missing"), current.replace("name_digest", "unknown"),
+            current.replace("\"invitation_digest\":", "\"message\":\"unexpected\",\"invitation_digest\":"),
+            current.replace(file_digest("synthetic"), "invalid"),
+            current.replace("\"AwaitingResult\"", "\"Rejected\""),
+            current.replace("\"request_id\":33", "\"request_id\":-1"),
+            std.json.encode(duplicate), std.json.encode(forged), std.json.encode(inconsistent)
+        ] {
+            assert bad != current
+            publish_snapshot(path, 1017, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 1017, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

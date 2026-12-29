@@ -1,0 +1,130 @@
+namespace vena_core
+
+/// Supplied by the caller. No preview retrieval, network access or file job.
+/// Unknown content in history is a fingerprint and cannot be submitted.
+pub struct LinkPreviewInput {
+    pub uri: str
+    pub title: str
+    pub description: str
+    pub image: str = ""
+    pub content: Option<LinkPreviewContent> = .None
+}
+
+/// A supplied preview for a direct chat or an ordinary group. Quotes
+/// belong to direct chats and explicit member references to groups.
+pub struct DirectLink {
+    pub text: str
+    pub preview: LinkPreviewInput
+    pub quoted_item_id: Option<i64> = .None
+    pub mentions: Vec<GroupMention> = []
+}
+
+priv fn reviewed_preview(input: LinkPreviewInput, limits: AttachmentLimits) -> ReceivedLinkPreview fails { LocalError } {
+    if input.title.len() > MAX_LOCAL_TEXT_BYTES || input.description.len() > MAX_LOCAL_TEXT_BYTES ||
+        input.uri.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    check_link_token(input.uri) catch { _ => fail .InvalidItem }
+    if input.content is .Some(.Video(duration)) && duration is .Some(n) {
+        if n < 0 { fail .InvalidItem }
+        if n > 2147483647 { fail .LimitExceeded }
+    }
+    ReceivedLinkPreview {
+        title: input.title.clone(), description: input.description.clone(), content: input.content.clone()
+        uri_digest: file_digest(input.uri)
+        image_digest: if input.image.is_empty() { .None } else { .Some(preview_digest(input.image, limits)?) }
+    }
+}
+
+priv fn raw_message_link(entry: std.json.DocNode, message: std.json.DocNode) -> DirectLink fails { LocalError } {
+    DirectLink {
+        text: contact_string(message, "text")?, preview: link_preview_input(message, false)?
+        quoted_item_id: optional_contact_id(entry, "quotedItemId")?
+        mentions: raw_mentions(entry)?
+    }
+}
+
+priv fn put_link_preview(mut out: std.bytes.Bytes, input: LinkPreviewInput) fails { LocalError } {
+    out.push_str(r#"{"uri": "#)
+    put_link_string(mut out, input.uri)?
+    out.push_str(r#", "title": "#)
+    put_link_string(mut out, input.title)?
+    out.push_str(r#", "description": "#)
+    put_link_string(mut out, input.description)?
+    out.push_str(r#", "image": "#)
+    put_link_string(mut out, input.image)?
+    if input.content is .Some(kind) {
+        out.push_str(r#", "content": {"type": "#)
+        match kind {
+            .Page => out.push_str(r#""page""#)
+            .Image => out.push_str(r#""image""#)
+            .Video(duration) => {
+                out.push_str(r#""video""#)
+                if duration is .Some(seconds) {
+                    out.push_str(r#", "duration": "#)
+                    out.push_i64(seconds)
+                }
+            }
+            .Unknown { .. } => fail .Unsupported
+        }
+        out.push_str("}")
+    }
+    out.push_str("}")
+}
+
+priv fn put_link_fields(mut out: std.bytes.Bytes, text: str, preview: LinkPreviewInput,
+    mentions: Vec<GroupMention> = []) fails { LocalError } {
+    out.push_str(r#"{"msgContent": {"type": "link", "text": "#)
+    put_link_string(mut out, text)?
+    out.push_str(r#", "preview": "#)
+    put_link_preview(mut out, preview)?
+    out.push_str("}")
+    put_mentions(mut out, mentions)?
+}
+
+priv fn add_message_link(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat,
+    input: DirectLink, limits: AttachmentLimits) fails { LocalError } {
+    if !(chat.target is .Direct(_) | .Group(_)) || builder.post is .Some(_) { fail .Unsupported }
+    if input.preview.content is .Some(.Unknown { .. }) { fail .Unsupported }
+    check_size(0, limits)?
+    let preview = reviewed_preview(input.preview, limits)?
+    if !builder.reviewed.is_empty() { builder.out.push_str(", ") }
+    put_link_fields(mut builder.out, input.text, input.preview, input.mentions)?
+    let binding = review_send_mentions(engine, chat, input.text, input.text, input.mentions)?
+    finish_message(mut builder, engine, chat, .Link, input.quoted_item_id)?
+    let message = ReviewedText { text: input.text.clone(), quoted_item_id: input.quoted_item_id, binding }
+    builder.reviewed.push(.Link { message, preview })
+}
+
+// Bind the full preview after the selected mentions and the local
+// membership have been checked. Missing shared IDs remain read-only.
+priv fn bind_sent_group_preview(engine: LocalEngine, entry: ClientItem, mut row: LocalItem) fails { LocalError } {
+    let chat = entry.chat
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    check_direct_fields(entry.item, row)?
+    row.group_preview_origin = .Some(group_preview_identity(group_writer(engine, chat.session)?, chat.target, data, row, .None)?)
+}
+
+// A different local number cannot turn a repeated shared message into
+// a new send. Check the entire mixed result before either publication path.
+priv fn check_link_identities(stored: StoredChat, entries: Vec<ClientItem>) fails { LocalError } {
+    let ids: Map<str, i64> = Map.new()
+    let retired: Map<str, bool> = Map.new()
+    for entry in entries {
+        let .Some(meta) = entry.item.record.get_view("meta") else { fail .InvalidItem }
+        if shared_id(meta, "itemSharedMsgId")? is .Some(shared) {
+            if ids.contains(shared) { fail .InvalidItem }
+            ids.insert(shared.clone(), entry.item.item_id)
+            if !stored.retired_direct.is_empty() { retired.insert(file_digest(shared), true) }
+        }
+    }
+    check_link_owners(stored, ids, retired)?
+}
+
+priv fn check_link_owners(stored: StoredChat, ids: Map<str, i64>, retired: Map<str, bool>) fails { LocalError } {
+    if ids.len() == 0 { return }
+    check_retired_shared(stored, retired, false)?
+    for old in stored.rows {
+        if old.shared_msg_id is .Some(shared) && ids.lookup(shared) is .Some(id) && old.item_id != id {
+            fail .AlreadyExists
+        }
+    }
+}

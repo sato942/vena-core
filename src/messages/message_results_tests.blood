@@ -1,0 +1,135 @@
+namespace vena_core
+
+priv fn trio_messages() -> Vec<MessageInput> {
+    [mixed_text("caption"), .Attachment(media_input(.File)), mixed_text("end")]
+}
+
+priv fn trio_reply(partial: bool) -> str {
+    let one = text_entry(10, "caption")
+    let two = media_entry(8, 91, "sndStored")
+    if partial { return item_batch("$one,$two") }
+    item_batch("$one,$two,${text_entry(11, "end")}")
+}
+
+test "mixed send partial results validate the paired error and match both caption and text by type" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+    let reply = trio_reply(true)
+    let full = trio_reply(false)
+    let before = e.state.clone()
+    assert e.apply_messages(a, p, reply)? == .Incomplete { requested: 3, returned: 2 }
+    assert (try e.reconcile_messages(r, a, p, reply, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, p, full, STORE_EVENT)) is .Err(.InvalidRequest)
+    assert (try e.reconcile_messages(r, a, p, item_batch(""), FILE_ERRORS)) is .Err(.InvalidRequest)
+    assert before == e.state
+    let expected = SentBatch { item_ids: [10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.reconcile_messages(r, a, p, reply, STORE_EVENT)? ==
+        .Applied { batch: expected.clone(), missing_indexes: [2], errors: [.Store] }
+    assert e.observe_file(r, chat, 8, .Event, send_progress(4, 33))?
+    let saved = e.state.clone()
+    assert e.reconcile_messages(r, a, p, reply, STORE_EVENT)? ==
+        .Replay { batch: expected, missing_indexes: [2], errors: [.Store] }
+    assert (try e.apply_messages(a, p, full)) is .Err(.AlreadyExists)
+    assert e.state == saved && e.file_jobs(chat)?.len() == 1
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try e.reconcile_messages(next, a, p, reply, STORE_EVENT)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "mixed send repeated inputs require a unique ordered assignment even when only one type succeeds" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let left = text_entry(11, "caption")
+    let file = media_entry(8, 91, "sndStored")
+    let right = text_entry(12, "caption")
+    let inputs: Vec<MessageInput> = [mixed_text("caption"), .Attachment(media_input(.File)), mixed_text("caption")]
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    let before = e.state.clone()
+    assert e.reconcile_messages(r, a, p, item_batch(left), FILE_ERRORS)? == .Ambiguous { returned: 1, errors: [.Store, .Agent] }
+    let similar = e.prepare_messages(a, [.Attachment(media_input(.File)), mixed_text("caption"),
+        .Attachment(media_input(.File))], FILE_LIMIT, .None)?
+    assert e.reconcile_messages(r, a, similar, item_batch(file), FILE_ERRORS)? is .Ambiguous { .. }
+    let pair = e.prepare_messages(a, [mixed_text("caption"), .Attachment(media_input(.File))], FILE_LIMIT, .None)?
+    assert e.reconcile_messages(r, a, pair, MUTATION_COMMAND_ERROR, FILE_ERRORS)? == .Refused([.Store, .Agent])
+    assert (try e.reconcile_messages(r, a, pair, MUTATION_COMMAND_ERROR, STORE_EVENT)) is .Err(.InvalidItem)
+    assert before == e.state
+    let texts = SentBatch { item_ids: [11, 12], files: [] }
+    assert e.reconcile_messages(r, a, p, item_batch("$left,$right"), STORE_EVENT)? ==
+        .Applied { batch: texts, missing_indexes: [1], errors: [.Store] }
+    assert e.file_jobs(chat)?.is_empty()
+    let only = SentBatch { item_ids: [8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    let again = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    assert e.reconcile_messages(r, a, again, item_batch(file), FILE_ERRORS)? ==
+        .Applied { batch: only, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    e.end_receive(r)?
+}
+
+test "mixed send refuses collisions before inserting any new rows or jobs" {
+    for prior in ["text", "file", "other"] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let a = file_access(chat)
+        let p = e.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+        if prior == "text" {
+            let first = e.prepare_text(chat, ["caption"])?
+            let _ = e.apply_text(first, item_batch(text_entry(10, "caption")))?
+        } else if prior == "file" {
+            let _ = sample_send(mut e, chat)?
+        } else {
+            let side = LocalChat { session: chat.session, target: .Direct(43) }
+            e.register(side, .None)?
+            let other = file_access(side)
+            let q = e.prepare_attachments(other, [media_input(.File)], FILE_LIMIT)?
+            let _ = e.apply_attachments(other, q, file_batch().replace("contactId\":42", "contactId\":43"))?
+        }
+        let saved = e.state.clone()
+        assert (try e.apply_messages(a, p, trio_reply(false))) is .Err(.AlreadyExists)
+        assert saved == e.state
+    }
+}
+
+test "mixed send private support batches keep actor member and roster checks through raw and typed paths" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let row = roster_row(17)
+    let mod = support_mod(21, "admin", 15)
+    let s = support_setup(mut e, info, "$row,$mod")?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let inputs: Vec<MessageInput> = [mixed_text("a"), .Attachment(media_input(.File))]
+    for chat in [own_thread(s), private_thread(s)] {
+        let mine = chat == own_thread(s)
+        let a = file_access(chat)
+        let scope = if mine { support_info(info, .None) } else { support_info(info, .Some(row.clone())) }
+        let other = if mine { support_info(info, .Some(row.clone())) } else { support_info(info, .None) }
+        let id: i64 = if mine { 91 } else { 92 }
+        let one = support_entry(scope, 10, "a")
+        let two = media_entry(8, id, "sndStored").replace(DIRECT, scope).replace("directSnd", "groupSnd")
+        let result = support_batch("$one,$two")
+        let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+        let cmd = p.command(e, a)?
+        let parsed = raw.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)?
+        assert parsed.command(e, a)? == cmd
+        assert (try e.prepare_messages(a, inputs, FILE_LIMIT, .Some(30))) is .Err(.Unsupported)
+        for bad in [result.replace(one, support_entry(other, 10, "a")), result.replace(scope, GROUP),
+            result.replace("demo-creator", "replaced"), result.replace("agentUserId", "unknown")] {
+            assert bad != result && (try e.apply_messages(a, p, bad)) is .Err(_)
+        }
+        assert e.file_jobs(chat)?.is_empty() && e.history(read_page(chat, .Last(2)))?.items.is_empty()
+        assert e.apply_messages(a, parsed, result)? is .Accepted(_)
+        assert e.apply_messages(a, p, result)? is .Replay(_)
+        assert e.file_transfer(chat, 8)?.file_id == id
+    }
+    assert e.file_jobs(roster_room(s))?.is_empty() && e.history(read_page(roster_room(s), .Last(2)))?.items.is_empty()
+    let access = file_access(private_thread(s))
+    let stale = e.prepare_messages(access, inputs, FILE_LIMIT, .None)?
+    let _ = refresh_support(mut e, s, info, "$row,${support_mod(21, "admin", 14)}")?
+    assert (try stale.command(e, access)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}

@@ -1,0 +1,254 @@
+namespace vena_core
+
+/// Supplied observations only. No receipt, retry or file transfer is
+/// authorized by these values. Keep addresses and raw errors out of them.
+@derive(Copy, Eq)
+pub enum GroupServerIssue { Host, Version, Other }
+
+@derive(Copy, Eq)
+pub enum GroupSendIssue {
+    Auth
+    Quota
+    Expired
+    Relay { issue: GroupServerIssue }
+    Proxy { issue: GroupServerIssue }
+    ProxyRelay { issue: GroupServerIssue }
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum GroupDelivery {
+    New
+    Forwarded
+    Inactive
+    Sent
+    Received
+    BadMessageHash
+    Error { issue: GroupSendIssue }
+    Warning { issue: GroupSendIssue }
+    Invalid
+}
+
+@derive(Copy, Eq)
+pub struct GroupMemberDelivery {
+    pub member_id: i64
+    pub status: GroupDelivery
+    pub sent_via_proxy: Option<bool>
+}
+
+@derive(Eq)
+pub struct GroupItemDetails {
+    pub item: LocalItem
+    pub members: Vec<GroupMemberDelivery>
+    pub server_count: u64
+    pub versions: Vec<DirectTextVersion> = []
+}
+
+pub struct PendingGroupItemInfo {
+    priv read: ForwardRead
+    priv history: u64
+    priv raw_owner: Option<Receiver> = .None
+}
+
+priv fn delivery_issue(status: std.json.DocNode) -> GroupSendIssue fails { LocalError } {
+    let .Some(error) = status.get("agentError") else { fail .InvalidItem }
+    let tag = contact_string(error, "type")?
+    match tag {
+        "auth" | "quota" | "expired" => {
+            if error.len() != 1 { fail .InvalidItem }
+            if tag == "auth" { .Auth } else if tag == "quota" { .Quota } else { .Expired }
+        }
+        "other" => {
+            if error.len() != 2 { fail .InvalidItem }
+            let _ = contact_string(error, "sndError")?
+            .Other
+        }
+        "relay" | "proxy" | "proxyRelay" => {
+            if tag == "relay" {
+                if error.len() != 2 { fail .InvalidItem }
+            } else if error.len() != 3 || contact_string(error, "proxyServer")?.is_empty() { fail .InvalidItem }
+            let .Some(server) = error.get("srvError") else { fail .InvalidItem }
+            let reason = contact_string(server, "type")?
+            let issue: GroupServerIssue = match reason {
+                "host" | "version" => {
+                    if server.len() != 1 { fail .InvalidItem }
+                    if reason == "host" { .Host } else { .Version }
+                }
+                "other" => {
+                    if server.len() != 2 { fail .InvalidItem }
+                    let _ = contact_string(server, "srvError")?
+                    .Other
+                }
+                _ => fail .Unsupported
+            }
+            if tag == "relay" { .Relay(issue) } else if tag == "proxy" { .Proxy(issue) } else { .ProxyRelay(issue) }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn delivery_status(node: std.json.DocNode) -> GroupDelivery fails { LocalError } {
+    let tag = contact_string(node, "type")?
+    if node.len() == 1 {
+        return match tag {
+            "new" => .New
+            "forwarded" => .Forwarded
+            "inactive" => .Inactive
+            "sent" => .Sent
+            _ => fail .Unsupported
+        }
+    }
+    if node.len() != 2 { fail .InvalidItem }
+    match tag {
+        "rcvd" => match contact_string(node, "msgRcptStatus")? {
+            "ok" => .Received
+            "badMsgHash" => .BadMessageHash
+            _ => fail .Unsupported
+        }
+        "error" => .Error(delivery_issue(node)?)
+        "warning" => .Warning(delivery_issue(node)?)
+        "invalid" => {
+            let _ = contact_string(node, "text")?
+            .Invalid
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn group_deliveries(engine: LocalEngine, chat: LocalChat, info: std.json.DocNode)
+    -> Vec<GroupMemberDelivery> fails { LocalError } {
+    let .Some(list) = info.get("memberDeliveryStatuses") else { return [] }
+    if !list.is_array() || list.len() == 0 { fail .InvalidItem }
+    if list.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let index = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[index].roster else { fail .Unavailable }
+    let known: Map<i64, bool> = Map.new()
+    let .Some(data) = engine.state.chats[index].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    for member in roster.members {
+        if visible_participant(actor, member) { known.insert(member.member_id, false) }
+    }
+    let members: Vec<GroupMemberDelivery> = []
+    let it = list.elems()
+    while it.next(list) is .Some(row) {
+        only_fields(row, ["groupMemberId", "memberDeliveryStatus", "sentViaProxy"])?
+        let member_id = contact_id_field(row, "groupMemberId")?
+        let .Some(seen) = known.lookup(member_id) else { fail .Unauthorized }
+        if seen { fail .InvalidItem }
+        known.insert(member_id, true)
+        let .Some(status) = row.get("memberDeliveryStatus") else { fail .InvalidItem }
+        let proxy: Option<bool> = .None
+        if row.get("sentViaProxy") is .Some(_) { proxy = .Some(contact_flag(row, "sentViaProxy")?) }
+        members.push(GroupMemberDelivery { member_id, status: delivery_status(status)?, sent_via_proxy: proxy })
+    }
+    members
+}
+
+priv fn check_group_read_entry(engine: LocalEngine, item: PendingItemInfo, entry: std.json.DocNode)
+    -> Option<str> fails { LocalError } {
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    group_source_info(engine, item.chat, info)?
+    let _ = observed_group_author(engine, item.chat, item.reviewed, record)?
+    if reviewed_group_mentions(engine, item.chat, item.reviewed, record, .Observe)? is .Some(plan) {
+        return .Some(plan.source.clone())
+    }
+    .None
+}
+
+priv fn group_item_details(engine: LocalEngine, read: ForwardRead, result: std.json.DocNode,
+    entry: std.json.DocNode, info: std.json.DocNode) -> GroupItemDetails fails { LocalError } {
+    let chat = read.item.chat
+    let _ = group_writer_result(engine, chat.session, result)?
+    if result.len() != 4 || read.item.reviewed.direction != .GroupSent { fail .InvalidItem }
+    only_fields(info, ["itemVersions", "forwardedFromChatItem", "fileXftpServers", "memberDeliveryStatuses"])?
+    let origin = read.item.reviewed.forwarded
+    if (info.get("forwardedFromChatItem") is .Some(_)) != (origin is .Some(_) && !remote_origin(origin)) { fail .InvalidItem }
+    let _ = check_media_entry(engine, entry, read)?
+    let versions: Vec<DirectTextVersion> = []
+    if read.item.reviewed.group_edit_origin is .Some(_) {
+        let reviewed = read.item.clone()
+        reviewed.file = read.job.clone()
+        versions = checked_versions(engine, reviewed, info)?
+    } else if read.item.link_versions && origin is .Some(_) {
+        versions = ordered_versions(read.item, info, true)?
+    } else { check_copy_version(info, read)? }
+    GroupItemDetails {
+        item: read.item.reviewed.clone(), members: group_deliveries(engine, chat, info)?
+        server_count: copy_server_count(info, read)?, versions
+    }
+}
+
+// A group preview has no transfer. Keep this read separate from
+// authorization to forward or inspect an attributed original.
+priv fn review_group_item(engine: LocalEngine, chat: LocalChat, id: i64) -> ForwardRead fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let row = engine.item(chat, id)?
+    if row.group_preview_origin is .Some(_) && row.forwarded is .None {
+        let group = group_read_review(engine, chat)?
+        let _ = group_author(engine, chat, row)?
+        let _ = version_count(row)?
+        ForwardRead {
+            item: PendingItemInfo { chat, reviewed: move row, link_versions: true }
+            job: .None, group: .Some(move group), revision: metadata_revision(engine.state.chats[locate_chat(engine, chat)?])
+        }
+    } else { review_forward_read(engine, chat, id, 0)? }
+}
+
+/// Read a sent group item. A known forward requires a separately
+/// authorized original via prepare_forward_info.
+pub fn LocalEngine.prepare_group_item_info(engine: LocalEngine, chat: LocalChat, id: i64)
+    -> PendingGroupItemInfo fails { LocalError } {
+    let read = review_group_item(engine, chat, id)?
+    if read.item.reviewed.direction != .GroupSent ||
+        (read.item.reviewed.forwarded is .Some(_) && !remote_origin(read.item.reviewed.forwarded)) { fail .Unsupported }
+    PendingGroupItemInfo { read: move read, history: history_change(engine, chat) }
+}
+
+priv fn check_group_item_read(engine: LocalEngine, pending: PendingGroupItemInfo) fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    check_forward_read(engine, pending.read, 0)?
+    let item = pending.read.item
+    if history_change(engine, item.chat) != pending.history { fail .StaleSession }
+    if item.link_versions && item.reviewed.group_edit_origin is .Some(_) {
+        let _ = check_group_edit_origin(engine, item.chat, item.reviewed)?
+    }
+}
+
+pub fn PendingGroupItemInfo.command(pending: PendingGroupItemInfo, engine: LocalEngine) -> str fails { LocalError } {
+    check_group_item_read(engine, pending)?
+    pending.read.item.command(engine)?
+}
+
+pub fn LocalEngine.decode_group_item_info(engine: LocalEngine, pending: PendingGroupItemInfo, envelope: str)
+    -> ConnectionResult<GroupItemDetails> fails { LocalError } {
+    check_group_item_read(engine, pending)?
+    let session = pending.read.item.chat.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    .Success(group_item_details(engine, pending.read, result, entry, info)?)
+}
+
+/// Retain only version stamps for the reviewed text. Member delivery
+/// statuses and errors remain observations in the returned details.
+pub fn LocalEngine.record_group_item_info(mut engine: LocalEngine, pending: PendingGroupItemInfo, envelope: str)
+    -> ConnectionResult<GroupItemDetails> fails { LocalError } {
+    let outcome = engine.decode_group_item_info(pending, envelope)?
+    if outcome is .Success(details) { retain_versions(mut engine, pending.read.item, details.versions)? }
+    outcome
+}
+
+pub fn LocalStore.record_group_item_info(mut store: LocalStore, pending: PendingGroupItemInfo, envelope: str)
+    -> ConnectionResult<GroupItemDetails> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_group_item_info(pending, envelope) }?
+}

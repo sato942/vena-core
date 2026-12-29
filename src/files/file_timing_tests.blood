@@ -1,0 +1,199 @@
+namespace vena_core
+
+priv fn timed_invitation(status: str) -> str {
+    inbound_media(status).replace(r#""hasLink":false"#, r#""hasLink":false,"itemForwarded":{"type":"unknown"},"itemTimed":{"ttl":30}"#)
+}
+
+priv fn timed_file_event(e: LocalEngine, r: Receiver) -> ClientEvent fails { LocalError } {
+    e.decode_event(r, item_batch(timed_invitation("rcvInvitation"))) catch { _ => fail .InvalidItem }
+}
+
+test "timed incoming offers bind the first read, reject expired receipt and isolate transient trackers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-timed-offer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let event = timed_file_event(e, r)?
+        assert (try event.file_offer(e, 0)) is .Err(.Unsupported)
+        let plain = sample_offer(e, r)?
+        let transient = plain.file_offer(e, 0)?
+        for bad in [timed_entry(inbound_media("rcvInvitation")), timed_invitation("rcvInvitation").replace("rcvNew", "rcvRead"),
+            timed_invitation("rcvInvitation").replace("ttl\":30", "ttl\":0")] {
+            let invalid = e.decode_event(r, item_batch(bad))?
+            assert (try e.record_file_offer(invalid, 0, FILE_LIMIT)) is .Err(_)
+        }
+        assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+        assert (try transient.receive_command(e, .Approve, .None, .None)) is .Err(.AlreadyExists)
+        assert (try plain.file_offer(e, 0)) is .Err(.AlreadyExists)
+        assert e.item(chat, 8)?.forwarded == .Some(.Unknown)
+        assert e.next_direct_expiry(chat)? is .None
+        assert (try e.mark_read(chat, [8])) is .Err(.InvalidRequest)
+        assert (try e.mark_read_at(chat, [8], std.i64.MAX)) is .Err(.LimitExceeded)
+        assert e.mark_read_at(chat, [8], 10)? == 1 && e.mark_read_at(chat, [8], 50)? == 0
+        let due: i64 = 30000010
+        assert e.next_direct_expiry(chat)? == .Some(due)
+        assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Replay(_)
+        let changed = timed_invitation("rcvInvitation").replace("ttl\":30", "ttl\":31")
+        let other = e.decode_event(r, item_batch(changed))?
+        assert (try e.record_file_offer(other, 0, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert e.next_direct_expiry(chat)? == .Some(due)
+        let destination = FileDestination { directory: temp.path().clone(), leaf: "selected.bin" }
+        assert (try e.receive_into(r, chat, 8, .Approve, destination, .None)) is .Err(.InvalidRequest)
+        assert (try e.receive_into_at(r, chat, 8, .Approve, destination, .None, due)) is .Err(.Unauthorized)
+        assert (try e.receive_into_at(r, chat, 8, .Refuse, destination, .None, due - 1)) is .Err(.Unauthorized)
+        assert e.file_transfer(chat, 8)?.phase == .Offered
+        assert (try e.expire_direct(chat, due)) is .Err(.PendingWork)
+        assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+        assert (try e.expire_direct(chat, due)) is .Err(.PendingWork)
+        let cancelled = transfer_frame("rcvFileCancelled", RECEIVE_META)
+        assert e.observe_file(r, chat, 8, .CancelResult, cancelled)?
+        assert e.expire_direct(chat, due)? == [8]
+        assert (try e.record_file_offer(event, 0, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert (try plain.file_offer(e, 0)) is .Err(.AlreadyExists)
+        e.end_receive(r)?
+    }
+}
+
+test "timed incoming offers with an existing deadline reject inconsistent progress or read observations" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let entry = timed_entry(inbound_media("rcvInvitation")).replace("rcvNew", "rcvRead")
+    let event = e.decode_event(r, item_batch(entry))?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let due: i64 = 1767225630000000
+    assert e.next_direct_expiry(chat)? == .Some(due)
+    assert e.mark_read_at(chat, [8], 0)? == 0
+    let slot = check_receipt_time(e, r, chat, 8, .Approve, .Some(due - 1))?
+    let _ = request_receipt(mut e, slot, "private/incoming.bin", .None)?
+    let accepted = entry.replace("rcvInvitation", "rcvAccepted")
+    let result = transfer_frame("rcvFileAccepted", "\"chatItem\":$accepted")
+    let before = e.state.clone()
+    for bad in [result.replace("ttl\":30", "ttl\":31"), result.replace("00:00:30Z", "00:00:31Z"),
+        result.replace("rcvRead", "rcvNew"), result.replace("itemTimed", "missing")] {
+        assert (try e.observe_file(r, chat, 8, .ReceiveResult, bad)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.observe_file(r, chat, 8, .ReceiveResult, result)?
+    assert e.next_direct_expiry(chat)? == .Some(due)
+    e.end_receive(r)?
+}
+
+test "timed incoming offers recover the read deadline and late completion without touching destination bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-timed-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let destination = FileDestination { directory: dir.clone(), leaf: "selected.bin" }
+        let path = std.path.join_in(std.path.host_flavor(), dir, "selected.bin")
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 939, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let chat = text_chat(first.transaction { mut e => try client_fixture(mut e) }?)
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let offer = timed_file_event(first.engine, r)?
+            let _ = first.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }?
+            assert (try first.receive_into(r, chat, 8, .Approve, destination, .None)) is .Err(.InvalidRequest)
+            let _ = first.receive_into_at(r, chat, 8, .Approve, destination, .None, 10)?
+            assert first.engine.item(chat, 8)?.unread && first.engine.next_direct_expiry(chat)? is .None
+            assert first.transaction { mut e => try e.mark_read_at(chat, [8], 50) }? == 1
+            assert first.transaction { mut e => try e.observe_file(r, chat, 8, .Event, receive_progress(12, 33)) }?
+            assert first.transaction { mut e => try e.cancel_file(r, chat, 8) }? == "/fcancel 91"
+            first.end_receive(r)?
+            r
+        }
+        close_clean(move first)?
+        assert !std.sys.Fs.exists(path)?
+        let bytes = std.sys.Random.bytes(33)?
+        std.sys.Fs.write(path, bytes)?
+        let opened = LocalStore.open(dir, 939, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let due: i64 = 30000050
+            let offer = timed_file_event(opened.engine, r)?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert opened.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }? is .Replay(_)
+            assert opened.engine.next_direct_expiry(chat)? == .Some(due)
+            assert opened.engine.file_transfer(chat, 8)?.cancel_pending
+            assert (try opened.expire_direct(chat, due)) is .Err(.PendingWork)
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            let item = timed_invitation("rcvComplete")
+            let result = transfer_frame("rcvFileComplete", "\"chatItem\":$item")
+            let stale = try opened.transaction { mut e => try e.observe_file(prior, chat, 8, .Event, result) }
+            assert stale is .Err(.InvalidReceiver)
+            assert opened.transaction { mut e => try e.observe_file(r, chat, 8, .Event, result) }?
+            assert !opened.engine.file_transfer(chat, 8)?.cancel_pending
+            assert opened.expire_direct(chat, due - 1)?.is_empty()
+            assert opened.expire_direct(chat, due)? == [8]
+            assert opened.engine.file_jobs(chat)?.is_empty()
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 939, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        assert (try last.engine.item(chat, 8)) is .Err(.UnknownItem)
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+priv fn read_and_cancel_offer(mut e: LocalEngine, chat: LocalChat, r: Receiver) fails { LocalError } {
+    let _ = e.mark_read_at(chat, [8], 70)?
+    let _ = e.cancel_file(r, chat, 8)?
+}
+
+test "timed incoming offers interrupted read and cancellation recover one consistent deadline and intent" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 939, key, .Create)?
+                {
+                    errdefer LocalStore.release(move first)
+                    let chat = text_chat(first.transaction { mut e => try client_fixture(mut e) }?)
+                    let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let frame = timed_file_event(first.engine, r)?
+                    let _ = first.transaction { mut e => try e.record_file_offer(frame, 0, FILE_LIMIT) }?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try first.transaction { mut e => try read_and_cancel_offer(mut e, chat, r) }
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.transaction { mut e => try read_and_cancel_offer(mut e, chat, r) }) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.item(chat, 8)?.unread && !first.engine.file_transfer(chat, 8)?.cancel_pending
+                    first.end_receive(r)?
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 939, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                let job = opened.engine.file_transfer(chat, 8)?
+                let row = opened.engine.item(chat, 8)?
+                assert job.phase == .Offered && job.file_id == 91 && row.forward_media == .Some(.File(91))
+                if job.cancel_pending {
+                    committed += 1
+                    assert !row.unread && row.viewed && opened.engine.next_direct_expiry(chat)? == .Some(30000070)
+                } else {
+                    assert row.unread && !row.viewed && opened.engine.next_direct_expiry(chat)? is .None
+                }
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

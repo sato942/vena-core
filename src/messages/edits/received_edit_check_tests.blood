@@ -1,0 +1,213 @@
+namespace vena_core
+
+priv fn direct_edit_setup(mut e: LocalEngine) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let batch = e.decode_event(r, item_batch(received_text(8, "first"))) catch { _ => fail .InvalidItem }
+    let _ = e.record_direct_text(chat, batch)?
+    (chat, r)
+}
+
+priv fn direct_update(body: str) -> str {
+    edit_envelope("chatItemUpdated", received_edited(body))
+}
+
+test "direct edit check preserves a full contact observation across both envelopes even before metadata is stored" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let known = metadata_direct(30, "")
+    let contact = "{\"type\":\"direct\",\"contact\":$known}"
+    let frame = direct_update("second").replace(DIRECT, contact)
+    let detail = direct_sequence("second").replace(DIRECT, contact)
+    let pending = e.prepare_received_edit_check(review, 0, frame)?
+    let before = e.state.clone()
+    for bad in [direct_sequence("second"), detail.replace("profileId\":5", "profileId\":6"),
+        detail.replace("connId\":11", "connId\":12"), detail.replace("entityId\":42", "entityId\":43"),
+        detail.replace("chatDeleted\":false", "chatDeleted\":true"), detail.replace("00:00:01Z", "00:00:00Z"),
+        detail.replace("1970-01-01T00:00:00Z", "1970-01-01T00:00:01Z")] {
+        assert bad != detail && (try e.record_received_edit_check(pending, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.record_received_edit_check(pending, 0, detail)? is .Success(.Updated(_))
+    assert e.chat_metadata(chat)? is .None
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct edit check binds the quote and running deadline at preparation command and commit" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let original = quoted_offer("rcvInvitation")
+    let offer = original.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+    let event = e.decode_event(r, item_batch(offer))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    let review = e.review_received_caption(r, chat, 8, 1)?
+    let changed = timed_entry(edited_note(original.replace("caption", "next"))).replace("rcvNew", "rcvRead")
+        .replace("2026-01-01T00:00:30", "1970-01-01T00:00:30")
+    let frame = edit_envelope("chatItemUpdated", changed)
+    let detail = caption_info(changed, .File, "next")
+    let pending = e.prepare_received_edit_check(review, 1, frame)?
+    let before = e.state.clone()
+    let .Some(due) = e.next_direct_expiry(chat)? else { fail LocalError.InvalidItem }
+    assert due == 30000000 && pending.command_at(e, due - 1)? == "/_get item info @42 8"
+    assert (try e.prepare_received_edit_check(review, due, frame)) is .Err(.Unauthorized)
+    assert (try pending.command_at(e, due)) is .Err(.Unauthorized)
+    assert (try e.record_received_edit_check(pending, due, detail)) is .Err(.Unauthorized)
+    for bad in [changed.replace("source", "else"), changed.replace("00:00:30Z", "00:00:31Z"),
+        changed.replace("mixed-8", "altered"), changed.replace("rcvRead", "rcvNew")] {
+        assert bad != changed
+        assert (try e.prepare_received_edit_check(review, 1, edit_envelope("chatItemUpdated", bad))) is .Err(_)
+        assert (try e.record_received_edit_check(pending, 1, caption_info(bad, .File, "next"))) is .Err(_)
+    }
+    assert before == e.state
+    let other = e.clone()
+    assert other.cancel_file(r, chat, 8)? == "/fcancel 91"
+    assert (try other.record_received_edit_check(pending, 2, detail)) is .Err(.PendingWork)
+    assert e.record_received_edit_check(pending, due - 1, detail)? is .Success(.Updated(_))
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7) && e.item(chat, 8)?.viewed
+    assert e.next_direct_expiry(chat)? == .Some(due) && e.file_transfer(chat, 8)?.phase == .Offered
+    assert (try e.expire_direct(chat, due)) is .Err(.PendingWork)
+    assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+    assert (try e.expire_direct(chat, due)) is .Err(.PendingWork)
+    let cancelled = transfer_frame("rcvFileCancelled", RECEIVE_META)
+    assert e.observe_file(r, chat, 8, .CancelResult, cancelled)?
+    assert e.expire_direct(chat, due)? == [8]
+    assert (try e.text_versions(chat, 8)) is .Err(.UnknownItem)
+    assert e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn direct_sequence(last: str) -> str {
+    let a = version_entry(10, "first", "2026-01-01T00:00:00Z")
+    let b = version_entry(12, "second", "2026-01-01T00:00:09Z")
+    if last == "second" { return info_response(received_edited(last), "$b,$a") }
+    let c = version_entry(14, last, "2026-01-01T00:00:03Z")
+    info_response(received_edited(last), "$c,$b,$a")
+}
+
+test "direct edit check pairs the reviewed incoming update with an ordered history before restoring earlier text" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let raw = e.local_commands(r)?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let line = "/_get item info @42 8"
+    let frame = direct_update("second")
+    let pending = raw.prepare_received_edit_check(e, review, 0, frame, line)?
+    assert pending.command_at(e, 0)? == line
+    let competing = e.prepare_received_edit_check(review, 0, direct_update("third"))?
+    let before = e.state.clone()
+    for bad in ["/_get item info #42 8", "/_get item info @42 9", "/_get item info @42 08", "/_get item info @42 8 extra"] {
+        assert (try raw.prepare_received_edit_check(e, review, 0, frame, bad)) is .Err(_)
+    }
+    for bad in [frame.replace("fake-8", "wrong"), frame.replace("contactId\":42", "contactId\":43"),
+        frame.replace("userId\":7", "userId\":8"), frame.replace("rcvNew", "rcvRead"),
+        frame.replace("chatItemUpdated", "chatItemNotChanged"), frame.replace("itemEdited\":true", "itemEdited\":false"),
+        edit_response("second"), MUTATION_COMMAND_ERROR] {
+        assert bad != frame && (try e.prepare_received_edit_check(review, 0, bad)) is .Err(_)
+    }
+    let detail = direct_sequence("second")
+    assert e.record_received_edit_check(pending, 0, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert e.record_received_edit_check(pending, 0, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    for bad in [detail.replace("first", "unknown"), detail.replace("fake-8", "unknown"),
+        detail.replace("contactId\":42", "contactId\":43"), detail.replace("userId\":7", "userId\":9"),
+        detail.replace("rcvNew", "rcvRead"), detail.replace("hasLink\":false", "hasLink\":true"),
+        detail.replace("VersionId\":12", "VersionId\":10"), detail.replace("itemVersions\":", "memberDeliveryStatuses\":[],\"itemVersions\":"),
+        detail.replace("VersionId\":12", "VersionId\":12,\"unexpected\":0"), direct_sequence("third")] {
+        assert bad != detail && (try e.record_received_edit_check(pending, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.record_received_edit_check(pending, 0, detail)? is .Success(.Updated(_))
+    assert (try e.record_received_edit_check(competing, 0, direct_sequence("third"))) is .Err(.InvalidItem)
+    let current = e.review_received_text(r, chat, 8, 0)?
+    let late = e.prepare_received_edit_check(current, 0, direct_update("first"))?
+    let saved = e.state.clone()
+    assert e.record_received_edit_check(late, 0, detail)? is .Success(.Superseded(_))
+    let back = direct_sequence("first")
+    assert (try e.record_received_edit_check(late, 0, back.replace("VersionId\":12", "VersionId\":13"))) is .Err(.InvalidItem)
+    assert e.state == saved
+    assert e.record_received_edit_check(late, 0, back)? is .Success(.Updated(_))
+    let row = e.item(chat, 8)?
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[1].text == "second" && row.unread && row.edit_revision == 2
+    assert versions[0].text == versions[2].text && versions[0].stamp is .Some(VersionStamp { version_id: 14, .. })
+    let again = e.review_received_text(r, chat, 8, 0)?
+    let replay = e.prepare_received_edit_check(again, 0, direct_update("first"))?
+    let after = e.state.clone()
+    assert e.record_received_edit_check(replay, 0, back)? is .Success(.Confirmed(_))
+    assert after == e.state
+    e.end_receive(r)?
+    assert (try replay.command_at(e, 0)) is .Err(.InvalidReceiver)
+    assert (try e.record_received_edit_check(replay, 0, back)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct edit check recovers a gap but rejects changed contacts missing prior history and stale read flags" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let original = e.review_received_text(r, chat, 8, 0)?
+    assert e.apply_received_edit(original, 0, direct_update("third"))? is .Updated(_)
+    let frame = direct_update("second")
+    let detail = direct_sequence("third")
+    let reviewed = e.review_received_text(r, chat, 8, 0)?
+    let stale = e.prepare_received_edit_check(reviewed, 0, frame)?
+    let legacy = e.clone()
+    legacy.state.chats[locate_chat(e, chat)?].edits.clear()
+    assert (try legacy.prepare_received_edit_check(reviewed, 0, frame)) is .Err(.Unavailable)
+    let known = metadata_direct(30, "")
+    record_initial(mut e, chat, direct_info_frame(known))?
+    assert (try stale.command_at(e, 0)) is .Err(.StaleSession)
+    assert (try e.record_received_edit_check(stale, 0, detail)) is .Err(.StaleSession)
+    let current = e.review_received_text(r, chat, 8, 0)?
+    let pending = e.prepare_received_edit_check(current, 0, frame)?
+    let contact = "{\"type\":\"direct\",\"contact\":$known}"
+    let wrong = contact.replace("profileId\":5", "profileId\":6")
+    let forged = detail.replace(DIRECT, wrong)
+    assert forged != detail && (try e.record_received_edit_check(pending, 0, forged)) is .Err(_)
+    assert (try e.prepare_received_edit_check(current, 0, frame.replace(DIRECT, wrong))) is .Err(_)
+    assert e.mark_read(chat, [8])? == 1
+    assert (try e.record_received_edit_check(pending, 0, detail)) is .Err(.InvalidItem)
+    let read = e.review_received_text(r, chat, 8, 0)?
+    let viewed = e.prepare_received_edit_check(read, 0, frame.replace("rcvNew", "rcvRead"))?
+    let result = detail.replace("rcvNew", "rcvRead").replace(DIRECT, contact)
+    assert e.record_received_edit_check(viewed, 0, result)? is .Success(.Recovered(_))
+    assert e.item(chat, 8)?.text == "third" && e.item(chat, 8)?.viewed
+    assert e.text_versions(chat, 8)?[1].text == "second"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct edit check verifies the complete caption history without starting any of the four transfers" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let offer = linked_media(incoming_media_entry(id, id + 90, kind), id)
+        let batch = e.decode_event(r, item_batch(offer))?
+        let _ = e.record_direct_messages(chat, batch, FILE_LIMIT)?
+        let job = e.file_transfer(chat, id)?
+        let review = e.review_received_caption(r, chat, id, 0)?
+        let entry = edited_note(offer.replace("caption", "later"))
+        let frame = edit_envelope("chatItemUpdated", entry)
+        let pending = e.prepare_received_edit_check(review, 0, frame)?
+        let detail = caption_info(entry, kind, "later")
+        for bad in [detail.replace("caption", "different"), detail.replace("fileSize\":33", "fileSize\":34"),
+            detail.replace("rcvInvitation", "rcvComplete"), detail.replace("rcvNew", "rcvRead")] {
+            assert bad != detail && (try e.record_received_edit_check(pending, 0, bad)) is .Err(_)
+        }
+        assert e.record_received_edit_check(pending, 0, detail)? is .Success(.Updated(_))
+        let next = e.review_received_caption(r, chat, id, 0)?
+        let back = e.prepare_received_edit_check(next, 0, edit_envelope("chatItemUpdated", edited_note(offer)))?
+        assert e.record_received_edit_check(back, 0, detail)? is .Success(.Superseded(_))
+        let history = e.text_versions(chat, id)?
+        assert history.len() == 2 && history[0].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert e.file_transfer(chat, id)? == job && job.phase == .Offered
+        assert e.item(chat, id)?.unread && !e.item(chat, id)?.viewed
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

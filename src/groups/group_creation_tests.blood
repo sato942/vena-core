@@ -1,0 +1,87 @@
+namespace vena_core
+
+priv fn owned_group(profile: str, local: str, incognito: bool) -> str fails { LocalError } {
+    let preferences = GroupProfile.parse(profile)?.effective_preferences()?
+    let member: i64 = if incognito { 98 } else { 37 }
+    let identity = "\"memberProfile\":{\"profileId\":$member},\"memberContactId\":27,\"memberContactProfileId\":37"
+    let actor = r#""groupId":42,"groupMemberId":3,"memberId":"demo-creator","memberRole":"owner","memberStatus":"creator","memberCategory":"user","blockedByAdmin":false,"invitedBy":{"type":"user"}"#
+    let times = r#""createdAt":"1970-01-01T00:00:01Z","updatedAt":"1970-01-01T00:00:01Z""#
+    let details = r#""groupId":42,"localAlias":"","useRelays":false,"chatSettings":{"enableNtfs":"all","favorite":false},"groupSummary":{"currentMembers":1},"chatTags":[],"membersRequireAttention":0"#
+    "{$details,$times,\"localDisplayName\":\"$local\",\"groupProfile\":$profile,\"fullGroupPreferences\":$preferences,\"membership\":{$actor,$identity}}"
+}
+
+priv fn group_created_frame(info: str) -> str {
+    profile_frame("groupCreated", SIMPLE_PROFILE, ",\"groupInfo\":$info")
+}
+
+priv fn owned_roster_frame(info: str) -> str {
+    profile_frame("groupMembers", SIMPLE_PROFILE, ",\"group\":{\"groupInfo\":$info,\"members\":[]}")
+}
+
+priv fn own_group(mut e: LocalEngine, s: HistorySession, info: str) fails { LocalError } {
+    let create = e.prepare_group_creation(s, GroupProfile.parse(GROUP_SIMPLE)?, false)?
+    let .Success(_) = e.apply_group_creation(create, group_created_frame(info))? else { fail LocalError.InvalidItem }
+    let _ = e.record_roster(e.prepare_roster(roster_room(s))?, owned_roster_frame(info))?
+}
+
+test "group creation binds one generated ID and creator to a known profile in ordinary and incognito modes" {
+    for secret in [false, true] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let room = roster_room(s)
+        let profile = GroupProfile.parse(GROUP_SIMPLE)?
+        let pending = e.prepare_group_creation(s, profile, secret)?
+        let flag = if secret { " incognito=on" } else { "" }
+        assert pending.command(e)? == "/_group 7$flag ${profile.json()}"
+        let info = owned_group(GROUP_SIMPLE, "Room_2", secret)?
+        let frame = group_created_frame(info)
+        let old = e.state.clone()
+        assert e.apply_group_creation(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert e.apply_group_creation(pending, NO_ACTIVE_USER)? is .ApiError(_)
+        for bad in [group_created_frame(owned_group(GROUP_SIMPLE, "Room", !secret)?),
+            frame.replace("\"owner\"", "\"admin\""), frame.replace("creator\"", "connected\""),
+            frame.replace("\"memberContactId\":27", "\"memberContactId\":28"), frame.replace("Room_2", "Room_01"),
+            frame.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+            frame.replace("\"agentUserId\":17", "\"agentUserId\":18"), frame.replace("\"activeUser\":true", "\"activeUser\":false"),
+            frame.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), frame.replace("useRelays\":false", "useRelays\":true"),
+            frame.replace("currentMembers\":1", "currentMembers\":2"), frame.replace("86400", "86401"),
+            frame.replace("\"Room\"", "\"Other\""), frame.replace("favorite\":false", "favorite\":true"),
+            frame.replace("groupCreated", "publicGroupCreated"), frame.replace("groupId\":42,", "groupId\":-1,")] {
+            assert bad != frame && (try e.apply_group_creation(pending, bad)) is .Err(_)
+        }
+        assert e.state == old
+        let .Success(report) = e.apply_group_creation(pending, frame)? else { fail LocalError.InvalidItem }
+        assert report.change == .Applied && report.chat == room && report.signed is .None
+        assert report.metadata.group_profile == .Some(profile.clone()) && report.metadata.revision == 1
+        assert (try pending.command(e)) is .Err(.StaleSession)
+        let .Success(again) = e.apply_group_creation(pending, frame)? else { fail LocalError.InvalidItem }
+        assert again.change == .Replay && e.state.chats.len() == 1
+        assert (try e.apply_group_creation(pending, frame.replace("groupId\":42", "groupId\":43"))) is .Err(.StaleSession)
+        assert (try e.saved_roster(room)) is .Err(.Unavailable)
+        assert (try e.chat_metadata(private_thread(s))) is .Err(.Unauthorized)
+        assert e.record_roster(e.prepare_roster(room)?, owned_roster_frame(info))? == .Applied
+        assert (try e.apply_group_creation(pending, frame)) is .Err(.StaleSession)
+        let next = e.prepare_group_creation(s, profile, secret)?
+        assert (try e.apply_group_creation(next, frame)) is .Err(.AlreadyExists)
+    }
+}
+
+test "group creation refuses collisions with support scopes and expires on profile or group changes" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    let profile = GroupProfile.parse(GROUP_SIMPLE)?
+    assert (try e.prepare_group_creation(s, profile, false)) is .Err(.InvalidProfile)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    let early = e.prepare_group_creation(s, profile, false)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))?
+    assert (try early.command(e)) is .Err(.StaleSession)
+    let prior = e.prepare_group_creation(s, profile, false)?
+    e.register(private_thread(s), .None)?
+    let frame = group_created_frame(owned_group(GROUP_SIMPLE, "Room", false)?)
+    assert (try e.apply_group_creation(prior, frame)) is .Err(.StaleSession)
+    let pending = e.prepare_group_creation(s, profile, false)?
+    assert (try e.apply_group_creation(pending, frame)) is .Err(.AlreadyExists)
+    assert (try e.chat_metadata(roster_room(s))) is .Err(.Unauthorized)
+    assert (try e.prepare_group_creation(s, GroupProfile.named("test_1", "")?, false)) is .Err(.InvalidRequest)
+}

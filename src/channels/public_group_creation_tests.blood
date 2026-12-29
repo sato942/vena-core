@@ -1,0 +1,182 @@
+namespace vena_core
+
+priv fn public_created_info(secret: bool) -> str fails { LocalError } {
+    let profile = "{\"displayName\":\"Room\",\"fullName\":\"\",\"publicGroup\":{\"groupType\":\"channel\",\"groupLink\":\"demo-channel-link\",\"publicGroupId\":\"$PUBLIC_ID_A\"}}"
+    owned_group(GROUP_SIMPLE, "Room", secret)?.replace(GROUP_SIMPLE, profile)
+        .replace("useRelays\":false", "useRelays\":true,\"rosterVersion\":0")
+        .replace("currentMembers\":1", "currentMembers\":1,\"publicMemberCount\":1")
+}
+
+priv fn relay_config(id: i64) -> str {
+    let profile = r#"{"displayName":"Example","fullName":"Synthetic relay"}"#
+    let fields = r#""domains":[""],"preset":false,"enabled":true,"deleted":false"#
+    "{\"chatRelayId\":$id,\"address\":\"sample-address-$id\",\"relayProfile\":$profile,$fields}"
+}
+
+priv fn new_relay(id: i64, group_relay: i64, member: i64, status: str) -> str {
+    let account = relay_config(id)
+    "{\"groupRelayId\":$group_relay,\"groupMemberId\":$member,\"userChatRelay\":$account,\"relayStatus\":\"$status\",\"relayCap\":{}}"
+}
+
+priv fn public_relay_pair() -> str {
+    let first = new_relay(11, 99, 19, "invited")
+    let second = new_relay(9007199254740993, 102, 29, "new")
+    "$first,$second"
+}
+
+priv fn relay_success(tag: str, info: str, link: str, relays: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"groupInfo\":$info,\"groupLink\":$link,\"groupRelays\":[$relays]")
+}
+
+priv fn public_created(secret: bool) -> str fails { LocalError } {
+    relay_success("publicGroupCreated", public_created_info(secret)?, owner_link(), public_relay_pair())
+}
+
+priv const RELAY_ERROR: str = r#"{"type":"error","errorType":{"type":"invalidConnReq"}}"#
+
+priv fn relay_attempt_record(id: i64, error: str) -> str {
+    let config = relay_config(id)
+    let field = if error.is_empty() { "" } else { ",\"relayError\":$error" }
+    "{\"relay\":$config$field}"
+}
+
+priv fn relay_failed(tag: str, records: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"addRelayResults\":[$records]")
+}
+
+test "public group creation registers only a matching creator and preserves exact replay in both profile modes" {
+    for secret in [true, false] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let profile = GroupProfile.parse(GROUP_SIMPLE)?
+        let ids: Vec<i64> = [11, 9007199254740993]
+        let pending = e.prepare_public_group_creation(s, profile, secret, ids)?
+        let flag = if secret { " incognito=on" } else { "" }
+        assert pending.command(e)? == "/_public group 7$flag 11,9007199254740993 ${profile.json()}"
+        let answer = public_created(secret)?
+        let .Created { report, link, relays } = e.apply_public_group_creation(pending, answer)? else { fail LocalError.InvalidItem }
+        assert report.change == .Applied && report.chat == roster_room(s)
+        assert report.metadata.group_profile is .None && report.metadata.revision == 1
+        let .Some(public) = report.metadata.public_group else { fail LocalError.InvalidItem }
+        assert public.kind == .Channel && public.profile == profile && public.public_member_count == .Some(1)
+        assert link.preferred() == "demo-channel-link" && link.role == .Observer
+        assert relays.len() == 2 && relays[0].status == .Invited && relays[1].status == .New
+        let .Some(settings) = relays[1].settings else { fail LocalError.InvalidItem }
+        assert settings.chat_relay_id == 9007199254740993
+        let room = report.chat
+        assert (try e.public_group_view(room)) is .Err(.Unavailable)
+        assert (try e.prepare_group_link(room, .Inspect)) is .Err(.Unavailable)
+        assert (try e.chat_metadata(private_thread(s))) is .Err(.Unauthorized)
+        assert (try pending.command(e)) is .Err(.StaleSession)
+        let .Created { report: replay, .. } = e.apply_public_group_creation(pending, answer)? else { fail LocalError.InvalidItem }
+        assert replay.change == .Replay && e.state.chats.len() == 1
+        for alternate in [answer.replace("simplex:/exampleA", "simplex:/substitute"), answer.replace("sample-address-11", "other"),
+            answer.replace("groupRelayId\":99", "groupRelayId\":100"), answer.replace("invited", "new")] {
+            assert (try e.apply_public_group_creation(pending, alternate)) is .Err(_)
+        }
+        let member = channel_peer(19, "relay")
+        let other = channel_peer(29, "relay")
+        let _ = refresh_support(mut e, s, public_created_info(secret)?, "$member,$other")?
+        assert e.public_group_view(room)?.editor
+        assert e.group_link_state(room)? == .Unknown
+        assert (try e.apply_public_group_creation(pending, answer)) is .Err(.StaleSession)
+        let second = e.prepare_public_group_creation(s, profile, secret, ids)?
+        let reused = answer.replace("groupId\":42", "groupId\":43").replace("groupMemberId\":3", "groupMemberId\":4")
+            .replace("demo-creator", "other-creator").replace("localDisplayName\":\"Room\"", "localDisplayName\":\"Room_1\"")
+        assert (try e.apply_public_group_creation(second, reused)) is .Err(.AlreadyExists)
+    }
+}
+
+test "public group creation rejects mismatched metadata, partial relay lists and substituted links atomically" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let ids: Vec<i64> = [11, 9007199254740993]
+    let pending = e.prepare_public_group_creation(s, GroupProfile.parse(GROUP_SIMPLE)?, false, ids)?
+    let info = public_created_info(false)?
+    let link = owner_link()
+    let answer = public_created(false)?
+    let before = e.state.clone()
+    for bad in [public_created(true)?, answer.replace("channel\"", "group\""), answer.replace(PUBLIC_ID_A, "bad"),
+        answer.replace("\"owner\"", "\"admin\""), answer.replace("\"creator\"", "\"connected\""),
+        answer.replace("memberContactId\":27", "memberContactId\":28"), answer.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+        answer.replace("rosterVersion\":0", "rosterVersion\":1"), answer.replace("publicMemberCount\":1", "publicMemberCount\":2"),
+        answer.replace("currentMembers\":1", "currentMembers\":2"), answer.replace("useRelays\":true", "useRelays\":false"),
+        answer.replace("agentUserId\":17", "agentUserId\":19"), answer.replace("activeUser\":true", "activeUser\":false"),
+        answer.replace("publicGroupId\":", "$CHANNEL_CLAIM,\"publicGroupId\":"), answer.replace("86400", "86401"),
+        answer.replace("\"Room\"", "\"Other\""), answer.replace("publicGroupCreated", "groupCreated"),
+        answer.replace(link, link.replace("demo-channel-link", "replacement")), answer.replace(link, GROUP_LINK_A),
+        answer.replace("shortLinkLargeDataSet\":true", "shortLinkLargeDataSet\":false"),
+        answer.replace("publicGroupCreated", "publicGroupCreationFailed"), answer.replace("groupRelayId\":102", "groupRelayId\":99"),
+        answer.replace("groupMemberId\":29", "groupMemberId\":19"), answer.replace("groupMemberId\":19", "groupMemberId\":3"),
+        answer.replace("chatRelayId\":11", "chatRelayId\":12"), answer.replace("\"invited\"", "\"active\""),
+        answer.replace("relayCap\":{}", "relayCap\":{\"webDomain\":\"test.invalid\"}"),
+        relay_success("publicGroupCreated", info, link, new_relay(11, 99, 19, "invited")),
+        relay_success("publicGroupCreated", info, link, "")] {
+        assert bad != answer && (try e.apply_public_group_creation(pending, bad)) is .Err(_)
+        assert e.state == before && e.last_public_creation is .None
+    }
+    e.register(private_thread(s), .None)?
+    assert (try e.apply_public_group_creation(pending, answer)) is .Err(.StaleSession)
+    let another = e.prepare_public_group_creation(s, GroupProfile.parse(GROUP_SIMPLE)?, false, ids)?
+    assert (try e.apply_public_group_creation(another, answer)) is .Err(.AlreadyExists)
+}
+
+test "public group creation failure reports the ordered subset with errors and never registers a partial group" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let pending = e.prepare_public_group_creation(s, GroupProfile.parse(GROUP_SIMPLE)?, false, [11, 12, 13])?
+    let first = relay_attempt_record(11, "")
+    let second = relay_attempt_record(12, RELAY_ERROR)
+    let last = relay_attempt_record(13, r#"{"type":"errorStore","storeError":{"type":"internal"}}"#)
+    let tag = "publicGroupCreationFailed"
+    let answer = relay_failed(tag, "$first,$second,$last")
+    let original = e.state.clone()
+    assert e.apply_public_group_creation(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.apply_public_group_creation(pending, NO_ACTIVE_USER)? is .ApiError(.Chat)
+    let .Failed(rows) = e.apply_public_group_creation(pending, answer)? else { fail LocalError.InvalidItem }
+    assert rows.len() == 3 && rows[0].error is .None && rows[1].error == .Some(.Chat)
+    assert rows[2].chat_relay_id == 13 && rows[2].error == .Some(.Store)
+    let agent = relay_attempt_record(11, r#"{"type":"errorAgent","agentError":{"type":"OTHER"},"agentConnId":""}"#)
+    let .Failed(all) = e.apply_public_group_creation(pending, relay_failed(tag, "$agent,$second,$last"))? else { fail LocalError.InvalidItem }
+    assert all[0].error == .Some(.Agent)
+    for bad in [relay_failed(tag, "$second,$first,$last"), relay_failed(tag, "$first,$second"), relay_failed(tag, "$first,$first,$last"),
+        relay_failed(tag, "$first,${relay_attempt_record(12, "")},${relay_attempt_record(13, "")}"),
+        answer.replace("errorType", "unexpected"), answer.replace("errorStore\"", "unknown\""),
+        answer.replace("activeUser\":true", "activeUser\":false"), answer.replace("sample-address-11", "not valid"),
+        answer.replace("addRelayResults\":", "groupInfo\":{},\"addRelayResults\":"), answer.replace(tag, "groupRelaysAddFailed")] {
+        assert (try e.apply_public_group_creation(pending, bad)) is .Err(_)
+    }
+    assert e.state == original && e.last_public_creation is .None
+    assert (try e.chat_metadata(roster_room(s))) is .Err(.Unauthorized)
+}
+
+test "public group creation raw text binds relay order profile session and incognito choice" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    let profile = GroupProfile.parse(GROUP_SIMPLE)?
+    let ids: Vec<i64> = [12, 11]
+    let text = "/_public group 7 incognito=on 12,11 ${profile.json()}"
+    let pending = raw.prepare_public_group_creation(e, s, true, ids, text)?
+    assert pending.command(e)? == text
+    for bad in [text.replace("12,11", "11,12"), text.replace("12,11", "12,011"), text.replace("7 ", "8 "),
+        text.replace(" incognito=on", ""), text.replace("12,11", "12,11,11"), text.replace("12,11 ", "12,11  "),
+        "$text\n/_get relays #42", text.replace("public group", "group")] {
+        assert (try raw.prepare_public_group_creation(e, s, true, ids, bad)) is .Err(_)
+    }
+    assert (try e.prepare_public_group_creation(s, GroupProfile.parse(GROUP_RICH)?, false, ids)) is .Err(.Unsupported)
+    let empty: Vec<i64> = []
+    for invalid in [empty, [11i64, 11], [-1i64]] {
+        assert (try e.prepare_public_group_creation(s, profile, false, invalid)) is .Err(.InvalidRequest)
+    }
+    let many: Vec<i64> = []
+    for id in 0i64..128 { many.push(id) }
+    let _ = e.prepare_public_group_creation(s, profile, false, many)?
+    many.push(128)
+    assert (try e.prepare_public_group_creation(s, profile, false, many)) is .Err(.LimitExceeded)
+    e.end_receive(lease)?
+    assert (try raw.prepare_public_group_creation(e, s, true, ids, text)) is .Err(.InvalidReceiver)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+}

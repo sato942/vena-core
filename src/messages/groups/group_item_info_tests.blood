@@ -1,0 +1,84 @@
+namespace vena_core
+
+priv fn delivery_frame(reply: str, members: str) -> str {
+    reply.replace("\"itemVersions\":", "\"memberDeliveryStatuses\":[$members],\"itemVersions\":")
+}
+
+priv fn member_status(id: i64, status: str) -> str {
+    "{\"groupMemberId\":$id,\"memberDeliveryStatus\":{$status}}"
+}
+
+priv fn group_send_info(info: str) -> str {
+    let version = version_entry(8, "mine", "2026-01-01T00:00:00Z")
+    info_response(origin_text(info, true), version)
+        .replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+}
+
+test "group source item info reads all member status tags and proxy observations without changing the store" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let _ = refresh_support(mut e, group.session, info, "${roster_row(17)},${roster_row(18)}")?
+    let p = e.prepare_group_item_info(group, 8)?
+    assert p.command(e)? == "/_get item info #42 8"
+    assert (try e.prepare_group_item_info(group, 7)) is .Err(.Unsupported)
+    let plain = group_send_info(info)
+    let before = e.state.clone()
+    let .Success(untagged) = e.decode_group_item_info(p, plain)? else { fail LocalError.InvalidItem }
+    assert untagged.members.is_empty() && untagged.server_count == 0
+    let cases: Vec<(str, GroupDelivery)> = [
+        (r#""type":"new""#, .New), (r#""type":"forwarded""#, .Forwarded),
+        (r#""type":"inactive""#, .Inactive), (r#""type":"sent""#, .Sent),
+        (r#""type":"rcvd","msgRcptStatus":"ok""#, .Received),
+        (r#""type":"rcvd","msgRcptStatus":"badMsgHash""#, .BadMessageHash),
+        (r#""type":"invalid","text":"opaque""#, .Invalid),
+        (r#""type":"warning","agentError":{"type":"auth"}"#, .Warning(.Auth)),
+        (r#""type":"error","agentError":{"type":"quota"}"#, .Error(.Quota)),
+        (r#""type":"error","agentError":{"type":"expired"}"#, .Error(.Expired)),
+        (r#""type":"error","agentError":{"type":"other","sndError":"opaque"}"#, .Error(.Other)),
+        (r#""type":"error","agentError":{"type":"relay","srvError":{"type":"host"}}"#, .Error(.Relay(.Host))),
+        (r#""type":"warning","agentError":{"type":"proxy","proxyServer":"example.invalid","srvError":{"type":"version"}}"#,
+            .Warning(.Proxy(.Version))),
+        (r#""type":"error","agentError":{"type":"proxyRelay","proxyServer":"example.invalid","srvError":{"type":"other","srvError":"opaque"}}"#,
+            .Error(.ProxyRelay(.Other)))
+    ]
+    let second = member_status(17, "\"type\":\"sent\"")
+    for pair in cases {
+        let (fields, expected) = pair
+        let first = member_status(18, fields).replace("\"groupMemberId\":", "\"sentViaProxy\":false,\"groupMemberId\":")
+        let reply = delivery_frame(plain, "$first,$second")
+        let .Success(details) = e.decode_group_item_info(p, reply)? else { fail LocalError.InvalidItem }
+        assert details.item == e.item(group, 8)? && details.members.len() == 2
+        assert details.members[0] == GroupMemberDelivery { member_id: 18, status: expected, sent_via_proxy: .Some(false) }
+        assert details.members[1] == GroupMemberDelivery { member_id: 17, status: .Sent, sent_via_proxy: .None }
+    }
+    assert e.decode_group_item_info(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert e.decode_group_item_info(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.state == before
+}
+
+test "group source item info rejects conflicting identities, status payloads, extras and obsolete rosters" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let p = e.prepare_group_item_info(group, 8)?
+    let plain = group_send_info(info)
+    let one = member_status(17, "\"type\":\"sent\"")
+    let before = e.state.clone()
+    for rows in ["", "$one,$one", one.replace("17", "3"), one.replace("17", "19"),
+        one.replace("\"sent\"", "\"sent\",\"text\":\"extra\""),
+        member_status(17, "\"type\":\"rcvd\""), member_status(17, "\"type\":\"rcvd\",\"msgRcptStatus\":\"other\""),
+        member_status(17, "\"type\":\"error\",\"agentError\":{\"type\":\"proxy\",\"srvError\":{\"type\":\"host\"}}"),
+        one.replace("\"groupMemberId\":", "\"sentViaProxy\":0,\"groupMemberId\":")] {
+        assert (try e.decode_group_item_info(p, delivery_frame(plain, rows))) is .Err(_)
+    }
+    for bad in [plain.replace("demo-creator", "other"), plain.replace("file-8", "file-7"), plain.replace("VersionId\":8", "VersionId\":9"),
+        plain.replace(ordinary_info(info), support_info(info, .None)), plain.replace("agentUserId", "wrong"),
+        plain.replace("\"itemVersions\":", "\"forwardedFromChatItem\":{},\"itemVersions\":")] {
+        assert bad != plain && (try e.decode_group_item_info(p, bad)) is .Err(_)
+    }
+    assert before == e.state
+    let _ = refresh_support(mut e, group.session, info, "${roster_row(17)},${roster_row(18)}")?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_group_item_info(p, plain)) is .Err(.StaleSession)
+}

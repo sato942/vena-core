@@ -1,0 +1,237 @@
+namespace vena_core
+
+/// Only recognized content types have display semantics. A future tag
+/// carries a fingerprint of the supplied object, never a file identity.
+@derive(Eq, std.Json)
+pub enum LinkPreviewContent {
+    Page
+    Image
+    Video { duration: Option<i64> }
+    Unknown { tag: str, fingerprint: str }
+}
+
+/// The original URI and inline image belong to the supplied message.
+/// History keeps the display fields and fingerprints for exact replay.
+@derive(Eq, std.Json)
+pub struct ReceivedLinkPreview {
+    pub title: str
+    pub description: str
+    pub content: Option<LinkPreviewContent>
+    priv uri_digest: str
+    priv image_digest: Option<str>
+}
+
+pub fn ReceivedLinkPreview.has_image(preview: ReceivedLinkPreview) -> bool {
+    preview.image_digest is .Some(_)
+}
+
+pub fn ReceivedLinkPreview.matches_uri(preview: ReceivedLinkPreview, uri: str) -> bool {
+    uri.len() <= MAX_LOCAL_TEXT_BYTES && preview.uri_digest == file_digest(uri)
+}
+
+priv fn validate_preview_tag(tag: str) fails { LocalError } {
+    if tag.len() > 256 { fail .LimitExceeded }
+    if tag == "page" || tag == "image" || tag == "video" { fail .InvalidItem }
+    check_link_token(tag) catch { _ => fail .InvalidItem }
+}
+
+priv fn validate_direct_link(row: LocalItem) fails { LocalError } {
+    let .Some(preview) = row.link_preview else { return }
+    if !(row.direction is .DirectSent | .DirectReceived) || row.content != .Some(.Link) || (!row.has_link && row.edit_revision == 0) ||
+        row.user_mention || (!row.original_unseen && row.edit_revision >= MAX_HISTORY_COUNT) ||
+        (row.reaction_revision == 0 && !row.reactions.is_empty() && !row.original_unseen) ||
+        row.forward_media is .Some(_) || row.forward_mentions is .Some(_) { fail .InvalidItem }
+    if row.direction == .DirectSent {
+        if !row.viewed { fail .InvalidItem }
+        if row.forwarded is .Some(_) {
+            if !(row.forwarded is .Some(.Contact { .. })) && !remote_origin(row.forwarded) { fail .InvalidItem }
+        } else if preview.content is .Some(.Unknown { .. }) { fail .InvalidItem }
+    }
+    if row.edit_revision == 0 && row.received_quote is .Some(quote) && quote.media is .Some(_) { fail .Unsupported }
+    validate_link_preview(preview)?
+}
+
+priv fn validate_link_preview(preview: ReceivedLinkPreview) fails { LocalError } {
+    if preview.title.len() > MAX_LOCAL_TEXT_BYTES || preview.description.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if !valid_digest(preview.uri_digest) { fail .InvalidItem }
+    if preview.image_digest is .Some(hash) && !valid_digest(hash) { fail .InvalidItem }
+    if preview.content is .Some(.Video(duration)) && duration is .Some(n) && (n < 0 || n > 2147483647) {
+        fail .InvalidItem
+    }
+    if preview.content is .Some(.Unknown { tag, fingerprint }) {
+        validate_preview_tag(tag)?
+        if !valid_digest(fingerprint) { fail .InvalidItem }
+    }
+}
+
+// Ignore object order and string escaping, retain array order and number
+// tokens. Unknown extension numbers must not round through std.json.Value.
+priv fn write_preview_value(mut out: std.bytes.Bytes, value: std.json.DocNode) fails { LocalError } {
+    if value.is_object() {
+        let keys: Vec<str> = []
+        let fields = value.fields()
+        while fields.next(value) is .Some(field) { keys.push(field.key_str()) }
+        keys.sort()
+        out.push_str("{")
+        for i in 0..keys.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(std.json.encode(keys[i]))
+            out.push_str(":")
+            let .Some(child) = value.get(keys[i]) else { fail .InvalidItem }
+            write_preview_value(mut out, child)?
+        }
+        out.push_str("}")
+    } else if value.is_array() {
+        let items = value.elems()
+        let first = true
+        out.push_str("[")
+        while items.next(value) is .Some(child) {
+            if !first { out.push_str(",") }
+            first = false
+            write_preview_value(mut out, child)?
+        }
+        out.push_str("]")
+    } else if value.as_str() is .Some(text) { out.push_str(std.json.encode(text)) }
+    else { out.push_bytes(value.raw_bytes()) }
+    if out.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+}
+
+priv fn unknown_preview(content: std.json.DocNode, kind: str) -> LinkPreviewContent fails { LocalError } {
+    if content.raw_bytes().len > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    bounded_custom(content, 0)?
+    let tag = kind.clone()
+    if kind == "unknown" {
+        member_unknown(content, false)?
+        tag = contact_string(content, "tag")?
+        let .Some(fields) = content.get("json") else { fail .InvalidItem }
+        if fields.get("type") is .Some(_) && contact_string(fields, "type")? != tag { fail .InvalidItem }
+    }
+    validate_preview_tag(tag)?
+    let out = std.bytes.Bytes.new()
+    write_preview_value(mut out, content)?
+    let value = out.to_str() catch { _ => fail .InvalidItem }
+    .Unknown { tag, fingerprint: file_digest(value) }
+}
+
+priv fn preview_content(content: std.json.DocNode, allow_unknown: bool) -> LinkPreviewContent fails { LocalError } {
+    let kind = contact_string(content, "type")?
+    match kind {
+        "page" | "image" => {
+            only_fields(content, ["type"])?
+            if kind == "page" { .Page } else { .Image }
+        }
+        "video" => {
+            only_fields(content, ["type", "duration"])?
+            let duration = optional_contact_id(content, "duration")?
+            if duration.unwrap_or(0) > 2147483647 { fail .LimitExceeded }
+            .Video(duration)
+        }
+        _ => {
+            if !allow_unknown { fail .Unsupported }
+            unknown_preview(content, kind)?
+        }
+    }
+}
+
+priv fn link_preview_input(message: std.json.DocNode, allow_unknown: bool) -> LinkPreviewInput fails { LocalError } {
+    only_fields(message, ["type", "text", "preview"])?
+    let .Some(preview) = message.get("preview") else { fail .InvalidItem }
+    only_fields(preview, ["uri", "title", "description", "image", "content"])?
+    let content: Option<LinkPreviewContent> = .None
+    if preview.get("content") is .Some(value) { content = .Some(preview_content(value, allow_unknown)?) }
+    LinkPreviewInput {
+        title: contact_string(preview, "title")?, description: contact_string(preview, "description")?
+        uri: contact_string(preview, "uri")?, image: file_text(preview, "image")?, content
+    }
+}
+
+priv fn read_link_preview(message: std.json.DocNode, limits: AttachmentLimits, allow_unknown: bool)
+    -> ReceivedLinkPreview fails { LocalError } {
+    reviewed_preview(link_preview_input(message, allow_unknown)?, limits)?
+}
+
+// Read from the original item, including when nested in a reaction.
+// Re-encoding HistoryItem.record can change an opaque number token.
+priv fn item_preview(node: std.json.DocNode, decoded: HistoryItem, limits: AttachmentLimits, copied: bool = false)
+    -> ReceivedLinkPreview fails { LocalError } {
+    let .Some(item) = node.get("chatItem") else { fail .InvalidItem }
+    let .Some(content) = item.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    let .Some(meta) = item.get("meta") else { fail .InvalidItem }
+    let .Some(dir) = item.get("chatDir") else { fail .InvalidItem }
+    let incoming = decoded.direction == .DirectReceived
+    if dir.len() != 1 || content.len() != 2 || item.get("file") is .Some(_) ||
+        file_text(message, "text")? != decoded.text || meta.get("forwardedByMember") is .Some(_) ||
+        (meta.get("showGroupAsSender") is .Some(_) && contact_flag(meta, "showGroupAsSender")?) { fail .InvalidItem }
+    if meta.get("editable") is .Some(flag) {
+        let .Some(editable) = flag.as_bool() else { fail .InvalidItem }
+        if incoming && editable { fail .InvalidItem }
+    }
+    read_link_preview(message, limits, incoming || copied)?
+}
+
+priv fn check_link_record(node: std.json.DocNode, item: HistoryItem, row: LocalItem, detached: bool = false)
+    fails { LocalError } {
+    let .Some(preview) = row.link_preview else { fail .InvalidItem }
+    check_direct_fields(item, row, detached)?
+    if row.direction == .DirectReceived && row.unread != (item.status == "rcvNew") { fail .InvalidItem }
+    if item_preview(node, item, AttachmentLimits { max_bytes: 0 }, row.forwarded is .Some(_))? != preview { fail .InvalidItem }
+}
+
+// Read the original envelope once if needed. A message overlay for a
+// callback cannot replace the original link or its inline image.
+priv fn direct_link_previews(engine: LocalEngine, chat: LocalChat, event: ClientEvent, limits: Option<AttachmentLimits>)
+    -> Map<i64, ReceivedLinkPreview> fails { LocalError } {
+    let found = false
+    for entry in event.items {
+        if entry.message_type == .Some("link") {
+            if limits is .None { fail .Unsupported }
+            found = true
+        }
+        if entry.item.quoted_link is .Ok(.Some(_)) { found = true }
+    }
+    if !found { return Map.new() }
+    if event.targets != [chat.target] { fail .Unauthorized }
+    let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
+    check_size(0, allowed)?
+    if engine.chat_metadata(chat)? is .Some(data) {
+        let .Direct(peer) = data.subject else { fail .Unauthorized }
+        if peer.status != .Active || peer.chat_deleted { fail .Unavailable }
+    }
+    let doc = direct_document(event.envelope)?
+    let result = scoped_result(doc.root(), event.owner.session, "newChatItems")?
+    let .Some(user) = result.get("user") else { fail .InvalidProfile }
+    if user.len() > 2 { metadata_user(engine, chat.session, result)? }
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    batch_link_previews(engine, chat, list, event.items, allowed, .DirectReceived)?
+}
+
+priv fn observe_link_contact(mut observed: Option<EditContact>, supplied: Option<EditContact>) fails { LocalError } {
+    let .Some(peer) = supplied else { return }
+    if observed is .Some(old) && (old.profile != peer.profile || old.connection != peer.connection ||
+        (old.created is .Some(_) && peer.created is .Some(_) && old.created != peer.created)) { fail .StaleSession }
+    if observed is .None || peer.created is .Some(_) { observed = .Some(peer) }
+}
+
+priv fn batch_link_previews(engine: LocalEngine, chat: LocalChat, list: std.json.DocNode,
+    entries: Vec<ClientItem>, limits: AttachmentLimits, direction: HistoryDirection, copied: bool = false)
+    -> Map<i64, ReceivedLinkPreview> fails { LocalError } {
+    let group = chat.target is .Group(_) && direction == .GroupSent
+    if (!group && !(chat.target is .Direct(_))) || !list.is_array() || list.len() != entries.len() { fail .InvalidItem }
+    let previews: Map<i64, ReceivedLinkPreview> = Map.new()
+    let items = list.elems()
+    let observed: Option<EditContact> = .None
+    for entry in entries {
+        let .Some(node) = items.next(list) else { fail .InvalidItem }
+        if entry.item.quoted_link is .Ok(.Some(link)) && link.image_bytes > limits.max_preview_bytes { fail .LimitExceeded }
+        // Reduced observations identify the registered chat only.
+        // Full observations must agree across the entire mixed batch.
+        // sent_items has already checked the group and actor on every row.
+        if !group { observe_link_contact(mut observed, edit_contact(engine, chat, node, .None)?)? }
+        if entry.message_type != .Some("link") { continue }
+        if entry.item.direction != direction || previews.contains(entry.item.item_id) { fail .InvalidItem }
+        previews.insert(entry.item.item_id, item_preview(node, entry.item, limits, copied)?)
+    }
+    if direction == .DirectSent { check_link_identities(engine.state.chats[locate_chat(engine, chat)?], entries)? }
+    previews
+}

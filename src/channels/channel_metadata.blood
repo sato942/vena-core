@@ -1,0 +1,204 @@
+namespace vena_core
+
+@derive(Copy, Eq, std.Json)
+pub enum PublicGroupKind { Channel, Group }
+
+@derive(Copy, Eq, std.Json)
+pub enum GroupRelayStatus { New, Invited, Accepted, AcknowledgedRoster, Active, Inactive, Rejected }
+
+priv fn relay_status(node: std.json.DocNode, key: str) -> GroupRelayStatus fails { LocalError } {
+    match contact_string(node, key)? {
+        "new" => .New
+        "invited" => .Invited
+        "accepted" => .Accepted
+        "acknowledgedRoster" => .AcknowledgedRoster
+        "active" => .Active
+        "inactive" => .Inactive
+        "rejected" => .Rejected
+        _ => fail .Unsupported
+    }
+}
+
+/// Untrusted profile claims. An opaque proof or page never grants access.
+@derive(Eq, std.Json)
+pub struct PublicGroupAccess {
+    pub domain_web_page: bool
+    pub allow_embedding: bool
+    pub domain: Option<str>
+    priv page_digest: Option<str>
+    priv proof_digest: Option<str>
+}
+
+pub fn PublicGroupAccess.has_page(access: PublicGroupAccess) -> bool { access.page_digest is .Some(_) }
+pub fn PublicGroupAccess.has_proof(access: PublicGroupAccess) -> bool { access.proof_digest is .Some(_) }
+
+/// A relayed public group has its own profile and immutable entity identity.
+/// The saved profile excludes publicGroup, whose selected fields live here.
+@derive(Eq, std.Json)
+pub struct PublicGroupMetadata {
+    pub kind: PublicGroupKind
+    pub profile: GroupProfile
+    pub current_members: i64
+    pub public_member_count: Option<i64>
+    pub access: Option<PublicGroupAccess>
+    pub reported_domain_verified: Option<bool>
+    pub own_relay_status: Option<GroupRelayStatus>
+    pub prepared: bool
+    priv actor_contact: i64
+    priv identity: str
+    priv link_digest: str
+}
+
+pub fn PublicGroupMetadata.same_entity(a: PublicGroupMetadata, b: PublicGroupMetadata) -> bool {
+    a.identity == b.identity && a.kind == b.kind
+}
+
+pub fn PublicGroupMetadata.same_link(a: PublicGroupMetadata, b: PublicGroupMetadata) -> bool {
+    a.same_entity(b) && a.link_digest == b.link_digest
+}
+
+priv fn public_token(node: std.json.DocNode, key: str) -> str fails { LocalError } {
+    let token = contact_string(node, key)?
+    check_link_token(token) catch { _ => fail .InvalidItem }
+    token
+}
+
+priv fn public_group_identity(node: std.json.DocNode) -> str fails { LocalError } {
+    let token = contact_string(node, "publicGroupId")?
+    if token.len() != 44 || !token.ends_with("=") { fail .InvalidItem }
+    let bytes = std.enc.base64_decode_vec_with(token, .Url, .Strict) catch { _ => fail .InvalidItem }
+    if bytes.len() != 32 { fail .InvalidItem }
+    file_digest(token)
+}
+
+priv fn public_access(node: std.json.DocNode) -> PublicGroupAccess fails { LocalError } {
+    only_fields(node, ["groupWebPage", "groupDomainClaim", "domainWebPage", "allowEmbedding"])?
+    let page_digest: Option<str> = .None
+    if node.get("groupWebPage") is .Some(_) { page_digest = .Some(file_digest(public_token(node, "groupWebPage")?)) }
+    let domain: Option<str> = .None
+    let proof_digest: Option<str> = .None
+    if node.get("groupDomainClaim") is .Some(claim) {
+        only_fields(claim, ["domain", "proof"])?
+        domain = .Some(public_token(claim, "domain")?)
+        if claim.get("proof") is .Some(proof) {
+            only_fields(proof, ["linkOwnerId", "presHeader", "signature"])?
+            let owner = if proof.get("linkOwnerId") is .Some(_) { public_token(proof, "linkOwnerId")? } else { "" }
+            let parts: Vec<str> = [owner, public_token(proof, "presHeader")?, public_token(proof, "signature")?]
+            proof_digest = .Some(file_digest(std.json.encode(parts)))
+        }
+    }
+    PublicGroupAccess {
+        domain_web_page: contact_flag(node, "domainWebPage")?, allow_embedding: contact_flag(node, "allowEmbedding")?
+        domain, page_digest, proof_digest
+    }
+}
+
+priv fn channel_base_profile(profile: std.json.DocNode) -> GroupProfile fails { LocalError } {
+    let base = std.json.object()
+    let fields = profile.fields()
+    while fields.next(profile) is .Some(entry) {
+        if entry.key_str() != "publicGroup" { base.push(entry.key_str(), entry.value.to_value()) }
+    }
+    if profile.get("memberAdmission") is .Some(admission) && admission.get("review") is .Some(_) { fail .Unsupported }
+    GroupProfile.parse(base.finish().encode())?
+}
+
+priv fn check_prepared_public_group(pending: std.json.DocNode) fails { LocalError } {
+    only_fields(pending, ["connLinkToConnect", "connLinkPreparedConnection", "connLinkStartedConnection",
+        "welcomeSharedMsgId", "requestSharedMsgId"])?
+    let .Some(link) = pending.get("connLinkToConnect") else { fail .InvalidItem }
+    only_fields(link, ["connFullLink", "connShortLink"])?
+    let _ = plan_link(link)?
+    let _ = contact_flag(pending, "connLinkPreparedConnection")?
+    let _ = contact_flag(pending, "connLinkStartedConnection")?
+    for key in ["welcomeSharedMsgId", "requestSharedMsgId"] {
+        if pending.get(key) is .Some(_) { let _ = public_token(pending, key)? }
+    }
+}
+
+priv struct PublicProfileFields {
+    kind: PublicGroupKind
+    identity: str
+    link_digest: str
+    access: Option<PublicGroupAccess>
+}
+
+priv fn public_profile_fields(public: std.json.DocNode) -> PublicProfileFields fails { LocalError } {
+    only_fields(public, ["groupType", "groupLink", "publicGroupId", "publicGroupAccess"])?
+    let kind: PublicGroupKind = match contact_string(public, "groupType")? {
+        "channel" => .Channel
+        "group" => .Group
+        _ => fail .Unsupported
+    }
+    let access: Option<PublicGroupAccess> = .None
+    if public.get("publicGroupAccess") is .Some(node) { access = .Some(public_access(node)?) }
+    PublicProfileFields {
+        kind, identity: public_group_identity(public)?, link_digest: file_digest(public_token(public, "groupLink")?), access
+    }
+}
+
+priv fn public_metadata(info: std.json.DocNode, profile: std.json.DocNode, actor: GroupMetadata)
+    -> Option<PublicGroupMetadata> fails { LocalError } {
+    let .Some(public) = profile.get("publicGroup") else {
+        if info.get("groupDomainVerified") is .Some(_) || (!actor.use_relays && info.get("relayOwnStatus") is .Some(_)) {
+            fail .InvalidItem
+        }
+        return .None
+    }
+    if !actor.use_relays || info.get("businessChat") is .Some(_) { fail .InvalidItem }
+    .Some(read_public_fields(info, profile, public)?)
+}
+
+// A prepared page can also describe a direct public link. Only the
+// saved metadata path above requires a relayed group.
+priv fn read_public_fields(info: std.json.DocNode, profile: std.json.DocNode, public: std.json.DocNode)
+    -> PublicGroupMetadata fails { LocalError } {
+    let fields = public_profile_fields(public)?
+    let .Some(member) = info.get("membership") else { fail .InvalidItem }
+    let .Some(summary) = info.get("groupSummary") else { fail .InvalidItem }
+    only_fields(summary, ["currentMembers", "publicMemberCount"])?
+    let .Some(full) = info.get("fullGroupPreferences") else { fail .InvalidItem }
+    let base = channel_base_profile(profile)?
+    if !same_fields(merged_group_settings(profile)?, full.to_value()) { fail .InvalidItem }
+    let verified: Option<bool> = .None
+    if info.get("groupDomainVerified") is .Some(_) { verified = .Some(contact_flag(info, "groupDomainVerified")?) }
+    let status: Option<GroupRelayStatus> = .None
+    if info.get("relayOwnStatus") is .Some(_) { status = .Some(relay_status(info, "relayOwnStatus")?) }
+    if info.get("preparedGroup") is .Some(pending) { check_prepared_public_group(pending)? }
+    PublicGroupMetadata {
+        kind: fields.kind, profile: move base, current_members: contact_id_field(summary, "currentMembers")?
+        public_member_count: optional_contact_id(summary, "publicMemberCount")?, access: fields.access, reported_domain_verified: verified
+        own_relay_status: status, prepared: info.get("preparedGroup") is .Some(_)
+        actor_contact: contact_id_field(member, "memberContactId")?, identity: fields.identity, link_digest: fields.link_digest
+    }
+}
+
+priv fn validate_public_metadata(data: ChatMetadata) fails { LocalError } {
+    let .Some(public) = data.public_group else { return }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    if !actor.use_relays || data.group_profile is .Some(_) || public.actor_contact < 0 ||
+        !valid_digest(public.identity) || !valid_digest(public.link_digest) || public.current_members < 0 ||
+        public.public_member_count.unwrap_or(0) < 0 { fail .InvalidItem }
+    if public.own_relay_status is .Some(_) && actor.role != .Relay { fail .InvalidItem }
+    if public.access is .Some(access) {
+        if access.domain is .Some(name) { check_link_token(name)? }
+        if access.page_digest is .Some(digest) && !valid_digest(digest) { fail .InvalidItem }
+        if access.proof_digest is .Some(proof) && (!valid_digest(proof) || access.domain is .None) { fail .InvalidItem }
+    }
+    if public.reported_domain_verified is .Some(_) &&
+        !(public.access is .Some(PublicGroupAccess { domain: .Some(_), .. })) { fail .InvalidItem }
+    let .Some(.Group { direct_messages, .. }) = data.invitation else { fail .InvalidItem }
+    let doc = direct_document(public.profile.fields)?
+    if doc.root().get("publicGroup") is .Some(_) || channel_base_profile(doc.root())? != public.profile ||
+        contact_string(doc.root(), "displayName")? != data.display_name { fail .InvalidItem }
+    let prefs = direct_document(public.profile.effective_preferences()?)?
+    let .Some(dm) = prefs.root().get("directMessages") else { fail .InvalidItem }
+    if group_minimum_role(dm)? != direct_messages { fail .InvalidItem }
+}
+
+priv fn public_identity(data: ChatMetadata, identity: Option<UserIdentity>) fails { LocalError } {
+    let .Some(public) = data.public_group else { return }
+    let .Some(user) = identity else { fail .InvalidProfile }
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .InvalidProfile }
+    if user.profile_id != contact_profile_id || user.user_contact_id != public.actor_contact { fail .InvalidProfile }
+}

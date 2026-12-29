@@ -1,0 +1,156 @@
+namespace vena_core
+
+/// Capture the local side of a supplied event before processing the next one.
+/// The result envelope carries no trustworthy edit sequence number.
+pub struct ReceivedChange {
+    priv receiver: Receiver
+    priv chat: LocalChat
+    priv original: LocalItem
+    priv file: Option<FileTransfer> = .None
+    priv users: UserRead
+    priv contact_revision: u64
+    priv delete_only: bool = false
+    priv link_deletion: Option<LinkDeletionBatch> = .None
+}
+
+priv fn received_available(engine: LocalEngine, change: ReceivedChange, now_us: i64) fails { LocalError } {
+    partial_lease(engine, change.receiver, change.chat)?
+    check_user_read(engine, change.users)?
+    let index = locate_chat(engine, change.chat)?
+    if metadata_revision(engine.state.chats[index]) != change.contact_revision { fail .StaleSession }
+    if direct_caption_item(change.original) && !change.delete_only {
+        check_caption_review(engine, change.chat, change.original, change.file, .Some(change.contact_revision))?
+    } else if !change.delete_only && has_link_versions(engine, change.chat, change.original)? {
+        check_link_edit_scope(engine, change.chat, change.original, .Some(change.contact_revision))?
+    }
+    if change.original.timer is .Some(timer) && timer.delete_at is .Some(deadline) && deadline <= now_us {
+        fail .Unauthorized
+    }
+}
+
+pub fn LocalEngine.review_received_text(engine: LocalEngine, receiver: Receiver, chat: LocalChat, item_id: i64,
+    now_us: i64) -> ReceivedChange fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    let original = engine.item(chat, item_id)?
+    if !(chat.target is .Direct(_)) || original.content != .Some(.Text) { fail .Unsupported }
+    if original.direction != .DirectReceived || original.shared_msg_id is .None || original.deleted_at is .Some(_) {
+        fail .Unauthorized
+    }
+    let index = locate_chat(engine, chat)?
+    let change = ReceivedChange { receiver, chat, original, users: engine.prepare_user_read()?
+        contact_revision: metadata_revision(engine.state.chats[index]) }
+    received_available(engine, change, now_us)?
+    change
+}
+
+priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: LocalItem, file: Option<FileTransfer>,
+    result: std.json.DocNode, entry: std.json.DocNode, checked: bool) -> LocalItem fails { LocalError } {
+    let decoded = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    if decoded.chat != chat { fail .Unauthorized }
+    if checked {
+        if entry.len() != 2 { fail .InvalidItem }
+        metadata_user(engine, chat.session, result)?
+    }
+    let expected = original.clone()
+    let link = decoded.message_type == .Some("link")
+    let reviewed = link || has_link_versions(engine, chat, original)?
+    if reviewed {
+        let index = locate_chat(engine, chat)?
+        check_link_edit_scope(engine, chat, original, .Some(metadata_revision(engine.state.chats[index])))?
+        expected.content = if link { .Some(.Link) } else { .Some(.Text) }
+        expected.link_preview = if link {
+            .Some(item_preview(entry, decoded.item, AttachmentLimits { max_bytes: 0 })?)
+        } else { .None }
+    }
+    let changed = decoded.item.text != original.text || expected.link_preview != original.link_preview
+    if changed || (checked && original.edit_revision == 0) {
+        if expected.edit_revision == std.u64.MAX { fail .LimitExceeded }
+        expected.edit_revision += 1
+        expected.text = decoded.item.text.clone()
+    }
+    if reviewed {
+        let _ = version_count(expected)?
+        if !link && expected.text.is_empty() { fail .InvalidItem }
+        check_link_edit_record(engine, chat, expected, result, entry, decoded, checked || !changed)?
+        expected
+    } else if direct_caption_item(original) {
+        if !checked { metadata_user(engine, chat.session, result)? }
+        let _ = version_count(expected)?
+        if original.original_unseen {
+            let _ = group_writer_result(engine, chat.session, result)?
+            check_caption_contact(engine, chat, entry, original)?
+        }
+        if decoded.item.status != "rcvNew" && decoded.item.status != "rcvRead" { fail .InvalidItem }
+        supplied_caption(entry, decoded.item, move expected, file, changed)?
+    } else {
+        let text = project_direct_text(decoded, .None, .Some(expected.edit_revision), .Receive)?
+        text.original_unseen = original.original_unseen
+        text.viewed = original.viewed
+        text.reaction_revision = original.reaction_revision
+        text.last_reaction_at = original.last_reaction_at
+        if changed { expected.has_link = text.has_link }
+        if text != expected { fail .InvalidItem }
+        text
+    }
+}
+
+/// Compare the complete message, including any link preview.
+/// A matching result for this exact review can safely be presented twice.
+/// For unordered input use prepare_received_edit_check before applying anything.
+pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: ReceivedChange, now_us: i64, envelope: str)
+    -> TextEditResult fails { LocalError } {
+    received_available(engine, change, now_us)?
+    let original = change.original
+    if change.delete_only { fail .Unsupported }
+    if original.forwarded is .Some(_) { fail .Unauthorized }
+    let chat = change.chat
+    let i = locate_chat(engine, chat)?
+    let j = find_row(engine.state.chats[i], original.item_id)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = client_result(doc.root(), chat.session) catch { _ => fail .InvalidItem }
+    if result.len() != 3 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let row = received_direct_row(engine, chat, original, change.file, result, entry, false)?
+    let changed = row.text != original.text || row.link_preview != original.link_preview
+    let tag = if changed { "chatItemUpdated" } else { "chatItemNotChanged" }
+    if file_text(result, "type")? != tag { fail .InvalidItem }
+    let current = engine.state.chats[i].rows[j]
+    if current != original {
+        if changed && current == row { return .Replay(row) }
+        fail .InvalidItem
+    }
+    if !changed { return .Unchanged(row) }
+    validate_local_item(chat.target, row)?
+    remember_edit(mut engine.state.chats[i], original)?
+    engine.state.chats[i].rows[j] = row.clone()
+    .Updated(row)
+}
+
+/// The controller already decided whether a remote deletion was allowed.
+/// This input can only mark or remove the single reviewed received item.
+pub fn LocalEngine.apply_received_delete(mut engine: LocalEngine, change: ReceivedChange, now_us: i64, envelope: str)
+    -> DirectDeleteResult fails { LocalError } {
+    received_available(engine, change, now_us)?
+    if (direct_caption_item(change.original) || change.original.link_preview is .Some(_)) && !change.delete_only { fail .Unsupported }
+    let links = change.link_deletion.clone().unwrap_or(LinkDeletionBatch { present: false, detached: Map.new() })
+    let pending = PendingDelete { chat: change.chat, mode: .Broadcast, reviewed: [change.original.clone()]
+        files: [change.file.clone()], users: change.users.clone(), revision: change.contact_revision, links }
+    let i = deletion_request(engine, pending)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), change.chat.session, "chatItemsDeleted") catch { _ => fail .InvalidItem }
+    let effects = decode_deletions(engine, pending, result, false)?
+    if effects.len() != 1 { fail .InvalidItem }
+    commit_deletions(mut engine.state.chats[i], pending, effects)?
+}
+
+pub fn LocalStore.apply_received_edit(mut store: LocalStore, change: ReceivedChange, now_us: i64, envelope: str)
+    -> TextEditResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_received_edit(change, now_us, envelope) }?
+}
+
+pub fn LocalStore.apply_received_delete(mut store: LocalStore, change: ReceivedChange, now_us: i64, envelope: str)
+    -> DirectDeleteResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_received_delete(change, now_us, envelope) }?
+}

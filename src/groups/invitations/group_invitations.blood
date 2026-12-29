@@ -1,0 +1,137 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum GroupInvitee {
+    Contact { chat: LocalChat }
+    SharedContact { chat: LocalChat, shared_group: LocalChat }
+    Via { chat: LocalChat, member_id: i64 }
+}
+
+pub struct PendingGroupInvitation {
+    priv target: RosterRead
+    priv origin: MetadataRead
+    priv shared: Option<RosterRead>
+    priv source: InvitationSource
+    priv role: GroupRole
+    priv prior: Option<i64>
+}
+
+pub fn PendingGroupInvitation.reissue(pending: PendingGroupInvitation) -> Option<i64> { pending.prior }
+
+priv fn invite_contact(engine: LocalEngine, chat: LocalChat, shared: Option<LocalChat>)
+    -> InvitationSource fails { LocalError } {
+    let .Direct(id) = chat.target else { fail .Unauthorized }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Direct(contact) = data.subject else { fail .Unauthorized }
+    if contact.status != .Active || contact.chat_deleted || contact.connection_id is .None { fail .Unavailable }
+    if contact.connection_status is .Some(.Failed | .Deleted) { fail .Unavailable }
+    let .Some(.Direct { incognito, direct_or_used }) = data.invitation else { fail .Unavailable }
+    if incognito { fail .Unauthorized }
+    if !direct_or_used {
+        let .Some(group) = shared else { fail .Unauthorized }
+        let i = require_roster(engine, group)?
+        let .Some(meta) = engine.state.chats[i].metadata else { fail .Unavailable }
+        let .Group(actor) = meta.subject else { fail .Unauthorized }
+        if actor.use_relays && rank(actor.role) < rank(.Moderator) { fail .Unauthorized }
+        let .Some(.Group { direct_messages: .Some(minimum), .. }) = meta.invitation else { fail .Unauthorized }
+        let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+        let permitted = false
+        for row in roster.members {
+            if row.contact_id == .Some(id) && row.profile_id == contact.profile_id &&
+                member_state(row.status) == .Current && rank(row.role) >= rank(minimum) { permitted = true }
+        }
+        if !permitted { fail .Unauthorized }
+    }
+    .Contact { contact_id: id, profile_id: contact.profile_id }
+}
+
+priv fn via_identity(group_id: i64, row: MemberRecord) -> InvitationSource {
+    .Via { group_id, member_id: row.member_id, profile_id: row.profile_id, fingerprint: row.fingerprint.clone() }
+}
+
+priv fn invite_via(engine: LocalEngine, chat: LocalChat, member_id: i64) -> InvitationSource fails { LocalError } {
+    let .Group(group_id) = chat.target else { fail .Unauthorized }
+    let i = require_roster(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    group_invitation_allowed(data, true)?
+    let member = engine.saved_member(chat, member_id)?
+    if member_state(member.status) != .Current || member.blocked || member.role == .Relay ||
+        member.connection_id is .None || member.connection_status is .Some(.Deleted | .Failed) { fail .Unauthorized }
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    for version in roster.versions {
+        if version.member_id == member_id {
+            if version.maximum < 22 { fail .Unsupported }
+            return via_identity(group_id, member)
+        }
+    }
+    fail .Unavailable
+}
+
+priv fn prior_invitation(roster: StoredRoster, source: InvitationSource) -> Option<i64> fails { LocalError } {
+    let prior: Option<i64> = .None
+    for link in roster.sent {
+        if source_key(link.source, roster.group_id)? != source_key(source, roster.group_id)? { continue }
+        if source != link.source { fail .Unauthorized }
+        prior = .Some(link.member_id)
+    }
+    for row in roster.members {
+        if removed_member(row.status) { continue }
+        if source is .Contact { contact_id, profile_id } && row.contact_id == .Some(contact_id) {
+            if row.profile_id != profile_id { fail .Unauthorized }
+            if prior is .Some(id) && id != row.member_id { fail .AlreadyExists }
+            prior = .Some(row.member_id)
+        }
+        if prior == .Some(row.member_id) && (row.status != "invited" || row.category != "invitee") {
+            fail .AlreadyExists
+        }
+    }
+    prior
+}
+
+pub fn LocalEngine.prepare_group_invitation(engine: LocalEngine, chat: LocalChat, invitee: GroupInvitee, role: GroupRole)
+    -> PendingGroupInvitation fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    group_invitation_allowed(data, false)?
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let _ = role.argument()?
+    if rank(actor.role) < rank(.Admin) || rank(actor.role) < rank(role) { fail .Unauthorized }
+    let origin = match invitee {
+        .Contact(contact) => contact
+        .SharedContact { chat: contact, .. } => contact
+        .Via { chat: group, .. } => group
+    }
+    if chat.session != origin.session { fail .StaleSession }
+    if chat == origin { fail .InvalidRequest }
+    let shared: Option<RosterRead> = .None
+    let source = match invitee {
+        .Contact(contact) => invite_contact(engine, contact, .None)?
+        .SharedContact { chat: contact, shared_group } => {
+            if shared_group.session != chat.session { fail .StaleSession }
+            if shared_group == chat { fail .InvalidRequest }
+            let _ = roster_authority(engine, shared_group)?
+            let _ = require_roster(engine, shared_group)?
+            shared = .Some(engine.prepare_roster(shared_group)?)
+            invite_contact(engine, contact, .Some(shared_group))?
+        }
+        .Via { chat: group, member_id } => invite_via(engine, group, member_id)?
+    }
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let prior = prior_invitation(roster, source)?
+    if prior is .None && roster.members.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    PendingGroupInvitation {
+        target: engine.prepare_roster(chat)?, origin: engine.prepare_metadata(origin)?, shared, source, role, prior
+    }
+}
+
+pub fn PendingGroupInvitation.command(pending: PendingGroupInvitation, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.target.command(engine)?
+    let _ = pending.origin.command(engine)?
+    if pending.shared is .Some(group) { let _ = group.command(engine)? }
+    let target = pending.target.read.chat.target.command_arg()
+    let role = pending.role.argument()?
+    match pending.source {
+        .Contact { contact_id, .. } => "/_add $target $contact_id $role"
+        .Via { group_id, member_id, .. } => "/_add $target #$group_id $member_id $role"
+    }
+}

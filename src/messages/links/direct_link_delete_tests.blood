@@ -1,0 +1,186 @@
+namespace vena_core
+
+priv fn marked_link(entry: str, at: str = "2026-01-01T00:00:01Z") -> str {
+    let changed = entry.replace(r#""editable":true"#, r#""editable":false"#)
+    if !changed.contains("\"editable\":") {
+        changed = changed.replace(r#""hasLink":true"#, r#""hasLink":true,"editable":false"#)
+    }
+    let flag = "{\"type\":\"deleted\",\"chatType\":\"direct\",\"deletedTs\":\"$at\"}"
+    changed.replace(r#""hasLink":true"#, "\"hasLink\":true,\"deletable\":false,\"itemDeleted\":$flag")
+}
+
+priv fn link_replacement(old: str, marked: str) -> str {
+    "{\"deletedChatItem\":$old,\"toChatItem\":$marked}"
+}
+
+priv fn link_mark(entry: str, at: str = "2026-01-01T00:00:01Z") -> str {
+    link_replacement(entry, marked_link(entry, at))
+}
+
+priv fn reacted_link_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = reaction_link_setup(mut e)?
+    let a = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(a, 8, .Check, true)?
+    let result = reaction_response(reaction_link_entry(true), "✅", true, reaction_count("✅", true, 1))
+    assert e.apply_reaction(a, p, result)? is .Applied { .. }
+    let r = e.begin_receive(chat.session)?
+    let change = e.review_received_reaction(r, chat, 10, 0)?
+    let event = peer_reaction(reaction_link_entry(false), "❤", true, reaction_count("❤", false, 1))
+    assert e.apply_received_reaction(change, 0, event)? is .Applied { .. }
+    e.end_receive(r)?
+    chat
+}
+
+test "direct link deletion marks both directions and preserves quotes and local counts until removal" {
+    let e = LocalEngine.new()
+    let chat = reacted_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let a = ReactionAccess { chat, enabled: true }
+    let sent = reaction_link_entry(true)
+    let received = reaction_link_entry(false)
+    let old = [e.item(chat, 8)?, e.item(chat, 10)?]
+    let p = e.prepare_delete(chat, [8, 10], .InternalMark, 0)?
+    let line = "/_delete item @42 8,10 internalMark"
+    assert p.command(e, 0)? == line
+    let parsed = raw.prepare_delete(e, chat, line, 0)?
+    assert (try raw.prepare_delete(e, chat, line.replace("internalMark", "history"), 0)) is .Err(.Unsupported)
+    let one = link_mark(sent)
+    let two = link_mark(received)
+    let result = deletion_response("$one,$two")
+    let at: i64 = 1767225601000000
+    let effects: Vec<DeletionEffect> = [.Marked { item_id: 8, deleted_at: at }, .Marked { item_id: 10, deleted_at: at }]
+    assert e.apply_delete(parsed, result)? == .Applied(effects.clone())
+    assert e.apply_delete(p, result)? == .Replay { changes: effects, missing: [] }
+    for row in old {
+        let id = row.item_id
+        assert e.item(chat, id)? == marked_copy(row, at) && row.reaction_revision == 1 && !row.reactions.is_empty()
+        assert (try e.prepare_delete(chat, [id], .InternalMark, 0)) is .Err(.InvalidItem)
+        assert (try e.prepare_reply(chat, id, "reply")) is .Err(.InvalidItem)
+        assert (try e.prepare_reaction(a, id, .Smile, true)) is .Err(.InvalidItem)
+        assert (try e.review_received_reaction(r, chat, id, 0)) is .Err(.InvalidItem)
+    }
+    let replay = e.decode_event(r, item_batch(received))?
+    assert e.record_direct_messages(chat, replay, FILE_LIMIT)?.replayed == [10]
+    assert e.item(chat, 10)?.deleted_at == .Some(at) && e.item(chat, 10)?.unread
+    let remove = e.prepare_delete(chat, [10, 8], .Internal, 0)?
+    let first = remove_entry(marked_link(received))
+    let last = remove_entry(marked_link(sent))
+    assert (try e.apply_delete(remove, deletion_response(remove_entry(sent)))) is .Err(.InvalidItem)
+    let frame = deletion_response("$first,$last")
+    assert e.apply_delete(remove, frame)? == .Applied([.Removed(10), .Removed(8)])
+    assert e.apply_delete(remove, frame)? is .Replay { .. }
+    assert (try e.record_direct_messages(chat, replay, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let reused = e.decode_event(r, item_batch(received.replace("itemId\":10", "itemId\":99")))?
+    assert (try e.record_direct_messages(chat, reused, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.file_jobs(chat)?.is_empty() && e.item(chat, 7)? == received_source()
+    e.end_receive(r)?
+    assert (try e.apply_delete(parsed, result)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct link deletion reconciles mixed results without attributing errors to a link or file" {
+    for mark in [false, true] {
+        let e = LocalEngine.new()
+        let chat = mixed_store_setup(mut e)?
+        let a = file_access(chat)
+        let sent = direct_link_batch(e, a)?
+        assert e.apply_messages(a, sent, direct_link_result(false))? is .Accepted(_)
+        let r = e.begin_receive(chat.session)?
+        let mode: DirectDeleteMode = if mark { .InternalMark } else { .Internal }
+        let p = e.prepare_delete(chat, [10, 11, 8], mode, 0)?
+        let link = quoted_file_entry(sent_link_entry(10), SOURCE_QUOTE)
+        let file = media_entry(8, 91, "sndStored")
+        let first = if mark { link_mark(link) } else { remove_entry(link) }
+        let last = if mark { media_mark(file) } else { remove_entry(file) }
+        let response = deletion_response("$first,$last")
+        let prior = e.state.clone()
+        assert e.apply_delete(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.apply_delete(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        for bad in [deletion_response("$last,$first"), deletion_response("$first,$first"),
+            response.replace("fileId\":91", "fileId\":90"), response.replace("Title", "changed")] {
+            assert bad != response && (try e.apply_delete(p, bad)) is .Err(_)
+            assert e.state == prior
+        }
+        assert (try e.reconcile_delete(r, p, response, [STORE_EVENT, AGENT_EVENT])) is .Err(.InvalidItem)
+        assert e.state == prior
+        let applied = e.reconcile_delete(r, p, response, [STORE_EVENT])?
+        let .Partial { changes, missing } = applied.result else { fail LocalError.InvalidItem }
+        assert missing == [11] && applied.errors == [.Store] && changes.len() == 2
+        let again = e.reconcile_delete(r, p, response, [STORE_EVENT])?
+        assert again.result == .Replay { changes: changes.clone(), missing: [11] }
+        assert e.item(chat, 11)?.text == "look" && e.item(chat, 11)?.deleted_at is .None
+        if mark {
+            assert e.item(chat, 10)?.link_preview is .Some(_) && e.item(chat, 10)?.deleted_at is .Some(_)
+            assert e.file_transfer(chat, 8)?.phase == .StoppedByDeletion
+        } else {
+            assert (try e.item(chat, 10)) is .Err(.UnknownItem)
+            assert e.file_jobs(chat)?.is_empty() && e.state.chats[locate_chat(e, chat)?].retired_files == [91]
+            assert (try e.apply_messages(a, sent, direct_link_result(false))) is .Err(.AlreadyExists)
+        }
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "direct link deletion checks the original and marked copy independently before mutating history" {
+    let e = LocalEngine.new()
+    let chat = reacted_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let mine = e.prepare_delete(chat, [8], .InternalMark, 0)?
+    let peer = e.review_received_delete(r, chat, 10, 0)?
+    let before = e.state.clone()
+    for sent in [true, false] {
+        let entry = reaction_link_entry(sent)
+        let marked = marked_link(entry)
+        let wrong = reaction_count("😀", false, 1)
+        let count = if sent { reaction_count("✅", true, 1) } else { reaction_count("❤", false, 1) }
+        for bad in [entry.replace(SAMPLE_URI, "https://example.invalid/other"), entry.replace("Title", "Other"),
+            entry.replace("Summary", "Changed"), entry.replace(PREVIEW, "data:image/jpg;base64,/9j/"),
+            entry.replace(SAMPLE_VIDEO, r#"{"type":"image"}"#), entry.replace("duration\":19", "duration\":20"),
+            entry.replace("preview\":", "other\":"), entry.replace("text\":\"look", "text\":\"other"),
+            entry.replace("itemText\":\"look", "itemText\":\"other"), entry.replace("source", "replacement"),
+            entry.replace("original", "else"), entry.replace("fake-", "new-"), entry.replace("hasLink\":true", "hasLink\":false"),
+            entry.replace("contactId\":42", "contactId\":43"), entry.replace("mentions\":", "file\":{},\"mentions\":"),
+            entry.replace("hasLink\":true", "hasLink\":true,\"forwardedByMember\":{}"), with_counts(entry, wrong),
+            with_counts(entry, count), entry.replace("sndNew", "sndSent").replace("rcvNew", "rcvRead")] {
+            assert bad != entry
+            for pair in [link_replacement(bad, marked), link_replacement(entry, marked_link(bad))] {
+                if sent { assert (try e.apply_delete(mine, deletion_response(pair))) is .Err(_) }
+                else { assert (try e.apply_received_delete(peer, 0, peer_delete(pair))) is .Err(_) }
+                assert e.state == before
+            }
+        }
+    }
+    let valid = link_mark(with_counts(reaction_link_entry(true), reaction_count("✅", true, 1)))
+    assert e.apply_delete(mine, deletion_response(valid))? is .Applied(_)
+    assert e.item(chat, 8)?.reactions.len() == 1
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link deletion accepts a lost quote ID only after retirement of the exact quoted source" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let old = e.prepare_delete(chat, [8, 10], .InternalMark, 0)?
+    let without = SOURCE_QUOTE.replace("\"itemId\":7,", "")
+    let a = link_mark(reaction_link_entry(true).replace(SOURCE_QUOTE, without))
+    let b = link_mark(reaction_link_entry(false).replace(SOURCE_QUOTE, without))
+    let frame = deletion_response("$a,$b")
+    assert (try e.apply_delete(old, frame)) is .Err(.InvalidItem)
+    let remove = e.prepare_delete(chat, [7], .Internal, 0)?
+    assert e.apply_delete(remove, deletion_response(remove_entry(incoming_original())))? == .Applied([.Removed(7)])
+    assert (try e.apply_delete(old, frame)) is .Err(.InvalidItem)
+    let mark = e.prepare_delete(chat, [8, 10], .InternalMark, 0)?
+    let prior = e.state.clone()
+    for bad in [frame.replace("source", "else"), frame.replace("original", "other"), frame.replace("1.234567", "1.234568"),
+        frame.replace(without, SOURCE_QUOTE.replace("itemId\":7", "itemId\":11"))] {
+        assert bad != frame && (try e.apply_delete(mark, bad)) is .Err(.InvalidItem)
+        assert e.state == prior
+    }
+    assert e.apply_delete(mark, frame)? is .Applied(_)
+    assert e.item(chat, 8)?.quote == .Some(text_snapshot(received_source()))
+    let .Some(kept) = e.item(chat, 10)?.received_quote else { fail LocalError.InvalidItem }
+    assert kept.item_id == .Some(7) && kept.shared_msg_id == .Some("original")
+    validate_state(e.state)?
+}

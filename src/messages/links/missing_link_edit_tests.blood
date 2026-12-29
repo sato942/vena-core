@@ -1,0 +1,326 @@
+namespace vena_core
+
+priv fn missing_link_entry(title: str, kind: str = SAMPLE_VIDEO) -> str {
+    edited_note(link_entry(8, kind, PREVIEW)).replace("Title", title)
+}
+
+priv fn missing_link_event(entry: str) -> str {
+    missing_card(edit_envelope("chatItemUpdated", entry))
+}
+
+priv fn missing_link_detail(entry: str, versions: str) -> str {
+    missing_card(info_response(entry, versions))
+}
+
+// createChatItemVersion stores the rendered text even when the current
+// item is a link. Its preview is checked against the event separately.
+priv fn display_version(id: i64, text: str = "look") -> str {
+    version_entry(id, text, "2026-01-01T00:00:00Z")
+}
+
+test "missing link edit binds the full current preview to a single rendered version and an active raw lease" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missing_link_entry("First", REACTION_OPAQUE)
+    let event = missing_link_event(entry)
+    let first = display_version(20)
+    let detail = missing_link_detail(entry, first)
+    let before = e.state.clone()
+    let typed = e.prepare_missing_direct_edit(r, chat, 0, event)?
+    let raw = e.local_commands(r)?
+    let line = typed.command_at(e, 1)?
+    assert line == "/_get item info @42 8"
+    let read = raw.prepare_missing_direct_edit(e, chat, 2, event, line)?
+    assert (try raw.prepare_missing_direct_edit(e, chat, 0, event, "/_get item info @42 9")) is .Err(.Unauthorized)
+    for bad in [detail.replace("First", "Other"), detail.replace(SAMPLE_URI, "changed"),
+        detail.replace("0993", "0992"), detail.replace("2.00", "2.0"), detail.replace(PREVIEW, ""),
+        detail.replace("connId\":11", "connId\":12"), detail.replace("fake-8", "other"),
+        detail.replace("profileId\":5", "profileId\":6"), detail.replace("itemId\":8", "itemId\":9"),
+        detail.replace(first, display_version(20, "else")), detail.replace(first, link_version(20, "First")),
+        detail.replace(first, ""), detail.replace("fileXftpServers\":[]", "fileXftpServers\":[\"x\"]")] {
+        assert bad != detail && (try e.record_missing_direct_edit(read, 3, bad)) is .Err(_)
+    }
+    assert before == e.state
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(read, 4, detail)? else { fail LocalError.InvalidItem }
+    assert row.original_unseen && row.edit_revision == 1 && row.content == .Some(.Link) && row.unread
+    let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+    assert preview.title == "First" && preview.has_image() && preview.matches_uri(SAMPLE_URI)
+    assert preview.content is .Some(.Unknown { .. })
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 1 && versions[0].revision == 1 && !versions[0].display_only
+    assert versions[0].stamp is .Some(VersionStamp { version_id: 20, .. }) && versions[0].link_preview == row.link_preview
+    let info = e.prepare_item_info(chat, 8)?
+    let .Versions(wire) = e.decode_item_info(info, detail)? else { fail LocalError.InvalidItem }
+    assert wire[0].link_preview is .None && wire[0].text == "look"
+    let saved = e.state.clone()
+    assert e.record_missing_direct_edit(typed, 5, detail)? is .Success(.Replay(_))
+    assert (try e.record_missing_direct_edit(typed, 6, detail.replace("VersionId\":20", "VersionId\":21"))) is .Err(.InvalidItem)
+    assert saved == e.state && e.file_jobs(chat)?.is_empty()
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(SAMPLE_URI) && !encoded.contains(PREVIEW) && !encoded.contains("opaque")
+    e.end_receive(r)?
+    assert (try e.record_missing_direct_edit(read, 7, detail)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "missing link edit retains uncertain earlier displays and known preview changes with identical text" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missing_link_entry("First")
+    let a = display_version(11)
+    let b = display_version(12)
+    let c = display_version(13)
+    let read = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(entry))?
+    let detail = missing_link_detail(entry, "$c,$b,$a")
+    for bad in [detail.replace("VersionId\":11", "VersionId\":12"), detail.replace("VersionId\":13", "VersionId\":10"),
+        detail.replace(a, a.replace("00:00:00Z", "00:00:01Z")), detail.replace(b, b.replace("type\":\"text", "type\":\"file"))] {
+        assert (try e.record_missing_direct_edit(read, 0, bad)) is .Err(_)
+    }
+    assert e.record_missing_direct_edit(read, 0, detail)? is .Success(.Inserted(_))
+    let versions = e.text_versions(chat, 8)?
+    assert versions[0].revision == 3 && versions[0].link_preview is .Some(_) && !versions[0].display_only
+    assert versions[1].display_only && versions[2].display_only && versions[2].revision == 1
+    assert versions[1].link_preview is .None && versions[2].link_preview is .None
+    let review = e.review_received_link(r, chat, 8, 0)?
+    let next = missing_link_entry("Next")
+    let event = missing_link_event(next)
+    let check = e.prepare_received_edit_check(review, 0, event)?
+    let d = display_version(14)
+    let reply = missing_link_detail(next, "$d,$c,$b,$a")
+    assert (try e.record_received_edit_check(check, 0, reply.replace("Next", "Forged"))) is .Err(_)
+    assert e.record_received_edit_check(check, 0, reply)? is .Success(.Updated(_))
+    let after = e.text_versions(chat, 8)?
+    assert after.len() == 4 && after[1] == versions[0] && after[2] == versions[1] && after[3] == versions[2]
+    assert after[0].link_preview != after[1].link_preview && !after[0].display_only
+    let info = e.prepare_item_info(chat, 8)?
+    let _ = e.record_item_info(info, reply)?
+    assert e.text_versions(chat, 8)? == after
+    assert (try e.record_missing_direct_edit(read, 0, detail)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "missing link edit handles a text start and later link or plain results without a revision zero" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let initial = e.prepare_missing_direct_edit(r, chat, 0, missing_update("first"))?
+    let _ = e.record_missing_direct_edit(initial, 0, missing_detail())?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let link = missing_link_entry("New").replace("hasLink\":true", "hasLink\":false")
+    assert e.apply_received_edit(review, 0, missing_link_event(link))? is .Updated(_)
+    let before = e.item(chat, 8)?
+    assert before.original_unseen && before.edit_revision == 2 && !before.has_link
+    let fresh = e.review_received_link(r, chat, 8, 0)?
+    let plain = missing_update("look")
+    let check = e.prepare_received_edit_check(fresh, 0, plain)?
+    let a = first_missing_version()
+    let b = display_version(11)
+    let c = display_version(12)
+    let reply = missing_link_detail(received_edited("look"), "$c,$b,$a")
+    assert e.record_received_edit_check(check, 0, reply)? is .Success(.Updated(_))
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 3 && history[2].revision == 1 && history[1].link_preview == before.link_preview
+    assert history[0].link_preview is .None && e.item(chat, 8)?.original_unseen
+    for version in history { assert !version.display_only && version.stamp is .Some(_) }
+    let later = e.review_received_text(r, chat, 8, 0)?
+    let late = e.prepare_received_edit_check(later, 0, missing_link_event(link))?
+    assert e.record_received_edit_check(late, 0, reply)? is .Success(.Superseded(_))
+    validate_state(e.state)?
+}
+
+test "missing link edit accepts explicit mixed SDK observations without assigning prior links from the current body" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let plain = received_edited("after").replace("hasLink\":false", "hasLink\":true")
+    let event = missing_link_event(plain)
+    let pending = e.prepare_missing_direct_edit(r, chat, 0, event)?
+    let oldest = link_version(31, "Old", REACTION_OPAQUE)
+    let middle = display_version(33)
+    let latest = display_version(35, "after")
+    let reply = missing_link_detail(plain, "$latest,$middle,$oldest")
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(pending, 0, reply)? else { fail LocalError.InvalidItem }
+    assert row.has_link && row.link_preview is .None && row.original_unseen
+    let saved = e.text_versions(chat, 8)?
+    assert saved[0].text == "after" && saved[1].display_only && saved[1].link_preview is .None
+    let .Some(known) = saved[2].link_preview else { fail LocalError.InvalidItem }
+    assert saved[2].revision == 1 && !saved[2].display_only && known.content is .Some(.Unknown { .. })
+    assert (try e.record_missing_direct_edit(pending, 0, reply.replace("0993", "0992"))) is .Err(.InvalidItem)
+    let read = e.prepare_item_info(chat, 8)?
+    let _ = e.record_item_info(read, reply.replace(oldest, display_version(31)))?
+    assert e.text_versions(chat, 8)? == saved
+    assert e.record_missing_direct_edit(pending, 0, reply)? is .Success(.Replay(_))
+    validate_state(e.state)?
+}
+
+test "missing link edit refuses an invented quote a file a conflicting contact and the arrival of an original" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let base = missing_link_entry("First")
+    let event = missing_link_event(base)
+    let first = display_version(10)
+    let pending = e.prepare_missing_direct_edit(r, chat, 0, event)?
+    let old = e.state.clone()
+    for bad in [event.replace("itemSharedMsgId", "missing"), event.replace("itemEdited\":true", "itemEdited\":false"),
+        event.replace("itemEdited\":true", "itemEdited\":true,\"itemLive\":true"), event.replace("preview\":", "other\":"),
+        event.replace("mentions\":{}", "mentions\":{},\"file\":{}"), event.replace("directRcv", "directSnd"),
+        event.replace("ready", "joined"), event.replace("connId\":11", "connId\":12"),
+        event.replace("hasLink\":true", "hasLink\":true,\"itemForwarded\":{\"type\":\"unknown\"}"),
+        event.replace("activeUser\":true", "activeUser\":false"), event.replace(PREVIEW, "bogus")] {
+        assert bad != event && (try e.prepare_missing_direct_edit(r, chat, 0, bad)) is .Err(_)
+    }
+    let quoted = quoted_file_entry(base, SOURCE_QUOTE)
+    let q = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(quoted))?
+    assert (try e.record_missing_direct_edit(q, 0, missing_link_detail(quoted, first))) is .Err(.InvalidItem)
+    let no_flag = base.replace("hasLink\":true", "hasLink\":false")
+    let no_link = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(no_flag))?
+    assert (try e.record_missing_direct_edit(no_link, 0, missing_link_detail(no_flag, first))) is .Err(.InvalidItem)
+    assert e.state == old
+    let replaced = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut replaced, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try pending.command_at(replaced, 0)) is .Err(.StaleSession)
+    let original = e.decode_event(r, missing_card(item_batch(link_entry(8, SAMPLE_VIDEO, PREVIEW))))?
+    let _ = e.record_direct_messages(chat, original, FILE_LIMIT)?
+    assert (try pending.command_at(e, 1)) is .Err(.AlreadyExists)
+    assert (try e.record_missing_direct_edit(pending, 1, missing_link_detail(base, first))) is .Err(.AlreadyExists)
+    assert (try e.prepare_missing_direct_edit(r, chat, 1, renumber_missing(event))) is .Err(.AlreadyExists)
+    assert !e.item(chat, 8)?.original_unseen && e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "missing link edit keeps blank link displays and supplied reactions separate from reaction events" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let blank = missing_link_entry("Blank").replace("look", "")
+    let count = reaction_count("❤", false, 1)
+    let entry = with_counts(blank, count)
+    let read = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(entry))?
+    let version = display_version(10, "")
+    assert (try e.record_missing_direct_edit(read, 0, missing_link_detail(blank, version))) is .Err(.StaleSession)
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(read, 0, missing_link_detail(entry, version))? else {
+        fail LocalError.InvalidItem
+    }
+    assert row.text.is_empty() && row.link_preview is .Some(_) && row.reactions.len() == 1
+    assert row.reaction_revision == 0 && row.last_reaction_at is .None
+    let change = e.review_received_link(r, chat, 8, 0)?
+    let next = entry.replace("Blank", "New")
+    assert e.apply_received_edit(change, 0, missing_link_event(next))? is .Updated(_)
+    let history = e.text_versions(chat, 8)?
+    assert history[1].link_preview == row.link_preview && history[1].stamp is .Some(_)
+    assert history[0].text.is_empty() && history[0].link_preview != row.link_preview
+    validate_state(e.state)?
+}
+
+test "missing link edit never binds a delayed preview by display alone or overwrites a known preview" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missing_link_entry("First")
+    let read = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(entry))?
+    let a = display_version(10)
+    let _ = e.record_missing_direct_edit(read, 0, missing_link_detail(entry, a))?
+    let current = missing_link_entry("Last")
+    let ordered = e.review_received_link(r, chat, 8, 0)?
+    let _ = e.apply_received_edit(ordered, 0, missing_link_event(current))?
+    let after = e.review_received_link(r, chat, 8, 0)?
+    let middle = missing_link_event(missing_link_entry("Middle"))
+    let check = e.prepare_received_edit_check(after, 0, middle)?
+    let b = display_version(11)
+    let c = display_version(12)
+    let state = e.state.clone()
+    let flat = missing_link_detail(current, "$c,$b,$a")
+    assert (try e.record_received_edit_check(check, 0, flat)) is .Err(.InvalidItem)
+    let wrong = flat.replace(a, link_version(10, "Other"))
+    assert (try e.record_received_edit_check(check, 0, wrong)) is .Err(.InvalidItem)
+    assert e.state == state
+    let newest = missing_link_event(current)
+    let confirmed = e.prepare_received_edit_check(after, 0, newest)?
+    assert e.record_received_edit_check(confirmed, 0, missing_link_detail(current, "$c,$a"))? is .Success(.Confirmed(_))
+    let later = e.prepare_received_edit_check(after, 0, middle)?
+    assert (try e.record_received_edit_check(later, 0, flat)) is .Err(.InvalidItem)
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 2 && history[1].link_preview == .Some(reviewed_preview(changed_preview("First"), FILE_LIMIT)?)
+    validate_state(e.state)?
+}
+
+test "missing link edit checks a later current update across several equal projected displays" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = display_version(10)
+    let b = display_version(11)
+    let c = display_version(12)
+    let d = display_version(13)
+    let first = missing_link_entry("First")
+    let read = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(first))?
+    let _ = e.record_missing_direct_edit(read, 0, missing_link_detail(first, a))?
+    let fresh = e.review_received_link(r, chat, 8, 0)?
+    let last = missing_link_entry("Last")
+    let change = e.prepare_received_edit_check(fresh, 0, missing_link_event(last))?
+    let reply = missing_link_detail(last, "$d,$c,$b,$a")
+    let duplicate = link_version(12, "Last")
+    let prior = e.state.clone()
+    assert (try e.record_received_edit_check(change, 0, reply.replace(c, duplicate))) is .Err(.InvalidItem)
+    assert e.state == prior
+    assert e.record_received_edit_check(change, 0, reply)? is .Success(.Updated(_))
+    let known = e.text_versions(chat, 8)?
+    assert known.len() == 4 && known[3].revision == 1 && known[0].revision == 4
+    assert known[1].display_only && known[2].display_only && known[3].link_preview is .Some(_)
+    assert known[0].link_preview != known[3].link_preview
+    validate_state(e.state)?
+}
+
+test "missing link edit cannot restore a marked or removed item under a different number" {
+    for mark in [true, false] {
+        let e = LocalEngine.new()
+        let chat = missing_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let entry = missing_link_entry("Saved")
+        let event = missing_link_event(entry)
+        let detail = missing_link_detail(entry, display_version(10))
+        let pending = e.prepare_missing_direct_edit(r, chat, 0, event)?
+        let _ = e.record_missing_direct_edit(pending, 0, detail)?
+        let review = e.review_received_delete(r, chat, 8, 0)?
+        let op = if mark { link_mark(entry) } else { remove_entry(entry) }
+        assert e.apply_received_delete(review, 0, missing_card(peer_delete(op)))? is .Applied(_)
+        assert e.state.chats[0].edits.is_empty()
+        let after = e.state.clone()
+        assert (try e.record_missing_direct_edit(pending, 1, detail)) is .Err(.AlreadyExists)
+        assert (try e.prepare_missing_direct_edit(r, chat, 1, renumber_missing(event))) is .Err(.AlreadyExists)
+        assert e.state == after
+        validate_state(e.state)?
+    }
+}
+
+test "missing link edit permits the thousandth display but refuses a further version" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missing_link_entry("Last")
+    let pending = e.prepare_missing_direct_edit(r, chat, 0, missing_link_event(entry))?
+    let versions = ""
+    let n = MAX_HISTORY_COUNT
+    while n > 0 {
+        if !versions.is_empty() { versions.push(",") }
+        versions.push(display_version(n.to_i64()))
+        n -= 1
+    }
+    let extra = display_version(0)
+    let too_many = missing_link_detail(entry, "$versions,$extra")
+    assert (try e.record_missing_direct_edit(pending, 0, too_many)) is .Err(.LimitExceeded)
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    let valid = missing_link_detail(entry, versions)
+    assert e.record_missing_direct_edit(pending, 0, valid)? is .Success(.Inserted(_))
+    assert e.text_versions(chat, 8)?.len() == MAX_HISTORY_COUNT
+    let review = e.review_received_link(r, chat, 8, 1)?
+    let event = missing_link_event(missing_link_entry("Extra"))
+    assert (try e.apply_received_edit(review, 1, event)) is .Err(.LimitExceeded)
+    let read = e.prepare_item_info(chat, 8)?
+    assert e.decode_item_info(read, valid)? is .Versions(_)
+    validate_state(e.state)?
+}

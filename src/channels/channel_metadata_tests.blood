@@ -1,0 +1,201 @@
+namespace vena_core
+
+priv const PUBLIC_ID_A: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+priv const PUBLIC_ID_B: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+priv const CHANNEL_CLAIM: str = r#""publicGroupAccess":{"groupWebPage":"https://demo.invalid/page","groupDomainClaim":{"domain":"demo.invalid","proof":{"linkOwnerId":"sample-owner","presHeader":"sample-header","signature":"sample-proof"}},"domainWebPage":true,"allowEmbedding":false}"#
+
+priv fn channel_info(role: str) -> str fails { LocalError } {
+    let base = support_actor(role, GROUP_SIMPLE)?
+    let public = "{\"groupType\":\"channel\",\"groupLink\":\"demo-channel-link\",\"publicGroupId\":\"$PUBLIC_ID_A\",$CHANNEL_CLAIM}"
+    let profile = "{\"displayName\":\"Room\",\"fullName\":\"\",\"publicGroup\":$public}"
+    base.replace(GROUP_SIMPLE, profile).replace("useRelays\":false", "useRelays\":true,\"rosterVersion\":22")
+        .replace("currentMembers\":1", "currentMembers\":8,\"publicMemberCount\":9007199254740993")
+}
+
+priv fn channel_list(info: str) -> str {
+    profile_frame("groupsList", SIMPLE_PROFILE, ",\"groups\":[$info]")
+}
+
+priv fn channel_peer(id: i64, role: str) -> str {
+    roster_row(id).replace("\"memberRole\":\"member\"", "\"memberRole\":\"$role\"")
+}
+
+priv fn channel_rows() -> str {
+    let viewer = channel_peer(16, "observer")
+    let writer = chat_peer(true)
+    let moderator = channel_peer(18, "moderator")
+    let relay = channel_peer(19, "relay")
+    let author = channel_peer(20, "author")
+    let owner = channel_peer(21, "owner")
+    let admin = channel_peer(22, "admin")
+    let former = channel_peer(23, "member").replace("connected", "left")
+    "$viewer,$writer,$moderator,$relay,$author,$owner,$admin,$former"
+}
+
+priv fn channel_ids(rows: Vec<GroupParticipant>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for row in rows { ids.push(row.member_id) }
+    ids
+}
+
+test "channel metadata separates public profiles, advertised counts and opaque claims from ordinary groups" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    let info = channel_info("owner")?
+    let regular = owned_group(GROUP_SIMPLE, "Room", false)?.replace("groupId\":42", "groupId\":43")
+    let second = info.replace("groupId\":42", "groupId\":44").replace("channel\"", "group\"")
+        .replace(PUBLIC_ID_A, PUBLIC_ID_B).replace(",$CHANNEL_CLAIM", "").replace(",\"publicMemberCount\":9007199254740993", "")
+    let .Success(groups) = e.decode_groups(s, channel_list("$info,$regular,$second"))? else { fail LocalError.InvalidItem }
+    assert groups.len() == 3
+    let .Some(channel) = groups[0].metadata.public_group else { fail LocalError.InvalidItem }
+    assert channel.kind == .Channel && groups[0].metadata.group_profile is .None
+    assert groups[1].metadata.public_group is .None && groups[1].metadata.group_profile is .Some(_)
+    let .Some(other) = groups[2].metadata.public_group else { fail LocalError.InvalidItem }
+    assert other.kind == .Group && other.access is .None && other.public_member_count is .None
+    assert !channel.same_entity(other) && !channel.same_link(other)
+    assert channel.current_members == 8 && channel.public_member_count == .Some(9007199254740993)
+    assert channel.reported_domain_verified is .None && !channel.prepared
+    let .Some(access) = channel.access else { fail LocalError.InvalidItem }
+    assert access.has_page() && access.has_proof() && access.domain_web_page && !access.allow_embedding
+    assert access.domain == .Some("demo.invalid")
+    assert channel.profile == GroupProfile.parse(GROUP_SIMPLE)?
+    assert (try e.chat_metadata(room)) is .Err(.Unauthorized)
+    e.register(room, .None)?
+    let read = e.prepare_metadata(room)?
+    assert e.record_metadata(read, channel_list(info))? == .Applied
+    assert e.record_metadata(read, channel_list(info))? == .Replay
+    assert (try e.public_group_view(room)) is .Err(.Unavailable)
+    let encoded = std.json.encode(e.state)
+    for hidden in [PUBLIC_ID_A, "demo-channel-link", "sample-header", "sample-owner", "sample-proof", "demo.invalid/page"] {
+        assert !encoded.contains(hidden)
+    }
+}
+
+test "channel metadata denies identity swaps, downgrades, malformed capabilities and stale observations" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?
+    let room = peer_setup(mut e, info, channel_rows())?
+    let read = e.prepare_metadata(room)?
+    let original = e.state.clone()
+    for bad in [info.replace(PUBLIC_ID_A, PUBLIC_ID_B), info.replace(PUBLIC_ID_A, "broken"),
+        info.replace("channel\"", "unrecognized\""), info.replace("channel\"", "group\""),
+        info.replace("demo-channel-link", "two words"), info.replace("useRelays\":true", "useRelays\":false"),
+        info.replace("allowEmbedding\":false", "allowEmbedding\":1"), info.replace("sample-proof", ""),
+        info.replace("memberContactId\":27", "memberContactId\":28"), info.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+        info.replace("rosterVersion\":22", "rosterVersion\":21"), info.replace("9007199254740993", "-1"),
+        info.replace("currentMembers", "unknown"), info.replace("domainWebPage", "missing"),
+        info.replace("rosterVersion\":22", "relayOwnStatus\":\"active\""), info.replace("demo-creator", "other"),
+        info.replace("useRelays\":true", "useRelays\":true,\"businessChat\":{}"),
+        info.replace("support\":{\"enable\":\"on", "support\":{\"enable\":\"off")] {
+        assert bad != info
+        assert (try e.record_metadata(read, channel_list(bad))) is .Err(_)
+        assert e.state == original
+    }
+    let before = e.public_group_view(room)?
+    let next = info.replace("demo-channel-link", "new-link")
+    assert e.record_metadata(read, channel_list(next))? == .Applied
+    assert (try e.public_group_view(room)) is .Err(.StaleSession)
+    assert (try e.record_metadata(read, channel_list(info))) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, room.session, next, channel_rows())?
+    let after = e.public_group_view(room)?
+    assert after.metadata.same_entity(before.metadata) && !after.metadata.same_link(before.metadata)
+}
+
+test "channel visibility limits subscriber details on saved and raw reads, including demotion and promotion" {
+    let e = LocalEngine.new()
+    let rows = channel_rows()
+    let room = peer_setup(mut e, channel_info("owner")?, rows)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    for role in ["owner", "admin", "moderator", "member", "author", "observer", "owner"] {
+        let _ = refresh_support(mut e, room.session, channel_info(role)?, rows)?
+        let view = e.public_group_view(room)?
+        let .Members(roster) = raw.execute(mut e, "/_members #42")? else { fail LocalError.InvalidItem }
+        assert roster.channel && roster.members == view.participants
+        let peer = e.saved_member(room, 17)?
+        if role == "owner" || role == "admin" || role == "moderator" {
+            assert view.editor && view.participants.len() == 8
+            assert e.saved_member(room, 16)?.role == .Observer
+            assert peer.contact_id == .Some(42) && peer.connection_id == .Some(18)
+        } else {
+            assert !view.editor && channel_ids(view.participants) == [17, 18, 19, 21, 22]
+            for id in [16i64, 20, 23] { assert (try e.saved_member(room, id)) is .Err(.UnknownItem) }
+            assert peer.contact_id is .None && peer.connection_id is .None && peer.connection_status is .None
+        }
+        if role == "owner" { assert e.prepare_group_link(room, .Inspect)?.command(e)? == "/_get link #42" }
+        else { assert (try e.prepare_group_link(room, .Inspect)) is .Err(.Unauthorized) }
+        assert (try e.prepare_group_profile(room, GroupProfile.named("Room", "")?)) is .Err(.Unsupported)
+    }
+    let _ = refresh_support(mut e, room.session, channel_info("member")?.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), rows)?
+    assert (try e.saved_roster(room)) is .Err(.Unauthorized)
+    assert (try e.saved_member(room, 17)) is .Err(.Unauthorized)
+    assert (try e.public_group_view(room)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}
+
+test "channel assignment checks the final count including existing roster roles and enforces the single owner" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let rows = channel_peer(16, "observer")
+    for id in 100i64..355 { rows.push(",${roster_row(id)}") }
+    let room = peer_setup(mut e, info, rows)?
+    let first = e.saved_roster(room)?
+    let allowed = first.prepare(e, .Assign(.Member), [16])?
+    assert allowed.command(e, first)? == "/_member role #42 16 member"
+    rows.push(",${roster_row(355)}")
+    let _ = refresh_support(mut e, room.session, info, rows)?
+    let full = e.saved_roster(room)?
+    assert (try allowed.command(e, full)) is .Err(.StaleSession)
+    assert (try full.prepare(e, .Assign(.Member), [16])) is .Err(.LimitExceeded)
+    assert full.prepare(e, .Assign(.Moderator), [100])?.command(e, full)? == "/_member role #42 100 moderator"
+    let _ = refresh_support(mut e, room.session, channel_info("admin")?, rows)?
+    assert (try e.saved_roster(room)?.prepare(e, .Assign(.Observer), [100])) is .Err(.Unauthorized)
+}
+
+test "channel hidden contacts cannot authorize an invitation through a different registered group" {
+    let e = LocalEngine.new()
+    let shared = channel_info("observer")?.replace("\"directMessages\":{\"enable\":\"off\"}", "\"directMessages\":{\"enable\":\"on\"}")
+        .replace("\"publicGroup\":", "\"groupPreferences\":{\"directMessages\":{\"enable\":\"on\"}},\"publicGroup\":")
+    let person = chat_peer(true).replace("profileId\":19", "profileId\":5").replace("\"memberRole\":\"member\"", "\"memberRole\":\"observer\"")
+    let group = peer_setup(mut e, shared, person)?
+    let s = group.session
+    let direct = text_chat(s)
+    let other = via_room(s)
+    e.register(direct, .None)?
+    e.register(other, .None)?
+    let target = owned_group(GROUP_SIMPLE, "Room", false)?.replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(other)?, peer_list(target, ""))?
+    let contact = invite_person().replace("connLevel\":0", "connLevel\":1")
+    let result = profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$contact")
+    record_initial(mut e, direct, result)?
+    let origin = GroupInvitee.SharedContact { chat: direct, shared_group: group }
+    assert (try e.saved_member(group, 17)) is .Err(.UnknownItem)
+    assert (try e.prepare_group_invitation(other, origin, .Member)) is .Err(.Unauthorized)
+    let elevated = shared.replace("\"memberRole\":\"observer\"", "\"memberRole\":\"moderator\"")
+    let _ = refresh_support(mut e, s, elevated, person)?
+    let pending = e.prepare_group_invitation(other, origin, .Member)?
+    assert pending.command(e)? == "/_add #43 42 member"
+    let _ = refresh_support(mut e, s, shared, person)?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+}
+
+test "channel relay and incomplete observations cannot stand in for an active editor" {
+    let e = LocalEngine.new()
+    let info = channel_info("relay")?.replace("\"useRelays\":true", "\"useRelays\":true,\"relayOwnStatus\":\"inactive\"")
+    let room = peer_setup(mut e, info, channel_rows())?
+    let view = e.public_group_view(room)?
+    assert !view.editor && view.metadata.own_relay_status == .Some(.Inactive)
+    assert (try e.prepare_group_invitation(room, .Contact(text_chat(room.session)), .Member)) is .Err(.Unsupported)
+    let second = LocalEngine.new()
+    let reduced = invite_info(42).replace("useRelays\":false", "useRelays\":true").replace("memberContactProfileId\":22", "memberContactProfileId\":37")
+    let incomplete = peer_setup(mut second, reduced, channel_rows())?
+    assert (try second.public_group_view(incomplete)) is .Err(.Unavailable)
+    let third = LocalEngine.new()
+    let fields = r#"{"connLinkToConnect":{"connFullLink":"simplex:/example"},"connLinkPreparedConnection":true,"connLinkStartedConnection":false}"#
+    let pending = channel_info("owner")?.replace("\"useRelays\":true", "\"useRelays\":true,\"preparedGroup\":$fields")
+    let prepared = peer_setup(mut third, pending, channel_rows())?
+    assert (try third.decode_groups(prepared.session, channel_list(pending.replace(fields, "{}")))) is .Err(_)
+    assert (try third.public_group_view(prepared)) is .Err(.Unavailable)
+    assert !std.json.encode(third.state).contains("simplex:/example")
+}

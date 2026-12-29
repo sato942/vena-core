@@ -1,0 +1,177 @@
+namespace vena_core
+
+priv fn forward_media_entry(id: i64, file: i64, kind: MsgContentTag) -> str {
+    let entry = media_entry(id, file, "sndStored")
+    let tag = r#""type":"file""#
+    match kind {
+        .Image => entry.replace(tag, "\"type\":\"image\",\"image\":\"$PREVIEW\"")
+        .Video => entry.replace(tag, "\"type\":\"video\",\"image\":\"$PREVIEW\",\"duration\":20")
+        .Voice => entry.replace(tag, r#""type":"voice","duration":65"#)
+            .replace(r#""itemText":"caption""#, r#""itemText":"voice message (01:05); caption""#)
+        _ => entry
+    }
+}
+
+priv fn forward_media_fixture(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let pair = forward_fixture(mut e)?
+    let access = file_access(pair.source)
+    let batch = e.prepare_attachments(access, [media_input(.File), media_input(.Image(PREVIEW)),
+        media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))], FILE_LIMIT)?
+    let one = forward_media_entry(11, 101, .File)
+    let two = forward_media_entry(12, 102, .Image)
+    let three = forward_media_entry(13, 103, .Video)
+    let four = forward_media_entry(14, 104, .Voice)
+    let _ = e.apply_attachments(access, batch, item_batch("$one,$two,$three,$four"))?
+    pair
+}
+
+priv fn forward_file_input(id: i64, move location: ForwardLocation) -> ForwardFileInput {
+    ForwardFileInput { item_id: id, file_id: id + 90, location: move location }
+}
+
+priv fn media_pair(e: LocalEngine, pair: ForwardAccess, ids: Vec<i64>, available: bool)
+    -> ForwardAccess fails { LocalError } {
+    let inputs: Vec<ForwardFileInput> = []
+    for id in ids {
+        let location: ForwardLocation = if available { .Original("folder/demo.bin") } else { .Unavailable }
+        inputs.push(forward_file_input(id, move location))
+    }
+    e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT, inputs)?
+}
+
+priv fn media_copy(entry: str, original: i64, direction: str) -> str {
+    let origin = "{\"type\":\"contact\",\"chatName\":\"alias\",\"msgDir\":\"$direction\",\"contactId\":42,\"chatItemId\":$original}"
+    entry.replace(r#""contactId":42"#, r#""contactId":43"#)
+        .replace(r#""hasLink":false"#, "\"hasLink\":false,\"editable\":false,\"itemForwarded\":$origin")
+}
+
+priv fn forwarded_media(id: i64, kind: MsgContentTag) -> str {
+    media_copy(forward_media_entry(id + 20, id + 190, kind), id, "snd")
+}
+
+priv fn confirm_files(count: i64, ids: str, fields: str) -> str {
+    forward_plan(count, ids).replace("\"itemsCount\":", "\"forwardConfirmation\":{$fields},\"itemsCount\":")
+}
+
+priv fn approve_media(e: LocalEngine, a: ForwardAccess, ids: Vec<i64>, plan: str) -> PendingForward fails { LocalError } {
+    let pending = e.prepare_forward(a, ids, .None, 0)?
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    e.approve_file_forward(a, pending, 0, plan, answer)?
+}
+
+test "forward files checks all four media kinds, text, exact raw approval, replay and mismatched outcomes" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let a = media_pair(e, pair, [11, 12, 13, 14], true)?
+    let r = e.begin_receive(pair.source.session)?
+    let raw = e.local_commands(r)?
+    let ids = "11,12,8,13,14"
+    let pending = raw.prepare_forward_plan(e, a, "/_forward plan @42 $ids", 0)?
+    let command = "/_forward @43 @42 $ids"
+    assert (try pending.command(e, a, 0)) is .Err(.Unauthorized)
+    assert (try raw.prepare_forward(e, a, command, 0)) is .Err(.Unauthorized)
+    let plan = forward_plan(5, ids)
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert items.len() == 5 && confirmation is .None
+    assert items[0].disposition == .Attachment && items[0].file_id == .Some(101) && items[2].disposition == .Text
+    assert (try raw.approve_file_forward(e, a, pending, 0, plan, answer, "$command ")) is .Err(.InvalidRequest)
+    assert (try e.approve_file_forward(a, pending, 0, forward_plan(5, "11,12,13,14"), answer)) is .Err(.StaleSession)
+    let ready = raw.approve_file_forward(e, a, pending, 0, plan, answer, command)?
+    assert ready.command(e, a, 0)? == command
+    assert (try ready.plan_command(e, a, 0)) is .Err(.InvalidRequest)
+    let one = forwarded_media(11, .File)
+    let two = forwarded_media(12, .Image)
+    let three = forwarded_media(13, .Video)
+    let four = forwarded_media(14, .Voice)
+    let plain = first_forward()
+    let result = item_batch("$one,$two,$plain,$three,$four")
+    let snapshot = e.state.clone()
+    assert (try e.apply_forward(a, pending, 0, result)) is .Err(.Unauthorized)
+    assert e.apply_forward(a, ready, 0, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.apply_forward(a, ready, 0, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    for bad in [result.replace("folder/", "other/"), result.replace("fileId\":201", "fileId\":202"),
+        result.replace("fileSize\":33", "fileSize\":35"), result.replace("sndStored", "sndComplete"),
+        result.replace("chatItemId\":11", "chatItemId\":12"), result.replace("contactId\":43", "contactId\":42"),
+        result.replace("duration\":20", "duration\":21"), result.replace("caption", "changed"),
+        result.replace(PREVIEW, "data:image/jpg;base64,/9j/"), result.replace("editable\":false", "editable\":true"),
+        result.replace(one, forwarded_entry(31, "caption", 11, "snd")), result.replace("fileId\":201", "fileId\":101"),
+        item_batch("$two,$one,$plain,$three,$four")] {
+        assert bad != result && (try e.apply_forward(a, ready, 0, bad)) is .Err(_)
+        assert e.state == snapshot
+    }
+    assert e.apply_forward(a, ready, 0, result)? == .Accepted([31, 32, 21, 33, 34])
+    let after = e.state.clone()
+    assert e.apply_forward(a, ready, 0, result)? == .Replay([31, 32, 21, 33, 34])
+    assert e.state == after && e.file_jobs(pair.destination)?.len() == 4
+    assert e.file_transfer(pair.destination, 34)?.duration == .Some(65)
+    assert e.item(pair.destination, 32)?.forward_media == .Some(.File(202))
+    assert e.item(pair.destination, 34)?.forwarded == .Some(.Contact { chat_name: "alias", contact_id: 42, sent: true, item_id: 14 })
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(PREVIEW) && !encoded.contains("folder/")
+    e.end_receive(r)?
+    assert (try raw.approve_file_forward(e, a, pending, 0, plan, answer, command)) is .Err(.InvalidReceiver)
+}
+
+test "forward files enforces independent destination approval, path binding, cancellation and file progress" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let permission = file_access(pair.destination)
+    let input = forward_file_input(11, .Original("folder/demo.bin"))
+    let deny = AttachmentAccess { chat: pair.destination, revision: 1, allowed: false }
+    assert (try e.forward_file_access(pair, deny, FILE_LIMIT, [input.clone()])) is .Err(.Unauthorized)
+    assert (try e.forward_file_access(pair, file_access(pair.source), FILE_LIMIT, [input.clone()])) is .Err(.Unauthorized)
+    assert (try e.forward_file_access(pair, permission, AttachmentLimits { max_bytes: 32 }, [input.clone()])) is .Err(.LimitExceeded)
+    let other = forward_file_input(11, .Original("else/demo.bin"))
+    assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [other])) is .Err(.Unauthorized)
+    let wrong = ForwardFileInput { item_id: 11, file_id: 102, location: .Unavailable }
+    assert (try e.forward_file_access(pair, permission, FILE_LIMIT, [wrong])) is .Err(.Unauthorized)
+    assert (try e.prepare_forward(pair, [11], .None, 0)) is .Err(.Unsupported)
+    let a = media_pair(e, pair, [11], true)?
+    assert (try e.prepare_forward(a, [12], .None, 0)) is .Err(.InvalidRequest)
+    assert (try e.prepare_forward(a, [11, 12], .None, 0)) is .Err(.Unauthorized)
+    let ready = approve_media(e, a, [11], forward_plan(1, "11"))?
+    let changed = AttachmentAccess { chat: pair.destination, revision: 2, allowed: true }
+    let newer = e.forward_file_access(pair, changed, FILE_LIMIT, [input])?
+    assert (try ready.command(e, newer, 0)) is .Err(.StaleSession)
+    let r = e.begin_receive(pair.source.session)?
+    let progress = send_progress(1, 33).replace("fileId\":91", "fileId\":101")
+    assert e.observe_file(r, pair.source, 11, .Event, progress)?
+    assert (try ready.command(e, a, 0)) is .Err(.StaleSession)
+    let active = media_pair(e, pair, [11], true)?
+    let fresh = approve_media(e, active, [11], forward_plan(1, "11"))?
+    let _ = e.cancel_file(r, pair.source, 11)?
+    assert (try e.apply_forward(active, fresh, 0, item_batch(forwarded_media(11, .File)))) is .Err(.StaleSession)
+    assert (try media_pair(e, pair, [11], true)) is .Err(.PendingWork)
+    let cancelled = send_cancelled().replace("fileId\":91", "fileId\":101")
+    assert e.observe_file(r, pair.source, 11, .CancelResult, cancelled)?
+    let retained = media_pair(e, pair, [11], true)?
+    let _ = approve_media(e, retained, [11], forward_plan(1, "11"))?
+    e.end_receive(r)?
+}
+
+test "forward files reconciles partial mixed batches with separately supplied errors and atomic collision handling" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let a = media_pair(e, pair, [11, 12], true)?
+    let ready = approve_media(e, a, [11, 8, 12], forward_plan(3, "11,8,12"))?
+    let r = e.begin_receive(pair.source.session)?
+    let one = forwarded_media(11, .File)
+    let two = forwarded_media(12, .Image)
+    let plain = first_forward()
+    let short = item_batch("$plain,$two")
+    let saved = e.state.clone()
+    assert e.apply_forward(a, ready, 0, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert (try e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT, AGENT_EVENT])) is .Err(_)
+    assert saved == e.state
+    assert e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [21, 32], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT])? ==
+        .Replay { item_ids: [21, 32], missing_indexes: [0], errors: [.Store] }
+    let after = e.state.clone()
+    assert (try e.apply_forward(a, ready, 0, item_batch("$one,$plain,$two"))) is .Err(.AlreadyExists)
+    assert e.state == after && e.file_jobs(a.destination)?.len() == 1
+    assert e.file_transfer(a.destination, 32)?.file_id == 202
+    e.end_receive(r)?
+    assert (try e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT])) is .Err(.InvalidReceiver)
+}

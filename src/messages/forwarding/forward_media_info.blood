@@ -1,0 +1,175 @@
+namespace vena_core
+
+// The copy can be a new file, a preview, or a caption. A re-forward
+// can change the file ID and name but cannot change the underlying media.
+priv fn check_forward_media_pair(engine: LocalEngine, copy: ForwardRead, original: ForwardRead) fails { LocalError } {
+    let row = copy.item.reviewed
+    let .Some(source) = original.job else {
+        if row.content != .Some(.Text) || original.item.reviewed.content != .Some(.Text) { fail .Unauthorized }
+        return
+    }
+    if row.text != original.item.reviewed.text && row.forward_mentions is .None {
+        // A copy keeps the caption at the time of forwarding. Require
+        // a retained body from this exact item when it has since changed.
+        if !direct_caption_item(original.item.reviewed) && !group_caption_item(original.item.reviewed) { fail .Unauthorized }
+        let stored = engine.state.chats[locate_chat(engine, original.item.chat)?]
+        let .Some(i) = edit_index(stored, original.item.reviewed.item_id) else { fail .Unauthorized }
+        let found = for prior in stored.edits[i].prior {
+            if prior.text == row.text { break true }
+        } else { false }
+        if !found { fail .Unauthorized }
+    }
+    if copy.job is .Some(file) {
+        if file.file_id == source.file_id || file.size != source.size || file.kind != source.kind ||
+            file.duration != source.duration || file.preview_hash != source.preview_hash { fail .Unauthorized }
+    } else if row.forward_media is .Some(.Preview(digest)) {
+        if source.kind != .Image || source.preview_hash != .Some(digest.clone()) { fail .Unauthorized }
+    } else if source.kind == .Image || row.content != .Some(.Text) { fail .Unauthorized }
+}
+
+// Item info is a read. An unobserved state transition must go through
+// observe_file before a new read can describe the changed transfer.
+priv fn check_read_status(status: std.json.DocNode, job: FileTransfer, incoming: bool) fails { LocalError } {
+    let tag = file_text(status, "type")?
+    if tag == "sndWarning" || tag == "rcvWarning" {
+        if !job.warning || terminal_file(job.phase) || incoming != (tag == "rcvWarning") { fail .InvalidItem }
+    } else {
+        let expected = match job.phase {
+            .Stored => "sndStored"
+            .Offered => "rcvInvitation"
+            .Accepted => "rcvAccepted"
+            .Started => if incoming { "rcvTransfer" } else { "sndTransfer" }
+            .Completed => if incoming { "rcvComplete" } else { "sndComplete" }
+            .Cancelled | .SenderCancelled | .StoppedByDeletion => if incoming { "rcvCancelled" } else { "sndCancelled" }
+            .Failed => if incoming { "rcvError" } else { "sndError" }
+            .Requested => fail .PendingWork
+        }
+        if tag != expected { fail .InvalidItem }
+    }
+    if tag == "rcvTransfer" || tag == "sndTransfer" {
+        let value = if incoming { progress_pair(status, "rcvProgress", "rcvTotal")? }
+            else { progress_pair(status, "sndProgress", "sndTotal")? }
+        if status.len() != 3 || job.progress != .Some(value) { fail .InvalidItem }
+    } else if tag == "sndError" || tag == "rcvError" || tag == "sndWarning" || tag == "rcvWarning" {
+        if status.len() != 2 { fail .InvalidItem }
+        check_job_error(status, tag, incoming)?
+    } else if status.len() != 1 { fail .InvalidItem }
+}
+
+priv fn check_read_content(message: std.json.DocNode, read: ForwardRead) fails { LocalError } {
+    if reviewed_body(message, read.item.reviewed, read.job)? != read.item.reviewed.text { fail .InvalidItem }
+}
+
+priv fn check_media_entry(engine: LocalEngine, node: std.json.DocNode, read: ForwardRead) -> Option<str> fails { LocalError } {
+    let chat = read.item.chat
+    let row = read.item.reviewed
+    let entry = client_item(engine, chat.session, node, .None) catch { _ => fail .InvalidItem }
+    if entry.chat != chat { fail .Unauthorized }
+    check_stored_content(node, entry.item, row, read.job)?
+    if read.group is .Some(_) { return check_group_read_entry(engine, read.item, node)? }
+    .None
+}
+
+priv fn check_stored_content(node: std.json.DocNode, item: HistoryItem, row: LocalItem,
+    transfer: Option<FileTransfer>) fails { LocalError } {
+    let .Some(record) = node.get("chatItem") else { fail .InvalidItem }
+    check_stored_item(record, item, row, transfer)?
+}
+
+priv fn check_stored_item(record: std.json.DocNode, item: HistoryItem, row: LocalItem,
+    transfer: Option<FileTransfer>) fails { LocalError } {
+    check_direct_fields(item, row)?
+    if row.direction is .LocalSent | .LocalReceived { check_note_flags(item, row)? }
+    if receiving(row.direction) && row.unread != (item.status == "rcvNew") { fail .InvalidItem }
+    let counts = reaction_counts(item.record)?
+    if !counts.is_empty() && counts != row.reactions { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    if row.group_preview_origin is .Some(_) && content.len() != 2 { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    if reviewed_body(message, row, transfer)? != row.text { fail .InvalidItem }
+    if transfer is .Some(job) {
+        let .Some(file) = record.get("file") else { fail .InvalidItem }
+        if file.get("fileExpires") is .Some(_) { fail .Unsupported }
+        let incoming = receiving(row.direction)
+        check_job_file(file, job, incoming)?
+        let .Some(status) = file.get("fileStatus") else { fail .InvalidItem }
+        check_read_status(status, job, incoming)?
+    } else if record.get("file") is .Some(_) { fail .InvalidItem }
+}
+
+// An unedited copy has the synthetic version constructed by mkItemVersion.
+// Validate both timestamps and the raw content, including the voice body.
+priv fn check_copy_version(info: std.json.DocNode, copy: ForwardRead) fails { LocalError } {
+    let .Some(versions) = info.get("itemVersions") else { fail .InvalidItem }
+    if !versions.is_array() || versions.len() != 1 { fail .InvalidItem }
+    let it = versions.elems()
+    let .Some(version) = it.next(versions) else { fail .InvalidItem }
+    let row = copy.item.reviewed
+    if file_number(version, "chatItemVersionId")? != row.item_id ||
+        text_micros(file_text(version, "itemVersionTs")?)? != row.item_ts ||
+        text_micros(file_text(version, "createdAt")?)? != row.created_at { fail .InvalidItem }
+    let .Some(message) = version.get("msgContent") else { fail .InvalidItem }
+    check_read_content(message, copy)?
+}
+
+// Only count bounded strings associated with the copy. An empty list
+// is possible even for XFTP. Never expose an address or use it as a route.
+priv fn copy_server_count(info: std.json.DocNode, copy: ForwardRead) -> u64 fails { LocalError } {
+    read_server_count(info, copy.job)?
+}
+
+priv fn read_server_count(info: std.json.DocNode, job: Option<FileTransfer>) -> u64 fails { LocalError } {
+    let .Some(servers) = info.get("fileXftpServers") else { fail .InvalidItem }
+    if !servers.is_array() { fail .InvalidItem }
+    if servers.len() == 0 { return 0 }
+    if !(job is .Some(FileTransfer { protocol: .Xftp, .. })) { fail .InvalidItem }
+    if servers.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let it = servers.elems()
+    while it.next(servers) is .Some(node) {
+        let .Some(value) = node.as_str() else { fail .InvalidItem }
+        if value.is_empty() || value.len() > 4096 { fail .InvalidItem }
+        for c in value.chars() { if c <= 32 || c == 127 { fail .InvalidItem } }
+    }
+    servers.len()
+}
+
+priv fn decode_forward_media_info(engine: LocalEngine, pending: PendingForwardInfo, envelope: str)
+    -> ForwardItemInfo fails { LocalError } {
+    let session = pending.copy.item.chat.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    let .Some(source) = info.get("forwardedFromChatItem") else { fail .InvalidItem }
+    if pending.original.group is .Some(_) { let _ = group_writer_result(engine, session, result)? }
+    if pending.history is .Some(_) && pending.original.item.chat.target is .Direct(_) {
+        // A direct original may now be text, even when the copy still
+        // contains its preview. Check its contact and full current body.
+        let original = pending.original.item
+        let observed = client_item(engine, session, source, .None) catch { _ => fail .InvalidItem }
+        check_link_edit_record(engine, original.chat, original.reviewed, result, source, observed, true)?
+        check_original_mentions(pending.copy.item.reviewed, .None)?
+    } else {
+        let mentions = check_media_entry(engine, source, pending.original)?
+        check_original_mentions(pending.copy.item.reviewed, mentions)?
+    }
+    if pending.copy.group is .Some(_) {
+        let copy = group_item_details(engine, pending.copy, result, entry, info)?
+        return .Group { original: pending.original.item.reviewed.clone(), copy: move copy }
+    }
+    only_fields(info, ["itemVersions", "forwardedFromChatItem", "fileXftpServers"])?
+    let _ = check_media_entry(engine, entry, pending.copy)?
+    check_copy_version(info, pending.copy)?
+    let server_count = copy_server_count(info, pending.copy)?
+    .Media { original: pending.original.item.reviewed.clone(), copy: pending.copy.item.reviewed.clone(), server_count }
+}

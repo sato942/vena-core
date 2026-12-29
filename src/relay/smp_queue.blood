@@ -1,0 +1,77 @@
+namespace vena_core
+
+@derive(Copy)
+priv enum SmpKeyKind { Ed25519, X25519 }
+
+// RFC 8410 SubjectPublicKeyInfo with absent parameters and a 32-byte key.
+// Prefix the complete DER object with its SMP short-string length.
+priv fn write_smp_public_key(mut out: std.bytes.Bytes, kind: SmpKeyKind, key: [u8]) fails { SmpError } {
+    if key.len != 32 { fail .Malformed }
+    out.push_byte(44)
+    out.push_bytes([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65])
+    out.push_byte(match kind { .Ed25519 => 112, .X25519 => 110 })
+    out.push_bytes([0x03, 0x21, 0])
+    out.push_bytes(key)
+}
+
+priv struct NewQueue {
+    version: u16
+    correlation: Vec<u8>
+    subscribe: bool
+    recipient_dh: Vec<u8>
+}
+
+priv struct QueueOffer {
+    recipient: Vec<u8>
+    sender: Vec<u8>
+    relay_dh: Vec<u8>
+}
+
+priv fn validate_new_queue(req: NewQueue) fails { SmpError } {
+    if req.version < SMP_RELAY_MIN || req.version > SMP_RELAY_MAX { fail .NoCommonVersion }
+    if req.correlation.len() != 24 || req.recipient_dh.len() != 32 { fail .InvalidBinding }
+}
+
+/// Only the ordinary messaging queue form. No password, link, service or
+/// notification credentials. The signing key also supplies the public key.
+priv fn sign_new_queue(req: NewQueue, finished: [u8], seed: std.crypto.Secret<[u8; 32]>) -> Vec<u8> fails { SmpError } {
+    validate_new_queue(req)?
+    if finished.len != 32 { fail .InvalidBinding }
+    let signed = std.bytes.Bytes.new()
+    signed.push_byte(32)
+    signed.push_bytes(finished)
+    signed.push_byte(24)
+    signed.push_bytes(req.correlation)
+    signed.push_byte(0)
+    signed.push_str("NEW ")
+    write_smp_public_key(mut signed, .Ed25519, seed.ed25519_public())?
+    write_smp_public_key(mut signed, .X25519, req.recipient_dh)?
+    signed.push_byte('0')
+    signed.push_byte(if req.subscribe { 'S' } else { 'C' })
+    signed.push_str("1M0")
+    if req.version >= 17 { signed.push_byte('0') }
+    signed_transmission(req.version, signed, seed)
+}
+
+/// Read the response to a single NEW command after batch framing is removed.
+/// A syntactically valid offer still requires a protected, authenticated route
+/// and a successful key agreement before using the queue.
+priv fn parse_queue_offer(req: NewQueue, bytes: [u8]) -> QueueOffer fails { SmpError } {
+    validate_new_queue(req)?
+    let response = broker_envelope(bytes)?
+    if req.correlation != response.correlation || !response.queue.is_empty() { fail .UnrelatedReply }
+    let reader = std.bytes.Reader.new(response.command)
+    let .Some(tag) = reader.take(4) else { fail .Malformed }
+    if !std.crypto.ct_eq(tag, "IDS ") { fail .UnsupportedReply }
+    let recipient = smp_short(mut reader)?
+    let sender = smp_short(mut reader)?
+    if recipient.is_empty() || sender.is_empty() || recipient == sender { fail .InvalidQueue }
+    let key = smp_short(mut reader)?
+    let relay_dh = parse_x25519_spki(key)?
+    let .Some(mode) = reader.take(3) else { fail .Malformed }
+    if !std.crypto.ct_eq(mode, "1M0") { fail .UnsupportedReply }
+    if req.version >= 16 && reader.u8() != .Some('0') { fail .UnsupportedReply }
+    if req.version >= 17 && reader.u8() != .Some('0') { fail .UnsupportedReply }
+    if !reader.is_empty() { fail .Malformed }
+    QueueOffer { recipient, sender, relay_dh: relay_dh.to_vec() }
+}

@@ -1,0 +1,109 @@
+namespace vena_core
+
+// A removal can be replayed against its own retired identity. For a
+// broadcast the shared ID must also be unambiguous across both directions.
+// Index the selected links once, even in a mixed thousand-item request.
+priv fn check_link_delete_ids(stored: StoredChat, rows: Vec<LocalItem>, broadcast: bool) fails { LocalError } {
+    let wanted: Map<i64, RetiredDirect> = Map.new()
+    let shared: Map<str, i64> = Map.new()
+    let digests: Map<str, i64> = Map.new()
+    for row in rows {
+        if row.link_preview is .None { continue }
+        if row.shared_msg_id is .Some(id) {
+            let digest = file_digest(id)
+            if broadcast {
+                if shared.contains(id) { fail .AlreadyExists }
+                shared.insert(id.clone(), row.item_id)
+                digests.insert(digest.clone(), row.item_id)
+            }
+            wanted.insert(row.item_id, .Shared(digest))
+        } else {
+            if broadcast { fail .Unauthorized }
+            wanted.insert(row.item_id, .WithoutId)
+        }
+    }
+    if wanted.is_empty() { return }
+    if broadcast {
+        for row in stored.rows {
+            if row.shared_msg_id is .Some(id) && shared.lookup(id) is .Some(target) && row.item_id != target {
+                fail .AlreadyExists
+            }
+        }
+    }
+    for i in 0..stored.retired_direct.len() {
+        let retired = stored.retired_direct[i]
+        let id = stored.retired_ids[i]
+        if wanted.lookup(id) is .Some(expected) && retired != expected { fail .InvalidItem }
+        if retired is .Shared(hash) && digests.lookup(hash) is .Some(target) && target != id { fail .AlreadyExists }
+    }
+}
+
+priv struct LinkDeletionBatch {
+    present: bool
+    contact: Option<EditContact> = .None
+    detached: Map<i64, bool>
+}
+
+// Only a matching retirement can explain a lost local ID in the
+// controller's LEFT JOIN on a quoted shared message. Keep the snapshot.
+priv fn link_deletion_batch(stored: StoredChat, rows: Vec<LocalItem>) -> LinkDeletionBatch {
+    let batch = LinkDeletionBatch { present: false, detached: Map.new() }
+    let sources: Map<i64, str> = Map.new()
+    for row in rows {
+        if row.link_preview is .None { continue }
+        batch.present = true
+        if row.quote is .Some(q) { sources.insert(q.item_id, "") }
+        if row.received_quote is .Some(q) && q.item_id is .Some(id) { sources.insert(id, "") }
+    }
+    if sources.is_empty() { return batch }
+    for i in 0..stored.retired_direct.len() {
+        let id = stored.retired_ids[i]
+        if sources.contains(id) && stored.retired_direct[i] is .Shared(hash) { sources.insert(id, hash.clone()) }
+    }
+    for row in rows {
+        if row.link_preview is .None { continue }
+        if row.quote is .Some(q) && q.shared_msg_id is .Some(shared) &&
+            sources.lookup(q.item_id) == .Some(file_digest(shared)) { batch.detached.insert(row.item_id, true) }
+        if row.received_quote is .Some(q) && q.item_id is .Some(id) && q.shared_msg_id is .Some(shared) &&
+            sources.lookup(id) == .Some(file_digest(shared)) { batch.detached.insert(row.item_id, true) }
+    }
+    batch
+}
+
+priv fn check_detached_link_quote(item: HistoryItem, row: LocalItem) fails { LocalError } {
+    let .Some(actual) = incoming_quote(item)? else { fail .InvalidItem }
+    if actual.item_id is .Some(_) || actual.shared_msg_id is .None { fail .InvalidItem }
+    if row.quote is .Some(sent) {
+        let expected = ReceivedQuote {
+            item_id: .None, direction: .Some(sent.direction), shared_msg_id: sent.shared_msg_id.clone()
+            sent_at: sent.sent_at, text: sent.text.clone(), media: sent.media.clone(), link_preview: sent.link_preview.clone()
+        }
+        if actual != expected { fail .InvalidItem }
+    } else {
+        let .Some(received) = row.received_quote else { fail .InvalidItem }
+        let expected = received.clone()
+        expected.item_id = .None
+        if actual != expected { fail .InvalidItem }
+    }
+}
+
+@derive(Eq)
+priv struct LinkDeletionEcho {
+    status: str
+    full_contact: bool
+    detached: bool
+    counts: u64
+}
+
+priv fn deletion_link_echo(entry: std.json.DocNode, item: HistoryItem, row: LocalItem,
+    batch: LinkDeletionBatch, full_contact: bool) -> LinkDeletionEcho fails { LocalError } {
+    only_fields(entry, ["chatInfo", "chatItem"])?
+    let detached = batch.detached.contains(row.item_id) && item.record.get_view("quotedItem") is .Some(quote) &&
+        quote.get_view("itemId") is .None
+    check_link_record(entry, item, row, detached)?
+    // getDirectChatItem returns an empty list before reaction enrichment.
+    // A supplied list cannot overwrite counts or vanish on the marked copy.
+    let counts = reaction_counts(item.record)?
+    if !counts.is_empty() && counts != row.reactions { fail .InvalidItem }
+    LinkDeletionEcho { status: item.status.clone(), full_contact, detached, counts: counts.len() }
+}

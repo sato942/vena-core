@@ -1,0 +1,206 @@
+namespace vena_core
+
+priv fn received_preview_setup(mut e: LocalEngine, info: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, support_batch(room_preview(info, 10, "look"))) catch { _ => fail .InvalidItem }
+    let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+    (chat, r)
+}
+
+priv fn revised_preview(info: str, title: str, kind: str = SAMPLE_VIDEO, text: str = "look") -> str {
+    edited_note(room_preview(info, 10, text, kind)).replace("Title", title)
+}
+
+priv fn received_plain(info: str, body: str = "look") -> str {
+    edited_note(origin_member(ordinary_reply(info, received_text(10, body).replace("directRcv", "groupSnd"))))
+        .replace("hasLink\":false", "hasLink\":true")
+}
+
+priv fn converted_preview(info: str, body: str = "theirs") -> str {
+    edited_note(room_preview(info, 7, body)).replace("fake-7", "file-7").replace("hasLink\":true", "hasLink\":false")
+}
+
+priv fn displayed_version(id: i64, text: str = "look") -> str {
+    version_entry(id, text, "2026-01-01T00:00:00Z")
+}
+
+priv fn preview_sequence(current: str, middle: str = "") -> str {
+    let first = displayed_version(12)
+    let last = displayed_version(18)
+    let versions = if middle.is_empty() { "$last,$first" } else { "$last,$middle,$first" }
+    profile_observation(info_response(current, versions))
+}
+
+test "received group link edit distinguishes opaque numeric tokens and compares complete revisions on replay" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = received_preview_setup(mut e, info)?
+    let original = e.item(chat, 10)?
+    let frame = group_change(revised_preview(info, "Title", GROUP_UNKNOWN_PREVIEW))
+    let event = e.decode_event(r, frame)?
+    let rounded = frame.replace("9007199254740993", "9007199254740992")
+    let other = e.decode_event(r, rounded)?
+    assert event.items().is_empty()
+    let .Updated(row) = e.record_group_edit(chat, 10, event)? else { fail LocalError.InvalidItem }
+    assert row.unread && !row.editable && row.edit_revision == 1 && row.text == original.text
+    assert row.link_preview != original.link_preview && row.group_edit_origin == original.group_edit_origin
+    let before = e.state.clone()
+    assert (try e.record_group_edit(chat, 10, other)) is .Err(.StaleSession)
+    assert e.record_group_edit(chat, 10, event)? == .Replay(row.clone())
+    let equivalent = frame.replace(GROUP_UNKNOWN_PREVIEW,
+        r#"{"parts":[9007199254740993,1.2500,"private-extension",false],"type":"future"}"#)
+    let repeat = e.decode_event(r, equivalent)?
+    assert e.record_group_edit(chat, 10, repeat)? is .Replay(_)
+    assert e.state == before
+    let changed = e.decode_event(r, rounded)?
+    assert e.record_group_edit(chat, 10, changed)? is .Updated(_)
+    let precise = e.decode_event(r, rounded.replace("1.2500", "1.25"))?
+    assert e.record_group_edit(chat, 10, precise)? is .Updated(_)
+    let versions = e.text_versions(chat, 10)?
+    assert versions.len() == 4 && versions[3].link_preview == original.link_preview
+    assert versions[0].link_preview != versions[1].link_preview && versions[1].link_preview != versions[2].link_preview
+    let old = e.decode_event(r, frame)?
+    assert (try e.record_group_edit(chat, 10, old)) is .Err(.PendingWork)
+    let raw = std.json.encode(e.state)
+    assert !raw.contains("private-extension") && !raw.contains(SAMPLE_URI) && !raw.contains(PREVIEW)
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "received group link edit converts both directions without changing the original filter or read markers" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = received_preview_setup(mut e, info)?
+    let text = e.decode_event(r, support_batch(origin_text(info, false)))?
+    let _ = e.record_group_messages(chat, text, FILE_LIMIT)?
+    let to_text = e.decode_event(r, group_change(received_plain(info)))?
+    let add = e.decode_event(r, group_change(converted_preview(info)))?
+    let .Updated(plain) = e.record_group_edit(chat, 10, to_text)? else { fail LocalError.InvalidItem }
+    let .Updated(link) = e.record_group_edit(chat, 7, add)? else { fail LocalError.InvalidItem }
+    assert plain.link_preview is .None && plain.has_link && plain.content == .Some(.Text)
+    assert link.link_preview is .Some(_) && !link.has_link && link.content == .Some(.Link)
+    assert e.text_versions(chat, 10)?[1].link_preview is .Some(_) && e.text_versions(chat, 7)?[1].link_preview is .None
+    let filter = read_page(chat, .Last(20))
+    filter.content = .Some(.Link)
+    assert ids(e.history(filter)?) == [10]
+    filter.content = .Some(.Text)
+    assert ids(e.history(filter)?) == [10]
+    let next = group_change(revised_preview(info, "Another", SAMPLE_VIDEO, ""))
+    let stale = e.decode_event(r, next)?
+    assert e.mark_read(chat, [10])? == 1
+    assert (try e.record_group_edit(chat, 10, stale)) is .Err(.StaleSession)
+    let fresh = e.decode_event(r, next.replace("rcvNew", "rcvRead"))?
+    let .Updated(page) = e.record_group_edit(chat, 10, fresh)? else { fail LocalError.InvalidItem }
+    assert page.viewed && !page.unread && page.text.is_empty() && page.link_preview is .Some(_)
+    let again = e.decode_event(r, incoming_group_update(info, "plain again"))?
+    assert e.record_group_edit(chat, 7, again)? is .Updated(_)
+    assert e.item(chat, 7)?.link_preview is .None && !e.item(chat, 7)?.has_link
+    assert e.text_versions(chat, 7)?[1].link_preview == link.link_preview
+    validate_state(e.state)?
+}
+
+test "received group link edit checks the sender permission and formatted links independently of the receiver role" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"},"files":{"enable":"off"}"#)
+    let info = support_actor("owner", profile)?
+    let (chat, r) = received_preview_setup(mut e, info)?
+    let web = revised_preview(info, "Site", SAMPLE_VIDEO, "https://example.invalid/page")
+    let masked = web.replace("\"mentions\":{}", r#""mentions":{},"formattedText":[{"format":{"type":"simplexLink"},"text":"shown"}]"#)
+    let before = e.state.clone()
+    for bad in [masked.clone(), web.replace("/page", "/cont act#/?v=2"),
+        web.replace("https://example.invalid/page", "s i m p l e x :/"), received_plain(info, "simplex:/")] {
+        let event = e.decode_event(r, group_change(bad))?
+        assert (try e.record_group_edit(chat, 10, event)) is .Err(.Unauthorized)
+    }
+    assert before == e.state
+    let allowed = e.decode_event(r, group_change(web))?
+    let pending = e.prepare_group_edit_check(chat, 10, allowed)?
+    let head = displayed_version(18, "https://example.invalid/page")
+    let old = displayed_version(12)
+    let gap = displayed_version(14, "simplex:/")
+    let response = profile_observation(info_response(web, "$head,$gap,$old"))
+    assert (try e.record_group_edit_check(pending, response)) is .Err(.Unauthorized)
+    let formatted = response.replace("simplex:/", "shown").replace("\"chatItemVersionId\":14",
+        r#""chatItemVersionId":14,"formattedText":[{"text":"shown","format":{"type":"simplexLink"}}]"#)
+    assert (try e.record_group_edit_check(pending, formatted)) is .Err(.Unauthorized)
+    assert e.state == before
+    assert e.record_group_edit_check(pending, profile_observation(info_response(web, "$head,$old")))? is .Success(.Updated(_))
+    let admin = roster_row(17).replace("\"member\"", "\"admin\"")
+    let _ = refresh_support(mut e, chat.session, info, admin)?
+    let elevated = e.decode_event(r, group_change(masked.replace(roster_row(17), admin).replace("Site", "Allowed")))?
+    assert e.record_group_edit(chat, 10, elevated)? is .Updated(_)
+    validate_state(e.state)?
+}
+
+test "received group link edit checks author scope media flags mentions and identity before publication" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = received_preview_setup(mut e, info)?
+    let entry = edited_note(addressed_preview(info))
+    let wrong = entry.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19")
+    let before = e.state.clone()
+    for bad in [entry.replace("demo-token-17", "other"), entry.replace("fake-10", "fake-11"),
+        entry.replace(roster_row(17), named_peer(19, "New")), entry.replace("itemEdited\":true", "itemEdited\":false"),
+        entry.replace("hasLink\":true", "hasLink\":false"), entry.replace("userMention\":false", "userMention\":true"),
+        entry.replace("formattedText", "missing"), entry.replace("displayName\":\"New", "displayName\":\"Wrong"),
+        entry.replace("groupMemberId\":18", "groupMemberId\":19"), entry.replace("memberName\":\"Old", "memberName\":\"Different"),
+        entry.replace("showGroupAsSender\":false", "showGroupAsSender\":true"), entry.replace("rcvNew", "rcvRead"),
+        entry.replace("itemEdited\":true", "itemEdited\":true,\"msgVerified\":{}"),
+        entry.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true"),
+        entry.replace("itemEdited\":true", "itemEdited\":true,\"itemLive\":true"),
+        entry.replace("\"mentions\":", "\"file\":{},\"mentions\":"), entry.replace(PREVIEW, "invalid"),
+        entry.replace("000123", "000124"), entry.replace("duration\":19", "duration\":-1"),
+        entry.replace("text\":\"See @Old!\",\"preview", "text\":\"other\",\"preview")] {
+        assert bad != entry
+        let bad_event = e.decode_event(r, group_change(bad))?
+        assert (try e.record_group_edit(chat, 10, bad_event)) is .Err(_)
+        assert e.state == before
+    }
+    let event = e.decode_event(r, group_change(entry))?
+    let pending = e.prepare_group_edit_check(chat, 10, event)?
+    let original = displayed_version(12)
+    let last = displayed_version(18, "See @Old!")
+    let changed = profile_observation(info_response(wrong, "$last,$original"))
+    assert (try e.record_group_edit_check(pending, changed)) is .Err(.InvalidItem)
+    assert (try e.record_group_edit(chat, 7, event)) is .Err(.Unauthorized)
+    assert before == e.state
+    assert e.record_group_edit(chat, 10, event)? is .Updated(_)
+    let saved = e.item(chat, 10)?
+    assert saved.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    let map_only = e.decode_event(r, group_change(wrong))?
+    assert (try e.record_group_edit(chat, 10, map_only)) is .Err(.InvalidItem)
+    let next = e.decode_event(r, group_change(wrong.replace("Title", "Revised")))?
+    assert e.record_group_edit(chat, 10, next)? is .Updated(_)
+    assert e.item(chat, 10)?.forward_mentions != saved.forward_mentions
+    validate_state(e.state)?
+}
+
+test "received group link edit invalidates both reads and events across removal reinsertion roster refresh and lease changes" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = received_preview_setup(mut e, info)?
+    let frame = group_change(revised_preview(info, "Next"))
+    let event = e.decode_event(r, frame)?
+    let pending = e.prepare_group_edit_check(chat, 10, event)?
+    let original = e.item(chat, 10)?
+    e.delete_item(chat, 10)?
+    let fresh = e.decode_event(r, support_batch(room_preview(info, 10, "look")))?
+    let _ = e.record_group_messages(chat, fresh, FILE_LIMIT)?
+    assert e.item(chat, 10)? == original
+    assert (try e.record_group_edit(chat, 10, event)) is .Err(.StaleSession)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let stale = e.decode_event(r, frame)?
+    let read = e.prepare_group_edit_check(chat, 10, stale)?
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("New"))?
+    assert read.command(e)? == "/_get item info #42 10"
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("Renamed"))?
+    assert (try e.record_group_edit(chat, 10, stale)) is .Err(.StaleSession)
+    assert (try read.command(e)) is .Err(_)
+    let recent = e.decode_event(r, frame)?
+    let check = e.prepare_group_edit_check(chat, 10, recent)?
+    e.end_receive(r)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try e.record_group_edit(chat, 10, recent)) is .Err(.InvalidReceiver)
+    assert (try check.command(e)) is .Err(.InvalidReceiver)
+    assert e.item(chat, 10)? == original
+}

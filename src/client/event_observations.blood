@@ -1,0 +1,112 @@
+namespace vena_core
+
+/// Only newChatItems exposes messages to waiters and message handlers.
+/// Edits, deletions, reactions and statuses are observations. Applying a
+/// history mutation still requires a separate reviewed operation.
+priv fn changed_entry(mut event: ClientEvent, engine: LocalEngine, node: std.json.DocNode)
+    -> (ChatRef, i64) fails { HistoryError } {
+    let item = client_item(engine, event.owner.session, node, .None)?
+    let _ = add_event_scope(mut event, engine, item.chat.target)?
+    (item.chat.target, item.item.item_id)
+}
+
+priv fn deletion_event(mut event: ClientEvent, engine: LocalEngine, result: std.json.DocNode) fails { HistoryError } {
+    event_flag(result, "byUser")?
+    event_flag(result, "timed")?
+    let list = event_list(result, "chatItemDeletions")?
+    let entries = list.elems()
+    while entries.next(list) is .Some(entry) {
+        let (original, id) = changed_entry(mut event, engine, required(entry, "deletedChatItem")?)?
+        if entry.get("toChatItem") is .Some(after) {
+            let (target, replacement_id) = changed_entry(mut event, engine, after)?
+            if target != original || replacement_id != id { fail .WrongTarget }
+        }
+    }
+}
+
+priv fn reaction_event(mut event: ClientEvent, engine: LocalEngine, result: std.json.DocNode) fails { HistoryError } {
+    event_flag(result, "added")?
+    let wrapper = required(result, "reaction")?
+    let info = required(wrapper, "chatInfo")?
+    let target = decode_target(info, event.owner.session.user_id)?
+    let i = add_event_scope(mut event, engine, target)?
+    if target is .Group(_) { check_event_group(engine.state.chats[i], required(info, "groupInfo")?, false)? }
+    check_support_info(engine, LocalChat { session: event.owner.session, target }, info) catch { _ => fail .WrongTarget }
+    let details = required(wrapper, "chatReaction")?
+    let _ = decode_direction(required(details, "chatDir")?, target)?
+    let _ = decode_item(required(details, "chatItem")?, target)?
+    let _ = text_micros(string_field(details, "sentAt")?) catch { _ => fail .Malformed }
+    let reaction = required(details, "reaction")?
+    match discriminator(reaction)? {
+        "emoji" => event_text(reaction, "emoji")?
+        "unknown" => {
+            event_text(reaction, "tag")?
+            if !required(reaction, "json")?.is_object() { fail .Malformed }
+        }
+        _ => fail .UnexpectedResult
+    }
+}
+
+priv fn bound_identity(engine: LocalEngine, handle: Receiver) -> Option<UserIdentity> {
+    if profile_index(engine.state, handle.session.user_id) is .Some(i) {
+        return .Some(engine.state.profiles[i].user.identity)
+    }
+    .None
+}
+
+priv fn ordinary_event(engine: LocalEngine, handle: Receiver, text: str, result: std.json.DocNode, tag: str)
+    -> ClientEvent fails { HistoryError } {
+    let event = ClientEvent {
+        owner: handle, tag: tag.clone(), envelope: text.clone(), payload: result.to_value()
+        identity: bound_identity(engine, handle)
+    }
+    match tag {
+        "newChatItems" => {
+            let items = client_items(engine, handle.session, result, .None)?
+            for item in items {
+                if !event.targets.contains(item.chat.target) { event.targets.push(item.chat.target) }
+            }
+            if event.targets.len() == 1 && event.targets[0] is .Group(_) {
+                for item in items {
+                    if item.message_type == .Some("link") {
+                        event.group_previews = try group_preview_scope(engine, item.chat)
+                        break
+                    }
+                }
+            }
+            event.items = move items
+        }
+        "chatItemUpdated" => {
+            let (target, id) = changed_entry(mut event, engine, required(result, "chatItem")?)?
+            if target is .Group(_) {
+                let chat = LocalChat { session: handle.session, target }
+                event.group_edit = try observe_group_edit(engine, chat, id)
+            }
+        }
+        "chatItemsStatusesUpdated" => {
+            let list = event_list(result, "chatItems")?
+            let entries = list.elems()
+            while entries.next(list) is .Some(entry) { let _ = changed_entry(mut event, engine, entry)? }
+        }
+        "chatItemsDeleted" => deletion_event(mut event, engine, result)?
+        "chatItemReaction" => reaction_event(mut event, engine, result)?
+        "contactConnected" | "contactSndReady" | "contactDeletedByContact" | "acceptingContactRequest" | "contactConnecting" => {
+            let id = event_contact(mut event, engine, required(result, "contact")?)?
+            if tag == "contactConnected" {
+                if result.get("userCustomProfile") is .Some(profile) && !profile.is_object() { fail .Malformed }
+                event.connected = .Some(LocalChat { session: handle.session, target: .Direct(id) })
+            }
+        }
+        "contactUpdated" => {
+            let before = event_contact(mut event, engine, required(result, "fromContact")?)?
+            let after = event_contact(mut event, engine, required(result, "toContact")?)?
+            if before != after { fail .WrongTarget }
+            event.contact_read = try engine.prepare_metadata(LocalChat { session: handle.session, target: .Direct(before) })
+        }
+        "hostConnected" | "hostDisconnected" | "subscriptionStatus" | "remoteCtrlSessionCode" |
+        "remoteCtrlStopped" | "messageError" | "chatError" | "chatErrors" => system_event(tag, result)?
+        _ => group_event(mut event, engine, result)?
+    }
+    event.support_epochs = event_support_epochs(engine, event) catch { _ => fail .WrongTarget }
+    event
+}

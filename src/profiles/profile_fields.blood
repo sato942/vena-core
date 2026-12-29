@@ -1,0 +1,194 @@
+namespace vena_core
+
+// Command JSON preserves the caller's object order and the generated
+// encoder's spaces and ASCII escapes. Only validated SDK fields enter it.
+priv fn put_settings_json(mut out: std.bytes.Bytes, value: std.json.DocNode, depth: u64) fails { LocalError } {
+    if depth > 24 || out.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    if value.is_object() {
+        let fields = value.fields()
+        let separator = ""
+        out.push_str("{")
+        while fields.next(value) is .Some(field) {
+            out.push_str(separator)
+            separator = ", "
+            put_link_string(mut out, field.key_str())?
+            out.push_str(": ")
+            put_settings_json(mut out, field.value, depth + 1)?
+        }
+        out.push_str("}")
+    } else if value.is_array() {
+        let items = value.elems()
+        let separator = ""
+        out.push_str("[")
+        while items.next(value) is .Some(item) {
+            out.push_str(separator)
+            separator = ", "
+            put_settings_json(mut out, item, depth + 1)?
+        }
+        out.push_str("]")
+    } else if value.as_str() is .Some(s) {
+        std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    } else if value.as_bool() is .Some(flag) {
+        out.push_str(if flag { "true" } else { "false" })
+    } else if value.as_i64() is .Some(n) {
+        out.push_str("$n")
+    } else if value.as_u64() is .Some(n) {
+        out.push_str("$n")
+    } else if value.is_null() {
+        out.push_str("null")
+    } else if value.is_number() {
+        let .Some(number) = value.as_f64() else { fail .InvalidItem }
+        if !std.f64.is_finite(number) || value.raw_bytes().len > 64 { fail .LimitExceeded }
+        let decimal = false
+        for byte in value.raw_bytes() {
+            if byte == 46 || byte == 69 || byte == 101 { decimal = true }
+        }
+        if !decimal { fail .LimitExceeded }
+        out.push_bytes(value.raw_bytes())
+    } else { fail .InvalidItem }
+    if out.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+}
+
+priv fn settings_json(value: std.json.DocNode) -> str fails { LocalError } {
+    let out = std.bytes.Bytes.new()
+    put_settings_json(mut out, value, 0)?
+    out.to_str() catch { _ => fail .InvalidItem }
+}
+
+priv fn equal_settings(a: str, b: str) -> bool fails { LocalError } {
+    if a == b { return true }
+    let first = direct_document(a)?
+    let second = direct_document(b)?
+    same_fields(first.to_value(), second.to_value())
+}
+
+priv fn only_fields(node: std.json.DocNode, allowed: Vec<str>) fails { LocalError } {
+    if !node.is_object() { fail .InvalidItem }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if !allowed.contains(field.key_str()) { fail .Unsupported }
+    }
+}
+
+priv fn checked_menu(list: std.json.DocNode, depth: u64, remaining: u64) -> u64 fails { LocalError } {
+    if !list.is_array() { fail .InvalidItem }
+    if depth > 8 || list.len() > remaining { fail .LimitExceeded }
+    let left = remaining - list.len()
+    let entries = list.elems()
+    while entries.next(list) is .Some(entry) {
+        if contact_string(entry, "label")?.len() > 1024 { fail .LimitExceeded }
+        match contact_string(entry, "type")? {
+            "command" => {
+                only_fields(entry, ["type", "keyword", "label", "params"])?
+                if contact_string(entry, "keyword")?.len() > 256 { fail .LimitExceeded }
+                if entry.get("params") is .Some(_) && contact_string(entry, "params")?.len() > 1024 { fail .LimitExceeded }
+            }
+            "menu" => {
+                only_fields(entry, ["type", "label", "commands"])?
+                let .Some(inner) = entry.get("commands") else { fail .InvalidItem }
+                left = checked_menu(inner, depth + 1, left)?
+            }
+            _ => fail .Unsupported
+        }
+    }
+    left
+}
+
+priv fn validate_preferences(prefs: std.json.DocNode, full: bool) fails { LocalError } {
+    let keys: Vec<str> = ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions", "commands"]
+    only_fields(prefs, keys)?
+    if full && prefs.len() != keys.len() { fail .InvalidItem }
+    for name in keys {
+        let .Some(field) = prefs.get(name) else { continue }
+        if name == "commands" {
+            let _ = checked_menu(field, 1, 128)?
+            continue
+        }
+        if name == "timedMessages" {
+            only_fields(field, ["allow", "ttl"])?
+            if optional_contact_id(field, "ttl")? is .Some(seconds) && seconds > 2147483647 { fail .LimitExceeded }
+        } else { only_fields(field, ["allow"])? }
+        let allowed = contact_string(field, "allow")?
+        if allowed != "always" && allowed != "yes" && allowed != "no" { fail .InvalidItem }
+    }
+}
+
+// FullPreferences defaults are specific to the user's own profile. A
+// contact's merged timing settings have different TTL fallback semantics.
+priv fn user_defaults(profile: std.json.DocNode) -> str fails { LocalError } {
+    let defaults = direct_document(r#"{"timedMessages":{"allow":"yes"},"fullDelete":{"allow":"no"},"reactions":{"allow":"yes"},"voice":{"allow":"yes"},"files":{"allow":"always"},"calls":{"allow":"yes"},"sessions":{"allow":"no"},"commands":[]}"#)?
+    let root = defaults.root()
+    let out = std.json.object()
+    let fields = root.fields()
+    let preferences = profile.get("preferences")
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if preferences is .Some(prefs) && prefs.get(key) is .Some(value) {
+            out.push(key, value.to_value())
+        } else {
+            out.push(key, field.value.to_value())
+        }
+    }
+    let doc = direct_document(out.finish().encode())?
+    settings_json(doc.root())?
+}
+
+pub fn ProfileSnapshot.effective_preferences(snapshot: ProfileSnapshot) -> str fails { LocalError } {
+    let doc = direct_document(snapshot.profile)?
+    let _ = profile_fields(doc.root(), false)?
+    user_defaults(doc.root())?
+}
+
+// Local identity fields are removed explicitly. Do not persist arbitrary
+// extensions, verifier data, badge proofs or unverified domain claims.
+priv fn profile_fields(profile: std.json.DocNode, local: bool) -> str fails { LocalError } {
+    let keys: Vec<str> = ["displayName", "fullName", "shortDescr", "description", "image", "contactLink", "preferences", "peerType"]
+    if local {
+        keys.push("profileId")
+        keys.push("localAlias")
+        keys.push("contactDomainVerified")
+        if profile.get("contactDomainVerified") is .Some(flag) && flag.as_bool() != .Some(false) { fail .Unsupported }
+    }
+    only_fields(profile, keys)?
+    let name = contact_string(profile, "displayName")?
+    if name.is_empty() { fail .InvalidItem }
+    if name.len() > 4096 || contact_string(profile, "fullName")?.len() > 4096 { fail .LimitExceeded }
+    for field in ["shortDescr", "description"] {
+        if profile.get(field) is .Some(_) { let _ = contact_string(profile, field)? }
+    }
+    if profile.get("image") is .Some(image) {
+        let .Some(data) = image.as_str() else { fail .InvalidItem }
+        if !profile_image_supported(data) { fail .Unsupported }
+    }
+    if profile.get("contactLink") is .Some(_) { check_link_token(contact_string(profile, "contactLink")?)? }
+    if profile.get("preferences") is .Some(prefs) { validate_preferences(prefs, false)? }
+    if profile.get("peerType") is .Some(_) {
+        let kind = contact_string(profile, "peerType")?
+        if kind != "human" && kind != "business" && kind != "bot" && kind != "agent" { fail .Unsupported }
+    }
+    if !local { return settings_json(profile)? }
+    let output = std.json.object()
+    let fields = profile.fields()
+    while fields.next(profile) is .Some(field) {
+        let key = field.key_str()
+        if key != "profileId" && key != "localAlias" && key != "contactDomainVerified" {
+            output.push(key, field.value.to_value())
+        }
+    }
+    let doc = direct_document(output.finish().encode())?
+    settings_json(doc.root())?
+}
+
+priv fn with_profile_link(profile: str, link: Option<str>) -> str fails { LocalError } {
+    let value = direct_document(profile)?
+    let root = value.root()
+    let output = std.json.object()
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key != "contactLink" { output.push(key, field.value.to_value()) }
+    }
+    if link is .Some(text) { output.push("contactLink", .Str(text.clone())) }
+    let doc = direct_document(output.finish().encode())?
+    profile_fields(doc.root(), false)?
+}

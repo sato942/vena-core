@@ -1,0 +1,127 @@
+namespace vena_core
+
+/// Pinned SimpleXMQ relay versions, separate from client and agent versions.
+pub const SMP_RELAY_MIN: u16 = 15
+pub const SMP_RELAY_MAX: u16 = 23
+pub const SMP_BLOCK_BYTES: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum SmpError {
+    BlockSize
+    Malformed
+    NoCommonVersion
+    InvalidBinding
+    InvalidEndpoint
+    SessionChanged
+    InvalidChain
+    InvalidSignature
+    InvalidExchangeKey
+    UnsupportedLink
+    DuplicateField
+    MissingField
+    KeySetupFailed
+    IdentityChanged
+    InvalidQueue
+    InvalidMessage
+    UnrelatedReply
+    UnsupportedReply
+    UnexpectedAuth
+    LimitExceeded
+}
+
+@derive(Copy, Eq)
+pub struct SmpVersions {
+    pub low: u16
+    pub high: u16
+}
+
+priv fn overlap(offer: SmpVersions, low: u16, high: u16) -> SmpVersions fails { SmpError } {
+    if offer.low > offer.high { fail .Malformed }
+    if offer.high < low || offer.low > high { fail .NoCommonVersion }
+    SmpVersions {
+        low: if offer.low < low { low } else { offer.low }
+        high: if offer.high > high { high } else { offer.high }
+    }
+}
+
+pub fn SmpVersions.relay_intersection(offer: SmpVersions) -> SmpVersions fails { SmpError } {
+    overlap(offer, SMP_RELAY_MIN, SMP_RELAY_MAX)?
+}
+
+/// An untrusted wire projection. No certificate or signature has been verified.
+/// The pin and binding were compared with the caller's supplied bytes only.
+/// Never expose an authenticated connection from this record alone.
+pub struct UnverifiedSmpHello {
+    pub offered: SmpVersions
+    pub common: SmpVersions
+    pub certificates: Vec<Vec<u8>>
+    pub signed_key: Vec<u8>
+    pub server_info: Option<Vec<u8>>
+}
+
+priv fn smp_large(mut cursor: std.bytes.Reader) -> Vec<u8> fails { SmpError } {
+    let .Some(n) = cursor.u16_be() else { fail .Malformed }
+    let .Some(bytes) = cursor.take(n.to_u64()) else { fail .Malformed }
+    bytes.to_vec()
+}
+
+/// Inspect a single padded server handshake for the TLS 1.3 SHA-256 profile.
+/// The binding is the client's Finished value. The identity is the pinned
+/// SHA-256 fingerprint from the relay address, never a value from this block.
+pub fn inspect_smp_hello(block: [u8], client_finished: [u8], relay_pin: [u8]) -> UnverifiedSmpHello fails { SmpError } {
+    if block.len != SMP_BLOCK_BYTES { fail .BlockSize }
+    if client_finished.len != 32 || relay_pin.len != 32 { fail .InvalidBinding }
+    let outer = std.bytes.Reader.new(block)
+    let .Some(n) = outer.u16_be() else { fail .Malformed }
+    let .Some(payload) = outer.take(n.to_u64()) else { fail .Malformed }
+    let cursor = std.bytes.Reader.new(payload)
+    let .Some(low) = cursor.u16_be() else { fail .Malformed }
+    let .Some(high) = cursor.u16_be() else { fail .Malformed }
+    let offered = SmpVersions { low, high }
+    let common = offered.relay_intersection()?
+    let .Some(size) = cursor.u8() else { fail .Malformed }
+    let .Some(session) = cursor.take(size.to_u64()) else { fail .Malformed }
+    if !std.crypto.ct_eq(session, client_finished) { fail .SessionChanged }
+    let .Some(count) = cursor.u8() else { fail .Malformed }
+    if count < 2 || count > 4 { fail .InvalidChain }
+    let certificates: Vec<Vec<u8>> = []
+    for _ in 0..count.to_u64() {
+        let cert = smp_large(mut cursor)?
+        if cert.is_empty() { fail .InvalidChain }
+        certificates.push(move cert)
+    }
+    // Pinned Transport.Shared.chainIdCaCerts chooses index one for all
+    // supported chain lengths. The final certificate can be an operator.
+    let fingerprint = std.crypto.sha256(certificates[1])
+    if !std.crypto.ct_eq(fingerprint, relay_pin) { fail .IdentityChanged }
+    let signed_key = smp_large(mut cursor)?
+    if signed_key.is_empty() { fail .Malformed }
+    let server_info: Option<Vec<u8>> = .None
+    // This field is encoded against the advertised maximum, before negotiation.
+    if high >= 21 {
+        let .Some(tag) = cursor.u8() else { fail .Malformed }
+        if tag == '1' { server_info = .Some(smp_large(mut cursor)?) }
+        else if tag != '0' { fail .Malformed }
+    }
+    // The pinned parser accepts extension bytes within the declared payload.
+    UnverifiedSmpHello { offered, common, certificates, signed_key, server_info }
+}
+
+/// Internal serialization only. The network path must first authenticate the
+/// chain and verify the relay's signed key. The regular client always provides
+/// its X25519 public key and never requests proxy mode or service.
+priv fn encode_smp_hello(version: u16, relay_pin: [u8], public_key: [u8]) -> Vec<u8> fails { SmpError } {
+    if version < SMP_RELAY_MIN || version > SMP_RELAY_MAX { fail .NoCommonVersion }
+    if relay_pin.len != 32 { fail .InvalidBinding }
+    let out = std.bytes.Bytes.with_capacity(SMP_BLOCK_BYTES)
+    out.push_u16_be(0)
+    out.push_u16_be(version)
+    out.push_byte(32)
+    out.push_bytes(relay_pin)
+    write_smp_public_key(mut out, .X25519, public_key)?
+    out.push_byte('F')
+    if version >= 16 { out.push_byte('0') }
+    out.put_u16_be(0, (out.len() - 2).to_u16())
+    out.resize(SMP_BLOCK_BYTES, '#')
+    out.into_vec()
+}

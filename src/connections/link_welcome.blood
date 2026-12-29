@@ -1,0 +1,86 @@
+namespace vena_core
+
+// Controller display text differs from the message body for voice and
+// report items. Preserve the entire reviewed record for result matching.
+priv struct LinkWelcome {
+    display: str
+    message: std.json.Value
+    report: bool = false
+}
+
+priv fn group_welcome(body: str) -> LinkWelcome {
+    let text = std.json.object()
+    text.push("type", .Str("text"))
+    text.push("text", .Str(body.clone()))
+    LinkWelcome { display: body.clone(), message: text.finish() }
+}
+
+priv fn contact_welcome(message: std.json.DocNode) -> LinkWelcome fails { LocalError } {
+    let text = contact_string(message, "text")?
+    let tag = contact_string(message, "type")?
+    let display = text.clone()
+    match tag {
+        "text" | "file" | "image" | "video" => validate_welcome(message)?
+        "voice" => {
+            validate_welcome(message)?
+            display = attachment_text(.Voice, text, .Some(contact_id_field(message, "duration")?))?
+        }
+        "link" => { let _ = read_link_preview(message, AttachmentLimits { max_bytes: 0 }, false)? }
+        "report" => {
+            let reason = message_report_reason(message)?
+            display = if text.is_empty() { "report $reason" } else { "report $reason: $text" }
+        }
+        "chat" => member_message_chat(message)?
+        _ => fail .Unsupported
+    }
+    if display.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    LinkWelcome { display, message: message.to_value(), report: tag == "report" }
+}
+
+priv fn check_link_welcome(request: PendingChatPreparation, prepared: std.json.DocNode, page: HistoryPage)
+    fails { LocalError } {
+    if page.stats.unread_mentions != 0 || page.stats.reports_count != 0 || page.stats.unread_chat { fail .InvalidItem }
+    let .Some(expected) = request.welcome else {
+        if !page.items.is_empty() || page.stats.unread_count != 0 || page.stats.min_unread_item_id != 0 ||
+            prepared.get("welcomeSharedMsgId") is .Some(_) { fail .InvalidItem }
+        return
+    }
+    if page.items.len() != 1 || page.stats.unread_count != 1 { fail .InvalidItem }
+    let item = page.items[0]
+    let status = if expected.report { "rcvRead" } else { "rcvNew" }
+    if item.status != status || item.text != expected.display || item.item_id != page.stats.min_unread_item_id {
+        fail .InvalidItem
+    }
+    let doc = direct_document(item.record.encode())?
+    let row = doc.root()
+    let .Some(dir) = row.get("chatDir") else { fail .InvalidItem }
+    let .Some(meta) = row.get("meta") else { fail .InvalidItem }
+    let .Some(content) = row.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    if content.len() != 2 || contact_string(content, "type")? != "rcvMsgContent" ||
+        !same_fields(expected.message, message.to_value()) { fail .InvalidItem }
+    match item.direction {
+        .DirectReceived => if dir.len() != 1 { fail .InvalidItem }
+        .GroupReceived(_) => if dir.len() != 2 { fail .InvalidItem }
+        .ChannelReceived => if dir.len() != 1 || request.public_link is .None { fail .InvalidItem }
+        _ => fail .InvalidItem
+    }
+    // createChatItems writes the shared ID to the store but constructs
+    // the immediate row without it. Reject any contradictory echo.
+    let shared = public_token(prepared, "welcomeSharedMsgId")?
+    if meta.get("itemSharedMsgId") is .Some(_) && public_token(meta, "itemSharedMsgId")? != shared { fail .InvalidItem }
+    if meta.get("showGroupAsSender") is .Some(_) && contact_flag(meta, "showGroupAsSender")? != request.group {
+        fail .InvalidItem
+    }
+    for key in ["itemEdited", "itemLive", "userMention"] {
+        if meta.get(key) is .Some(_) && contact_flag(meta, key)? { fail .InvalidItem }
+    }
+    for key in ["itemTimed", "itemForwarded", "itemDeleted", "forwardedByMember"] {
+        if meta.get(key) is .Some(_) { fail .InvalidItem }
+    }
+    for key in ["mentions", "reactions"] {
+        let .Some(entries) = row.get(key) else { fail .InvalidItem }
+        if entries.len() != 0 { fail .InvalidItem }
+    }
+    if row.get("file") is .Some(_) || row.get("quotedItem") is .Some(_) { fail .InvalidItem }
+}

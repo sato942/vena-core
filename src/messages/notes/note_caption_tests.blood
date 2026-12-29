@@ -1,0 +1,146 @@
+namespace vena_core
+
+priv fn caption_folder(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let folder = note_folder(client_fixture(mut e)?)
+    let a = file_access(folder)
+    let p = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    let _ = e.apply_messages(a, p, as_stored_note(mixed_reply()))?
+    folder
+}
+
+priv fn caption_entry(id: i64, file_id: i64, kind: MsgContentTag, text: str) -> str {
+    let item = note_file_entry(id, file_id, kind)
+    let result = edited_note(item.replace("caption", text))
+    if kind == .Voice && text.is_empty() { return result.replace("voice message (01:05); ", "voice message (01:05)") }
+    result
+}
+
+priv fn note_media_version(id: i64, kind: MsgContentTag, caption: str, sent: str) -> str {
+    let fields = match kind {
+        .File => "\"type\":\"file\""
+        .Image => "\"type\":\"image\",\"image\":\"$PREVIEW\""
+        .Video => "\"type\":\"video\",\"image\":\"$PREVIEW\",\"duration\":20"
+        .Voice => "\"type\":\"voice\",\"duration\":65"
+        _ => "\"type\":\"text\""
+    }
+    note_version(id, caption, sent).replace(r#""type":"text""#, fields)
+}
+
+priv fn caption_info(entry: str, kind: MsgContentTag, caption: str) -> str {
+    let original = note_media_version(16, kind, "caption", "2026-01-01T00:00:00Z")
+    let updated = note_media_version(19, kind, caption, "2026-01-01T00:00:01Z")
+    info_response(entry, "$updated,$original")
+}
+
+priv fn displayed_captions(entry: str, kind: MsgContentTag, caption: str) -> str {
+    let prefix = if kind == .Voice { "voice message (01:05); " } else { "" }
+    let original = note_version(16, "${prefix}caption", "2026-01-01T00:00:00Z")
+    let updated = note_version(19, "$prefix$caption", "2026-01-01T00:00:01Z")
+    info_response(entry, "$updated,$original")
+}
+
+test "note changes preserve stored files and validate all four media versions on caption updates" {
+    let e = LocalEngine.new()
+    let folder = caption_folder(mut e)?
+    let r = e.begin_receive(folder.session)?
+    let raw = e.local_commands(r)?
+    let files = note_files()
+    let jobs = e.file_jobs(folder)?
+    let ids = mixed_accepted().files
+    for i in 0..ids.len() {
+        let id = ids[i].item_id
+        let fid = ids[i].file_id
+        let kind = e.file_transfer(folder, id)?.kind
+        let original = note_file_entry(id, fid, kind)
+        let content = files[i].content
+        let first = e.prepare_item_info(folder, id)?
+        let initial = note_media_version(id, kind, "caption", "2026-01-01T00:00:00Z")
+        assert e.decode_item_info(first, info_response(original, initial))? is .Versions(_)
+        let same = e.prepare_note_caption(folder, id, "caption", content)?
+        assert e.apply_edit(same, edit_envelope("chatItemNotChanged", original))? is .Unchanged(_)
+        let edit = e.prepare_note_caption(folder, id, "new", content)?
+        let line = edit.command(e)?
+        assert line.starts_with("/_update item *42 $id json ") && !line.contains("fileSource") && !line.contains("demo.bin")
+        let parsed = raw.prepare_edit(e, folder, line, std.i64.MAX)?
+        assert parsed.command(e)? == line
+        let changed = caption_entry(id, fid, kind, "new")
+        let response = edit_envelope("chatItemUpdated", changed)
+        let .Updated(row) = e.apply_edit(parsed, response)? else { fail LocalError.InvalidItem }
+        assert e.apply_edit(edit, response)? == .Replay(row.clone())
+        assert row.forward_media == .Some(.File(fid)) && row.edit_revision == 1
+        assert e.file_jobs(folder)? == jobs && e.text_versions(folder, id)?.len() == 2
+        assert (try first.command(e)) is .Err(.InvalidItem)
+        let info = e.prepare_item_info(folder, id)?
+        let frame = caption_info(changed, kind, "new")
+        assert e.record_item_info(info, displayed_captions(changed, kind, "new"))? is .Versions(_)
+        assert e.record_item_info(info, frame)? is .Versions(_)
+        let versions = e.text_versions(folder, id)?
+        assert versions[0].text == row.text && versions[0].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert versions[1].stamp is .Some(VersionStamp { version_id: 16, .. })
+        let clear = e.prepare_note_caption(folder, id, "", content)?
+        let blank = caption_entry(id, fid, kind, "")
+        let .Updated(empty) = e.apply_edit(clear, edit_envelope("chatItemUpdated", blank))? else { fail LocalError.InvalidItem }
+        if kind == .Voice { assert empty.text == "voice message (01:05)" }
+        else { assert empty.text.is_empty() }
+        assert e.text_versions(folder, id)?[1] == versions[0]
+    }
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "note changes bind the file identity and media content through edit replay and historical lookup" {
+    let e = LocalEngine.new()
+    let folder = caption_folder(mut e)?
+    let video = AttachmentContent.Video { preview: PREVIEW, seconds: 20 }
+    let p = e.prepare_note_caption(folder, 14, "new", video)?
+    let before = e.state.clone()
+    let changed = caption_entry(14, 94, .Video, "new")
+    let good = edit_envelope("chatItemUpdated", changed)
+    assert (try e.prepare_edit(folder, 14, "new")) is .Err(.Unsupported)
+    assert (try e.prepare_note_caption(folder, 18, "new", .File)) is .Err(.Unsupported)
+    for bad in [AttachmentContent.File, .Voice(20), .Image(PREVIEW), .Video { seconds: 21, preview: PREVIEW },
+        .Video { seconds: 20, preview: "data:image/jpeg;base64,/9j/" }] {
+        assert (try e.prepare_note_caption(folder, 14, "new", bad)) is .Err(_)
+    }
+    for bad in [good.replace("duration\":20", "duration\":30"), good.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        good.replace("folder/", "other/"), good.replace("fileId\":94", "fileId\":95"), good.replace("sndStored", "sndComplete"),
+        good.replace("fileSize\":33", "fileSize\":32"), good.replace("LOCAL", "XFTP"), good.replace("new", "different"),
+        good.replace("fileName\":", "fileExpires\":2,\"fileName\":"), note_update(14, "new")] {
+        assert bad != good && (try e.apply_edit(p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let _ = e.apply_edit(p, good)?
+    let info = e.prepare_item_info(folder, 14)?
+    let frame = caption_info(changed, .Video, "new")
+    let old = note_media_version(16, .Video, "caption", "2026-01-01T00:00:00Z")
+    let saved = e.state.clone()
+    for bad in [old.replace("duration\":20", "duration\":21"), old.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        old.replace("video", "image"), old.replace("caption", "different")] {
+        let wrong = frame.replace(old, bad)
+        assert wrong != frame && (try e.record_item_info(info, wrong)) is .Err(_)
+        assert e.state == saved
+    }
+    let index = locate_chat(e, folder)?
+    let j = transfer_index(e.state.chats[index], 14)?
+    e.state.chats[index].files[j].size = 1
+    assert (try e.apply_edit(p, good)) is .Err(.StaleSession)
+    assert (try info.command(e)) is .Err(.StaleSession)
+}
+
+test "note changes support caption edits on preview-only copies without manufacturing a transfer" {
+    let e = LocalEngine.new()
+    let folder = plain_media_notes(mut e)?
+    let a = media_pair(e, e.note_forward_access(folder, folder, 1, true)?, [12], false)?
+    let pending = approve_media(e, a, [12], missing_plan(1, "12", 1))?
+    let original = as_stored_note(plain_preview(32))
+    let _ = e.apply_forward(a, pending, 0, item_batch(original))?
+    let p = e.prepare_note_caption(folder, 32, "new", .Image(PREVIEW))?
+    let entry = edited_note(original.replace("caption", "new"))
+    let with_file = caption_entry(32, 202, .Image, "new")
+    assert (try e.apply_edit(p, edit_envelope("chatItemUpdated", with_file))) is .Err(.InvalidItem)
+    assert e.apply_edit(p, edit_envelope("chatItemUpdated", entry))? is .Updated(_)
+    let info = e.prepare_item_info(folder, 32)?
+    assert e.record_item_info(info, caption_info(entry, .Image, "new"))? is .Versions(_)
+    assert e.file_jobs(folder)?.len() == 2 && e.text_versions(folder, 32)?.len() == 2
+    validate_state(e.state)?
+}

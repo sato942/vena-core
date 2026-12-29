@@ -1,8 +1,20 @@
-# Callable signatures
+# Python 7.1.3 callable signatures
 
 [SDK map](README.md) · [ChatApi behavior](helpers.md) · [Client and Bot](client.md) · [Native boundary](native.md)
 
-These tables preserve parameter order, names, annotations, defaults and return annotations as declared. An asterisk starts keyword-only arguments. The receiver is explicit. Repeated names include overloads and property accessors. Rows without a return annotation leave it unspecified. Private members are reference details. Local closures are part of their enclosing operation. Generated functions are indexed in [command syntax](syntax.md) and [event registration](messages.md#events).
+These 189 rows describe declarations in eight handwritten Python modules. The tables preserve parameter order, defaults, annotations and explicit receivers. An asterisk begins keyword-only arguments. Repeated names include overloads and accessors. A blank return annotation was unspecified upstream. Nested closures belong to the enclosing operation. See [command syntax](syntax.md) and [event registration](messages.md#events) for generated functions.
+
+**Finding the corresponding Blood API.** The library uses typed values and explicit ownership. Its public functions live in `vena_core`. Method names, receivers and result types differ from this Python inventory.
+
+| Python call site | Current Blood interface |
+| --- | --- |
+| ChatApi history | [`HistoryRequest.command` and `decode`](../../src/engine/history.blood) take the full request. [`LocalEngine.history`](../../src/engine/local_history.blood) returns a local page. |
+| ChatApi text messages | [`prepare_text` and `prepare_composed_text`](../../src/messages/direct/text_batch.blood) take strings or typed entries. [`prepare_reply`](../../src/messages/direct/text_quote.blood) selects one source. [`prepare_edit`](../../src/messages/edits/text_edit.blood) targets a stored outgoing message. Apply the supplied result with `apply_text` or `apply_edit` on an engine or store. |
+| Controller open and stop | [`LocalStore.open`, `transaction` and `close`](../../src/engine/local_store.blood) own a disposable snapshot. [`LocalEngine.start` and `stop`](../../src/engine/local_engine.blood) control the session. |
+| Client callbacks and waiting | [`start_dispatch`, `wait_for` and `finish`](../../src/client/client_waits.blood) manage a lease. [`receive`](../../src/client/client_receive.blood) routes events to a synchronous visitor. [`finish_report`](../../src/client/client_shutdown.blood) returns outstanding work. |
+| Bot and utilities | [`BotOptions.profile` and `LocalEngine.bot_action`](../../src/client/bot_profile.blood) calculate values. [Setup](../independent.md#profiles-and-addresses) uses reviewed snapshots and supports selected structured replies. [Client utilities](../../src/client/client_utilities.blood) operate on projections or supplied JSON. |
+
+Check the [implementation boundaries](README.md#implementation-boundaries) for gaps before treating any Python signature as an available operation.
 
 ## api
 

@@ -1,0 +1,261 @@
+namespace vena_core
+
+pub const MAX_INVITATION_BYTES: u64 = 65536
+
+pub enum InvitationOrigin {
+    Simplex
+    Https { host: str, port: Option<u16> }
+}
+
+@derive(Copy, Eq)
+pub enum InvitationQueueMode { Unspecified, Messaging, Contact }
+
+/// Preserve every advertised host. Network endpoint selection is a separate
+/// decision. A private host must never cause an implicit direct DNS request.
+pub struct InvitationQueue {
+    pub versions: SmpVersions
+    pub hosts: Vec<str>
+    pub port: Option<u16>
+    pub fingerprint: Vec<u8>
+    pub sender_id: Vec<u8>
+    pub public_key: [u8; 32]
+    pub mode: InvitationQueueMode
+}
+
+/// Key fields are wire data, not authenticated identities. No display
+/// implementation, host operation, or conversion to a connected peer.
+pub struct UnverifiedInvitation {
+    pub origin: InvitationOrigin
+    pub agent: SmpVersions
+    pub queues: Vec<InvitationQueue>
+    pub advertised_end_to_end: SmpVersions
+    pub effective_end_to_end: SmpVersions
+    pub first_x448: Vec<u8>
+    pub second_x448: Vec<u8>
+    pub kem_key: Option<Vec<u8>>
+    pub client_data: Option<str>
+}
+
+pub fn UnverifiedInvitation.common_versions(link: UnverifiedInvitation) -> InvitationVersions fails { SmpError } {
+    if link.queues.is_empty() { fail .InvalidQueue }
+    let offer = InvitationOffer {
+        queues: [link.queues[0].versions]
+        end_to_end: link.effective_end_to_end
+        agent: link.agent
+    }
+    offer.common_versions()?
+}
+
+/// Evaluate direct public access explicitly. A private route cannot be
+/// resolved here. A caller requiring a proxy must keep the link offline.
+pub fn UnverifiedInvitation.public_endpoint(link: UnverifiedInvitation, mode: WebPortMode, presets: Vec<str>) -> SmpEndpoint fails { SmpError } {
+    let _ = link.common_versions()?
+    let queue = link.queues[0]
+    if queue.hosts.is_empty() || queue.hosts.len() > 8 || queue.fingerprint.len() != 32 { fail .InvalidEndpoint }
+    // The pinned client tests the first advertised host for preset status
+    // independently of which public transport host it picks.
+    let web_port = if mode == .Preset && queue.hosts[0].ends_with(".onion") { WebPortMode.Off } else { mode }
+    for host in queue.hosts {
+        if host.ends_with(".onion") { continue }
+        if !dns_host(host) { fail .InvalidEndpoint }
+        let server = SmpServer {
+            host: host.clone(), port: queue.port, fingerprint: queue.fingerprint.clone(), web_port
+        }
+        return server.effective(presets)?
+    }
+    fail .InvalidEndpoint
+}
+
+priv struct UriField {
+    name: str
+    value: str
+}
+
+priv fn uri_text(encoded: str) -> str fails { SmpError } {
+    let value = ""
+    std.enc.push_percent_decode_form(mut value, encoded) catch { _ => fail .Malformed }
+    for c in value.chars() { if c == 0 { fail .Malformed } }
+    value
+}
+
+priv fn uri_parts(text: str, separator: str, maximum: u64) -> Vec<str> fails { SmpError } {
+    let parts: Vec<str> = []
+    let remaining = text.clone()
+    loop {
+        if parts.len() >= maximum { fail .LimitExceeded }
+        let segment = remaining.split_once(separator) catch {
+            NotFound { .. } => {
+                if remaining.is_empty() { fail .Malformed }
+                parts.push(remaining.clone())
+                return parts
+            }
+        }
+        if segment.before.is_empty() { fail .Malformed }
+        parts.push(segment.before)
+        remaining = segment.after
+    }
+}
+
+priv fn uri_query(text: str, names: Vec<str>) -> Vec<UriField> fails { SmpError } {
+    let result: Vec<UriField> = []
+    for pair in uri_parts(text, "&", 16)? {
+        let field = pair.split_once("=") catch { _ => fail .Malformed }
+        let name = uri_text(field.before)?
+        if !names.contains(name) { fail .UnsupportedLink }
+        for existing in result { if existing.name == name { fail .DuplicateField } }
+        result.push(UriField { name, value: uri_text(field.after)? })
+    }
+    result
+}
+
+priv fn optional_value(query: Vec<UriField>, name: str) -> Option<str> {
+    for field in query { if field.name == name { return .Some(field.value.clone()) } }
+    .None
+}
+
+priv fn required_value(query: Vec<UriField>, name: str) -> str fails { SmpError } {
+    let .Some(value) = optional_value(query, name) else { fail .MissingField }
+    if value.is_empty() { fail .MissingField }
+    value
+}
+
+priv fn uri_number(value: str) -> u16 fails { SmpError } {
+    if value.is_empty() || value.len() > 5 { fail .Malformed }
+    for c in value.chars() { if c < '0' || c > '9' { fail .Malformed } }
+    std.num.parse_u16(value) catch { _ => fail .Malformed }
+}
+
+priv fn uri_versions(value: str) -> SmpVersions fails { SmpError } {
+    let parts = uri_parts(value, "-", 2)?
+    let low = uri_number(parts[0])?
+    let high = if parts.len() == 2 { uri_number(parts[1])? } else { low }
+    if low > high { fail .Malformed }
+    SmpVersions { low, high }
+}
+
+priv fn uri_binary(value: str, min_size: u64, max_size: u64) -> Vec<u8> fails { SmpError } {
+    if value.len() > 4 * ((max_size + 2) / 3) { fail .Malformed }
+    let alphabet: std.enc.Base64 = if value.ends_with("=") { .Url } else { .UrlNoPad }
+    let data = std.enc.base64_decode_vec_with(value, alphabet, .Strict) catch { _ => fail .Malformed }
+    if data.len() < min_size || data.len() > max_size { fail .Malformed }
+    data
+}
+
+priv fn invitation_port(authority: str) -> (str, Option<u16>) fails { SmpError } {
+    let pair = authority.split_once(":") catch { NotFound { .. } => return (authority.clone(), .None) }
+    let port = uri_number(pair.after)?
+    if port == 0 { fail .InvalidEndpoint }
+    (pair.before, .Some(port))
+}
+
+priv fn invitation_origin(prefix: str) -> InvitationOrigin fails { SmpError } {
+    if prefix == "simplex:" { return .Simplex }
+    let authority = prefix.strip_prefix("https://") catch { _ => fail .UnsupportedLink }
+    let (name, port) = invitation_port(authority)?
+    let host = std.text.ascii_lower_str(name)
+    if !dns_host(host) { fail .InvalidEndpoint }
+    .Https { host, port }
+}
+
+priv fn add_invitation_hosts(mut hosts: Vec<str>, text: str) fails { SmpError } {
+    for candidate in uri_parts(text, ",", 8)? {
+        if hosts.len() >= 8 { fail .LimitExceeded }
+        let host = std.text.ascii_lower_str(candidate)
+        if host.ends_with(".onion") {
+            // Only keep an opaque v3 onion hostname for later proxy policy.
+            if host.len() != 62 { fail .InvalidEndpoint }
+            let label = host.strip_suffix(".onion") catch { _ => fail .InvalidEndpoint }
+            for c in label.chars() {
+                if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') { fail .InvalidEndpoint }
+            }
+        } else if !dns_host(host) { fail .InvalidEndpoint }
+        if hosts.contains(host) { fail .DuplicateField }
+        hosts.push(host)
+    }
+}
+
+priv fn parse_invitation_queue(text: str) -> InvitationQueue fails { SmpError } {
+    let address = text.strip_prefix("smp://") catch { _ => fail .UnsupportedLink }
+    let user = address.split_once("@") catch { _ => fail .Malformed }
+    let fingerprint = uri_binary(user.before, 32, 32)?
+    let path = user.after.split_once("/") catch { _ => fail .Malformed }
+    let (names, port) = invitation_port(path.before)?
+    let hosts: Vec<str> = []
+    add_invitation_hosts(mut hosts, names)?
+    let location = path.after.split_once("#") catch { _ => fail .Malformed }
+    let sender = location.before.strip_suffix("/") catch { NotFound { .. } => location.before.clone() }
+    let sender_id = uri_binary(sender, 1, 255)?
+    let fragment = location.after
+    let versions = SmpVersions { low: 1, high: 1 }
+    let mode = InvitationQueueMode.Unspecified
+    let encoded_key = fragment.clone()
+    if fragment.contains("?") {
+        let parts = fragment.split_once("?") catch { _ => fail .Malformed }
+        let key = parts.before.strip_suffix("/") catch { NotFound { .. } => parts.before.clone() }
+        let query = uri_query(parts.after, ["v", "dh", "srv", "q", "k"])?
+        versions = uri_versions(required_value(query, "v")?)?
+        if key.is_empty() { encoded_key = required_value(query, "dh")? }
+        else {
+            if optional_value(query, "dh") is .Some(_) { fail .DuplicateField }
+            encoded_key = key
+        }
+        if optional_value(query, "srv") is .Some(extra) { add_invitation_hosts(mut hosts, extra)? }
+        if optional_value(query, "q") is .Some(q) {
+            if q == "m" { mode = .Messaging }
+            else if q == "c" { mode = .Contact }
+            else { fail .UnsupportedLink }
+        }
+        if optional_value(query, "k") is .Some(k) {
+            if k != "s" || mode == .Contact { fail .Malformed }
+            mode = .Messaging
+        }
+    }
+    let public_key = parse_x25519_spki(uri_binary(encoded_key, 44, 44)?)?
+    InvitationQueue { versions, hosts, port, fingerprint, sender_id, public_key, mode }
+}
+
+priv fn uri_x448(value: str) -> Vec<u8> fails { SmpError } {
+    let der = uri_binary(value, 68, 68)?
+    let prefix: Vec<u8> = [48, 66, 48, 5, 6, 3, 43, 101, 111, 3, 57, 0]
+    if !std.crypto.ct_eq(der[0..12], prefix) { fail .Malformed }
+    der[12..68].to_vec()
+}
+
+/// Parse a full invitation without opening its application origin or any
+/// queue. Contacts and short links require different authentication paths.
+pub fn inspect_invitation(text: str) -> UnverifiedInvitation fails { SmpError } {
+    if text.len() > MAX_INVITATION_BYTES { fail .LimitExceeded }
+    for c in text.chars() {
+        if c < 33 || c == 127 || std.text.is_whitespace(c) { fail .Malformed }
+    }
+    let uri = text.split_once("#/?") catch { _ => fail .UnsupportedLink }
+    let path = uri.before.strip_suffix("/") catch { NotFound { .. } => uri.before.clone() }
+    let prefix = path.strip_suffix("/invitation") catch { _ => fail .UnsupportedLink }
+    let origin = invitation_origin(prefix)?
+    let query = uri_query(uri.after, ["v", "smp", "e2e", "data"])?
+    let agent = uri_versions(required_value(query, "v")?)?
+    let queues: Vec<InvitationQueue> = []
+    for entry in uri_parts(required_value(query, "smp")?, ";", 16)? {
+        queues.push(parse_invitation_queue(entry)?)
+    }
+    let params = uri_query(required_value(query, "e2e")?, ["v", "x3dh", "kem_key"])?
+    let advertised_end_to_end = uri_versions(required_value(params, "v")?)?
+    // AnyE2ERatchetParamsUri.adjustE2EVRange raises each end to at least 3.
+    let effective_end_to_end = SmpVersions {
+        low: if advertised_end_to_end.low < 3 { 3 } else { advertised_end_to_end.low }
+        high: if advertised_end_to_end.high < 3 { 3 } else { advertised_end_to_end.high }
+    }
+    let keys = uri_parts(required_value(params, "x3dh")?, ",", 2)?
+    if keys.len() != 2 { fail .Malformed }
+    let first_x448 = uri_x448(keys[0])?
+    let second_x448 = uri_x448(keys[1])?
+    let kem_key: Option<Vec<u8>> = match optional_value(params, "kem_key") {
+        .Some(value) => .Some(uri_binary(value, 1158, 1158)?)
+        .None => .None
+    }
+    let client_data = optional_value(query, "data")
+    UnverifiedInvitation {
+        origin, agent, queues, advertised_end_to_end, effective_end_to_end
+        first_x448, second_x448, kem_key, client_data
+    }
+}

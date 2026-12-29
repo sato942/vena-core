@@ -1,0 +1,130 @@
+namespace vena_core
+
+/// Error events carry neither user nor request identifiers. The caller pairs
+/// them explicitly with the scoped response. Never infer a pairing by arrival.
+@derive(Eq)
+pub enum PartialTextResult {
+    Applied { item_ids: Vec<i64>, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Replay { item_ids: Vec<i64>, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Ambiguous { returned: u64, errors: Vec<HistoryErrorKind> }
+    NoItems { missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+}
+
+@derive(Eq)
+pub struct PartialDeleteResult {
+    pub result: DirectDeleteResult
+    pub errors: Vec<HistoryErrorKind>
+}
+
+priv fn partial_lease(engine: LocalEngine, receiver: Receiver, chat: LocalChat) fails { LocalError } {
+    if receiver.session != chat.session || engine.receiver != .Some(receiver) { fail .InvalidReceiver }
+    check_running(engine, chat.session)?
+}
+
+priv fn collect_errors(events: Vec<str>, expected: u64) -> Vec<HistoryErrorKind> fails { LocalError } {
+    if expected == 0 || events.is_empty() || events.len() > 2 { fail .InvalidRequest }
+    let errors: Vec<HistoryErrorKind> = []
+    let bytes: u64 = 0
+    for envelope in events {
+        if envelope.len() > MAX_HISTORY_RESPONSE_BYTES - bytes { fail .LimitExceeded }
+        bytes += envelope.len()
+        let doc = direct_document(envelope)?
+        if doc.root().len() != 1 { fail .InvalidItem }
+        append_chat_errors(doc.root(), expected, .None, mut errors)?
+    }
+    if errors.len() != expected { fail .InvalidItem }
+    errors
+}
+
+priv fn append_chat_errors(root: std.json.DocNode, expected: u64, first: Option<std.json.DocNode>,
+    mut errors: Vec<HistoryErrorKind>) fails { LocalError } {
+    let result = client_envelope(root) catch { _ => fail .InvalidItem }
+    let tag = discriminator(result) catch { _ => fail .InvalidItem }
+    if tag != "chatErrors" || result.len() != 2 { fail .InvalidItem }
+    let .Some(list) = result.get("chatErrors") else { fail .InvalidItem }
+    if !list.is_array() || list.len() == 0 || list.len() > expected - errors.len() { fail .InvalidItem }
+    let iterator = list.elems()
+    while iterator.next(list) is .Some(error) {
+        if first is .Some(required_error) && errors.is_empty() &&
+            !same_fields(required_error.to_value(), error.to_value()) { fail .InvalidItem }
+        let kind = error_kind(error) catch { _ => fail .InvalidItem }
+        errors.push(kind)
+    }
+}
+
+// An ordered subsequence has exactly one assignment iff both greedy passes
+// select the same input positions. Repeated text alone is not ambiguous.
+priv fn missing_positions(batch: PendingTextBatch, rows: Vec<LocalItem>, earliest: Vec<u64>) -> Option<Vec<u64>> {
+    let next = batch.messages.len()
+    let n = rows.len()
+    while n > 0 {
+        n -= 1
+        while next > 0 && !text_matches(batch.messages[next - 1], rows[n]) { next -= 1 }
+        if next == 0 || next - 1 != earliest[n] { return .None }
+        next -= 1
+    }
+    .Some(omitted_indexes(batch.messages.len(), earliest))
+}
+
+priv fn omitted_indexes(total: u64, earliest: Vec<u64>) -> Vec<u64> {
+    let n: u64 = 0
+    let missing: Vec<u64> = []
+    for i in 0..total {
+        if n < earliest.len() && earliest[n] == i { n += 1 }
+        else { missing.push(i) }
+    }
+    missing
+}
+
+/// Reconcile a partial batch with its explicitly paired chatErrors.
+/// Local note creation can return no items when every insert fails.
+/// Errors remain in event order and do not identify individual missing inputs.
+pub fn LocalEngine.reconcile_text(mut engine: LocalEngine, receiver: Receiver, batch: PendingTextBatch, response: str, event: str) -> PartialTextResult fails { LocalError } {
+    partial_lease(engine, receiver, batch.chat)?
+    let i = check_pending_text(batch, engine)?
+    let doc = direct_document(response)?
+    if (batch.users is .Some(_) || batch.group is .Some(_)) && doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), batch.chat.session, "newChatItems") catch { _ => fail .InvalidItem }
+    let (rows, positions) = text_rows(engine, batch, result)?
+    if (rows.is_empty() && !(batch.chat.target is .Local(_))) || rows.len() == batch.messages.len() { fail .InvalidRequest }
+    if event.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    let errors = collect_errors([event.clone()], batch.messages.len() - rows.len())?
+    let .Some(missing_indexes) = missing_positions(batch, rows, positions) else {
+        return .Ambiguous { returned: rows.len(), errors }
+    }
+    if rows.is_empty() { return .NoItems { missing_indexes, errors } }
+    commit_partial_text(mut engine.state.chats[i], move rows, move missing_indexes, move errors)?
+}
+
+priv fn commit_partial_text(mut stored: StoredChat, move rows: Vec<LocalItem>, move missing_indexes: Vec<u64>,
+    move errors: Vec<HistoryErrorKind>) -> PartialTextResult fails { LocalError } {
+    match insert_rows(mut stored, move rows)? {
+        .Accepted(item_ids) => .Applied { item_ids, missing_indexes, errors }
+        .Replay(item_ids) => .Replay { item_ids, missing_indexes, errors }
+        _ => fail .InvalidItem
+    }
+}
+
+/// Direct and local deletions can emit errors while fetching rows and again
+/// during the update. Preserve their order without assigning causes to IDs.
+pub fn LocalEngine.reconcile_delete(mut engine: LocalEngine, receiver: Receiver, pending: PendingDelete, response: str, events: Vec<str>) -> PartialDeleteResult fails { LocalError } {
+    partial_lease(engine, receiver, pending.chat)?
+    let i = deletion_request(engine, pending)?
+    let doc = direct_document(response)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), pending.chat.session, "chatItemsDeleted") catch { _ => fail .InvalidItem }
+    let effects = decode_deletions(engine, pending, result, true)?
+    let errors = collect_errors(events, pending.reviewed.len() - effects.len())?
+    let outcome = commit_deletions(mut engine.state.chats[i], pending, effects)?
+    PartialDeleteResult { result: outcome, errors }
+}
+
+pub fn LocalStore.reconcile_text(mut store: LocalStore, receiver: Receiver, batch: PendingTextBatch, response: str, event: str) -> PartialTextResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.reconcile_text(receiver, batch, response, event) }?
+}
+
+pub fn LocalStore.reconcile_delete(mut store: LocalStore, receiver: Receiver, pending: PendingDelete, response: str, events: Vec<str>) -> PartialDeleteResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.reconcile_delete(receiver, pending, response, events) }?
+}

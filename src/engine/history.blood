@@ -1,0 +1,413 @@
+namespace vena_core
+
+/// The caller changes generation whenever it replaces the active session.
+/// Owner and generation are local only and never enter the command.
+@derive(Copy, Eq)
+pub struct HistorySession {
+    pub user_id: i64
+    pub generation: u64
+    pub owner: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum ChatPagination {
+    Last { count: u64 }
+    Before { item_id: i64, count: u64 }
+    After { item_id: i64, count: u64 }
+    Around { item_id: i64, count: u64 }
+    Initial { count: u64 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum MsgContentTag { Text, Link, Image, Video, Voice, File, Report, Chat }
+
+pub struct HistoryRequest {
+    pub session: HistorySession
+    pub target: ChatRef
+    pub page: ChatPagination
+    pub content: Option<MsgContentTag> = .None
+    pub search: Option<str> = .None
+}
+
+/// Local resource limits, independent of any particular relay or store.
+pub const MAX_HISTORY_COUNT: u64 = 1000
+pub const MAX_HISTORY_SEARCH_BYTES: u64 = 4096
+pub const MAX_HISTORY_RESPONSE_BYTES: u64 = 1048576
+pub const MAX_HISTORY_ITEMS: u64 = 2048
+
+@derive(Copy, Eq, Show)
+pub enum HistoryErrorKind { Chat, Store, Agent, Other }
+
+/// Never attach input, message text, identifiers or raw error details to failures.
+@derive(Copy, Eq, Show)
+pub enum HistoryError {
+    InvalidId
+    LimitExceeded
+    EmbeddedNul
+    TrailingWhitespace
+    StaleSession
+    WrongUser
+    WrongTarget
+    RemoteHost
+    Malformed
+    UnexpectedResult
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn content_token(tag: MsgContentTag) -> str {
+    match tag {
+        .Text => "text"
+        .Link => "link"
+        .Image => "image"
+        .Video => "video"
+        .Voice => "voice"
+        .File => "file"
+        .Report => "report"
+        .Chat => "chat"
+    }
+}
+
+priv fn ChatPagination.validate(page: ChatPagination) fails { HistoryError } {
+    let count = match page {
+        .Last(n) | .Initial(n) => n
+        .Before { item_id, count } | .After { item_id, count } | .Around { item_id, count } => {
+            if item_id < 0 { fail .InvalidId }
+            count
+        }
+    }
+    if count > MAX_HISTORY_COUNT { fail .LimitExceeded }
+}
+
+priv fn ChatPagination.argument(page: ChatPagination) -> str {
+    match page {
+        .Last(n) => "count=$n"
+        .Before { item_id, count } => "before=$item_id count=$count"
+        .After { item_id, count } => "after=$item_id count=$count"
+        .Around { item_id, count } => "around=$item_id count=$count"
+        .Initial(n) => "initial=$n"
+    }
+}
+
+priv fn validate_history_request(req: HistoryRequest) fails { HistoryError } {
+    let invalid = match req.target {
+        .Direct(id) | .Group(id) | .Local(id) | .GroupSupport(id) => id < 0
+        .MemberSupport { group_id, member_id } => group_id < 0 || member_id < 0
+    }
+    if invalid || req.session.user_id < 0 { fail .InvalidId }
+    req.page.validate()?
+    if req.search is .Some(search) {
+        if search.len() > MAX_HISTORY_SEARCH_BYTES { fail .LimitExceeded }
+        // The local parser strips trailing whitespace from the entire command.
+        // Reject a trailing space explicitly instead of changing a literal search.
+        let trailing_space = false
+        for c in search.chars() {
+            if c == 0 { fail .EmbeddedNul }
+            trailing_space = std.text.is_whitespace(c)
+        }
+        if trailing_space { fail .TrailingWhitespace }
+    }
+}
+
+/// Format a local APIGetChat request without opening a store or sending anything.
+pub fn HistoryRequest.command(req: HistoryRequest) -> str fails { HistoryError } {
+    validate_history_request(req)?
+    let command = "/_get chat ${req.target.command_arg()}"
+    if req.content is .Some(tag) { command.push(" content=${content_token(tag)}") }
+    command.push(" ${req.page.argument()}")
+    if req.search is .Some(search) { command.push(" search=$search") }
+    command
+}
+
+@derive(Copy, Eq)
+pub struct ChatStats {
+    pub unread_count: i64
+    pub unread_mentions: i64
+    pub reports_count: i64
+    pub min_unread_item_id: i64
+    pub unread_chat: bool
+}
+
+@derive(Copy, Eq)
+pub struct NavigationInfo {
+    pub after_unread: i64
+    pub after_total: i64
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum HistoryDirection {
+    DirectSent
+    DirectReceived
+    GroupSent
+    GroupReceived { member_id: i64 }
+    ChannelReceived
+    LocalSent
+    LocalReceived
+}
+
+/// Common fields plus the decoded item, including content, quotes and files.
+pub struct HistoryItem {
+    pub item_id: i64
+    pub timestamp: str
+    pub text: str
+    pub status: str
+    pub direction: HistoryDirection
+    pub record: std.json.Value
+    // Keep the original number tokens for unfamiliar quoted link kinds.
+    // A projection error is local to consumers that need the quote.
+    priv quoted_link: Result<Option<CapturedQuoteLink>, LocalError> = .Ok(.None)
+}
+
+/// Session and target are checked before any record is returned. Treat all
+/// nested records as private data. Do not log them or use them as authority.
+pub struct HistoryPage {
+    pub session: HistorySession
+    pub target: ChatRef
+    pub user: std.json.Value
+    pub chat_info: std.json.Value
+    pub items: Vec<HistoryItem>
+    pub stats: ChatStats
+    pub nav_info: Option<NavigationInfo>
+}
+
+/// A generated chatCmdError is a result. An outer error fails with ApiError.
+pub enum HistoryResponse {
+    Page { page: HistoryPage }
+    CommandError { kind: HistoryErrorKind }
+}
+
+// Doc.get resolves duplicate fields to the last value. Reject ambiguity before
+// looking up any key, including when two different escapes name the same key.
+priv fn check_keys(node: std.json.DocNode) fails { HistoryError } {
+    if node.is_object() {
+        let keys: Vec<str> = []
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            keys.push(field.key_str())
+            check_keys(field.value)?
+        }
+        keys.sort()
+        for i in 1..keys.len() {
+            if keys[i] == keys[i - 1] { fail .Malformed }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(elem) { check_keys(elem)? }
+    }
+}
+
+priv fn required(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { HistoryError } {
+    let .Some(value) = node.get(name) else { fail .Malformed }
+    value
+}
+
+priv fn number(node: std.json.DocNode, name: str) -> i64 fails { HistoryError } {
+    let .Some(value) = required(node, name)?.as_i64() else { fail .Malformed }
+    if value < 0 { fail .Malformed }
+    value
+}
+
+priv fn string_field(node: std.json.DocNode, name: str) -> str fails { HistoryError } {
+    let .Some(value) = required(node, name)?.as_str() else { fail .Malformed }
+    value
+}
+
+priv fn discriminator(node: std.json.DocNode) -> str fails { HistoryError } {
+    let tag = string_field(node, "type")?
+    if tag.is_empty() { fail .Malformed }
+    tag
+}
+
+priv fn member_id(member: std.json.DocNode, group_id: i64) -> i64 fails { HistoryError } {
+    if number(member, "groupId")? != group_id { fail .WrongTarget }
+    number(member, "groupMemberId")?
+}
+
+priv fn decode_target(info: std.json.DocNode, user_id: i64) -> ChatRef fails { HistoryError } {
+    let tag = discriminator(info)?
+    let scope = info.get("groupChatScope")
+    // A misspelled or new scope field must never turn a private page public.
+    // These variants have a discriminator, one identity record and optional scope.
+    if scope is .Some(_) {
+        if tag != "group" || info.len() != 3 { fail .Malformed }
+    } else if info.len() != 2 { fail .Malformed }
+    match tag {
+        "direct" => .Direct(number(required(info, "contact")?, "contactId")?)
+        "local" => {
+            let folder = required(info, "noteFolder")?
+            if number(folder, "userId")? != user_id { fail .WrongUser }
+            .Local(number(folder, "noteFolderId")?)
+        }
+        "group" => {
+            let group_info = required(info, "groupInfo")?
+            let group = number(group_info, "groupId")?
+            if group_info.get("membership") is .Some(membership) {
+                if number(membership, "groupId")? != group { fail .WrongTarget }
+            }
+            let .Some(support) = scope else { return .Group(group) }
+            if discriminator(support)? != "memberSupport" { fail .Malformed }
+            let .Some(member) = support.get("groupMember_") else {
+                if support.len() != 1 { fail .Malformed }
+                return .GroupSupport(group)
+            }
+            if support.len() != 2 { fail .Malformed }
+            .MemberSupport { group_id: group, member_id: member_id(member, group)? }
+        }
+        _ => fail .WrongTarget
+    }
+}
+
+priv fn decode_direction(dir: std.json.DocNode, target: ChatRef) -> HistoryDirection fails { HistoryError } {
+    let tag = discriminator(dir)?
+    match target {
+        .Direct(_) => match tag {
+            "directSnd" => .DirectSent
+            "directRcv" => .DirectReceived
+            _ => fail .WrongTarget
+        }
+        .Local(_) => match tag {
+            "localSnd" => .LocalSent
+            "localRcv" => .LocalReceived
+            _ => fail .WrongTarget
+        }
+        .Group(group) | .GroupSupport(group) | .MemberSupport { group_id: group, .. } => match tag {
+            "groupSnd" => .GroupSent
+            "channelRcv" => {
+                if !(target is .Group(_)) { fail .WrongTarget }
+                .ChannelReceived
+            }
+            "groupRcv" => .GroupReceived(member_id(required(dir, "groupMember")?, group)?)
+            _ => fail .WrongTarget
+        }
+    }
+}
+
+/// ChatItem, CIContent and CIStatus share one direction in the pinned core.
+/// The JSON tags are independent strings, so check that relationship explicitly.
+priv fn check_direction(direction: HistoryDirection, content: str, status: str) fails { HistoryError } {
+    let received = direction is .DirectReceived | .GroupReceived(_) | .ChannelReceived | .LocalReceived
+    let received_status = match status {
+        "rcvNew" | "rcvRead" => true
+        "sndNew" | "sndSent" | "sndRcvd" | "sndErrorAuth" | "sndError" | "sndWarning" | "invalid" => false
+        _ => fail .Malformed
+    }
+    let received_content = match content {
+        "rcvMsgContent" | "rcvDeleted" | "rcvCall" | "rcvIntegrityError" | "rcvDecryptionError"
+        | "rcvMsgError" | "rcvGroupInvitation" | "rcvDirectEvent" | "rcvGroupEvent" | "rcvConnEvent"
+        | "rcvChatFeature" | "rcvChatPreference" | "rcvGroupFeature" | "rcvChatFeatureRejected"
+        | "rcvGroupFeatureRejected" | "rcvModerated" | "rcvBlocked" | "rcvDirectE2EEInfo" | "rcvGroupE2EEInfo" => true
+        "sndMsgContent" | "sndDeleted" | "sndCall" | "sndGroupInvitation" | "sndGroupEvent"
+        | "sndConnEvent" | "sndChatFeature" | "sndChatPreference" | "sndGroupFeature"
+        | "sndModerated" | "sndDirectE2EEInfo" | "sndGroupE2EEInfo" | "chatBanner" => false
+        _ => fail .Malformed
+    }
+    if received != received_status || received != received_content { fail .Malformed }
+}
+
+priv fn decode_item(item: std.json.DocNode, target: ChatRef) -> HistoryItem fails { HistoryError } {
+    let meta = required(item, "meta")?
+    let content = required(item, "content")?
+    let tag = discriminator(content)?
+    let direction = decode_direction(required(item, "chatDir")?, target)?
+    let status = discriminator(required(meta, "itemStatus")?)?
+    check_direction(direction, tag, status)?
+    if tag == "sndMsgContent" || tag == "rcvMsgContent" {
+        let message = required(content, "msgContent")?
+        let _ = discriminator(message)?
+        let _ = string_field(message, "text")?
+    }
+    if !required(item, "mentions")?.is_object() || !required(item, "reactions")?.is_array() {
+        fail .Malformed
+    }
+    HistoryItem {
+        item_id: number(meta, "itemId")?
+        timestamp: string_field(meta, "itemTs")?
+        text: string_field(meta, "itemText")?
+        status, direction
+        record: item.to_value(), quoted_link: try capture_quote_link(item, target)
+    }
+}
+
+priv fn decode_stats(stats: std.json.DocNode) -> ChatStats fails { HistoryError } {
+    let .Some(unread) = required(stats, "unreadChat")?.as_bool() else { fail .Malformed }
+    ChatStats {
+        unread_count: number(stats, "unreadCount")?
+        unread_mentions: number(stats, "unreadMentions")?
+        reports_count: number(stats, "reportsCount")?
+        min_unread_item_id: number(stats, "minUnreadItemId")?
+        unread_chat: unread
+    }
+}
+
+priv fn decode_page(result: std.json.DocNode, req: HistoryRequest) -> HistoryPage fails { HistoryError } {
+    let user = required(result, "user")?
+    let user_id = number(user, "userId")?
+    let .Some(active) = required(user, "activeUser")?.as_bool() else { fail .Malformed }
+    if user_id != req.session.user_id || !active { fail .WrongUser }
+    let chat = required(result, "chat")?
+    let info = required(chat, "chatInfo")?
+    let target = decode_target(info, user_id)?
+    if target != req.target { fail .WrongTarget }
+    let stats = decode_stats(required(chat, "chatStats")?)?
+    let nav_info: Option<NavigationInfo> = match result.get("navInfo") {
+        .None => .None
+        .Some(nav) => .Some(NavigationInfo {
+            after_unread: number(nav, "afterUnread")?
+            after_total: number(nav, "afterTotal")?
+        })
+    }
+    let list = required(chat, "chatItems")?
+    if !list.is_array() { fail .Malformed }
+    if list.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let items: Vec<HistoryItem> = []
+    let elems = list.elems()
+    while elems.next(list) is .Some(item) { items.push(decode_item(item, target)?) }
+    HistoryPage {
+        session: req.session, target, user: user.to_value(), chat_info: info.to_value()
+        items, stats, nav_info
+    }
+}
+
+priv fn error_kind(error: std.json.DocNode) -> HistoryErrorKind fails { HistoryError } {
+    match discriminator(error)? {
+        "error" => {
+            let _ = discriminator(required(error, "errorType")?)?
+            .Chat
+        }
+        "errorStore" => {
+            let _ = discriminator(required(error, "storeError")?)?
+            .Store
+        }
+        "errorAgent" => {
+            let _ = discriminator(required(error, "agentError")?)?
+            .Agent
+        }
+        _ => .Other
+    }
+}
+
+/// Decode a single local controller envelope. The caller supplies the current
+/// session separately because the response cannot identify its generation.
+pub fn HistoryRequest.decode(req: HistoryRequest, current: HistorySession, envelope: str) -> HistoryResponse fails { HistoryError } {
+    if current != req.session { fail .StaleSession }
+    validate_history_request(req)?
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    let options = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(envelope, options) catch { std.json.Bad { .. } => fail .Malformed }
+    let root = doc.root()
+    check_keys(root)?
+    history_result(req, root)?
+}
+
+priv fn history_result(req: HistoryRequest, root: std.json.DocNode) -> HistoryResponse fails { HistoryError } {
+    if root.get("remoteHostId") is .Some(_) { fail .RemoteHost }
+    if root.get("error") is .Some(error) {
+        if root.get("result") is .Some(_) { fail .Malformed }
+        fail .ApiError(error_kind(error)?)
+    }
+    let result = required(root, "result")?
+    match discriminator(result)? {
+        "apiChat" => .Page(decode_page(result, req)?)
+        "chatCmdError" => .CommandError(error_kind(required(result, "chatError")?)?)
+        _ => fail .UnexpectedResult
+    }
+}

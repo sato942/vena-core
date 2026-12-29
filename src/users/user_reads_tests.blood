@@ -1,0 +1,99 @@
+namespace vena_core
+
+priv const NO_ACTIVE_USER: str = r#"{"error":{"type":"error","errorType":{"type":"noActiveUser"}}}"#
+
+priv fn demo_user(id: i64, active: bool, order: i64) -> str {
+    let prefix = "{\"userId\":$id,\"agentUserId\":${id + 10},\"userContactId\":${id + 20},\"activeUser\":$active,\"activeOrder\":$order,"
+    let profile = "\"profile\":{\"profileId\":${id + 30},\"displayName\":\"example\",\"fullName\":\"\",\"localAlias\":\"\"},"
+    let flags = r#""showNtfs":true,"sendRcptsContacts":true,"sendRcptsSmallGroups":false,"autoAcceptMemberContacts":false,"autoAcceptGroupInvitations":false,"userChatRelay":false,"clientService":false}"#
+    "$prefix$profile\"localDisplayName\":\"test-$id\",$flags"
+}
+
+priv fn hidden_demo_user(id: i64, active: bool, order: i64) -> str {
+    demo_user(id, active, order).replace(r#""showNtfs":true"#,
+        r#""viewPwdHash":{"hash":"fixture","salt":"fixture"},"showNtfs":false"#)
+}
+
+priv fn roster_entry(user: str, count: i64) -> str {
+    "{\"user\":$user,\"unreadCount\":$count}"
+}
+
+priv fn roster_result(entries: str) -> str {
+    "{\"result\":{\"type\":\"usersList\",\"users\":[$entries]}}"
+}
+
+priv fn active_result(user: str) -> str {
+    "{\"result\":{\"type\":\"activeUser\",\"user\":$user}}"
+}
+
+priv fn user_pair(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let _ = e.create_profile(9)?
+    initialize_local(mut e)?
+}
+
+priv fn reviewed_pair(e: LocalEngine, target: str, active_order: i64) -> UserDirectory fails { LocalError } {
+    let other = roster_entry(target, 42)
+    let current = roster_entry(demo_user(7, true, active_order), 3)
+    let .Listed(directory) = e.decode_users(e.prepare_user_read()?, roster_result("$other,$current"))? else {
+        fail LocalError.InvalidProfile
+    }
+    directory
+}
+
+test "SDK users map only the outer no-active-user error to absence and check ownership before first use" {
+    let e = LocalEngine.with_owner(7)
+    let read = e.prepare_user_read()?
+    assert read.active_command(e)? == "/user" && read.list_command(e)? == "/users"
+    assert e.decode_active_user(read, NO_ACTIVE_USER)? == .Absent
+    let nested = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+    assert e.decode_active_user(read, nested)? == .CommandError(.Chat)
+    assert e.decode_active_user(read, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.decode_users(read, NO_ACTIVE_USER)? == .ApiError(.Chat)
+    let .Listed(empty) = e.decode_users(read, roster_result(""))? else { fail LocalError.InvalidProfile }
+    assert empty.entries(e)?.is_empty()
+    let other = LocalEngine.with_owner(8)
+    assert (try read.list_command(other)) is .Err(.StaleSession)
+    let frame = active_result(demo_user(7, true, 0))
+    assert (try e.decode_active_user(read, frame)) is .Err(.InvalidProfile)
+    let _ = e.create_profile(7)?
+    assert (try e.decode_active_user(read, frame)) is .Err(.StaleSession)
+    let next = e.prepare_user_read()?
+    assert (try e.decode_active_user(next, NO_ACTIVE_USER)) is .Err(.StaleSession)
+    let .Active(user) = e.decode_active_user(next, frame)? else { fail LocalError.InvalidProfile }
+    assert user.identity.profile_id == 37 && user.local_display_name == "test-7"
+    assert user.send_receipts_contacts && !user.send_receipts_small_groups
+    assert (try e.decode_active_user(next, active_result(demo_user(7, false, 0)))) is .Err(.InvalidProfile)
+    assert (try e.decode_active_user(next, active_result(demo_user(9, true, 0)))) is .Err(.InvalidProfile)
+    assert (try e.decode_active_user(next, frame.replace("\"result\":", "\"remoteHostId\":2,\"result\":"))) is .Err(_)
+}
+
+test "SDK users keep returned order and notification counts and require the exact registered roster" {
+    let e = LocalEngine.new()
+    let s = user_pair(mut e)?
+    let r = e.begin_receive(s)?
+    let read = e.prepare_user_read()?
+    let directory = reviewed_pair(e, demo_user(9, false, -2), 3)?
+    let entries = directory.entries(e)?
+    let .Visible { user, unread_count } = entries[0] else { fail LocalError.InvalidProfile }
+    assert user.identity.user_id == 9 && !user.active && user.active_order == -2 && unread_count == 42
+    let hidden = reviewed_pair(e, hidden_demo_user(9, false, 1), 3)?
+    assert hidden.entries(e)?[0] == .Hidden(9)
+    let first = roster_entry(demo_user(7, true, 3), 3)
+    let second = roster_entry(demo_user(9, false, 2), 5)
+    for bad in [first.clone(), "$second,$second", "$first,$first", "$first,$second,$second",
+        "$first,$second".replace("\"userId\":9", "\"userId\":10"),
+        "$first,$second".replace("activeUser\":false", "activeUser\":true"),
+        "$first,$second".replace("profileId\":39", "profileId\":37"),
+        "$first,$second".replace("unreadCount\":5", "unreadCount\":-1"),
+        "$first,$second".replace("unreadCount\":5", "unreadCount\":true"),
+        "$first,$second".replace("activeOrder\":2", "activeOrder\":null"),
+        "$first,$second".replace("showNtfs\":true", "viewPwdHash\":{},\"showNtfs\":true")] {
+        assert (try e.decode_users(read, roster_result(bad))) is .Err(_)
+    }
+    assert (try e.prepare_activation(directory, 9)) is .Err(.ReceiverBusy)
+    assert e.current()? == .Some(s)
+    e.end_receive(r)?
+    assert (try e.prepare_activation(directory, 50)) is .Err(.InvalidProfile)
+    let _ = e.activate(9)?
+    assert (try directory.entries(e)) is .Err(.StaleSession)
+}

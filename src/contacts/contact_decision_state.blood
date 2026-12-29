@@ -1,0 +1,147 @@
+namespace vena_core
+
+/// Ready records a scoped contact list observation. Only a separate
+/// connection event and application approval can lead to Registered.
+@derive(Copy, Eq, std.Json)
+pub enum ContactDecisionStatus {
+    AwaitingResult
+    Accepting { contact_id: i64, connection_id: i64 }
+    Ready { contact_id: i64, connection_id: i64 }
+    Registered { contact_id: i64, connection_id: i64 }
+    Rejected
+    Abandoned
+    AbandonedConnection { contact_id: i64, connection_id: i64 }
+}
+
+@derive(Eq, std.Json)
+priv struct StoredContactRequest {
+    user_id: i64
+    identity: Option<UserIdentity>
+    request_id: i64
+    profile_id: i64
+    contact_id: Option<i64>
+    updated_at: i64
+    invitation_digest: str
+    name_digest: str
+}
+
+@derive(Eq, std.Json)
+priv struct StoredContactDecision {
+    request: StoredContactRequest
+    decision: ContactDecision
+    status: ContactDecisionStatus
+}
+
+priv const MAX_CONTACT_DECISIONS: u64 = 4096
+
+priv fn contact_reservation(review: ContactRequestReview) -> StoredContactRequest {
+    StoredContactRequest {
+        user_id: review.receiver.session.user_id, identity: review.identity
+        request_id: review.request_id, profile_id: review.profile_id, contact_id: review.contact_id
+        updated_at: review.updated_at, invitation_digest: file_digest(review.invitation)
+        name_digest: file_digest(review.display_name)
+    }
+}
+
+priv fn unresolved_contact(status: ContactDecisionStatus) -> bool {
+    status is .AwaitingResult | .Accepting { .. } | .Ready { .. }
+}
+
+priv fn decision_binding(status: ContactDecisionStatus) -> Option<(i64, i64)> {
+    match status {
+        .Accepting { contact_id, connection_id } | .Ready { contact_id, connection_id } |
+        .Registered { contact_id, connection_id } | .AbandonedConnection { contact_id, connection_id } =>
+            .Some((contact_id, connection_id))
+        _ => .None
+    }
+}
+
+priv fn stored_decision_index(state: LocalState, user_id: i64, request_id: i64) -> Option<u64> {
+    for i in 0..state.contact_decisions.len() {
+        let key = state.contact_decisions[i].request
+        if key.user_id == user_id && key.request_id == request_id { return .Some(i) }
+    }
+    .None
+}
+
+// Do not let another invitation claim an already reserved contact or
+// connection. Numeric IDs belong to the active user's namespace.
+priv fn check_decision_binding(state: LocalState, key: StoredContactRequest, status: ContactDecisionStatus)
+    fails { LocalError } {
+    let contact = key.contact_id
+    let connection: Option<i64> = .None
+    if decision_binding(status) is .Some(binding) {
+        let (id, conn) = binding
+        if contact is .Some(expected) && expected != id { fail .InvalidItem }
+        contact = .Some(id)
+        connection = .Some(conn)
+    }
+    for old in state.contact_decisions {
+        if old.request.user_id != key.user_id { continue }
+        if old.request.request_id == key.request_id {
+            if old.request != key { fail .InvalidItem }
+            continue
+        }
+        if old.request.invitation_digest == key.invitation_digest { fail .InvalidItem }
+        if contact is .Some(_) && contact == old.request.contact_id { fail .AlreadyExists }
+        if decision_binding(old.status) is .Some(binding) {
+            let (id, conn) = binding
+            if contact == .Some(id) || connection == .Some(conn) { fail .AlreadyExists }
+        }
+    }
+}
+
+priv fn unique_decision_field(mut seen: Map<str, bool>, key: str) fails { LocalError } {
+    if seen.contains(key) { fail .InvalidStore }
+    seen.insert(key.clone(), true)
+}
+
+priv fn validate_contact_decisions(state: LocalState) fails { LocalError } {
+    if state.contact_decisions.len() > MAX_CONTACT_DECISIONS { fail .InvalidStore }
+    let seen: Map<str, bool> = Map.new()
+    for entry in state.contact_decisions {
+        let key = entry.request
+        let user = key.user_id
+        if !state.users.contains(user) || key.request_id < 0 || key.profile_id < 0 ||
+            !valid_digest(key.invitation_digest) || !valid_digest(key.name_digest) { fail .InvalidStore }
+        if key.identity is .Some(_) && key.identity != roster_identity(state, user) { fail .InvalidStore }
+        let request = key.request_id
+        let invitation = key.invitation_digest
+        unique_decision_field(mut seen, "$user/request/$request")?
+        unique_decision_field(mut seen, "$user/invitation/$invitation")?
+        let contact = key.contact_id
+        if decision_binding(entry.status) is .Some(binding) {
+            let (id, conn) = binding
+            if entry.decision != .Accept || id < 0 || conn < 0 { fail .InvalidStore }
+            if contact is .Some(original) && original != id { fail .InvalidStore }
+            contact = .Some(id)
+            unique_decision_field(mut seen, "$user/connection/$conn")?
+            if entry.status is .Registered { .. } {
+                let found = false
+                for chat in state.chats {
+                    if chat.user_id == user && chat.target == .Direct(id) { found = true }
+                }
+                if !found { fail .InvalidStore }
+            }
+        } else if entry.status == .Rejected && entry.decision != .Reject { fail .InvalidStore }
+        if contact is .Some(id) {
+            if id < 0 { fail .InvalidStore }
+            unique_decision_field(mut seen, "$user/contact/$id")?
+        }
+    }
+}
+
+priv fn check_decision_layout(root: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 20 {
+        if root.get("contact_decisions") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(rows) = root.get("contact_decisions") else { fail .InvalidStore }
+    if !rows.is_array() || rows.len() > MAX_CONTACT_DECISIONS { fail .InvalidStore }
+    let entries = rows.elems()
+    while entries.next(rows) is .Some(row) {
+        let decoded = std.json.decode<StoredContactDecision>(row.to_value().encode()) catch { _ => fail .InvalidStore }
+        let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+        if !same_fields(expected.to_value(), row.to_value()) { fail .InvalidStore }
+    }
+}

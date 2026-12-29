@@ -1,0 +1,268 @@
+namespace vena_core
+
+priv fn business_wire(private_profile: bool) -> str {
+    let tag = if private_profile { "\"customUserProfileId\":98," } else { "" }
+    let wire = r#""connLevel":0,"contactConnInitiated":true,"viaGroupLink":false,"createdAt":"1970-01-01T00:00:00Z","agentConnId":"demo-agent","xContactId":"demo-address","connId":11"#
+    "$tag$wire"
+}
+
+priv fn business_source(s: HistorySession) -> LocalChat { LocalChat { session: s, target: .Direct(42) } }
+
+priv fn business_card_fixture(private_profile: bool) -> str {
+    metadata_direct(30, ",\"contactUsed\":true").replace("\"ready\"", "\"requested\"")
+        .replace("\"local\"", "\"Room_2\"").replace("\"test\"", "\"Room\",\"fullName\":\"\"")
+        .replace("\"connId\":11", business_wire(private_profile))
+}
+
+priv fn business_source_setup(mut e: LocalEngine, private_profile: bool) -> HistorySession fails { LocalError } {
+    let s = profile_setup(mut e)?
+    let card = business_card_fixture(private_profile).replace("\"requested\"", "\"joined\"")
+    let chat = business_source(s)
+    e.register(chat, .None)?
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert e.append(chat, received_source())?
+    s
+}
+
+priv fn business_link_info(private_profile: bool) -> str fails { LocalError } {
+    let fields = r#""viaGroupLinkUri":"demo-via","businessChat":{"chatType":"business","businessId":"demo-token-8","customerId":"demo-creator""#
+    let prior = r#""businessChat":{"chatType":"customer","businessId":"demo-creator","customerId":"demo-token-8""#
+    let info = customer_group()?.replace(prior, fields)
+        .replace(r#""membership":{"#, r#""membership":{"createdAt":"1970-01-01T00:00:01Z","updatedAt":"1970-01-01T00:00:01Z","#)
+        .replace("\"owner\"", "\"member\"").replace("\"creator\"", "\"accepted\"")
+        .replace(r#""invitedBy":{"type":"user"}"#, r#""invitedBy":{"type":"unknown"},"invitedByGroupMemberId":8"#)
+    if private_profile { info.replace("profileId\":37", "profileId\":98") } else { info }
+}
+
+priv fn business_host(private_profile: bool) -> str {
+    customer_member().replace("\"connId\":58", business_wire(private_profile))
+        .replace("\"ready\"", "\"requested\"").replace("\"connected\"", "\"accepted\"")
+        .replace("\"invitee\"", "\"host\"").replace("memberRole\":\"member", "memberRole\":\"owner")
+        .replace(r#""invitedBy":{"type":"user"},"invitedByGroupMemberId":3"#, r#""invitedBy":{"type":"unknown"}"#)
+}
+
+priv fn business_progress(info: str, host: str, card: str) -> str {
+    profile_frame("businessLinkConnecting", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"hostMember\":$host,\"fromContact\":$card")
+}
+
+priv fn business_join(info: str, host: str) -> str {
+    profile_frame("userJoinedGroup", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"hostMember\":$host")
+        .replace("\"accepted\"", "\"connected\"").replace("\"requested\"", "\"ready\"")
+}
+
+priv fn business_pair(private_profile: bool) -> (str, str) fails { LocalError } {
+    let info = business_link_info(private_profile)?
+    let host = business_host(private_profile)
+    (business_progress(info, host, business_card_fixture(private_profile)), business_join(info, host))
+}
+
+test "business link requires both approvals and a separate join before preserving the old card as unavailable" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, false)?
+    let lease = e.begin_receive(s)?
+    let source = business_source(s)
+    let room = roster_room(s)
+    let (progress, joined) = business_pair(false)?
+    let before = e.state.clone()
+    let review = e.review_business_link(lease, progress)?
+    assert review.source() == source && review.chat() == room && review.host_id() == 8
+    assert equal_settings(review.profile_json(), customer_projection_fixture())?
+    assert (try e.review_business_request(lease, progress)) is .Err(.InvalidItem)
+    assert (try e.review_business_link(lease, joined)) is .Err(.InvalidItem)
+    assert (try e.register_business_link(review, source, room, progress)) is .Err(.InvalidItem)
+    let thread = LocalChat { session: s, target: .GroupSupport(42) }
+    assert (try e.register_business_link(review, source, thread, joined)) is .Err(.Unauthorized)
+    assert (try e.register_business_link(review, room, room, joined)) is .Err(.Unauthorized)
+    assert (try e.register_business_link(review, source, source, joined)) is .Err(.Unauthorized)
+    assert before == e.state && e.item(source, 7)? == received_source()
+    e.register_business_link(review, source, room, joined)?
+    assert (try e.item(source, 7)) is .Err(.Unavailable)
+    let card = before.chats[0].clone()
+    card.available = false
+    assert e.state.chats[0] == card && e.state.chats.len() == 2 && e.state.chats[1].rows.is_empty()
+    let .Some(data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert data.display_name == "Room" && data.group_profile is .None
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    assert (try group_send_policy(e, room, .None)) is .Err(.StaleSession)
+    let after = e.state.clone()
+    assert (try e.register_business_link(review, source, room, joined)) is .Err(.Unavailable)
+    assert after == e.state
+    e.set_available(source, true)?
+    assert e.item(source, 7)? == received_source()
+    assert (try e.review_business_link(lease, progress)) is .Err(.AlreadyExists)
+}
+
+test "business link rejects unregistered stale inactive and substituted source cards" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, false)?
+    let lease = e.begin_receive(s)?
+    let card = business_card_fixture(false)
+    let info = business_link_info(false)?
+    let host = business_host(false)
+    let source = business_source(s)
+    let before = e.state.clone()
+    for bad in [
+        card.replace("contactId\":42", "contactId\":43"), card.replace("profileId\":5", "profileId\":6"),
+        card.replace("\"Room\"", "\"Another\""), card.replace("\"Room_2\"", "\"Another\""),
+        card.replace("\"active\"", "\"deleted\""), card.replace("chatDeleted\":false", "chatDeleted\":true"),
+        card.replace("\"requested\"", "\"joined\""), card.replace("\"contact\"", "\"member\""),
+        card.replace("entityId\":42", "entityId\":43"), card.replace("entityId\":", "wrong\":"),
+        card.replace("connId\":11", "connId\":12"), card.replace("demo-agent", "another"),
+        card.replace("contactConnInitiated\":true", "contactConnInitiated\":false"),
+        card.replace("viaGroupLink\":false", "viaGroupLink\":true"), card.replace("connLevel\":0", "connLevel\":1"),
+        card.replace("contactUsed\":", "contactRequestId\":1,\"contactUsed\":"),
+        card.replace("ttl\":30", "ttl\":31"), card.replace("1970-01-01T00:00:01Z", "1970-01-01T00:00:00Z")
+    ] {
+        assert bad != card && (try e.review_business_link(lease, business_progress(info, host, bad))) is .Err(_)
+    }
+    assert e.state == before
+    let progress = business_progress(info, host, card)
+    let review = e.review_business_link(lease, progress)?
+    let other = card.replace("\"requested\"", "\"ready\"")
+    record_initial(mut e, source, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$other"))?
+    assert (try e.review_business_link(lease, progress)) is .Err(.Unauthorized)
+    assert (try e.register_business_link(review, source, roster_room(s), business_join(info, host))) is .Err(.StaleSession)
+}
+
+test "business link checks the owner customer and group even when a replacement is internally consistent" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, false)?
+    let lease = e.begin_receive(s)?
+    let (progress, joined) = business_pair(false)?
+    let review = e.review_business_link(lease, progress)?
+    let before = e.state.clone()
+    for bad in [
+        progress.replace("\"business\"", "\"customer\""), progress.replace("demo-token-8", "demo-creator"),
+        progress.replace("businessId\":\"demo-token-8", "businessId\":\"other"),
+        progress.replace("customerId\":\"demo-creator", "customerId\":\"other"),
+        progress.replace("businessChat\":", "preparedGroup\":{},\"businessChat\":"),
+        progress.replace("groupProfile\":", "groupDomainVerified\":true,\"groupProfile\":"),
+        progress.replace("useRelays\":false", "useRelays\":true"), progress.replace("\"owner\"", "\"admin\""),
+        progress.replace("memberRole\":\"member", "memberRole\":\"owner"), progress.replace("\"host\"", "\"invitee\""),
+        progress.replace("memberContactId\":27", "memberContactId\":28"),
+        progress.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+        progress.replace("memberContactProfileId\":10", "memberContactProfileId\":11"),
+        progress.replace("invitedByGroupMemberId\":8", "invitedByGroupMemberId\":9"),
+        progress.replace("invitedByGroupMemberId\":8", "relayLink\":\"unsupported\",\"invitedByGroupMemberId\":8"),
+        progress.replace("membership\":{\"createdAt\":\"1970-01-01T00:00:01", "membership\":{\"createdAt\":\"1970-01-01T00:00:00"),
+        progress.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), progress.replace("\"unknown\"", "\"user\""),
+        progress.replace("\"accepted\"", "\"connected\""), progress.replace("agentUserId\":17", "agentUserId\":18"),
+        progress.replace("\"moderator\"", "\"member\""), progress.replace("commands\":[]", "commands\":[{}]")
+    ] {
+        assert bad != progress && (try e.review_business_link(lease, bad)) is .Err(_)
+    }
+    for bad in [
+        joined.replace("demo-token-8", "another"), joined.replace("demo-creator", "another"),
+        joined.replace("groupId\":42", "groupId\":43"), joined.replace("groupMemberId\":3", "groupMemberId\":4"),
+        joined.replace("groupMemberId\":8", "groupMemberId\":9").replace("entityId\":8", "entityId\":9")
+            .replace("invitedByGroupMemberId\":8", "invitedByGroupMemberId\":9"),
+        joined.replace("demo-agent", "another"), joined.replace("demo-address", "another"),
+        joined.replace("demo-via", "another"), joined.replace("connId\":11", "connId\":12"),
+        joined.replace("entityId\":8", "entityId\":42"), joined.replace("\"ready\"", "\"requested\""),
+        joined.replace("Room", "Other"), joined.replace("groupInfo\":", "fromContact\":{},\"groupInfo\":"),
+        joined.replace("00:00:02Z", "00:00:01Z"), joined.replace("00:00:00Z", "00:00:01Z"),
+        joined.replace("userJoinedGroup", "joinedGroupMember"), joined.replace("\"connected\"", "\"accepted\"")
+    ] {
+        assert bad != joined && (try e.register_business_link(review, review.source(), review.chat(), bad)) is .Err(_)
+    }
+    assert e.state == before
+    e.end_receive(lease)?
+    let _ = e.begin_receive(s)?
+    assert (try e.register_business_link(review, review.source(), review.chat(), joined)) is .Err(.InvalidReceiver)
+}
+
+test "business link binds an incognito profile and the supplied business preferences across both events" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, true)?
+    let lease = e.begin_receive(s)?
+    let info = business_link_info(true)?.replace(r#""enable":"on","role":"moderator""#, r#""enable":"off""#)
+        .replace(r#""sessions":{"enable":"on"}"#, r#""sessions":{"enable":"off"}"#)
+        .replace("\"groupPreferences\":", "\"chatLayout\":\"terminal\",\"groupPreferences\":")
+    let host = business_host(true)
+    let card = business_card_fixture(true)
+    let progress = business_progress(info, host, card)
+    let joined = business_join(info, host)
+    let before = e.state.clone()
+    for bad in [
+        progress.replace("profileId\":98", "profileId\":37"), progress.replace("customUserProfileId\":98", "customUserProfileId\":99"),
+        progress.replace("98", "37"), progress.replace("demo-via", "bad link"),
+        progress.replace("directMessages\":{\"enable\":\"off", "directMessages\":{\"enable\":\"on"),
+        progress.replace("sessions\":{\"enable\":\"off", "sessions\":{\"enable\":\"on\",\"role\":\"owner"),
+        progress.replace("terminal", "unknown"), business_progress(info, business_host(false), card)
+    ] {
+        assert bad != progress && (try e.review_business_link(lease, bad)) is .Err(_)
+    }
+    let review = e.review_business_link(lease, progress)?
+    for bad in [joined.replace("98", "99"), joined.replace("terminal", "classic"),
+        joined.replace("sessions\":{\"enable\":\"off", "sessions\":{\"enable\":\"on"), joined.replace("demo-via", "other")] {
+        assert bad != joined && (try e.register_business_link(review, review.source(), review.chat(), bad)) is .Err(_)
+    }
+    assert before == e.state
+    e.register_business_link(review, review.source(), review.chat(), joined)?
+    let .Some(data) = e.chat_metadata(review.chat())? else { fail LocalError.InvalidItem }
+    let .Group(local) = data.subject else { fail LocalError.InvalidItem }
+    assert local.profile_id == 98 && local.status == "connected"
+    let current = info.replace("\"accepted\"", "\"connected\"")
+    let ready = host.replace("\"accepted\"", "\"connected\"").replace("\"requested\"", "\"ready\"")
+    let list = profile_frame("groupMembers", SIMPLE_PROFILE, ",\"group\":{\"groupInfo\":$current,\"members\":[$ready]}")
+    let read = e.prepare_roster(review.chat())?
+    assert (try e.record_roster(read, list.replace("memberId\":\"demo-token-8", "memberId\":\"other"))) is .Err(.Unauthorized)
+    let _ = e.record_roster(read, list)?
+    assert e.saved_member(review.chat(), 8)?.connection_id == .Some(11)
+    assert (try group_send_policy(e, review.chat(), .None)) is .Err(.Unavailable)
+}
+
+test "business link leaves queued work and active transfers with the original contact" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, false)?
+    let lease = e.begin_receive(s)?
+    let (progress, joined) = business_pair(false)?
+    let review = e.review_business_link(lease, progress)?
+    let source = review.source()
+    for side in [QueueSide.Inbox, .Outbox] {
+        assert e.enqueue(source, PendingItem { side, logical_id: 13, body: [1] })?
+        let before = e.state.clone()
+        assert (try e.register_business_link(review, source, review.chat(), joined)) is .Err(.PendingWork)
+        assert before == e.state
+        assert e.acknowledge(source, side, 13)?
+    }
+    let entry = inbound_media("rcvInvitation")
+    let evt = profile_frame("newChatItems", SIMPLE_PROFILE, ",\"chatItems\":[$entry]")
+    let offer = e.decode_event(lease, evt)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let prior = e.state.clone()
+    assert (try e.register_business_link(review, source, review.chat(), joined)) is .Err(.PendingWork)
+    assert e.state == prior && e.file_transfer(source, 8)?.phase == .Offered
+}
+
+test "business link dispatch exposes only the card and rechecks authority at delivery" {
+    let e = LocalEngine.new()
+    let s = business_source_setup(mut e, false)?
+    let client = e.start_dispatch(s)?
+    let lease = client.receiver()
+    let (progress, joined) = business_pair(false)?
+    let ticket = client.subscribe(e, .Some("businessLinkConnecting"), 1)?
+    let decoded = e.decode_event(lease, progress)?
+    let input = delivery_input(lease, progress, 1)
+    let received = deliver_sample(mut client, mut e, input)?
+    assert received.event.targets() == [ChatRef.Direct(42)] && received.event.effect() is .BusinessLink(_)
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.PendingWork)
+    let .Some(copy) = client.next_delivery(e, ticket)? else { fail LocalError.InvalidItem }
+    let .BusinessLink(review) = copy.effect() else { fail LocalError.InvalidItem }
+    assert e.state.chats.len() == 1 && review.chat() == roster_room(s)
+    let _ = deliver_sample(mut client, mut e, input)?
+    e.set_available(review.source(), false)?
+    assert (try e.decode_event(lease, progress)) is .Err(.WrongTarget)
+    assert (try client.next_delivery(e, ticket)) is .Err(.Unavailable)
+    e.set_available(review.source(), true)?
+    let support = LocalChat { session: s, target: .GroupSupport(42) }
+    e.register(support, .None)?
+    e.set_available(support, false)?
+    assert (try client.dispatch(e, copy, 2, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    assert (try client.dispatch(e, decoded, 2, { _, _ => .Continue })) is .Err(.AlreadyExists)
+    assert (try client.next_delivery(e, ticket)) is .Err(.AlreadyExists)
+    assert client.unsubscribe(ticket)? == 1
+    assert (try e.register_business_link(review, review.source(), review.chat(), joined)) is .Err(.AlreadyExists)
+    assert e.item(review.source(), 7)? == received_source()
+    let _ = client.finish(mut e)?
+}

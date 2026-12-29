@@ -1,0 +1,218 @@
+namespace vena_core
+
+/// Fingerprints of the first source's visible text and mention bindings,
+/// and of the bindings still present on this row. Neither is authority
+/// to use the group or to reconstruct a mention.
+@derive(Eq, std.Json)
+pub struct ForwardMentions {
+    priv source: str
+    priv retained: Option<str>
+}
+
+// Display names are mutable and are not part of MemberRecord's identity.
+// Bind them to the current full roster, including the local membership.
+@derive(Eq)
+priv struct MentionProfile {
+    member_id: i64
+    name: str
+}
+
+// Public visibility is independent of private support authorization.
+priv struct PublicMentionReview {
+    chat: LocalChat
+    revision: u64
+    names: Vec<MentionProfile>
+}
+
+priv fn same_public_names(engine: LocalEngine, chat: LocalChat, next: Option<PublicMentionReview>) -> bool {
+    for prior in engine.public_names {
+        if prior.chat != chat { continue }
+        let .Some(current) = next else { return false }
+        return prior.names == current.names
+    }
+    next is .None
+}
+
+priv fn install_public_names(mut engine: LocalEngine, chat: LocalChat, move review: Option<PublicMentionReview>) {
+    engine.public_names.retain { old => old.chat.session == chat.session && old.chat != chat }
+    match move review {
+        .Some(current) => engine.public_names.push(move current)
+        .None => {}
+    }
+}
+
+priv fn review_mention_profile(mut names: Vec<MentionProfile>, node: std.json.DocNode) fails { LocalError } {
+    let .Some(profile) = node.get("memberProfile") else { fail .InvalidItem }
+    if profile.get("displayName") is .Some(value) {
+        let .Some(name) = value.as_str() else { fail .InvalidItem }
+        if (try check_mention_label(name)) is .Err(_) { return }
+        names.push(MentionProfile { member_id: contact_id_field(node, "groupMemberId")?, name: file_digest(name) })
+    }
+}
+
+priv fn mention_profile_name(engine: LocalEngine, chat: LocalChat, id: i64) -> str fails { LocalError } {
+    for review in engine.public_names {
+        if review.chat != chat { continue }
+        if roster_revision(engine.state.chats[require_roster(engine, chat)?]) != review.revision { fail .StaleSession }
+        for entry in review.names {
+            if entry.member_id == id { return entry.name.clone() }
+        }
+        fail .Unavailable
+    }
+    for review in engine.support {
+        if review.group != chat { continue }
+        for entry in review.mention_names {
+            if entry.member_id != id { continue }
+            return entry.name.clone()
+        }
+    }
+    fail .Unavailable
+}
+
+@derive(Eq, std.Json)
+priv struct MentionKey {
+    label: str
+    member: str
+}
+
+priv struct MentionTarget {
+    key: MentionKey
+    display: str
+    local: bool
+    resolved: bool
+}
+
+@derive(Eq)
+priv struct MentionPlan {
+    source: str
+    retained: str
+    body: str
+    // When the file is missing, the core first converts a voice item
+    // to plain text, then applies any formatted caption rewrite to it.
+    fallback: str
+    fallback_retained: str
+    unresolved: bool
+}
+
+priv const MAX_MENTION_LABELS: u64 = 128
+
+priv fn check_mention_label(label: str) fails { LocalError } {
+    if label.len() > 512 { fail .LimitExceeded }
+    if label.is_empty() || label.trim() != label || label.starts_with("@") || label.starts_with("#") ||
+        label.contains("'") { fail .InvalidItem }
+    for ch in label.chars() { if ch < 32 || ch == 127 { fail .InvalidItem } }
+}
+
+priv fn mention_target(engine: LocalEngine, chat: LocalChat, label: str, value: std.json.DocNode)
+    -> MentionTarget fails { LocalError } {
+    check_mention_label(label)?
+    only_fields(value, ["memberId", "memberRef"])?
+    let token = contact_string(value, "memberId")?
+    if token.is_empty() || token.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+    let key = MentionKey { label: label.clone(), member: file_digest(token) }
+    let index = require_roster(engine, chat)?
+    let stored = engine.state.chats[index]
+    let .Some(data) = stored.metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let local = actor.member_fingerprint == key.member
+    let .Some(ref) = value.get("memberRef") else {
+        // A LEFT JOIN can leave an unknown token without a memberRef.
+        // An incomplete projection must not hide an existing member.
+        let .Some(roster) = stored.roster else { fail .Unavailable }
+        if local { fail .InvalidItem }
+        for row in roster.members { if row.fingerprint == key.member { fail .InvalidItem } }
+        for retired in roster.retired { if retired.fingerprint == key.member { fail .StaleSession } }
+        return MentionTarget { key, display: label.clone(), local, resolved: false }
+    }
+    only_fields(ref, ["groupMemberId", "displayName", "memberRole", "localAlias"])?
+    let id = contact_id_field(ref, "groupMemberId")?
+    let role = GroupRole.observed(contact_string(ref, "memberRole")?)?
+    let display = contact_string(ref, "displayName")?
+    check_mention_label(display)?
+    if ref.get("localAlias") is .Some(alias) && alias.as_str() is .None { fail .InvalidItem }
+    if local {
+        if actor.member_id != id || actor.role != role { fail .Unauthorized }
+    } else {
+        let peer = engine.saved_member(chat, id)?
+        if peer.fingerprint != key.member || peer.role != role || peer.blocked || peer.role == .Relay ||
+            member_state(peer.status) != .Current { fail .Unauthorized }
+    }
+    if mention_profile_name(engine, chat, id)? != file_digest(display) { fail .StaleSession }
+    MentionTarget { key, display, local, resolved: true }
+}
+
+priv fn mention_digest(body: str, move keys: Vec<MentionKey>) -> str {
+    keys.sort_by { a, b => a.label.cmp(b.label) }
+    file_digest("vena/mentions/${file_digest(body)}/${std.json.encode(keys)}")
+}
+
+// A literal @ in an observed ordinary message must stay literal. Manually
+// imported rows have no such observation until their source is reviewed.
+priv fn literal_mentions(chat: LocalChat, body: str) -> Option<ForwardMentions> {
+    if !(chat.target is .Group(_)) || !body.contains("@") { return .None }
+    .Some(ForwardMentions { source: mention_digest(body, []), retained: .None })
+}
+
+// Same-name numeric suffixes belong to the display disambiguator. They
+// are preserved until at least one display name in the item changes.
+priv fn current_mention(target: MentionTarget) -> bool {
+    if target.key.label == target.display { return true }
+    let prefix = "${target.display}_"
+    if !target.key.label.starts_with(prefix) { return false }
+    let suffix = target.key.label[prefix.len()..]
+    for ch in suffix.chars() { if ch < '0' || ch > '9' { return false } }
+    true
+}
+
+// Reading or recording a message only needs the original bindings.
+// Label expansion and fallback limits apply when planning a new copy.
+@derive(Copy)
+priv enum MentionUse { Observe, Forward }
+
+priv fn mention_plan(engine: LocalEngine, chat: LocalChat, row: LocalItem, record: std.json.DocNode, purpose: MentionUse)
+    -> Option<MentionPlan> fails { LocalError } {
+    let .Some(mentions) = record.get("mentions") else { fail .InvalidItem }
+    if !mentions.is_object() { fail .InvalidItem }
+    if mentions.len() == 0 {
+        if row.user_mention { fail .Unsupported }
+        return .None
+    }
+    let bound: u64 = if row.direction is .GroupReceived(_) | .ChannelReceived { 5 }
+        else if row.forwarded is .Some(_) { MAX_MENTION_LABELS } else { MAX_SEND_MENTIONS }
+    if mentions.len() > bound { fail .LimitExceeded }
+    let fields = mentions.fields()
+    let targets: Vec<MentionTarget> = []
+    let renamed = false
+    let self_mentioned = false
+    let unresolved = false
+    while fields.next(mentions) is .Some(field) {
+        let target = mention_target(engine, chat, field.key_str(), field.value)?
+        if row.forwarded is .None || row.direction is .GroupReceived(_) | .ChannelReceived {
+            for prior in targets { if prior.key.member == target.key.member { fail .InvalidItem } }
+        }
+        if purpose is .Forward && !current_mention(target) { renamed = true }
+        if target.local { self_mentioned = true }
+        if !target.resolved { unresolved = true }
+        targets.push(move target)
+    }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if contact_flag(meta, "userMention")? != row.user_mention ||
+        row.user_mention != (self_mentioned && row.direction is .GroupReceived(_) | .ChannelReceived) { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    let caption = file_text(message, "text")?
+    let (next, keys, offsets) = render_mentions(record, caption, targets, renamed)?
+    let original: Vec<MentionKey> = []
+    for target in move targets { original.push(move target.key) }
+    if row.direction == .GroupSent && row.forwarded is .None {
+        if visible_mentions(caption, original)? != offsets { fail .InvalidItem }
+    }
+    let source = mention_digest(row.text, move original)
+    let fallback = if renamed { next.clone() } else { row.text.clone() }
+    let body = if row.content == .Some(.Voice) {
+        attachment_text(.Voice, next, .Some(file_number(message, "duration")?))?
+    } else { next.clone() }
+    let retained = mention_digest(body, keys.clone())
+    let fallback_retained = mention_digest(fallback, move keys)
+    .Some(MentionPlan { source, retained, body, fallback, fallback_retained, unresolved })
+}

@@ -1,0 +1,116 @@
+namespace vena_core
+
+priv struct MessageOverride {
+    kind: str
+    text: str
+    message: std.json.Value
+}
+
+priv struct MessageOverlay {
+    index: u64
+    content: Option<MessageOverride> = .None
+    data: Option<str> = .None
+}
+
+// Allocate one private event copy only if an enter callback forwards a
+// replacement. Never change the source envelope, item identity or scope.
+priv struct MessagePipeline {
+    edited: Vec<ClientEvent> = []
+    remaining: u64 = MAX_HISTORY_RESPONSE_BYTES
+}
+
+pub fn ClientEvent.middleware_data(event: ClientEvent) -> Option<str> {
+    if event.overlay is .Some(view) { return view.data.clone() }
+    .None
+}
+
+pub fn ClientEvent.message_content(event: ClientEvent, index: u64) -> std.json.Value fails { LocalError } {
+    if index >= event.items.len() { fail .UnknownItem }
+    if event.overlay is .Some(view) && view.index == index && view.content is .Some(content) {
+        return content.message.clone()
+    }
+    let content = event.items[index].item.record.get("content") catch { _ => fail .InvalidItem }
+    content.get("msgContent") catch { _ => fail .InvalidItem }
+}
+
+priv fn failed_visit(result: HandlerResult) -> bool { result is .Failed | .Forward { .. } }
+
+priv fn layer_result(pipeline: MessagePipeline, original: ClientEvent, call: DispatchCall,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> HandlerResult {
+    if !pipeline.edited.is_empty() && pipeline.edited[0].overlay is .Some(_) {
+        return visit(pipeline.edited[0], call)
+    }
+    visit(original, call)
+}
+
+priv fn overlay_content(value: str) -> MessageOverride fails { LocalError } {
+    let doc = direct_document(value)?
+    let root = doc.root()
+    validate_welcome(root)?
+    MessageOverride {
+        kind: contact_string(root, "type")?, text: contact_string(root, "text")?, message: root.to_value()
+    }
+}
+
+priv fn forward_layer(mut pipeline: MessagePipeline, event: ClientEvent, index: u64,
+    content: Option<str>, data: Option<str>) fails { LocalError } {
+    if content is .None && data is .None { fail .InvalidRequest }
+    let view = MessageOverlay { index }
+    if !pipeline.edited.is_empty() && pipeline.edited[0].overlay is .Some(current) { view = current.clone() }
+    if content is .Some(value) {
+        if value.len() > 65536 || value.len() > pipeline.remaining { fail .LimitExceeded }
+        pipeline.remaining -= value.len()
+        view.content = .Some(overlay_content(value)?)
+    }
+    if data is .Some(fields) {
+        if fields.len() > 65536 || fields.len() > pipeline.remaining { fail .LimitExceeded }
+        pipeline.remaining -= fields.len()
+        let doc = direct_document(fields)?
+        if !doc.root().is_object() { fail .InvalidItem }
+        view.data = .Some(fields.clone())
+    }
+    if pipeline.edited.is_empty() { pipeline.edited.push(event.clone()) }
+    pipeline.edited[0].overlay = .Some(move view)
+}
+
+// Each layer sees its own input on the way out. A command is parsed once
+// from the original message before handler selection and middleware.
+priv fn invoke_message(mut pipeline: MessagePipeline, mut report: DispatchReport, layers: Vec<u64>, event: ClientEvent,
+    index: u64, id: u64, command: Option<ParsedCommand>, visit: (ClientEvent, DispatchCall) -> HandlerResult) {
+    let entered: u64 = 0
+    let changes: Vec<(u64, Option<MessageOverlay>)> = []
+    for layer in layers {
+        let result = layer_result(pipeline, event, .Enter { id: layer, index }, visit)
+        if result is .Skip { break }
+        if result is .Failed {
+            report.failures += 1
+            break
+        }
+        if result is .Forward { content, data } {
+            let prior: Option<MessageOverlay> = if pipeline.edited.is_empty() { .None } else { pipeline.edited[0].overlay.clone() }
+            if (try forward_layer(mut pipeline, event, index, content, data)) is .Err(_) {
+                report.failures += 1
+                break
+            }
+            changes.push((entered, prior))
+        }
+        entered += 1
+    }
+    if entered == layers.len() {
+        report.invoked += 1
+        let call = DispatchCall.Invoke { id, index, command: command.clone() }
+        if failed_visit(layer_result(pipeline, event, call, visit)) { report.failures += 1 }
+    } else { report.suppressed += 1 }
+    while entered > 0 {
+        entered -= 1
+        if !changes.is_empty() && changes[changes.len() - 1].0 == entered {
+            let .Ok((_, prior)) = try changes.pop() else {
+                report.failures += 1
+                break
+            }
+            pipeline.edited[0].overlay = move prior
+        }
+        let leave = DispatchCall.Leave { id: layers[entered], index }
+        if failed_visit(layer_result(pipeline, event, leave, visit)) { report.failures += 1 }
+    }
+}

@@ -1,8 +1,19 @@
-# Generated commands
+# Python 7.1.3 command templates
 
 [SDK map](README.md) · [Format notation](syntax.md) · [Helper behavior](helpers.md) · [Responses](messages.md#responses)
 
-The 75 entries follow CC source order. Each gives the declared inputs, local text template and full response union. The source link opens the input declaration, followed by its serializer and response alias. Network labels come from the generator. A question mark on a key means optional. Brackets, braces and conditions in templates are [notation](syntax.md), never literal delimiters to send.
+The 75 entries below follow the pinned `CC` module in source order. Each entry preserves the input, local text template, response union and helper association. The generator supplies the network label. A question mark marks an optional key. Read brackets, braces and conditions as [template notation](syntax.md).
+
+**To find the Vena implementation**, consult the [75-command comparison](../compatibility.md#capability-map). The current library has a small set of separate entry points.
+
+| Goal | Entry point and limit |
+| --- | --- |
+| Read history | [`HistoryRequest.command` and `decode`](../../src/engine/history.blood) work on supplied values. [`LocalEngine.history`](../../src/engine/local_history.blood) executes an authorized query. |
+| Prepare controller text | [Connections](../../src/connections/connections.blood), [group actions](../../src/groups/group_roles.blood), [service replies](../../src/client/client_services.blood) and [file decisions](../../src/files/file_actions.blood) cover selected forms. Formatting has no remote effect. |
+| Apply settings | [Profile and address commands](../../src/profiles/profile_commands.blood) and [chat metadata changes](../../src/chats/metadata_changes.blood) consume supplied results. A generic acknowledgment needs a follow-up read. |
+| Review a connection | [Plans](../independent.md#connection-plans) require an exact link. [Preparation](../independent.md#prepared-connections) covers basic profiles, direct text and public groups. [Decision handles](../independent.md#contact-observations-and-decisions) expire with their lease. [Reconciliation](../independent.md#recovering-direct-contact-decisions) requires a new receiver. |
+| Prepare and apply direct text | [Batches](../../src/messages/direct/text_batch.blood) can include a [quote](../../src/messages/direct/text_quote.blood). [Edits](../../src/messages/edits/text_edit.blood) apply a supplied result to one reviewed row. [`decode_send`](../../src/client/client_events.blood) checks one target without writing. |
+| Run raw text | The [local allowlist](../independent.md#local-raw-operations) is exhaustive. A template below does not make a command executable in Vena. |
 
 | Jump to the first command in a family | Scope |
 | --- | --- |
@@ -24,6 +35,8 @@ Returns [userContactLinkCreated](messages.md#response-usercontactlinkcreated), [
 
 ChatApi · [`api_create_user_address`](helpers.md#addresses)
 
+**Vena** requires a confirmed missing address. [Creation](../../src/profiles/profile_results.blood) saves the link pending a fresh read.
+
 ## APIDeleteMyAddress
 
 [L27](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L27) · Network usage background · `userId: int` (int64)
@@ -33,6 +46,8 @@ ChatApi · [`api_create_user_address`](helpers.md#addresses)
 Returns [userContactLinkDeleted](messages.md#response-usercontactlinkdeleted), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_delete_user_address`](helpers.md#addresses)
+
+**Vena** checks the [returned user](../../src/profiles/profile_results.blood) without a public address before saving deletion.
 
 ## APIShowMyAddress
 
@@ -44,6 +59,8 @@ Returns [userContactLink](messages.md#response-usercontactlink), [chatCmdError](
 
 ChatApi · [`api_get_user_address`](helpers.md#addresses)
 
+**Vena** accepts a [full address record](../../src/profiles/address_fields.blood) or the specific outer missing-link error. A missing result immediately after creation cannot clear the saved link.
+
 ## APISetProfileAddress
 
 [L51](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L51) · Network usage interactive · `userId: int` (int64) · `enable: bool`
@@ -53,6 +70,8 @@ ChatApi · [`api_get_user_address`](helpers.md#addresses)
 Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProfileNoChange](messages.md#response-userprofilenochange), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_set_profile_address`](helpers.md#addresses)
+
+**Vena** [prefers the short link](../../src/profiles/profile_commands.blood) when enabling. An unchanged toggle yields a zero summary.
 
 ## APISetUserDomain
 
@@ -74,7 +93,11 @@ Returns [userContactLinkUpdated](messages.md#response-usercontactlinkupdated), [
 
 ChatApi · [`api_set_address_settings`](helpers.md#addresses)
 
+**Vena** checks [business, incognito, chat layout and supported reply fields](../../src/profiles/address_fields.blood) against the supplied address.
+
 ## APISendMessages
+
+**Vena** prepares [direct text batches](../independent.md#direct-text-batches) with [one optional text, link or media quote](../independent.md#quoted-direct-replies) and an optional [positive TTL](../independent.md#timed-direct-messages). `apply_text` saves only complete matching [results](messages.md#response-newchatitems). [Partial reconciliation](../independent.md#partial-direct-results) requires explicit error pairing and a unique match. [Private support text](../independent.md#private-support) requires a reviewed roster and checks the full scope on each result. A [separate attachment path](../independent.md#outgoing-attachments) handles batches of files, images, video and voice with an exact direct, group or support target. Direct attachments support one quoted reply and explicit or inherited timers. [Mixed batches](../independent.md#mixed-message-batches) combine text and media in direct chats, [ordinary groups](../independent.md#ordinary-group-sends) and reviewed support threads. [Direct](../independent.md#outgoing-direct-links) and [ordinary group links](../independent.md#outgoing-group-link-previews) accept supplied previews with optional page, image or video content. Ordinary group text, links and media require a fresh member list and separate checks for voice, other files and restricted links. [Raw preparation](../../src/commands/raw_messages.blood) requires separate approval of every file. [Partial attachment results](../independent.md#partial-attachment-results) need a paired error list. [Composed mentions](../independent.md#composing-group-mentions) bind up to three selected members per ordinary or public group item. [Public groups and channels](../independent.md#posting-to-public-groups-and-channels) require a sender choice. Vena supports the signing request flag and checks supplied status. Signature generation and verification, live mode and submission remain open. [Note creation](../independent.md#local-notes) shares the batch checks and uses the separate native `APICreateChatItems` command.
 
 [L94](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L94) · Network usage background · `sendRef: ChatRef` → [ChatRef](records.md#chatref) · `liveMessage: bool` · `ttl?: int` (int) · `signMessages: bool` · `composedMessages: list[ComposedMessage]` (non-empty) → [ComposedMessage](records.md#composedmessage)
 
@@ -86,6 +109,8 @@ ChatApi · [`api_send_messages`](helpers.md#messages-and-files)
 
 ## APIUpdateChatItem
 
+**Vena** supports [non-live edits of eligible outgoing direct text](../independent.md#direct-text-edits), including a reply with its original quote. [Direct link edits](../independent.md#direct-link-edits) can change the preview alone or switch between text and a link while preserving the original quote. [Sent direct captions](../independent.md#direct-attachment-captions) require a current clock and the same transfer, kind, preview and duration. A supplied result must match the requested operation and reviewed row. [Previous bodies](../independent.md#retained-edit-history) survive reopen. [Editable notes](../independent.md#note-edits-and-versions) allow text or caption changes without a direct age window. The original media must match. [Ordinary group edits](../independent.md#ordinary-group-edits) cover original sent text, [links](../independent.md#sent-group-link-edits) and captions with a reviewed actor, shared ID and exact mentions. Private support and public post changes, live mode and submission remain open.
+
 [L110](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L110) · Network usage background · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `chatItemId: int` (int64) · `liveMessage: bool` · `updatedMessage: UpdatedMessage` → [UpdatedMessage](records.md#updatedmessage)
 
 `/_update item {ref:chatRef} {chatItemId}[ live=on?liveMessage] json {json:updatedMessage}`
@@ -95,6 +120,8 @@ Returns [chatItemUpdated](messages.md#response-chatitemupdated), [chatItemNotCha
 ChatApi · [`api_update_chat_item`](helpers.md#messages-and-files)
 
 ## APIDeleteChatItem
+
+**Vena** prepares [direct text, link and attachment deletion](../independent.md#direct-deletion). Supplied results can remove or mark rows and identify missing IDs. A [marked link](../independent.md#deleting-direct-links) retains its preview and saved reactions. A mark stops unfinished local jobs and keeps the latest caption. Removal retires the item and any file ID. The history mode fails for a direct chat. [Folder removal](../independent.md#note-removal) is permanent under every SDK token. Use `prepare_note_removal` to explicitly select a mode other than `internal`.
 
 [L125](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L125) · Network usage background · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `chatItemIds: list[int]` (int64, non-empty) · `deleteMode: CIDeleteMode` → [CIDeleteMode](variants.md#cideletemode)
 
@@ -115,6 +142,8 @@ Returns [chatItemsDeleted](messages.md#response-chatitemsdeleted), [chatCmdError
 ChatApi · [`api_delete_member_chat_item`](helpers.md#messages-and-files)
 
 ## APIChatItemReaction
+
+**Vena** prepares [direct reactions](../independent.md#direct-reactions) on text, links and attachments with caller-supplied permission. It validates the returned actor, message, quote, any link preview or file metadata, emoji and counts. An [incoming reaction](../../src/messages/direct/received_reaction.blood) uses a separate receiver review.
 
 [L152](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L152) · Network usage background · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `chatItemId: int` (int64) · `add: bool` · `reaction: MsgReaction` → [MsgReaction](variants.md#msgreaction)
 
@@ -146,6 +175,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 ## ReceiveFile
 
+**Vena** checks [relay consent and the local destination](../../src/files/file_actions.blood) for a journaled offer. [Timed direct offers](../../src/files/file_timing.blood) require a supplied clock. The [transient formatter](../../src/files/incoming_file.blood) exposes encryption and inline switches for untimed offers without a journal entry. Neither starts a transfer.
+
 [L195](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L195) · Network usage no · `fileId: int` (int64) · `userApprovedRelays: bool` · `storeEncrypted?: bool` · `fileInline?: bool` · `filePath?: str`
 
 `/freceive {fileId}[ approved_relays=on?userApprovedRelays][ encrypt={switch:storeEncrypted}][ inline={switch:fileInline}][ {filePath}]`
@@ -155,6 +186,8 @@ Returns [rcvFileAccepted](messages.md#response-rcvfileaccepted), [rcvFileAccepte
 ChatApi · [`api_receive_file`](helpers.md#messages-and-files)
 
 ## CancelFile
+
+**Vena** marks [cancellation pending](../../src/files/file_actions.blood) before exposing command text. It checks the matching [sent or received result](../../src/files/file_events.blood) separately. A failed command or lost reply still requires reconciliation.
 
 [L211](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L211) · Network usage background · `fileId: int` (int64)
 
@@ -174,6 +207,8 @@ Returns [sentGroupInvitation](messages.md#response-sentgroupinvitation), [chatCm
 
 ChatApi · [`api_add_member`](helpers.md#groups-and-links)
 
+**Vena** checks the [contact and target](../../src/groups/invitations/group_invitations.blood), including a supplied shared group when required. A [matched result](../../src/groups/invitations/invitation_results.blood) saves the association and requires a new member list.
+
 ## APIAddMemberViaGroup
 
 [L240](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L240) · Network usage interactive · `groupId: int` (int64) · `viaGroupId: int` (int64) · `groupMemberId: int` (int64) · `memberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole)
@@ -183,6 +218,8 @@ ChatApi · [`api_add_member`](helpers.md#groups-and-links)
 Returns [sentGroupInvitationViaGroup](messages.md#response-sentgroupinvitationviagroup), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_add_member_via_group`](helpers.md#groups-and-links)
+
+**Vena** checks both [reviewed groups](../independent.md#group-invitations-and-membership) and the source member's connection. The returned member has a separate identity in the target.
 
 ## APIJoinGroup
 
@@ -194,6 +231,8 @@ Returns [userAcceptedGroupSent](messages.md#response-useracceptedgroupsent), [ch
 
 ChatApi · [`api_join_group`](helpers.md#groups-and-links)
 
+**Vena** requires a [registered invitation](../../src/groups/invitations/incoming_invitation.blood) and a fresh host observation. A [matching acceptance](../../src/groups/invitations/group_transition.blood) preserves the reviewed notification setting. The actor still needs active membership for group actions.
+
 ## APIAcceptMember
 
 [L267](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L267) · Network usage background · `groupId: int` (int64) · `groupMemberId: int` (int64) · `memberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole)
@@ -203,6 +242,8 @@ ChatApi · [`api_join_group`](helpers.md#groups-and-links)
 Returns [memberAccepted](messages.md#response-memberaccepted), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_accept_member`](helpers.md#groups-and-links)
+
+**Vena** checks [roster authority](../../src/groups/group_roles.blood) and [distinguishes pending review](../../src/groups/member_results.blood) from admission. The same response handler covers role changes, blocking and removals below.
 
 ## APIMembersRole
 
@@ -244,6 +285,8 @@ Returns [leftMemberUser](messages.md#response-leftmemberuser), [chatCmdError](me
 
 ChatApi · [`api_leave_group`](helpers.md#groups-and-links)
 
+**Vena** checks [pending group and support work](../../src/groups/invitations/group_transition.blood) before accepting a departure. Public history remains available. Leaving revokes [private support access](../independent.md#private-support). [Channel relay departure](../independent.md#channel-relay-management) also requires the supplied rejected status.
+
 ## APIListMembers
 
 [L335](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L335) · Network usage no · `groupId: int` (int64)
@@ -253,6 +296,8 @@ ChatApi · [`api_leave_group`](helpers.md#groups-and-links)
 Returns [groupMembers](messages.md#response-groupmembers), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_list_members`](helpers.md#groups-and-links)
+
+**Vena** [reviews a supplied list](../../src/groups/roster_reads.blood) against an existing public group. The local [raw executor](../../src/commands/raw_commands.blood) reads only the saved review. A complete list under a bound user can also populate [session-only support summaries](../../src/groups/support/support_review.blood).
 
 ## APICreateMemberContact
 
@@ -264,6 +309,8 @@ Returns [newMemberContact](messages.md#response-newmembercontact), [chatCmdError
 
 ChatApi · [`api_create_member_contact`](helpers.md#users-and-member-contacts)
 
+**Vena** [reserves creation](../../src/groups/member_contacts/member_chat.blood) against the bound user, group and member. The [response](../../src/groups/member_contacts/member_chat_results.blood) contains the previous member record. Check the assignment against a fresh roster and direct inspection before sending.
+
 ## APISendMemberContactInvitation
 
 [L360](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L360) · Network usage background · `contactId: int` (int64) · `msgContent_?: MsgContent` → [MsgContent](variants.md#msgcontent)
@@ -273,6 +320,8 @@ ChatApi · [`api_create_member_contact`](helpers.md#users-and-member-contacts)
 Returns [newMemberContactSentInv](messages.md#response-newmembercontactsentinv), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_send_member_contact_invitation`](helpers.md#users-and-member-contacts)
+
+**Vena** [formats no message or structured content](../../src/groups/member_contacts/member_message.blood) and also accepts the helper's plain text form. A sent result checks both chats and the member. The [core handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3433-L3447) sends before recording the flag, so a false flag cannot clear an unresolved attempt.
 
 ## APINewGroup
 
@@ -284,6 +333,8 @@ Returns [groupCreated](messages.md#response-groupcreated), [chatCmdError](messag
 
 ChatApi · [`api_new_group`](helpers.md#groups-and-links)
 
+**Vena** [checks the supplied creation result](../../src/groups/group_creation.blood) against the active user, creator profile and ordinary group settings. The [core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4363-L4372) creates a different member profile when incognito is enabled. Public group metadata needs a separate operation.
+
 ## APINewPublicGroup
 
 [L387](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L387) · Network usage interactive · `userId: int` (int64) · `incognito: bool` · `relayIds: list[int]` (int64, non-empty) · `groupProfile: GroupProfile` → [GroupProfile](records.md#groupprofile)
@@ -291,6 +342,8 @@ ChatApi · [`api_new_group`](helpers.md#groups-and-links)
 `/_public group {userId}[ incognito=on?incognito] {csv:relayIds} {json:groupProfile}`
 
 Returns [publicGroupCreated](messages.md#response-publicgroupcreated), [publicGroupCreationFailed](messages.md#response-publicgroupcreationfailed), [chatCmdError](messages.md#response-chatcmderror)
+
+**Vena** checks [the creator, link and ordered relay rows](../../src/channels/public_group_creation.blood). A failure report cannot register a chat. A separate member list is required before channel actions.
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
@@ -302,6 +355,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 Returns [groupRelays](messages.md#response-grouprelays), [chatCmdError](messages.md#response-chatcmderror)
 
+**Vena** checks [relay summaries](../../src/channels/channel_relays.blood) against the current roster. Only the owner sees selected settings.
+
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIAddGroupRelays
@@ -312,6 +367,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 Returns [groupRelaysAdded](messages.md#response-grouprelaysadded), [groupRelaysAddFailed](messages.md#response-grouprelaysaddfailed), [chatCmdError](messages.md#response-chatcmderror)
 
+**Vena** compares [the complete result](../../src/channels/relay_addition.blood) with the reviewed owner link, prior relay list and requested IDs. After an error or a reported missing reply, refresh before attempting another addition.
+
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIAllowRelayGroup
@@ -321,6 +378,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 `/_relay allow #{groupId}`
 
 Returns [relayGroupAllowed](messages.md#response-relaygroupallowed), [chatCmdError](messages.md#response-chatcmderror)
+
+**Vena** requires a [rejected relay that has left](../../src/channels/relay_allowance.blood). A reported inactive status does not restore membership.
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
@@ -334,6 +393,8 @@ Returns [groupUpdated](messages.md#response-groupupdated), [chatCmdError](messag
 
 ChatApi · [`api_update_group_profile`](helpers.md#groups-and-links)
 
+**Vena** requires an active owner and [compares the requested profile](../../src/groups/group_update.blood) with `toGroup.groupProfile`, effective preferences and the reviewed original. The event of the same name uses a different signature field. [Public replacements](../independent.md#channel-profile-updates) require the same public identity and link. The separate access command is core-only.
+
 ## APIVerifyGroupDomain
 
 [L452](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L452) · Network usage interactive · `groupId: int` (int64)
@@ -341,6 +402,8 @@ ChatApi · [`api_update_group_profile`](helpers.md#groups-and-links)
 `/_verify domain #{groupId}`
 
 Returns [groupDomainVerified](messages.md#response-groupdomainverified)
+
+**Vena** prepares the [domain request](../../src/channels/channel_queries.blood) and compares a supplied report to the reviewed group, link and claim. It performs no domain verification.
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
@@ -354,6 +417,8 @@ Returns [groupLinkCreated](messages.md#response-grouplinkcreated), [chatCmdError
 
 ChatApi · [`api_create_group_link`](helpers.md#groups-and-links)
 
+**Vena** checks the [active administrator or owner](../../src/groups/links/group_links.blood) of an ordinary group, initial role, group and returned invitation. The [raw form](raw.md) can omit the role and defaults to member.
+
 ## APIGroupLinkMemberRole
 
 [L480](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L480) · Network usage no · `groupId: int` (int64) · `memberRole: GroupMemberRole` → [GroupMemberRole](variants.md#groupmemberrole)
@@ -363,6 +428,8 @@ ChatApi · [`api_create_group_link`](helpers.md#groups-and-links)
 Returns [groupLink](messages.md#response-grouplink), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_set_group_link_member_role`](helpers.md#groups-and-links)
+
+**Vena** requires a current link and admin or owner authority in an ordinary group. Only a reviewed owner can manage the advertised channel link. The [result](../../src/groups/links/group_link_results.blood) must preserve the link identity, database number, short string and flags.
 
 ## APIDeleteGroupLink
 
@@ -374,6 +441,8 @@ Returns [groupLinkDeleted](messages.md#response-grouplinkdeleted), [chatCmdError
 
 ChatApi · [`api_delete_group_link`](helpers.md#groups-and-links)
 
+**Vena** records [pending confirmation](../independent.md#group-links) because the response omits the link identifier. Inspect again to observe absence or a surviving link. Report [a lost reply](../../src/groups/links/group_link_errors.blood) before any retry.
+
 ## APIGetGroupLink
 
 [L505](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L505) · Network usage no · `groupId: int` (int64)
@@ -383,6 +452,8 @@ ChatApi · [`api_delete_group_link`](helpers.md#groups-and-links)
 Returns [groupLink](messages.md#response-grouplink), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_get_group_link`](helpers.md#groups-and-links)
+
+**Vena** checks [the link record](records.md#grouplink), including replacement after deletion. A matching [store error](../../src/groups/links/group_link_errors.blood) can establish absence on this request. Other errors preserve uncertainty. On a [conflict](../independent.md#group-links), refresh the affected observations and inspect again.
 
 ## APIAddContact
 
@@ -395,6 +466,8 @@ Returns [invitation](messages.md#response-invitation), [chatCmdError](messages.m
 ChatApi · [`api_create_link`](helpers.md#connections)
 
 ## APIConnectPlan
+
+**Vena** covers three resolve modes and [all nested plan states](../../src/connections/connection_plan_tests.blood). [Name plans](../independent.md#reported-name-plans) have a separate read-only result. Either request accepts a [supplied owner signature](../independent.md#link-owner-reports). Preparation requires an unsigned literal match. No independent resolution or signature verification runs here.
 
 [L533](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L533) · Network usage interactive · `userId: int` (int64) · `connectTarget?: str` · `resolveMode: PlanResolveMode` → [PlanResolveMode](variants.md#planresolvemode) · `linkOwnerSig?: LinkOwnerSig` → [LinkOwnerSig](records.md#linkownersig)
 
@@ -426,6 +499,8 @@ ChatApi · [`api_connect_active_user`](helpers.md#connections)
 
 ## APIPrepareContact
 
+**Vena** checks [short-link contact and group data](../../src/connections/link_preparation.blood) against an explicitly supplied successful plan. [Contact profiles](../independent.md#prepared-contact-profiles) have distinct invitation, address and business-group result checks for [eight welcome types](../independent.md#prepared-welcome-messages) and [reported badges](../independent.md#contact-badge-observations). Ordinary group links support [rich profiles](../../src/groups/group_profile.blood). Badge and domain verification remain open.
+
 [L584](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L584) · Network usage no · `userId: int` (int64) · `connLink: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink) · `verifiedDomain?: str` · `contactSLinkData: ContactShortLinkData` → [ContactShortLinkData](records.md#contactshortlinkdata)
 
 `/_prepare contact {userId} {link:connLink}[ domain={verifiedDomain}] {json:contactSLinkData}`
@@ -435,6 +510,8 @@ Returns [newPreparedChat](messages.md#response-newpreparedchat), [chatCmdError](
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIPrepareGroup
+
+**Vena** checks [ordinary group profiles](../../src/groups/group_profile.blood) and [public link data](../independent.md#prepared-public-links). It compares the direct setting, public identity, relay mode, optional public count and welcome direction. Advertised relay tokens stay outside the command. Verified domains remain unavailable.
 
 [L599](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L599) · Network usage no · `userId: int` (int64) · `connLinkContact: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink) · `direct: bool` · `verifiedDomain?: str` · `groupSLinkData: GroupShortLinkData` → [GroupShortLinkData](records.md#groupshortlinkdata)
 
@@ -476,6 +553,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 ## APIAcceptContact
 
+**Vena** binds [acceptance and rejection](../../src/contacts/contact_requests.blood) to a reviewed direct request. A separate matching connected event is required for explicit registration. [Business acceptance](../independent.md#incoming-business-requests) arrives through a different event with no request ID.
+
 [L658](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L658) · Network usage interactive · `contactReqId: int` (int64)
 
 `/_accept {contactReqId}`
@@ -486,6 +565,8 @@ ChatApi · [`api_accept_contact_request`](helpers.md#connections)
 
 ## APIRejectContact
 
+**Vena** checks the rejection receipt against the [saved reservation](../../src/contacts/contact_decision_state.blood). The generated command omits `notify`. A missing contact in a later list cannot confirm rejection.
+
 [L670](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L670) · Network usage no · `contactReqId: int` (int64) · `notify: bool`
 
 `/_reject {contactReqId}`
@@ -495,6 +576,8 @@ Returns [contactRequestRejected](messages.md#response-contactrequestrejected), [
 ChatApi · [`api_reject_contact_request`](helpers.md#connections)
 
 ## APIListContacts
+
+**Vena** reads [contact lists and registered contact details](../../src/contacts/contact_reads.blood) without changing chat authorization. A [separately paired list](../../src/contacts/contact_recovery.blood) can record a ready contact for an outstanding acceptance.
 
 [L686](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L686) · Network usage no · `userId: int` (int64)
 
@@ -514,6 +597,8 @@ Returns [groupsList](messages.md#response-groupslist), [chatCmdError](messages.m
 
 ChatApi · [`api_list_groups`](helpers.md#chats-and-custom-data)
 
+**Vena** projects [group lists](../../src/chats/metadata_reads.blood) without granting access. Saving the user's membership requires an explicit registered group.
+
 ## APIGetChats
 
 [L712](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L712) · Network usage no · `userId: int` (int64) · `pendingConnections: bool` · `pagination?: PaginationByTime` → [PaginationByTime](variants.md#paginationbytime) · `query: ChatListQuery` → [ChatListQuery](variants.md#chatlistquery)
@@ -525,6 +610,8 @@ Returns [apiChats](messages.md#response-apichats), [chatCmdError](messages.md#re
 ChatApi · [`api_get_chats`](helpers.md#chats-and-custom-data)
 
 ## APIGetChat
+
+**Vena** covers all 25 target and pagination pairs in the [formatter and decoder](../../src/engine/history_tests.blood), [engine](../../src/engine/local_history_tests.blood) and [raw path](../../src/commands/raw_commands_tests.blood). Check the [execution restrictions](../local-engine.md#history-selection) before combining scope, search and content. [Reviewed support reads](../../src/groups/support/support_access.blood) also bind user, actor, group settings and the selected member.
 
 [L727](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L727) · Network usage no · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `contentTag?: MsgContentTag` → [MsgContentTag](variants.md#msgcontenttag) · `chatPagination: ChatPagination` → [ChatPagination](variants.md#chatpagination) · `search?: str`
 
@@ -542,6 +629,8 @@ ChatApi · [`api_get_chat`](helpers.md#chats-and-custom-data)
 
 Returns [itemsReadForChat](messages.md#response-itemsreadforchat), [chatCmdError](messages.md#response-chatcmderror)
 
+**Vena** checks the exact local scope before changing selected [read markers](../../src/engine/local_history.blood). The [group result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1337-L1348) lacks a support scope. A [whole-thread support read](../independent.md#private-support-results) uses a separate core command and checks the returned member.
+
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIContactInfo
@@ -554,7 +643,11 @@ Returns [contactInfo](messages.md#response-contactinfo), [chatCmdError](messages
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
+**Vena** can [refresh inherited permissions](../independent.md#refreshing-inherited-permissions) for a registered contact using a supplied result bound to the reviewed contact and active profile.
+
 ## APIGetChatItemInfo
+
+**Vena** reads [supplied versions for direct text](../independent.md#direct-item-versions), [link versions](../independent.md#direct-link-edits), [direct attachment captions](../independent.md#direct-attachment-captions) and [note bodies and captions](../independent.md#note-edits-and-versions). [Explicit recording](../../src/messages/edits/direct_history.blood) checks observed bodies before filling missing history. Text-only versions retain known previews. A [missing direct link](../../src/messages/links/missing_link_edit_tests.blood) requires two matching observations of the full current message. [Reading a forwarded original](../../src/messages/forwarding/forward_info.blood) needs both chats and a matching identity. A [direct link copy](../independent.md#forwarding-direct-links) keeps its full version after the source changes. [Copies in ordinary groups](../independent.md#forwarding-direct-links-into-ordinary-groups) also carry any supplied member statuses. [Group mentions](../independent.md#forwarding-group-mentions) must match the original binding, including after a display name change. A direct, [public group or channel](../independent.md#forwarding-from-public-groups-and-channels) or [ordinary group original](../independent.md#forwarding-from-ordinary-groups) can have a [copy in a local folder](../independent.md#forwarding-notes). [Forwarded media](../independent.md#forwarded-media-originals) also require an original transfer ID in the saved fingerprint. The result includes both rows and the copy’s server count. A [sent group read](../independent.md#ordinary-group-item-details) checks one synthetic version for an unedited item or the full history of a reviewed edit and decodes optional per-member observations. [Direct edit checks](../independent.md#checking-delayed-direct-edits) bind a separate event to the stored row, contact and clock. [Missing direct edits](../independent.md#direct-edits-without-a-local-original) require matching contact and item observations before insertion. [Received group checks](../independent.md#checking-delayed-group-edits) pair a supplied update with the latest item and ordered versions. [Received group links](../independent.md#received-group-link-edits) retain known previews and distinguish unseen text projections. [Missing group originals](../independent.md#group-edits-without-a-local-original) require two matching observations of the same member, item, current mentions and any media. [Group link recovery](../independent.md#recovering-group-link-edits) checks the full current preview separately from the rendered versions. Recovery of [direct](../independent.md#recovering-direct-captions) and [group captions](../independent.md#recovering-group-captions) requires an explicit file limit when the item includes an invitation. [Raw preparation](../../src/commands/raw_forward.blood) requires a current receiver. The raw local query returns only the stored row.
 
 [L767](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L767) · Network usage no · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `chatItemId: int` (int64)
 
@@ -584,6 +677,8 @@ Returns [cmdOk](messages.md#response-cmdok), [chatCmdError](messages.md#response
 
 ChatApi · [`api_set_group_custom_data`](helpers.md#chats-and-custom-data)
 
+**Vena** requires a public group, a current membership observation and a [matching read after success](../../src/chats/metadata_changes.blood).
+
 ## APISetContactCustomData
 
 [L806](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L806) · Network usage no · `contactId: int` (int64) · `customData?: dict[str, object]`
@@ -593,6 +688,8 @@ ChatApi · [`api_set_group_custom_data`](helpers.md#chats-and-custom-data)
 Returns [cmdOk](messages.md#response-cmdok), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_set_contact_custom_data`](helpers.md#chats-and-custom-data)
+
+**Vena** checks the [reviewed contact](../../src/chats/metadata_changes.blood) again after acknowledgment. Clearing differs from saving `{}`.
 
 ## APISetUserAutoAcceptMemberContacts
 
@@ -604,7 +701,11 @@ Returns [cmdOk](messages.md#response-cmdok), [chatCmdError](messages.md#response
 
 ChatApi · [`api_set_auto_accept_member_contacts`](helpers.md#chats-and-custom-data)
 
+**Vena** checks the active user and [confirms the requested switch](../../src/profiles/profile_accept.blood) in a fresh roster.
+
 ## APISetUserAutoAcceptGroupInvitations
+
+**Vena** uses the same [confirmation read](../../src/profiles/profile_accept.blood) for this switch. The generated command has no dedicated Python helper.
 
 [L832](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L832) · Network usage no · `userId: int` (int64) · `onOff: bool`
 
@@ -624,6 +725,8 @@ Returns [activeUser](messages.md#response-activeuser), [chatCmdError](messages.m
 
 ChatApi · [`api_get_active_user`](helpers.md#users-and-member-contacts)
 
+**Vena** checks the [active result](../independent.md#read-users) against local selection. Only the outer no-active-user error represents absence on first use.
+
 ## CreateActiveUser
 
 [L860](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L860) · Network usage no · `newUser: NewUser` → [NewUser](records.md#newuser)
@@ -633,6 +736,8 @@ ChatApi · [`api_get_active_user`](helpers.md#users-and-member-contacts)
 Returns [activeUser](messages.md#response-activeuser), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_create_active_user`](helpers.md#users-and-member-contacts)
+
+**Vena** prepares the [helper defaults](../../src/users/user_creation.blood) with optional display and full names. A supplied success adds an active ID while stopped. Rich profiles and native provisioning remain open.
 
 ## ListUsers
 
@@ -644,6 +749,8 @@ Returns [usersList](messages.md#response-userslist), [chatCmdError](messages.md#
 
 ChatApi · [`api_list_users`](helpers.md#users-and-member-contacts)
 
+**Vena** checks the [complete provisioned roster](../../src/users/user_reads.blood) and limits inactive hidden entries to their local user ID.
+
 ## APISetActiveUser
 
 [L884](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L884) · Network usage no · `userId: int` (int64) · `viewPwd?: str`
@@ -653,6 +760,8 @@ ChatApi · [`api_list_users`](helpers.md#users-and-member-contacts)
 Returns [activeUser](messages.md#response-activeuser), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_set_active_user`](helpers.md#users-and-member-contacts)
+
+**Vena** requires the [reviewed target and next active order](../../src/users/user_activation.blood) in a supplied success. A receiver blocks switching. The formatter accepts a view password. Vena cannot verify it.
 
 ## APIDeleteUser
 
@@ -664,6 +773,8 @@ Returns [cmdOk](messages.md#response-cmdok), [chatCmdError](messages.md#response
 
 ChatApi · [`api_delete_user`](helpers.md#users-and-member-contacts)
 
+**Vena** prepares [approved removals](../independent.md#remove-a-local-profile) and verifies the surviving roster before local changes. The queue flag is formatted only.
+
 ## APIUpdateProfile
 
 [L911](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L911) · Network usage background · `userId: int` (int64) · `profile: Profile` → [Profile](records.md#profile)
@@ -674,6 +785,8 @@ Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProf
 
 ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 
+**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary.
+
 ## APISetContactPrefs
 
 [L924](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L924) · Network usage background · `contactId: int` (int64) · `preferences: Preferences` → [Preferences](records.md#preferences)
@@ -683,6 +796,8 @@ ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 Returns [contactPrefsUpdated](messages.md#response-contactprefsupdated), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_set_contact_prefs`](helpers.md#users-and-member-contacts)
+
+**Vena** checks [the old contact and new preferences](../../src/chats/metadata_changes.blood) before updating the local projection.
 
 ## APISendServiceResponse
 

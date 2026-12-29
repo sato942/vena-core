@@ -1,0 +1,88 @@
+namespace vena_core
+
+priv fn timed_entry(entry: str) -> str {
+    entry.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30,"deleteAt":"2026-01-01T00:00:30Z"}"#)
+}
+
+test "direct timed sends require the requested TTL and an absolute expiry for each result" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let messages: Vec<DirectText> = [DirectText { text: "soon" }, DirectText { text: "later" }]
+    assert (try engine.prepare_timed_text(chat, messages, 0)) is .Err(.InvalidRequest)
+    assert (try engine.prepare_timed_text(chat, messages, std.i64.MAX)) is .Err(.InvalidRequest)
+    let pending = engine.prepare_timed_text(chat, messages, 30)?
+    let expected = r#"/_send @42 ttl=30 json [{"msgContent": {"type": "text", "text": "soon"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "later"}, "mentions": {}}]"#
+    assert pending.command(engine)? == expected
+    let first = timed_entry(text_entry(11, "soon"))
+    let second = timed_entry(text_entry(12, "later")).replace("00:00:30Z", "00:00:31Z")
+    for bad in [
+        text_entry(12, "later"), second.replace("deleteAt", "unknown"), second.replace("00:00:31Z", "bad"),
+        second.replace(r#""ttl":30"#, r#""ttl":20"#), second.replace(r#""ttl":30"#, r#""ttl":-1"#)
+    ] {
+        assert (try engine.apply_text(pending, item_batch("$first,$bad"))) is .Err(_)
+        assert engine.history(read_page(chat, .Last(2)))?.items.is_empty()
+    }
+    let good = item_batch("$first,$second")
+    assert engine.apply_text(pending, good)? == .Accepted([11, 12])
+    let due: i64 = 1767225630000000
+    assert engine.item(chat, 11)?.timer == .Some(DirectTimer { ttl_seconds: 30, delete_at: .Some(due) })
+    assert engine.expire_direct(chat, due - 1)?.is_empty()
+    assert engine.enqueue(chat, PendingItem { side: .Inbox, logical_id: 1, body: [1] })?
+    assert (try engine.expire_direct(chat, due)) is .Err(.PendingWork)
+    assert engine.acknowledge(chat, .Inbox, 1)?
+    assert engine.expire_direct(chat, due)? == [11]
+    assert engine.expire_direct(chat, due)?.is_empty()
+    assert (try engine.apply_text(pending, good)) is .Err(.AlreadyExists)
+    assert engine.expire_direct(chat, due + 1000000)? == [12]
+    assert (try engine.apply_text(pending, good)) is .Err(.AlreadyExists)
+}
+
+test "received timers start once on explicit read and overflow never partially updates a batch" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let source = received_source()
+    source.timer = .Some(DirectTimer { ttl_seconds: 2 })
+    assert engine.append(chat, source)?
+    let plain = received_source()
+    plain.item_id = 8
+    assert engine.append(chat, plain)?
+    assert engine.expire_direct(chat, std.i64.MAX)?.is_empty()
+    let reply = engine.prepare_reply(chat, 7, "reply")?
+    assert (try engine.mark_read(chat, [8, 7])) is .Err(.InvalidRequest)
+    assert (try engine.mark_read_at(chat, [8, 7], std.i64.MAX)) is .Err(.LimitExceeded)
+    assert (try engine.mark_read_at(chat, [7, 99], 200)) is .Err(.UnknownItem)
+    assert engine.item(chat, 8)?.unread && engine.item(chat, 7)? == source
+    assert engine.mark_read_at(chat, [7, 7, 8], -100)? == 2
+    assert engine.mark_read_at(chat, [7], 500)? == 0
+    assert engine.mark_read(chat, [7])? == 0
+    assert engine.item(chat, 7)?.timer == .Some(DirectTimer { ttl_seconds: 2, delete_at: .Some(1999900) })
+    assert reply.command(engine)?.contains("quotedItemId")
+    assert engine.expire_direct(chat, 1999899)?.is_empty()
+    assert engine.expire_direct(chat, 1999900)? == [7]
+    assert (try reply.command(engine)) is .Err(.UnknownItem)
+    assert (try engine.append(chat, source)) is .Err(.AlreadyExists)
+    let group = LocalChat { session: chat.session, target: .Group(42) }
+    assert (try engine.expire_direct(group, 0)) is .Err(.Unsupported)
+    source.direction = .GroupReceived(1)
+    assert (try engine.append(group, source)) is .Err(.InvalidItem)
+}
+
+test "direct expiry is bounded to a thousand rows and retired IDs stay local to their chat" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let row = received_source()
+    row.timer = .Some(DirectTimer { ttl_seconds: 1, delete_at: .Some(10) })
+    row.unread = false
+    for i in 1i64..1002 {
+        row.item_id = i
+        assert engine.append(chat, row)?
+    }
+    let first = engine.expire_direct(chat, 10)?
+    assert first.len() == 1000 && first[0] == 1 && first[999] == 1000
+    assert engine.expire_direct(chat, 10)? == [1001]
+    engine.clear_history(chat)?
+    assert (try engine.append(chat, row)) is .Err(.AlreadyExists)
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    engine.register(other, .None)?
+    assert engine.append(other, row)?
+}

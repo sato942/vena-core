@@ -1,0 +1,154 @@
+namespace vena_core
+
+@derive(Copy)
+priv enum DirectFailure {
+    Command { kind: HistoryErrorKind }
+    Api { kind: HistoryErrorKind }
+    Invalid
+}
+
+priv fn direct_document(envelope: str) -> std.json.Doc fails { LocalError } {
+    client_document(envelope) catch {
+        HistoryError.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidItem
+    }
+}
+
+priv fn check_command_refusal(engine: LocalEngine, session: HistorySession, root: std.json.DocNode) fails { LocalError } {
+    let .Some(result) = root.get("result") else { fail .InvalidItem }
+    if result.get("user") is .Some(_) {
+        metadata_user(engine, session, result)?
+        if result.len() != 3 { fail .InvalidItem }
+    } else if result.len() != 2 { fail .InvalidItem }
+}
+
+// A command error can omit the user. Only a scoped success may mutate rows.
+priv fn direct_result(root: std.json.DocNode, session: HistorySession, tag: str) -> std.json.DocNode from { root }
+    fails { DirectFailure } {
+    let result = client_envelope(root) catch {
+        HistoryError.ApiError(kind) => fail .Api(kind)
+        _ => fail .Invalid
+    }
+    let actual = discriminator(result) catch { _ => fail .Invalid }
+    let single = actual == "chatItemInfo" || actual == "chatItemUpdated" || actual == "chatItemNotChanged"
+    if !single && result.get("chatItem") is .Some(_) { fail .Invalid }
+    if actual != "chatItemInfo" && result.get("chatItemInfo") is .Some(_) { fail .Invalid }
+    if actual != "newChatItems" && result.get("chatItems") is .Some(_) { fail .Invalid }
+    if actual != "chatItemsDeleted" && result.get("chatItemDeletions") is .Some(_) { fail .Invalid }
+    if actual != "chatItemReaction" && result.get("reaction") is .Some(_) { fail .Invalid }
+    if actual != "forwardPlan" && (result.get("chatItemIds") is .Some(_) || result.get("forwardConfirmation") is .Some(_)) {
+        fail .Invalid
+    }
+    if actual == "chatCmdError" {
+        if result.get("user") is .Some(_) { check_client_user(result, session) catch { _ => fail .Invalid } }
+        let .Some(error) = result.get("chatError") else { fail .Invalid }
+        let kind = error_kind(error) catch { _ => fail .Invalid }
+        fail .Command(kind)
+    }
+    if actual != tag || result.get("chatError") is .Some(_) { fail .Invalid }
+    check_client_user(result, session) catch { _ => fail .Invalid }
+    result
+}
+
+priv fn direct_info(node: std.json.DocNode, chat: LocalChat) fails { LocalError } {
+    let .Some(info) = node.get("chatInfo") else { fail .InvalidItem }
+    let target = decode_target(info, chat.session.user_id) catch { _ => fail .InvalidItem }
+    if target != chat.target { fail .InvalidItem }
+}
+
+// A partial projection can identify the chat. A full contact must also
+// agree with saved identity and cannot roll its observation time back.
+priv fn supplied_direct_contact(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode)
+    -> Option<DirectMetadata> fails { LocalError } {
+    direct_info(entry, chat)?
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(node) = info.get("contact") else { fail .InvalidItem }
+    if node.get("mergedPreferences") is .None { return .None }
+    let data = direct_metadata(chat, node)?
+    let .Direct(contact) = data.subject else { fail .InvalidItem }
+    if engine.chat_metadata(chat)? is .Some(saved) {
+        let .Direct(prior) = saved.subject else { fail .InvalidItem }
+        if contact.profile_id != prior.profile_id || data.created_at != saved.created_at || data.updated_at < saved.updated_at {
+            fail .StaleSession
+        }
+    }
+    .Some(contact.clone())
+}
+
+priv fn mutation_file(stored: StoredChat, index: Option<u64>, row: LocalItem)
+    -> Option<FileTransfer> fails { LocalError } {
+    if row.link_preview is .Some(_) || row.caption_media is .Some(_) {
+        if index is .Some(_) { fail .InvalidItem }
+        return .None
+    }
+    if index is .Some(i) {
+        let job = stored.files[i]
+        validate_transfer(job, row)?
+        if job.cancel_pending || job.phase == .Requested { fail .PendingWork }
+        return .Some(job.clone())
+    }
+    if requires_file_job(row) { fail .InvalidItem }
+    if row.content != .Some(.Text) && !(row.forward_media is .Some(.Preview(_))) { fail .Unsupported }
+    .None
+}
+
+priv fn direct_record(node: std.json.DocNode, chat: LocalChat) -> HistoryItem fails { LocalError } {
+    let .Some(record) = node.get("chatItem") else { fail .InvalidItem }
+    decode_item(record, chat.target) catch { _ => fail .InvalidItem }
+}
+
+priv fn deletion_time(meta: std.json.Value) -> Option<i64> fails { LocalError } {
+    let .Some(marker) = meta.get_view("itemDeleted") else { return .None }
+    if nested_label(marker, ["type"])? != "deleted" || nested_label(marker, ["chatType"])? != "direct" {
+        fail .InvalidItem
+    }
+    for key in ["editable", "deletable"] {
+        let .Some(flag) = meta.get_view(key) else { fail .InvalidItem }
+        if flag.as_bool() != .Some(false) { fail .InvalidItem }
+    }
+    .Some(text_micros(nested_label(marker, ["deletedTs"])?)?)
+}
+
+// Compare fields represented by a local row. The local revision is checked
+// against the reviewed row separately. The SDK carries only an edited flag.
+priv fn check_direct_record(item: HistoryItem, row: LocalItem) fails { LocalError } {
+    if item.record.get_view("file") is .Some(_) { fail .Unsupported }
+    check_direct_fields(item, row)?
+}
+
+priv fn check_direct_fields(item: HistoryItem, row: LocalItem, detached: bool = false) fails { LocalError } {
+    if item.item_id != row.item_id || item.direction != row.direction || item.text != row.text { fail .InvalidItem }
+    if text_micros(item.timestamp)? != row.item_ts { fail .InvalidItem }
+    let .Some(meta) = item.record.get_view("meta") else { fail .InvalidItem }
+    if text_micros(nested_label(meta, ["createdAt"])?)? != row.created_at { fail .InvalidItem }
+    if shared_id(meta, "itemSharedMsgId")? != row.shared_msg_id { fail .InvalidItem }
+    if deletion_time(meta)? != row.deleted_at || direct_timer(meta)? != row.timer { fail .InvalidItem }
+    let .Some(edited) = meta.get_view("itemEdited") else { fail .InvalidItem }
+    if edited.as_bool() != .Some(row.edit_revision > 0) { fail .InvalidItem }
+    let .Some(link) = meta.get_view("hasLink") else { fail .InvalidItem }
+    if link.as_bool() != .Some(row.has_link) { fail .InvalidItem }
+    if detached {
+        check_detached_link_quote(item, row)?
+    } else if row.direction == .DirectReceived {
+        if incoming_quote(item)? != row.received_quote { fail .InvalidItem }
+    } else if project_quote(item, row.quote)? != row.quote { fail .InvalidItem }
+    let .Some(content) = item.record.get_view("content") else { fail .InvalidItem }
+    let .Some(tag) = row.content else { fail .Unsupported }
+    let .Some(message) = content.get_view("msgContent") else { fail .InvalidItem }
+    let kind = if row.direction is .DirectSent | .LocalSent | .GroupSent { "sndMsgContent" } else { "rcvMsgContent" }
+    if nested_label(content, ["type"])? != kind || nested_label(message, ["type"])? != content_token(tag) { fail .InvalidItem }
+    if tag == .Text && nested_label(message, ["text"])? != row.text { fail .InvalidItem }
+    if meta.get_view("userMention") is .Some(flag) {
+        if flag.as_bool() != .Some(row.user_mention) { fail .InvalidItem }
+    }
+    let .Some(mentions) = item.record.get_view("mentions") else { fail .InvalidItem }
+    // Group reads validate the map against the roster and visible segments.
+    if mentions.len() != 0 && !(row.direction is .GroupSent | .GroupReceived(_) | .ChannelReceived) { fail .Unsupported }
+    if direct_attribution(meta)? != row.forwarded { fail .InvalidItem }
+    if row.forwarded is .Some(_) && meta.get_view("editable") is .Some(flag) {
+        if flag.as_bool() != .Some(false) { fail .InvalidItem }
+    }
+    if meta.get_view("itemLive") is .Some(live) {
+        if live.as_bool() != .Some(false) { fail .Unsupported }
+    }
+}

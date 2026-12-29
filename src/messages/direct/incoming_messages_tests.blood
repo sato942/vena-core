@@ -1,0 +1,151 @@
+namespace vena_core
+
+priv fn quoted_offer(state: str) -> str {
+    quoted_file_entry(inbound_media(state), SOURCE_QUOTE)
+        .replace(r#""hasLink":false"#, r#""hasLink":false,"itemSharedMsgId":"mixed-8""#)
+}
+
+priv fn mixed_incoming() -> str {
+    let text = received_timed(9)
+    let file = quoted_offer("rcvInvitation")
+    item_batch("$text,$file")
+}
+
+test "mixed receive keeps overlapping reads timers cancellation and quote identity without reoffering" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, mixed_incoming())?
+    assert (try e.record_direct_text(chat, event)) is .Err(.Unsupported)
+    assert (try e.item(chat, 9)) is .Err(.UnknownItem)
+    let result = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [9, 8] && result.replayed.is_empty()
+    assert result.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.resolve_direct_quote(chat, 8)? == .Some(7)
+    assert e.mark_read_at(chat, [9, 8], 10)? == 2
+    assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+    let more = received_text(10, "another")
+    let old = received_timed(9)
+    let file = quoted_offer("rcvInvitation")
+    let next = e.decode_event(r, item_batch("$file,$more,$old"))?
+    let overlap = e.record_direct_messages(chat, next, FILE_LIMIT)?
+    assert overlap.inserted == [10] && overlap.replayed == [8, 9] && overlap.offers.is_empty()
+    assert e.next_direct_expiry(chat)? == .Some(30000010)
+    assert e.item(chat, 9)?.viewed && e.item(chat, 8)?.viewed && e.item(chat, 10)?.unread
+    assert e.file_transfer(chat, 8)?.cancel_pending && e.record_file_offer(event, 1, FILE_LIMIT)? is .Replay(_)
+    let cancelled = transfer_frame("rcvFileCancelled", RECEIVE_META)
+    assert e.observe_file(r, chat, 8, .CancelResult, cancelled)?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.offers.is_empty()
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled
+    assert e.expire_direct(chat, 30000010)? == [9]
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}
+
+test "mixed receive checks the saved quote before advancing an approved invitation" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, mixed_incoming())?
+    let _ = e.record_file_offer(event, 1, FILE_LIMIT)?
+    let added = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert added.inserted == [9] && added.replayed == [8] && added.offers.is_empty()
+    let progress = receive_progress(1, 33)
+    assert (try e.observe_file(r, chat, 8, .Event, progress)) is .Err(.InvalidRequest)
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    assert e.observe_file(r, chat, 8, .Event, progress)?
+    let done = quoted_offer("rcvComplete")
+    let bare = inbound_media("rcvComplete").replace(r#""hasLink":false"#, r#""hasLink":false,"itemSharedMsgId":"mixed-8""#)
+    let before = e.state.clone()
+    for bad in [bare, done.replace("source", "changed"), done.replace("original", "different")] {
+        let reply = transfer_frame("rcvFileComplete", "\"chatItem\":$bad")
+        assert (try e.observe_file(r, chat, 8, .Event, reply)) is .Err(.InvalidItem)
+        assert e.state == before
+    }
+    let reply = transfer_frame("rcvFileComplete", "\"chatItem\":$done")
+    assert e.observe_file(r, chat, 8, .Event, reply)?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [9, 8]
+    assert e.file_transfer(chat, 8)?.phase == .Completed
+    e.end_receive(r)?
+}
+
+test "mixed receive rejects the whole batch on a bad offer identity collision scope or stale lease" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let file = quoted_offer("rcvInvitation")
+    let one = received_timed(9)
+    let duplicate = inbound_media("rcvInvitation").replace(r#""itemId":8"#, r#""itemId":12"#)
+    let good = e.decode_event(r, mixed_incoming())?
+    let before = e.state.clone()
+    for bad in [file.clone(), duplicate, one.clone()] {
+        let event = e.decode_event(r, item_batch("$one,$file,$bad"))?
+        assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.InvalidItem)
+        assert e.state == before
+    }
+    for bad in [file.replace("mixed-8", "fake-9"),
+        file.replace("contactId\":42", "contactId\":43"), file.replace("rcvInvitation", "rcvAccepted"),
+        file.replace("fileSize\":33", "fileSize\":34"), file.replace("mixed-8", "fake-11")] {
+        let last = received_text(11, "end")
+        let event = e.decode_event(r, item_batch("$one,$last,$bad"))?
+        assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        assert e.state == before
+    }
+    assert (try e.record_direct_messages(other, good, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_direct_messages(chat, good, AttachmentLimits { max_bytes: 32 })) is .Err(.LimitExceeded)
+    assert before == e.state
+    let _ = e.record_direct_messages(chat, good, FILE_LIMIT)?
+    let saved = e.state.clone()
+    let reused = file.replace("mixed-8", "fake-9").replace("itemId\":8", "itemId\":12").replace("fileId\":91", "fileId\":93")
+    let clash = e.decode_event(r, item_batch(reused))?
+    assert (try e.record_file_offer(clash, 0, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.record_direct_messages(chat, clash, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.state == saved
+    for bad in [file.replace("fileId\":91", "fileId\":92"), file.replace("source", "changed"),
+        file.replace("itemId\":8", "itemId\":12"), received_text(13, "reply").replace("fake-13", "mixed-8")] {
+        let more = received_text(10, "another")
+        let event = e.decode_event(r, item_batch("$more,$bad"))?
+        assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert saved == e.state
+    }
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.record_direct_messages(chat, good, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+}
+
+priv fn incoming_media_entry(id: i64, file: i64, kind: MsgContentTag) -> str {
+    forward_media_entry(id, file, kind).replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "")
+        .replace("directSnd", "directRcv").replace("sndMsgContent", "rcvMsgContent")
+        .replace("sndNew", "rcvNew").replace("sndStored", "rcvInvitation")
+}
+
+test "mixed receive keeps all four kinds ordered and rejects a reused file ID across event boundaries" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let a = incoming_media_entry(12, 102, .Image)
+    let b = incoming_media_entry(11, 101, .File)
+    let c = incoming_media_entry(14, 104, .Voice)
+    let d = incoming_media_entry(13, 103, .Video)
+    let text = received_text(10, "caption")
+    let frame = item_batch("$a,$text,$b,$c,$d")
+    let conflict = e.decode_event(r, frame.replace("fileId\":103", "fileId\":101"))?
+    assert (try e.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.InvalidItem)
+    assert e.file_jobs(chat)?.is_empty()
+    let event = e.decode_event(r, frame)?
+    let added = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert added.inserted == [12, 10, 11, 14, 13]
+    assert added.offers == [AttachmentId { item_id: 12, file_id: 102 }, AttachmentId { item_id: 11, file_id: 101 },
+        AttachmentId { item_id: 14, file_id: 104 }, AttachmentId { item_id: 13, file_id: 103 }]
+    assert e.file_transfer(chat, 13)?.duration == .Some(20) && e.file_transfer(chat, 14)?.duration == .Some(65)
+    let other = incoming_media_entry(15, 101, .Image)
+    let more = received_text(16, "extra")
+    let extra = e.decode_event(r, item_batch("$more,$other"))?
+    assert (try e.record_direct_messages(chat, extra, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.item(chat, 16)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+}

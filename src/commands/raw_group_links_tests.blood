@@ -1,0 +1,97 @@
+namespace vena_core
+
+test "group link raw names, default role, numeric targets and expired leases agree with typed decisions" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let room = link_setup(mut e, info)?
+    let s = room.session
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    let before = e.state.clone()
+    for cmd in ["/create link #Room_2", "/create link #Room_2 member", "/_create link #42", "/_create link #42 member"] {
+        assert raw.prepare_group_link(e, room, cmd)?.command(e)? == "/_create link #42 member"
+        assert (try raw.execute(mut e, cmd)) is .Err(.Unsupported)
+    }
+    for cmd in ["/create link #Room_2 observer", "/_create link #42 observer"] {
+        assert raw.prepare_group_link(e, room, cmd)?.command(e)? == "/_create link #42 observer"
+    }
+    for cmd in ["/_get link #43", "/_get link #042", "/show link #Room", "/show link #room_2", "/show link #42",
+        "/_get link #42(_support)", "/_get link #42\n/_delete link #42", "/_get link @42", "/_create link #42 admin",
+        "/_create link #42  observer", "/_create link #42 ", "/_short link #42", "/_set link role #42 member"] {
+        assert (try raw.prepare_group_link(e, room, cmd)) is .Err(_)
+    }
+    assert (try raw.prepare_group_link(e, private_thread(s), "/_get link #42")) is .Err(.Unauthorized)
+    assert e.state == before
+    let fetch = raw.prepare_group_link(e, room, "/show link #Room_2")?
+    assert fetch.command(e)? == "/_get link #42"
+    let _ = e.apply_group_link(fetch, link_frame(info, GROUP_LINK_A, false))?
+    for cmd in ["/_get link #42", "/_short link #42", "/_delete link #42", "/_set link role #42 member", "/_set link role #42 observer"] {
+        assert raw.prepare_group_link(e, room, cmd)?.command(e)? == cmd
+    }
+    assert raw.prepare_group_link(e, room, "/set link role #Room_2 observer")?.command(e)? == "/_set link role #42 observer"
+    assert raw.prepare_group_link(e, room, "/delete link #Room_2")?.command(e)? == "/_delete link #42"
+    e.end_receive(lease)?
+    assert (try raw.prepare_group_link(e, room, "/_get link #42")) is .Err(.InvalidReceiver)
+}
+
+test "group link quoted aliases require a unique local name and cannot move identities between groups" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_RICH, "مجموعة ٢", false)?
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    let other = via_room(s)
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    e.register(room, .None)?
+    let _ = e.record_roster(e.prepare_roster(room)?, owned_roster_frame(info))?
+    let cmd = "/show link #'مجموعة ٢'"
+    let read = raw.prepare_group_link(e, room, cmd)?
+    assert read.command(e)? == "/_get link #42"
+    let _ = e.apply_group_link(read, link_frame(info, GROUP_LINK_A, false))?
+    e.register(other, .None)?
+    let info2 = info.replace("\"groupId\":42", "\"groupId\":43").replace("demo-creator", "demo-other")
+    let _ = e.record_roster(e.prepare_roster(other)?, owned_roster_frame(info2))?
+    assert (try raw.prepare_group_link(e, room, cmd)) is .Err(.Unauthorized)
+    let inspect = raw.prepare_group_link(e, other, "/_get link #43")?
+    assert (try e.apply_group_link(inspect, link_frame(info2, GROUP_LINK_A, false))) is .Err(.Unauthorized)
+    let distinct = GROUP_LINK_A.replace(GROUP_KEY_A, GROUP_KEY_B).replace("exampleA", "exampleB")
+    assert (try e.apply_group_link(inspect, link_frame(info2, distinct, false))) is .Err(.AlreadyExists)
+    let _ = e.apply_group_link(inspect, link_frame(info2, distinct.replace("9007199254740993", "33"), false))?
+    e.end_receive(lease)?
+}
+
+test "group link events only invalidate authority and a demoted actor cannot set roles" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    for role in [GroupRole.Owner, .Admin, .Moderator, .Author, .Relay] {
+        assert (try e.prepare_group_link(room, .Create(role))) is .Err(_)
+    }
+    let fetch = e.prepare_group_link(room, .Inspect)?
+    let _ = e.apply_group_link(fetch, link_frame(info, GROUP_LINK_A, false))?
+    let pending = e.prepare_group_link(room, .SetRole(.Observer))?
+    let client = e.start_dispatch(room.session)?
+    let row = link_with_short()
+    let fields = ",\"groupInfo\":$info,\"groupLink\":$row,\"groupRelays\":[],\"relaysChanged\":false"
+    let frame = profile_frame("groupLinkDataUpdated", SIMPLE_PROFILE, fields)
+    assert (try e.decode_event(client.receiver(), frame.replace("shortA", "invalid link"))) is .Err(.Malformed)
+    let input = delivery_input(client.receiver(), frame, 1)
+    let delivered = deliver_sample(mut client, mut e, input)?
+    assert delivered.event.effect() is .RosterRefresh(_)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.group_link_state(room)) is .Err(.StaleSession)
+    let demoted = info.replace("\"owner\"", "\"member\"")
+    let _ = e.record_roster(e.prepare_roster(room)?, owned_roster_frame(demoted))?
+    assert e.group_link_state(room)? == .Refresh
+    assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.Unauthorized)
+    let check = e.prepare_group_link(room, .Inspect)?
+    let _ = e.apply_group_link(check, link_frame(demoted, row, false))?
+    assert (try e.prepare_group_link(room, .SetRole(.Observer))) is .Err(.Unauthorized)
+    let delete = e.prepare_group_link(room, .Delete)?
+    assert delete.command(e)? == "/_delete link #42"
+    let blocked = demoted.replace("\"blockedByAdmin\":false", "\"blockedByAdmin\":true")
+    let _ = e.record_roster(e.prepare_roster(room)?, owned_roster_frame(blocked))?
+    assert (try delete.command(e)) is .Err(_)
+    assert (try e.prepare_group_link(room, .Inspect)) is .Err(.Unauthorized)
+    let _ = client.finish(mut e)?
+}

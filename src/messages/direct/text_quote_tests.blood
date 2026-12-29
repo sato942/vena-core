@@ -1,0 +1,281 @@
+namespace vena_core
+
+priv fn received_source() -> LocalItem {
+    LocalItem {
+        item_id: 7, created_at: 9, item_ts: 1234567, direction: .DirectReceived
+        text: "source", content: .Some(.Text), shared_msg_id: .Some("original"), unread: true
+    }
+}
+
+priv const SOURCE_QUOTE: str = r#"{"itemId":7,"chatDir":{"type":"directRcv"},"content":{"type":"text","text":"source"},"sharedMsgId":"original","sentAt":"1970-01-01T01:00:01.234567+01:00"}"#
+
+priv fn reply_entry(id: i64, body: str, quote: str) -> str {
+    text_entry(id, body).replace(r#""mentions":{}"#, "\"mentions\":{},\"quotedItem\":$quote")
+}
+
+test "direct quote uses the source item timestamp and survives changes to read markers" {
+    let engine = LocalEngine.with_owner(1)
+    let chat = text_chat(client_fixture(mut engine)?)
+    assert engine.append(chat, received_source())?
+    let pending = engine.prepare_reply(chat, 7, "reply")?
+    assert engine.mark_read(chat, [7])? == 1
+    assert pending.command(engine)? == r#"/_send @42 json [{"msgContent": {"type": "text", "text": "reply"}, "mentions": {}, "quotedItemId": 7}]"#
+    let result = item_batch(reply_entry(8, "reply", SOURCE_QUOTE))
+    assert engine.apply_text(pending, result)? == .Accepted([8])
+    assert engine.apply_text(pending, result)? == .Replay([8])
+    let saved = engine.item(chat, 8)?
+    let .Some(quote) = saved.quote else { fail LocalError.InvalidItem }
+    assert quote.direction == .DirectReceived && quote.text == "source"
+    assert quote.item_id == 7 && quote.sent_at == 1234567
+    assert quote.shared_msg_id == .Some("original")
+    assert engine.item(chat, 7)?.viewed && saved.text == "reply"
+    assert engine.pending(chat, .Outbox)?.is_empty()
+}
+
+test "direct quote of an outgoing reply keeps one level and the exact 64 bit source identity" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    assert engine.append(chat, received_source())?
+    let first = engine.prepare_reply(chat, 7, "reply")?
+    let record = reply_entry(9007199254740993, "reply", SOURCE_QUOTE)
+        .replace(r#""hasLink":false"#, r#""hasLink":false,"itemSharedMsgId":"reply-ref""#)
+    assert engine.apply_text(first, item_batch(record))? == .Accepted([9007199254740993])
+    let pending = engine.prepare_reply(chat, 9007199254740993, "again")?
+    assert pending.command(engine)?.ends_with(r#""quotedItemId": 9007199254740993}]"#)
+    let sent = r#"{"itemId":9007199254740993,"chatDir":{"type":"directSnd"},"content":{"type":"text","text":"reply"},"sharedMsgId":"reply-ref","sentAt":"2026-01-01T00:00:00Z"}"#
+    let result = item_batch(reply_entry(10, "again", sent))
+    assert (try engine.apply_text(pending, result.replace("9007199254740993", "9007199254740992"))) is .Err(.InvalidItem)
+    assert engine.apply_text(pending, result)? == .Accepted([10])
+    let .Some(q) = engine.item(chat, 10)?.quote else { fail LocalError.InvalidItem }
+    assert q.item_id == 9007199254740993 && q.direction == .DirectSent && q.text == "reply"
+    assert q.shared_msg_id == .Some("reply-ref") && q.sent_at == 1767225600000000
+}
+
+test "direct quote allows one quoted slot and matches partial results by text and quote together" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    assert engine.append(chat, received_source())?
+    let quoted = DirectText { text: "same", quoted_item_id: .Some(7) }
+    let plain = DirectText { text: "same" }
+    assert (try engine.prepare_composed_text(chat, [quoted.clone(), quoted.clone()])) is .Err(.InvalidRequest)
+    let pending = engine.prepare_composed_text(chat, [plain.clone(), quoted.clone(), plain.clone()])?
+    assert pending.command(engine)? == r#"/_send @42 json [{"msgContent": {"type": "text", "text": "same"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "same"}, "mentions": {}, "quotedItemId": 7}, {"msgContent": {"type": "text", "text": "same"}, "mentions": {}}]"#
+    let a = text_entry(10, "same")
+    let b = reply_entry(11, "same", SOURCE_QUOTE)
+    let c = text_entry(12, "same")
+    let extra = reply_entry(13, "same", SOURCE_QUOTE)
+    let absent = text_entry(11, "same")
+    for entries in ["$b,$a,$c", "$a,$c,$b", "$a,$absent,$c", "$a,$b,$extra", "$b,$extra"] {
+        assert (try engine.apply_text(pending, item_batch(entries))) is .Err(.InvalidItem)
+    }
+    for entries in ["$a,$b", "$b,$c", "$a,$c"] {
+        assert engine.apply_text(pending, item_batch(entries))? == .Incomplete { requested: 3, returned: 2 }
+    }
+    assert ids(engine.history(read_page(chat, .Last(5)))?) == [7]
+    assert engine.apply_text(pending, item_batch("$a,$b,$c"))? == .Accepted([10, 11, 12])
+    assert engine.item(chat, 10)?.quote is .None && engine.item(chat, 12)?.quote is .None
+    assert engine.item(chat, 11)?.quote is .Some(_)
+    let unquoted = engine.prepare_text(chat, ["same"])?
+    assert (try engine.apply_text(unquoted, item_batch(absent))) is .Err(.AlreadyExists)
+}
+
+test "direct quote rejects altered or missing response fields before any write" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    assert engine.append(chat, received_source())?
+    let batch = engine.prepare_composed_text(chat, [
+        DirectText { text: "first" }, DirectText { text: "second", quoted_item_id: .Some(7) }
+    ])?
+    let first = text_entry(8, "first")
+    let q = SOURCE_QUOTE
+    for bad in [
+        "null", "{}", q.replace("itemId", "omitted"), q.replace(":7,", ":7.0,"),
+        q.replace(":7,", ":8,"), q.replace(":7,", ":7,\"itemId\":7,"),
+        q.replace("directRcv", "directSnd"), q.replace("directRcv", "groupRcv"),
+        q.replace("chatDir", "omitted"), q.replace("original", "different"),
+        q.replace("sharedMsgId", "omitted"), q.replace("sentAt", "omitted"),
+        q.replace(".234567", ".234568"), q.replace("1970", "bad"),
+        q.replace("source", "other"), q.replace(r#""type":"text""#, r#""type":"link""#)
+    ] {
+        let last = reply_entry(9, "second", bad)
+        assert (try engine.apply_text(batch, item_batch("$first,$last"))) is .Err(.InvalidItem)
+    }
+    let circular = reply_entry(7, "second", q)
+    assert (try engine.apply_text(batch, item_batch("$first,$circular"))) is .Err(.InvalidItem)
+    assert ids(engine.history(read_page(chat, .Last(5)))?) == [7]
+}
+
+test "direct quote rechecks the original chat and refuses stale replacements or foreign sources" {
+    let engine = LocalEngine.with_owner(11)
+    let session = client_fixture(mut engine)?
+    let chat = text_chat(session)
+    let other = LocalChat { session, target: .Direct(43) }
+    engine.register(other, .None)?
+    assert engine.append(other, received_source())?
+    assert (try engine.prepare_reply(chat, 7, "reply")) is .Err(.UnknownItem)
+    assert (try engine.prepare_reply(chat, -1, "reply")) is .Err(.InvalidRequest)
+    let group = LocalChat { session, target: .Group(42) }
+    assert (try engine.prepare_reply(group, 7, "reply")) is .Err(.Unsupported)
+    let media = local_row(2, .DirectReceived, true)
+    media.content = .Some(.Image)
+    assert engine.append(chat, media)?
+    assert (try engine.prepare_reply(chat, 2, "reply")) is .Err(.Unsupported)
+    assert engine.append(chat, received_source())?
+    let batch = engine.prepare_reply(chat, 7, "reply")?
+    let response = item_batch(reply_entry(8, "reply", SOURCE_QUOTE))
+    engine.delete_item(chat, 7)?
+    assert (try batch.command(engine)) is .Err(.UnknownItem)
+    assert (try engine.apply_text(batch, response)) is .Err(.UnknownItem)
+    let replaced = received_source()
+    replaced.text = "replacement"
+    assert engine.append(chat, replaced)?
+    assert (try batch.command(engine)) is .Err(.InvalidItem)
+    assert (try engine.apply_text(batch, response)) is .Err(.InvalidItem)
+    engine.delete_item(chat, 7)?
+    replaced = received_source()
+    replaced.created_at += 1
+    assert engine.append(chat, replaced)?
+    assert (try engine.apply_text(batch, response)) is .Err(.InvalidItem)
+    assert (try engine.item(chat, 8)) is .Err(.UnknownItem)
+    assert (try engine.item(other, 8)) is .Err(.UnknownItem)
+    let other_owner = LocalEngine.with_owner(12)
+    let other_chat = text_chat(client_fixture(mut other_owner)?)
+    assert other_owner.append(other_chat, received_source())?
+    assert (try other_owner.apply_text(batch, response)) is .Err(.StaleSession)
+}
+
+test "direct quote without shared IDs persists in history and stays independent of ID reuse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quote-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let source = received_source()
+        source.shared_msg_id = .None
+        let q = SOURCE_QUOTE.replace(r#""sharedMsgId":"original","#, "")
+        let result = item_batch(reply_entry(8, "reply", q))
+        let store = LocalStore.open(dir, 11, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let inserted = store.transaction { mut e => try e.append(chat, source) }?
+            assert inserted
+            let batch = store.transaction { mut e => try e.prepare_reply(chat, 7, "reply") }?
+            let before = std.sys.Fs.read(path)?
+            let bad = item_batch(reply_entry(8, "reply", SOURCE_QUOTE))
+            assert (try store.apply_text(batch, bad)) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            assert store.apply_text(batch, result)? == .Accepted([8])
+            batch
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 11, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+            assert (try reopened.apply_text(old, result)) is .Err(.StaleSession)
+            let fresh = reopened.transaction { mut e => try e.prepare_reply(chat, 7, "reply") }?
+            let before = std.sys.Fs.read(path)?
+            assert reopened.apply_text(fresh, result)? == .Replay([8])
+            assert std.sys.Fs.read(path)? == before
+            reopened.transaction { mut e => try e.delete_item(chat, 7) }?
+            assert (try reopened.apply_text(fresh, result)) is .Err(.UnknownItem)
+            let replacement = received_source()
+            replacement.text = "replacement"
+            let inserted = reopened.transaction { mut e => try e.append(chat, replacement) }?
+            assert inserted
+        }
+        close_clean(move reopened)?
+        let final_store = LocalStore.open(dir, 11, key, .Existing)?
+        defer LocalStore.release(move final_store)
+        let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+        let page = final_store.transaction { mut e => try e.history(read_page(chat, .Last(4))) }?
+        assert ids(page) == [7, 8] && page.items[0].text == "replacement"
+        let .Some(quote) = page.items[1].quote else { fail LocalError.InvalidStore }
+        assert quote.item_id == 7 && quote.text == "source" && quote.shared_msg_id is .None
+        assert quote.direction == .DirectReceived && quote.sent_at == 1234567
+        let new_batch = final_store.transaction { mut e => try e.prepare_reply(chat, 7, "reply") }?
+        assert (try final_store.apply_text(new_batch, result)) is .Err(.InvalidItem)
+        let changed = item_batch(reply_entry(8, "reply", SOURCE_QUOTE.replace("source", "replacement")))
+        assert (try final_store.apply_text(new_batch, changed)) is .Err(.AlreadyExists)
+    }
+}
+
+test "direct quote storage requires explicit schema three migration and refuses lost fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quote-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let engine = LocalEngine.with_owner(77)
+        let chat = text_chat(client_fixture(mut engine)?)
+        let source = received_source()
+        source.shared_msg_id = .None
+        assert engine.append(chat, source)?
+        let queued = PendingItem { side: .Outbox, logical_id: 2, body: [1, 2, 3] }
+        assert engine.enqueue(chat, queued)?
+        let older = engine.state.clone()
+        older.version = 3
+        let legacy = before_quotes(std.json.encode(older))
+        assert !legacy.contains("shared_msg_id") && !legacy.contains("quote")
+        publish_snapshot(path, 77, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 77, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let migrated = LocalStore.open(dir, 77, key, .Migrate)?
+        let saved = {
+            errdefer LocalStore.release(move migrated)
+            let active = text_chat(migrated.transaction { mut e => try startup(mut e) }?)
+            let row = migrated.transaction { mut e => try e.item(active, 7) }?
+            let work = migrated.transaction { mut e => try e.pending(active, .Outbox) }?
+            assert row == source && work.len() == 1 && work[0] == queued
+            let batch = migrated.transaction { mut e => try e.prepare_reply(active, 7, "reply") }?
+            let quote = SOURCE_QUOTE.replace(r#""sharedMsgId":"original","#, "")
+            assert migrated.apply_text(batch, item_batch(reply_entry(8, "reply", quote)))? == .Accepted([8])
+            assert migrated.engine.state.version == LOCAL_SCHEMA
+            std.json.encode(migrated.engine.state)
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        close_clean(move opened)?
+        for invalid in [
+            saved.replace("\"version\":$LOCAL_SCHEMA", r#""version":3"#),
+            saved.replace(r#""quote":"#, r#""lost":"#),
+            saved.replace(r#""shared_msg_id":"#, r#""lost":"#),
+            saved.replace(r#""editable":"#, r#""lost":"#),
+            saved.replace(r#""edit_revision":"#, r#""lost":"#)
+        ] {
+            assert invalid != saved
+            publish_snapshot(path, 77, key.expose_bytes(), invalid)?
+            let original = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 77, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == original
+        }
+    }
+}
+
+test "direct quote cannot be injected into another chat through append" {
+    let engine = LocalEngine.new()
+    let session = client_fixture(mut engine)?
+    let chat = text_chat(session)
+    assert engine.append(chat, received_source())?
+    let batch = engine.prepare_reply(chat, 7, "reply")?
+    let result = item_batch(reply_entry(8, "reply", SOURCE_QUOTE))
+    assert engine.apply_text(batch, result)? == .Accepted([8])
+    let row = engine.item(chat, 8)?
+    let other = LocalChat { session, target: .Direct(43) }
+    engine.register(other, .None)?
+    assert (try engine.append(other, row)) is .Err(.UnknownItem)
+    let different = received_source()
+    different.shared_msg_id = .Some("other")
+    assert engine.append(other, different)?
+    assert (try engine.append(other, row)) is .Err(.InvalidItem)
+    row.direction = .GroupSent
+    assert (try engine.append(LocalChat { session, target: .Group(42) }, row)) is .Err(.InvalidItem)
+}

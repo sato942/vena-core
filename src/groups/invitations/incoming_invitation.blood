@@ -1,0 +1,138 @@
+namespace vena_core
+
+/// Review an event before registering its destination. The inviter must
+/// already be known on this lease. Registration is a separate decision.
+pub struct GroupInvitationReview {
+    priv receiver: Receiver
+    priv origin: MetadataRead
+    priv target: LocalChat
+    priv host: InvitationHost
+    priv data: ChatMetadata
+    priv prior: Option<MetadataRead>
+}
+
+pub fn GroupInvitationReview.chat(review: GroupInvitationReview) -> LocalChat { review.target }
+pub fn GroupInvitationReview.source(review: GroupInvitationReview) -> LocalChat { review.origin.chat }
+pub fn GroupInvitationReview.metadata(review: GroupInvitationReview) -> ChatMetadata { review.data.clone() }
+pub fn GroupInvitationReview.host_role(review: GroupInvitationReview) -> GroupRole { review.host.role }
+
+priv fn reviewed_inviter(engine: LocalEngine, session: HistorySession, result: std.json.DocNode, via: bool, target: LocalChat)
+    -> (MetadataRead, InvitationSource) fails { LocalError } {
+    if !via {
+        let .Some(node) = result.get("contact") else { fail .InvalidItem }
+        let contact_id = contact_id_field(node, "contactId")?
+        let chat = LocalChat { session, target: .Direct(contact_id) }
+        let read = engine.prepare_metadata(chat)?
+        match_invite_contact(read, node)?
+        let saved = engine.saved_contact(chat)?
+        if saved.status != .Active || saved.chat_deleted { fail .Unavailable }
+        return (move read, InvitationSource.Contact { contact_id, profile_id: saved.profile_id })
+    }
+    let .Some(group) = result.get("viaGroupInfo") else { fail .InvalidItem }
+    let .Some(node) = result.get("viaMember") else { fail .InvalidItem }
+    let group_id = contact_id_field(group, "groupId")?
+    let chat = LocalChat { session, target: .Group(group_id) }
+    if chat == target { fail .Unauthorized }
+    let read = engine.prepare_metadata(chat)?
+    match_group_info(read, group)?
+    let _ = roster_authority(engine, chat)?
+    let member = match_via_member(engine, read, node)?
+    if member_state(member.status) != .Current || member.blocked || member.role == .Relay { fail .Unauthorized }
+    (move read, via_identity(group_id, member))
+}
+
+pub fn LocalEngine.review_group_invitation(engine: LocalEngine, receiver: Receiver, envelope: str)
+    -> GroupInvitationReview fails { LocalError } {
+    local_scope(engine, receiver)?
+    let session = receiver.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = client_envelope(doc.root()) catch { _ => fail .InvalidItem }
+    let tag = event_tag(engine, receiver, result) catch {
+        HistoryError.WrongUser => fail .InvalidProfile
+        _ => fail .InvalidItem
+    }
+    let via = tag == "receivedGroupInvitationViaGroup"
+    if !via && tag != "receivedGroupInvitation" { fail .Unsupported }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let target = LocalChat { session, target: .Group(contact_id_field(info, "groupId")?) }
+    let data = group_metadata(info)?
+    validate_metadata(target.target, data)?
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let .Some(.Group { host_id: .Some(host_id), inviter_contact_id, .. }) = data.invitation else { fail .Unavailable }
+    let role = GroupRole.observed(contact_string(result, "fromMemberRole")?)?
+    if actor.use_relays || actor.role == .Relay { fail .Unsupported }
+    if actor.status != "invited" || actor.blocked || actor.role != GroupRole.observed(contact_string(result, "memberRole")?)? ||
+        rank(role) < rank(.Admin) || rank(role) < rank(actor.role) { fail .Unauthorized }
+    let (origin, source) = reviewed_inviter(engine, session, result, via, target)?
+    match source {
+        .Contact { contact_id, .. } => if inviter_contact_id != .Some(contact_id) { fail .Unauthorized }
+        .Via { .. } => {
+            let .Some(member) = info.get("membership") else { fail .InvalidItem }
+            let .Some(inviter) = member.get("invitedBy") else { fail .InvalidItem }
+            if inviter_contact_id is .Some(_) || contact_string(inviter, "type")? != "unknown" { fail .Unauthorized }
+        }
+    }
+    let host = InvitationHost { source: move source, member_id: host_id, role, approved_role: .Some(actor.role) }
+    let prior: Option<MetadataRead> = .None
+    for saved in engine.state.chats {
+        if saved.user_id != session.user_id || saved.target != target.target { continue }
+        prior = .Some(engine.prepare_metadata(target)?)
+        if saved.metadata is .Some(old) {
+            let .Group(group) = old.subject else { fail .Unauthorized }
+            if group.status != "invited" { fail .AlreadyExists }
+            reconcile_metadata(mut data, old)?
+            if old.invitation is .Some(.Group { host_id: previous, inviter_contact_id: inviter, .. }) &&
+                (previous != .Some(host_id) || inviter != inviter_contact_id) { fail .Unauthorized }
+        }
+        if saved.roster is .Some(roster) {
+            if roster.host is .Some(known) && (known.source != host.source ||
+                known.member_id != host.member_id || known.role != host.role) { fail .Unauthorized }
+            if roster.metadata_revision != 0 {
+                check_invitation_host(host, data, engine.saved_member(target, host_id)?)?
+            }
+        }
+    }
+    GroupInvitationReview { receiver, origin: move origin, target, host: move host, data: move data, prior }
+}
+
+/// Explicit permission applies to this public group alone. A new or
+/// reissued invitation requires a matching host in a fresh list before join.
+pub fn LocalEngine.register_invited_group(mut engine: LocalEngine, review: GroupInvitationReview, approved: LocalChat)
+    -> MetadataResult fails { LocalError } {
+    local_scope(engine, review.receiver)?
+    if approved != review.target { fail .Unauthorized }
+    let _ = review.origin.command(engine)?
+    let .Group(group_id) = approved.target else { fail .Unauthorized }
+    let data = review.data.clone()
+    let roster = StoredRoster { user_id: approved.session.user_id, group_id, revision: 1, metadata_revision: 0,
+        identity: roster_identity(engine.state, approved.session.user_id) }
+    let existing: Option<u64> = .None
+    if review.prior is .Some(read) {
+        let _ = read.command(engine)?
+        let i = locate_chat(engine, approved)?
+        existing = .Some(i)
+        let saved = engine.state.chats[i]
+        if saved.roster is .Some(old) {
+            if old.host == .Some(review.host.clone()) && saved.metadata == .Some(data.clone()) { return .Unchanged }
+            roster = old.clone()
+            roster.revision = next_epoch(old.revision)?
+            roster.metadata_revision = 0
+        }
+        if saved.metadata is .Some(before) && data != before { data.revision = next_epoch(before.revision)? }
+    }
+    roster.host = .Some(review.host.clone())
+    validate_roster(approved.session.user_id, approved.target, .Some(data.clone()), roster)?
+    let index = if existing is .Some(i) { i } else {
+        engine.register(approved, .None)?
+        engine.state.chats.len() - 1
+    }
+    engine.state.chats[index].metadata = .Some(move data)
+    engine.state.chats[index].roster = .Some(move roster)
+    .Applied
+}
+
+pub fn LocalStore.register_invited_group(mut store: LocalStore, review: GroupInvitationReview, approved: LocalChat)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.register_invited_group(review, approved) }?
+}

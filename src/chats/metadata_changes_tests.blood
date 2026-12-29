@@ -1,0 +1,96 @@
+namespace vena_core
+
+priv fn changed_prefs(before: str, after: str) -> str {
+    connection_response("contactPrefsUpdated", "\"fromContact\":$before,\"toContact\":$after")
+}
+
+test "metadata changes validate both contact preference records and preserve unrelated fields" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = metadata_direct(30, "")
+    let b = metadata_direct(60, "")
+    assert (try e.prepare_contact_preferences(chat, TIMING_30)) is .Err(.Unavailable)
+    record_initial(mut e, chat, direct_info_frame(a))?
+    let prefs = TIMING_30.replace("30", "60")
+    let p = e.prepare_contact_preferences(chat, prefs)?
+    assert p.command(e)? == r#"/_set prefs @42 {"timedMessages": {"allow": "yes", "ttl": 60}}"#
+    let frame = changed_prefs(a, b)
+    let before = e.chat_metadata(chat)?
+    for bad in [changed_prefs(b, b), changed_prefs(a, a), changed_prefs(a, b.replace("alias", "new")),
+        changed_prefs(a, b.replace("connId\":11", "connId\":19")),
+        changed_prefs(a, b.replace("preference\":{\"allow\":\"yes\",\"ttl\":60", "preference\":{\"allow\":\"yes\",\"ttl\":30")),
+        frame.replace("userId\":7", "userId\":3"), frame.replace("fromContact", "wrong")] {
+        assert (try e.apply_metadata_change(p, bad)) is .Err(_)
+        assert e.chat_metadata(chat)? == before
+    }
+    assert e.apply_metadata_change(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_metadata_change(p, frame)? == .Applied
+    assert e.apply_metadata_change(p, frame)? == .Replay
+    let .Some(timing) = e.saved_contact(chat)?.timing else { fail LocalError.InvalidItem }
+    assert timing.ttl_seconds == .Some(60)
+    assert (try p.command(e)) is .Err(.StaleSession)
+    let again = e.prepare_contact_preferences(chat, prefs)?
+    assert e.apply_metadata_change(again, changed_prefs(b, b))? == .Unchanged
+    let back = e.prepare_contact_preferences(chat, TIMING_30)?
+    assert e.apply_metadata_change(back, changed_prefs(b, a))? == .Applied
+    assert (try e.apply_metadata_change(p, frame)) is .Err(.StaleSession)
+}
+
+test "metadata changes require paired custom data readback, preserve large numbers and distinguish clearing" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let original = r#","customData":{"a":1,"b":false}"#
+    let start = direct_info_frame(metadata_direct(30, original))
+    record_initial(mut e, chat, start)?
+    let value = r#"{"key":"é","number":9007199254740993,"more":[true,null,1.25]}"#
+    let change = e.prepare_custom_merge(chat, "a", .Some(value.clone()))?
+    assert change.command(e)? == r#"/_set custom @42 {"a": {"key": "\u00e9", "number": 9007199254740993, "more": [true, null, 1.25]}, "b": false}"#
+    assert e.apply_metadata_change(change, USER_REMOVED_OK)? == .VerifyCustomData
+    assert change.confirmation_command(e, USER_REMOVED_OK)? == "/_info @42"
+    let fields = ",\"customData\":{\"b\":false,\"a\":$value}"
+    let result = direct_info_frame(metadata_direct(30, fields))
+    for bad in [start.clone(), result.replace("9007199254740993", "9007199254740992"),
+        result.replace("null", "true"), result.replace("contactId\":42", "contactId\":43"),
+        result.replace("profileId\":5", "profileId\":6")] {
+        assert (try e.confirm_custom_data(change, USER_REMOVED_OK, bad)) is .Err(_)
+    }
+    assert (try e.confirm_custom_data(change, MUTATION_COMMAND_ERROR, result)) is .Err(_)
+    assert e.confirm_custom_data(change, USER_REMOVED_OK, result)? == .Applied
+    assert e.confirm_custom_data(change, USER_REMOVED_OK, result)? == .Replay
+    let empty = e.prepare_custom_data(chat, .Some("{}"))?
+    assert empty.command(e)? == "/_set custom @42 {}"
+    let empty_data = direct_info_frame(metadata_direct(30, r#","customData":{}"#))
+    let none = direct_info_frame(metadata_direct(30, ""))
+    assert (try e.confirm_custom_data(empty, USER_REMOVED_OK, none)) is .Err(.InvalidItem)
+    assert e.confirm_custom_data(empty, USER_REMOVED_OK, empty_data)? == .Applied
+    let clear = e.prepare_custom_merge(chat, "a", .Some("null"))?
+    assert clear.command(e)? == "/_set custom @42"
+    assert e.confirm_custom_data(clear, USER_REMOVED_OK, none)? == .Applied
+    for invalid in ["null", "[]", r#"{"a":1,"a":2}"#, r#"{"x":1e9999}"#] {
+        assert (try e.prepare_custom_data(chat, .Some(invalid.clone()))) is .Err(_)
+    }
+}
+
+test "metadata changes require the same group membership and refuse a support-thread fallback" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = LocalChat { session: s, target: .Group(42) }
+    record_initial(mut e, chat, group_list(metadata_group("")))?
+    let p = e.prepare_custom_merge(chat, "test", .Some("42"))?
+    let ack = "{\"result\":{\"type\":\"cmdOk\",\"user_\":${demo_user(7, true, 1)}}}"
+    assert p.command(e)? == r#"/_set custom #42 {"test": 42}"#
+    assert p.confirmation_command(e, ack)? == "/_groups 7"
+    assert (try e.apply_metadata_change(p, ack.replace("userId\":7", "userId\":8"))) is .Err(.InvalidProfile)
+    let after = metadata_group(r#","customData":{"test":42}"#)
+    for bad in [after.replace("test\"", "other\""), after.replace("memberRole\":\"member", "memberRole\":\"admin"),
+        after.replace("connected", "left"), after.replace("groupId\":42", "groupId\":43")] {
+        assert (try e.confirm_custom_data(p, ack, group_list(bad))) is .Err(_)
+    }
+    assert e.confirm_custom_data(p, ack, group_list(after))? == .Applied
+    assert (try e.prepare_custom_data(private_thread(s), .None)) is .Err(.Unsupported)
+    assert (try e.prepare_contact_preferences(chat, "{}")) is .Err(.Unsupported)
+    let clear = e.prepare_custom_merge(chat, "test", .None)?
+    assert clear.command(e)? == "/_set custom #42"
+    let _ = e.activate(7)?
+    assert (try e.confirm_custom_data(clear, ack, group_list(metadata_group("")))) is .Err(.StaleSession)
+}

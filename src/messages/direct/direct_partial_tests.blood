@@ -1,0 +1,94 @@
+namespace vena_core
+
+priv const STORE_EVENT: str = r#"{"result":{"type":"chatErrors","chatErrors":[{"type":"errorStore","storeError":{"type":"other"}}]}}"#
+priv const AGENT_EVENT: str = r#"{"result":{"type":"chatErrors","chatErrors":[{"type":"errorAgent","agentError":{"type":"other"}}]}}"#
+
+test "partial direct sends require a paired list, active receiver and unambiguous ordered positions" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let receiver = engine.begin_receive(chat.session)?
+    let batch = engine.prepare_text(chat, ["same", "lost", "same"])?
+    let first = text_entry(3, "same")
+    let last = text_entry(5, "same")
+    let result = item_batch("$first,$last")
+    assert engine.apply_text(batch, result)? == .Incomplete { requested: 3, returned: 2 }
+    for bad in [
+        MUTATION_API_ERROR, MUTATION_COMMAND_ERROR, STORE_EVENT.replace("storeError", "missing"),
+        STORE_EVENT.replace(r#""result":"#, r#""remoteHostId":5,"result":"#),
+        STORE_EVENT.replace(r#""type":"chatErrors""#, r#""type":"chatErrors","user":{"userId":7}"#),
+        STORE_EVENT.replace(r#""chatErrors":["#, r#""chatErrors":[{"type":"other"},"#),
+        STORE_EVENT.replace("chatErrors", "chatError")
+    ] {
+        assert (try engine.reconcile_text(receiver, batch, result, bad)) is .Err(_)
+    }
+    assert (try engine.reconcile_text(receiver, batch, item_batch(""), STORE_EVENT)) is .Err(.InvalidRequest)
+    assert (try engine.reconcile_text(receiver, batch, result.replace("contactId\":42", "contactId\":43"), STORE_EVENT)) is .Err(.InvalidItem)
+    let pair = engine.prepare_text(chat, ["same", "same"])?
+    assert (try engine.reconcile_text(receiver, pair, result, STORE_EVENT)) is .Err(.InvalidRequest)
+    assert engine.reconcile_text(receiver, pair, item_batch(first), STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert engine.history(read_page(chat, .Last(3)))?.items.is_empty()
+    assert engine.reconcile_text(receiver, batch, result, STORE_EVENT)? == .Applied { item_ids: [3, 5], missing_indexes: [1], errors: [.Store] }
+    assert engine.reconcile_text(receiver, batch, result, STORE_EVENT)? == .Replay { item_ids: [3, 5], missing_indexes: [1], errors: [.Store] }
+    assert ids(engine.history(read_page(chat, .Last(3)))?) == [3, 5]
+    engine.end_receive(receiver)?
+    let _ = engine.begin_receive(chat.session)?
+    assert (try engine.reconcile_text(receiver, batch, result, STORE_EVENT)) is .Err(.InvalidReceiver)
+}
+
+test "partial direct replies distinguish quoted and plain text and reject a conflicting success" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let receiver = engine.begin_receive(chat.session)?
+    assert engine.append(chat, received_source())?
+    let batch = engine.prepare_composed_text(chat, [
+        DirectText { text: "same" }, DirectText { text: "same", quoted_item_id: .Some(7) }
+    ])?
+    let good = item_batch(reply_entry(9, "same", SOURCE_QUOTE))
+    assert engine.reconcile_text(receiver, batch, good, AGENT_EVENT)? == .Applied { item_ids: [9], missing_indexes: [0], errors: [.Agent] }
+    assert engine.item(chat, 9)?.quote == .Some(text_snapshot(received_source()))
+    let conflict = item_batch(text_entry(9, "same"))
+    assert (try engine.reconcile_text(receiver, batch, conflict, AGENT_EVENT)) is .Err(.AlreadyExists)
+    assert engine.item(chat, 9)?.quote == .Some(text_snapshot(received_source()))
+}
+
+test "partial deletion reconciles both error phases and survives transactional replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-partial-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try edit_fixture(mut e) }?
+            let lease = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let send = store.engine.prepare_text(chat, ["left", "absent", "right"])?
+            let successes = item_batch("${text_entry(9, "left")},${text_entry(10, "right")}")
+            let _ = store.reconcile_text(lease, send, successes, STORE_EVENT)?
+            let pending = store.engine.prepare_delete(chat, [9, 8, 10], .Internal, 0)?
+            let result = deletion_response(remove_entry(old_entry()))
+            let before = std.sys.Fs.read(path)?
+            assert (try store.reconcile_delete(lease, pending, result, [STORE_EVENT])) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            let events: Vec<str> = [STORE_EVENT, AGENT_EVENT]
+            let applied = store.reconcile_delete(lease, pending, result, events)?
+            assert applied.result == .Partial { changes: [.Removed(8)], missing: [9, 10] }
+            assert applied.errors == [.Store, .Agent]
+            let after = std.sys.Fs.read(path)?
+            let replay = store.reconcile_delete(lease, pending, result, events)?
+            assert replay.result == .Replay { changes: [.Removed(8)], missing: [9, 10] }
+            assert std.sys.Fs.read(path)? == after
+            store.end_receive(lease)?
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+        let request = read_page(chat, .Last(3))
+        let page = opened.transaction { mut e => try e.history(request) }?
+        assert ids(page) == [9, 10]
+    }
+}

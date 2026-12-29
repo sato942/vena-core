@@ -1,0 +1,111 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum AutoAcceptKind { MemberContacts, GroupInvitations }
+
+/// All supplied JSON is parsed, bounded and checked against the supported
+/// record fields before any command is available.
+pub enum ProfileAction {
+    Update { profile: str }
+    ShowAddress
+    CreateAddress { pq_ratchet: Option<bool> }
+    DeleteAddress
+    AddressSettings { settings: str, pq_ratchet: Option<bool> }
+    ProfileAddress { enable: bool }
+    AutoAccept { kind: AutoAcceptKind, enabled: bool }
+}
+
+pub struct PendingProfile {
+    priv session: HistorySession
+    priv reviewed: ProfileSnapshot
+    priv action: ProfileAction
+    priv command_text: str
+}
+
+priv fn setting_switch(on: bool) -> str {
+    if on { "on" } else { "off" }
+}
+
+priv fn ratchet_option(value: Option<bool>) -> str {
+    if value is .Some(flag) { " pq_ratchet=${setting_switch(flag)}" } else { "" }
+}
+
+priv fn checked_profile(engine: LocalEngine, session: HistorySession, action: ProfileAction)
+    -> ProfileSnapshot fails { LocalError } {
+    if !(action is .ShowAddress) { check_running(engine, session)? }
+    let .Some(reviewed) = engine.profile_snapshot(session)? else { fail .Unavailable }
+    reviewed
+}
+
+priv fn profile_link_change(snapshot: ProfileSnapshot, enable: bool) -> str fails { LocalError } {
+    if !enable { return with_profile_link(snapshot.profile, .None)? }
+    let .Available(address) = snapshot.address else { fail .Unavailable }
+    let link = contact_address(address.link.full, address.link.short)
+    with_profile_link(snapshot.profile, .Some(link))?
+}
+
+pub fn LocalEngine.prepare_profile(engine: LocalEngine, session: HistorySession, action: ProfileAction)
+    -> PendingProfile fails { LocalError } {
+    let reviewed = checked_profile(engine, session, action)?
+    let id = session.user_id
+    let command_text = match action {
+        .Update(profile) => {
+            let doc = direct_document(profile)?
+            let fields = profile_fields(doc.root(), false)?
+            "/_profile $id $fields"
+        }
+        .ShowAddress => "/_show_address $id"
+        .CreateAddress(pq) => {
+            if !(reviewed.address is .Missing) { fail .InvalidRequest }
+            "/_address $id${ratchet_option(pq)}"
+        }
+        .DeleteAddress => {
+            if !(reviewed.address is .Available(_)) { fail .Unavailable }
+            "/_delete_address $id"
+        }
+        .AddressSettings { settings, pq_ratchet } => {
+            let .Available(address) = reviewed.address else { fail .Unavailable }
+            let doc = direct_document(settings)?
+            let fields = address_fields(doc.root(), address.short_data)?
+            "/_address_settings $id${ratchet_option(pq_ratchet)} $fields"
+        }
+        .ProfileAddress(enable) => {
+            let _ = profile_link_change(reviewed, enable)?
+            "/_profile_address $id ${setting_switch(enable)}"
+        }
+        .AutoAccept { kind, enabled } => {
+            let target = if kind == .MemberContacts { "member contacts" } else { "group invitations" }
+            "/_set accept $target $id ${setting_switch(enabled)}"
+        }
+    }
+    if command_text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    PendingProfile { session, reviewed, action: action.clone(), command_text }
+}
+
+pub fn PendingProfile.command(pending: PendingProfile, engine: LocalEngine) -> str fails { LocalError } {
+    let current = checked_profile(engine, pending.session, pending.action)?
+    if current != pending.reviewed { fail .StaleSession }
+    pending.command_text.clone()
+}
+
+/// Return at most one operation. A created link needs a full address read
+/// before it can be used in profile or settings synchronization.
+pub fn LocalEngine.next_bot_setup(engine: LocalEngine, session: HistorySession, options: BotOptions)
+    -> Option<PendingProfile> fails { LocalError } {
+    check_running(engine, session)?
+    let .Some(stored) = engine.profile_snapshot(session)? else { fail .Unavailable }
+    let address: BotAddress = match stored.address {
+        .Unknown | .Created(_) => return .Some(engine.prepare_profile(session, .ShowAddress)?)
+        .Missing => .Missing
+        .Available(data) => .Available {
+            full: data.link.full.clone(), short: data.link.short.clone(), settings: data.settings.clone()
+        }
+    }
+    let action: ProfileAction = match engine.bot_action(session, options, address, stored.profile)? {
+        .CreateAddress => .CreateAddress(.None)
+        .UpdateAddress(settings) => .AddressSettings { settings: settings.encode(), pq_ratchet: .None }
+        .UpdateProfile(profile) => .Update(profile.encode())
+        .Ready => return .None
+    }
+    .Some(engine.prepare_profile(session, action)?)
+}

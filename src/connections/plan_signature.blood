@@ -1,0 +1,84 @@
+namespace vena_core
+
+/// Only a report from a supplied response. It cannot authenticate an
+/// owner or binding, or authorize preparation or registration.
+@derive(Eq)
+pub enum OwnerReport {
+    ReportedVerified
+    ReportedFailure { reason: str }
+}
+
+priv struct PlanSignature {
+    fields: str
+    owner: Option<str>
+}
+
+/// Attach a caller's opaque LinkOwnerSig to a new copy of this request.
+/// Keep both the input and the command out of logs and saved state.
+pub fn PendingConnectionPlan.with_owner_signature(pending: PendingConnectionPlan, engine: LocalEngine, json: str)
+    -> PendingConnectionPlan fails { LocalError } {
+    check_running(engine, pending.session)?
+    check_user_read(engine, pending.users)?
+    if pending.signature is .Some(_) { fail .InvalidRequest }
+    if json.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    let input = doc.root()
+    only_fields(input, ["ownerId", "chatBinding", "ownerSig"])?
+    let _ = public_token(input, "chatBinding")?
+    let _ = public_token(input, "ownerSig")?
+    let owner: Option<str> = .None
+    if input.get("ownerId") is .Some(_) { owner = .Some(public_token(input, "ownerId")?) }
+    let copy = pending.clone()
+    copy.signature = .Some(PlanSignature { fields: settings_json(input)?, owner })
+    copy
+}
+
+pub fn PendingNamePlan.with_owner_signature(pending: PendingNamePlan, engine: LocalEngine, json: str)
+    -> PendingNamePlan fails { LocalError } {
+    PendingNamePlan { request: pending.request.with_owner_signature(engine, json)?, name: pending.name.clone() }
+}
+
+priv fn advertised_owners(details: std.json.DocNode) -> Map<str, bool> fails { LocalError } {
+    let .Some(owners) = details.get("linkOwners") else { fail .InvalidItem }
+    if !owners.is_array() || owners.len() > MAX_HISTORY_ITEMS { fail .InvalidItem }
+    let seen: Map<str, bool> = Map.new()
+    let entries = owners.elems()
+    while entries.next(owners) is .Some(entry) {
+        only_fields(entry, ["memberId", "memberKey"])?
+        let id = public_token(entry, "memberId")?
+        let _ = public_token(entry, "memberKey")?
+        if seen.contains(id) { fail .InvalidItem }
+        seen.insert(move id, true)
+    }
+    seen
+}
+
+priv fn plan_owner_report(pending: PendingConnectionPlan, kind: PlanKind, state: PlanState,
+    link: ConnectionLink, details: std.json.DocNode) -> Option<OwnerReport> fails { LocalError } {
+    let known = kind == .GroupLink && state == .Known
+    let listed = false
+    if known {
+        let owners = advertised_owners(details)?
+        if pending.signature is .Some(signature) && signature.owner is .Some(id) { listed = owners.contains(id) }
+    }
+    // Cached, full-link and other plan branches can omit the observation.
+    let .Some(report) = details.get("ownerVerification") else { return .None }
+    let .Some(signature) = pending.signature else { fail .InvalidItem }
+    // The invitation branch ignores the resolve mode. Contact and
+    // group lookups in Never mode are local only.
+    if (pending.mode == .Never && kind != .Invitation) || link.short is .None { fail .InvalidItem }
+    match contact_string(report, "type")? {
+        "verified" => {
+            only_fields(report, ["type"])?
+            if signature.owner is .Some(_) && (kind == .Invitation || (known && !listed)) { fail .InvalidItem }
+            .Some(.ReportedVerified)
+        }
+        "failed" => {
+            only_fields(report, ["type", "reason"])?
+            let reason = contact_string(report, "reason")?
+            if reason.is_empty() { fail .InvalidItem }
+            .Some(.ReportedFailure { reason })
+        }
+        _ => fail .Unsupported
+    }
+}

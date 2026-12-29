@@ -1,0 +1,244 @@
+namespace vena_core
+
+priv fn check_job_entry(entry: std.json.DocNode, chat: LocalChat, row: LocalItem, job: FileTransfer, tag: str) fails { LocalError } {
+    direct_info(entry, chat)?
+    let item = direct_record(entry, chat)?
+    if group_caption_item(row) || row.direct_caption_origin is .Some(_) { check_direct_fields(item, row)? }
+    if item.item_id != row.item_id || item.direction != row.direction ||
+        text_micros(item.timestamp)? != row.item_ts || item.text != row.text { fail .Unauthorized }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if meta.get("itemDeleted") is .Some(_) || text_micros(file_text(meta, "createdAt")?)? != row.created_at ||
+        shared_id(meta.to_value(), "itemSharedMsgId")? != row.shared_msg_id { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    let incoming = receiving(row.direction)
+    if incoming {
+        if incoming_quote(item)? != row.received_quote { fail .InvalidItem }
+    } else if project_quote(item, row.quote)? != row.quote { fail .InvalidItem }
+    let expected_content = if incoming { "rcvMsgContent" } else { "sndMsgContent" }
+    if file_text(content, "type")? != expected_content || !same_file_timer(row, direct_timer(meta.to_value())?, item.status) ||
+        direct_attribution(meta.to_value())? != row.forwarded { fail .InvalidItem }
+    if row.forwarded is .Some(_) && meta.get("editable") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    check_job_message(message, row, job)?
+    let .Some(file) = record.get("file") else { fail .InvalidItem }
+    check_job_file(file, job, incoming)?
+    let .Some(status) = file.get("fileStatus") else { fail .InvalidItem }
+    let state = file_text(status, "type")?
+    if !incoming {
+        match tag {
+            "sndFileCompleteXFTP" => { if state != "sndComplete" { fail .InvalidItem } }
+            "sndFileCancelled" => { if state != "sndCancelled" { fail .InvalidItem } }
+            "sndFileWarning" => { if state != "sndWarning" { fail .InvalidItem } }
+            "sndFileError" => { if state != "sndError" { fail .InvalidItem } }
+            "sndFileProgressXFTP" => {}
+            _ => fail .Unsupported
+        }
+    }
+    if state == "rcvTransfer" { let _ = progress_pair(status, "rcvProgress", "rcvTotal")? }
+    check_job_error(status, state, incoming)?
+}
+
+priv fn check_job_message(message: std.json.DocNode, row: LocalItem, job: FileTransfer) fails { LocalError } {
+    if job_message_body(message, job)? != row.text { fail .InvalidItem }
+}
+
+priv fn job_message_body(message: std.json.DocNode, job: FileTransfer) -> str fails { LocalError } {
+    let (kind, preview, duration) = projected_content(message, AttachmentLimits { max_bytes: job.size })?
+    if kind != job.kind || preview != job.preview_hash || duration != job.duration { fail .InvalidItem }
+    attachment_text(kind, file_text(message, "text")?, duration)?
+}
+
+priv fn check_job_file(file: std.json.DocNode, job: FileTransfer, incoming: bool) fails { LocalError } {
+    if file.get("fileProhibited") is .Some(_) || file_number(file, "fileId")? != job.file_id ||
+        file_number(file, "fileSize")? != job.size || file_text(file, "fileName")? != job.name ||
+        file_protocol(file)? != job.protocol { fail .Unauthorized }
+    let path = source_fingerprint(file)?
+    if (!incoming || path is .Some(_)) && path != job.path_hash { fail .Unauthorized }
+}
+
+priv fn check_job_error(status: std.json.DocNode, state: str, incoming: bool) fails { LocalError } {
+    if state == "sndWarning" || state == "sndError" || state == "rcvWarning" || state == "rcvError" {
+        let key = if incoming { "rcvFileError" } else { "sndFileError" }
+        let .Some(error) = status.get(key) else { fail .InvalidItem }
+        match file_text(error, "type")? {
+            "auth" | "noFile" => {}
+            "other" => { let _ = file_text(error, "fileError")? }
+            "blocked" => {
+                let _ = file_text(error, "server")?
+                let .Some(info) = error.get("blockInfo") else { fail .InvalidItem }
+                if !info.is_object() { fail .InvalidItem }
+            }
+            "relay" => {
+                let .Some(info) = error.get("srvError") else { fail .InvalidItem }
+                if !info.is_object() { fail .InvalidItem }
+            }
+            _ => fail .InvalidItem
+        }
+    }
+}
+
+priv fn check_send_metadata(meta: std.json.DocNode, job: FileTransfer) fails { LocalError } {
+    if file_number(meta, "fileId")? != job.file_id || file_text(meta, "fileName")? != job.name ||
+        file_number(meta, "fileSize")? != job.size || job.path_hash != .Some(file_digest(file_text(meta, "filePath")?)) {
+        fail .Unauthorized
+    }
+    if file_number(meta, "chunkSize")? == 0 { fail .InvalidItem }
+    if meta.get("xftpRedirectFor") is .Some(_) || meta.get("fileInline") is .Some(_) { fail .Unsupported }
+}
+
+priv fn check_send_cancellation(result: std.json.DocNode, job: FileTransfer, chat: LocalChat) fails { LocalError } {
+    let .Some(list) = result.get("sndFileTransfers") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > MAX_FILE_JOBS { fail .InvalidItem }
+    let connections: Map<i64, bool> = Map.new()
+    let items = list.elems()
+    while items.next(list) is .Some(meta) {
+        check_send_metadata(meta, job)?
+        let id = file_number(meta, "connId")?
+        if connections.contains(id) { fail .InvalidItem }
+        connections.insert(id, true)
+        let _ = file_text(meta, "recipientDisplayName")?
+        let _ = file_text(meta, "agentConnId")?
+        if meta.get("groupMemberId") is .Some(_) {
+            let member = file_number(meta, "groupMemberId")?
+            if chat.target is .Direct(_) { fail .Unauthorized }
+            if chat.target is .MemberSupport { member_id, .. } { if member_id != member { fail .Unauthorized } }
+        }
+        match file_text(meta, "fileStatus")? {
+            "new" | "accepted" | "connected" | "complete" | "cancelled" => {}
+            _ => fail .InvalidItem
+        }
+    }
+}
+
+priv fn observe_outgoing(mut job: FileTransfer, chat: LocalChat, input: FileInput, result: std.json.DocNode, tag: str) fails { LocalError } {
+    check_file_fields(result, tag, false)?
+    let .Some(meta) = result.get("fileTransferMeta") else { fail .InvalidItem }
+    check_send_metadata(meta, job)?
+    let cancelled = contact_flag(meta, "cancelled")?
+    if tag == "sndFileCompleteXFTP" {
+        if result.get("chatItem") is .None || result.get("chatItem_") is .Some(_) { fail .InvalidItem }
+    } else if result.get("chatItem") is .Some(_) { fail .InvalidItem }
+    if tag == "sndFileWarning" || tag == "sndFileError" {
+        let _ = file_text(result, "errorMessage")?
+    } else if result.get("errorMessage") is .Some(_) { fail .InvalidItem }
+    if cancelled && tag != "sndFileCancelled" && tag != "sndFileError" { fail .InvalidItem }
+    let next: FilePhase = match input {
+        .CancelResult => {
+            if tag != "sndFileCancelled" || (!job.cancel_pending && job.phase != .Cancelled) { fail .InvalidRequest }
+            check_send_cancellation(result, job, chat)?
+            .Cancelled
+        }
+        .Event => match tag {
+            "sndFileProgressXFTP" => .Started
+            "sndFileCompleteXFTP" => .Completed
+            "sndFileError" => .Failed
+            "sndFileWarning" => {
+                if terminal_file(job.phase) { fail .Unavailable }
+                job.warning = true
+                return
+            }
+            _ => fail .Unsupported
+        }
+        .ReceiveResult => fail .InvalidRequest
+    }
+    if terminal_file(job.phase) {
+        if job.phase != next { fail .Unavailable }
+        return
+    }
+    if next == .Started { job.progress = .Some(transfer_progress(result, false, job.progress)?) }
+    job.phase = next
+    if terminal_file(next) { job.cancel_pending = false }
+}
+
+priv fn observe_received(mut job: FileTransfer, receiver: Receiver, chat: LocalChat, direction: HistoryDirection,
+    input: FileInput, result: std.json.DocNode) fails { LocalError } {
+    if result.get("rcvFileTransfer") is .Some(meta) {
+        if meta.get("cryptoArgs") is .Some(_) { fail .Unsupported }
+        if meta.get("fileStatus") is .Some(status) {
+            match file_text(status, "type")? {
+                "accepted" | "connected" | "complete" => {
+                    if job.path_hash != .Some(file_digest(file_text(status, "filePath")?)) { fail .Unauthorized }
+                }
+                "cancelled" => {
+                    if status.get("filePath_") is .Some(_) && job.path_hash != .Some(file_digest(file_text(status, "filePath_")?)) {
+                        fail .Unauthorized
+                    }
+                }
+                "new" => {}
+                _ => fail .InvalidItem
+            }
+        }
+    }
+    let file = IncomingFile {
+        owner: receiver, chat, item_id: job.item_id, direction, file_id: job.file_id, bytes: job.size
+        name: job.name.clone(), protocol: if job.protocol == .Xftp { "XFTP" } else { "SMP" }
+        phase: job.phase, cancelling: job.cancel_pending, progress: job.progress, warning: job.warning, descriptor: job.descriptor.clone()
+    }
+    let _ = observe_incoming(mut file, input, result)?
+    job.phase = file.phase
+    job.cancel_pending = file.cancelling
+    job.progress = file.progress
+    job.warning = file.warning
+    job.descriptor = file.descriptor
+}
+
+priv fn check_transfer_scope(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode) fails { LocalError } {
+    metadata_user(engine, chat.session, result)?
+    if !is_group(chat.target) { return }
+    for key in ["chatItem", "chatItem_"] {
+        if result.get(key) is .Some(entry) {
+            let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+            if chat.target is .Group(_) {
+                let .Some(group) = info.get("groupInfo") else { fail .InvalidItem }
+                let i = locate_chat(engine, chat)?
+                check_event_group(engine.state.chats[i], group, false) catch { _ => fail .Unauthorized }
+            }
+            check_support_info(engine, chat, info)?
+        }
+    }
+}
+
+/// Apply an observation to exactly one journaled attachment. A completion
+/// reports the supplied event only. It cannot attest to local or remote bytes.
+pub fn LocalEngine.observe_file(mut engine: LocalEngine, receiver: Receiver, chat: LocalChat, item_id: i64,
+    input: FileInput, envelope: str) -> bool fails { LocalError } {
+    let (i, j) = transfer_slot(engine, receiver, chat, item_id)?
+    let stored = engine.state.chats[i]
+    let row = stored.rows[find_row(stored, item_id)?]
+    let job = stored.files[j].clone()
+    let doc = direct_document(envelope)?
+    let result = client_result(doc.root(), chat.session) catch { _ => fail .InvalidItem }
+    check_transfer_scope(engine, chat, result)?
+    let tag = file_text(result, "type")?
+    for key in ["chatItem", "chatItem_"] {
+        if result.get(key) is .Some(entry) {
+            check_job_entry(entry, chat, row, job, tag)?
+            if row.direct_caption_origin is .Some(_) {
+                let _ = supplied_direct_contact(engine, chat, entry)?
+                require_caption_identity(engine, chat, entry)?
+            }
+            let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+            let .Some(mentions) = record.get("mentions") else { fail .InvalidItem }
+            if row.public_post is .Some(_) || group_caption_item(row) {
+                let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+                group_source_info(engine, chat, info)?
+            }
+            if row.public_post is .Some(_) || group_caption_item(row) || (row.forward_mentions is .Some(proof) && proof.retained is .Some(_)) {
+                group_read_authority(engine, chat)?
+                let _ = observed_group_author(engine, chat, row, record)?
+                if row.forward_mentions is .None && mentions.len() != 0 { fail .InvalidItem }
+                let _ = reviewed_group_mentions(engine, chat, row, record, .Observe)?
+            } else if mentions.len() != 0 { fail .InvalidItem }
+        }
+    }
+    if receiving(row.direction) {
+        observe_received(mut job, receiver, chat, row.direction, input, result)?
+    } else {
+        observe_outgoing(mut job, chat, input, result, tag)?
+    }
+    validate_transfer(job, row)?
+    if job == stored.files[j] { return false }
+    engine.state.chats[i].files[j] = move job
+    true
+}

@@ -1,0 +1,195 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum PlanNameKind { Contact, PublicGroup }
+
+/// The name selected by the supplied controller. The domain includes
+/// all labels and its suffix. Vena has not resolved or verified it.
+@derive(Eq)
+pub struct PlanName {
+    pub kind: PlanNameKind
+    pub domain: str
+}
+
+priv struct NameTarget {
+    kind: Option<PlanNameKind>
+    domain: str
+}
+
+pub struct PendingNamePlan {
+    priv request: PendingConnectionPlan
+    priv name: NameTarget
+}
+
+pub enum NamePlanResult {
+    Reported { name: PlanName, alternate: Option<PlanName>, plan: ObservedPlan }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn name_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") ||
+        label.contains("--") { return false }
+    for c in label.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+    }
+    true
+}
+
+priv fn name_target(input: str) -> NameTarget fails { LocalError } {
+    if input.len() > 267 { fail .InvalidRequest }
+    let token = input.clone()
+    let kind: Option<PlanNameKind> = .None
+    if (try token.strip_prefix("simplex:/name")) is .Ok(rest) {
+        token = rest.clone()
+        kind = .Some(.PublicGroup)
+    }
+    if (try token.strip_prefix("#")) is .Ok(group) {
+        token = group.clone()
+        kind = .Some(.PublicGroup)
+    } else if (try token.strip_prefix("@")) is .Ok(contact) {
+        token = contact.clone()
+        kind = .Some(.Contact)
+    }
+    if token.is_empty() || token.len() > 253 { fail .InvalidRequest }
+    let domain = std.text.ascii_lower_str(token)
+    for label in domain.split(".") {
+        if !name_label(label) { fail .InvalidRequest }
+    }
+    if !domain.contains(".") {
+        if kind != .Some(.PublicGroup) { fail .InvalidRequest }
+        domain.push(".simplex")
+    }
+    NameTarget { kind, domain }
+}
+
+pub fn LocalEngine.prepare_name_plan(engine: LocalEngine, session: HistorySession, target: str, mode: PlanResolveMode)
+    -> PendingNamePlan fails { LocalError } {
+    let request = engine.prepare_connection_plan(session, target, mode)?
+    PendingNamePlan { request, name: name_target(target)? }
+}
+
+pub fn PendingNamePlan.command(pending: PendingNamePlan, engine: LocalEngine) -> str fails { LocalError } {
+    pending.request.command(engine)?
+}
+
+// SimpleX and testing labels arrive parent first. A web name instead
+// occupies the entire domain field and must have an empty subDomain.
+priv fn reported_plan_name(expected: str, node: std.json.DocNode) -> PlanName fails { LocalError } {
+    only_fields(node, ["nameType", "nameDomain"])?
+    let kind: PlanNameKind = match contact_string(node, "nameType")? {
+        "publicGroup" => .PublicGroup
+        "contact" => .Contact
+        _ => fail .InvalidItem
+    }
+    let .Some(parts) = node.get("nameDomain") else { fail .InvalidItem }
+    only_fields(parts, ["nameTLD", "domain", "subDomain"])?
+    let suffix = contact_string(parts, "nameTLD")?
+    let root = contact_string(parts, "domain")?
+    let .Some(sub) = parts.get("subDomain") else { fail .InvalidItem }
+    if !sub.is_array() || sub.len() > 125 { fail .InvalidItem }
+    if suffix == "web" {
+        if sub.len() != 0 || expected != root || expected.ends_with(".testing") || expected.ends_with(".simplex") {
+            fail .InvalidItem
+        }
+    } else {
+        if (suffix != "simplex" && suffix != "testing") || !name_label(root) { fail .InvalidItem }
+        let full = "$root.$suffix"
+        let entries = sub.elems()
+        while entries.next(sub) is .Some(part) {
+            let .Some(label) = part.as_str() else { fail .InvalidItem }
+            if !name_label(label) { fail .InvalidItem }
+            full = "$label.$full"
+            if full.len() > 253 { fail .InvalidItem }
+        }
+        if full != expected { fail .InvalidItem }
+    }
+    PlanName { kind, domain: expected.clone() }
+}
+
+priv fn check_name_claim(name: PlanName, plan: ObservedPlan, mode: PlanResolveMode) fails { LocalError } {
+    let doc = direct_document(plan.details.encode())?
+    let details = doc.root()
+    if plan.kind == .Invitation { fail .InvalidItem }
+    if mode == .Never {
+        if plan.state != .OwnLink && plan.state != .Known { fail .InvalidItem }
+        if plan.kind == .GroupLink && plan.state == .Known {
+            let .Some(owners) = details.get("linkOwners") else { fail .InvalidItem }
+            if plan.group_updated == .Some(true) || owners.len() != 0 { fail .InvalidItem }
+        }
+    }
+    if name.kind == .Contact {
+        if plan.kind == .GroupLink {
+            // A stored business conversation can be found by @ name.
+            if plan.state != .Known { fail .InvalidItem }
+            let .Some(group) = details.get("groupInfo") else { fail .InvalidItem }
+            let .Some(business) = group.get("businessChat") else { fail .InvalidItem }
+            if contact_string(business, "chatType")? != "business" ||
+                nested_label(business.to_value(), ["businessDomain", "domain"])? != name.domain { fail .InvalidItem }
+        } else if plan.state == .Ok {
+            if nested_label(plan.details, ["contactSLinkData_", "profile", "contactDomain", "domain"])? != name.domain {
+                fail .InvalidItem
+            }
+        } else if details.get("contact") is .Some(contact) {
+            if nested_label(contact.to_value(), ["profile", "contactDomain", "domain"])? != name.domain { fail .InvalidItem }
+        }
+        return
+    }
+    if plan.kind != .GroupLink { fail .InvalidItem }
+    let source: Option<std.json.DocNode> = match plan.state {
+        .Ok | .NoRelays | .UpdateRequired => details.get("groupSLinkData_")
+        .Known | .OwnLink => details.get("groupInfo")
+        .Prohibited => details.get("groupInfo_")
+        _ => .None
+    }
+    let .Some(container) = source else {
+        if plan.state == .Prohibited || plan.state == .ConfirmReconnect { return }
+        fail .InvalidItem
+    }
+    let .Some(profile) = container.get("groupProfile") else { fail .InvalidItem }
+    let .Some(public) = profile.get("publicGroup") else { fail .InvalidItem }
+    if container.get("businessChat") is .Some(_) { fail .InvalidItem }
+    let fields = public_profile_fields(public)?
+    if claimed_domain(fields.access) != .Some(name.domain.clone()) { fail .InvalidItem }
+    if plan.state == .Ok {
+        let .Some(info) = details.get("groupSLinkInfo_") else { fail .InvalidItem }
+        let _ = review_public_link(plan.link, details, container, profile, contact_flag(info, "direct")?)?
+    }
+}
+
+/// Named results carry a reported association only. The distinct pending
+/// type cannot be passed to prepare_link_chat, even on an ok response.
+pub fn LocalEngine.decode_name_plan(engine: LocalEngine, pending: PendingNamePlan, envelope: str)
+    -> NamePlanResult fails { LocalError } {
+    let request = pending.request
+    check_running(engine, request.session)?
+    check_user_read(engine, request.users)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), request.session, "connectionPlan") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, request.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, request.session, result)?
+    only_fields(result, ["type", "user", "connLink", "connectionPlan", "planSimplexName", "otherSimplexName"])?
+    let .Some(primary) = result.get("planSimplexName") else { fail .InvalidItem }
+    let name = reported_plan_name(pending.name.domain, primary)?
+    if pending.name.kind is .Some(kind) && kind != name.kind { fail .InvalidItem }
+    let alternate: Option<PlanName> = .None
+    if result.get("otherSimplexName") is .Some(other) {
+        if pending.name.kind is .Some(_) || request.mode == .Never { fail .InvalidItem }
+        let second = reported_plan_name(pending.name.domain, other)?
+        if name.kind == second.kind { fail .InvalidItem }
+        alternate = .Some(move second)
+    }
+    let .Some(raw) = result.get("connLink") else { fail .InvalidItem }
+    only_fields(raw, ["connFullLink", "connShortLink"])?
+    let link = plan_link(raw)?
+    let .Observed(plan) = observed_plan(request, move link, result)? else { fail .InvalidItem }
+    if plan.state == .Ok && plan.link.short is .None { fail .InvalidItem }
+    check_name_claim(name, plan, request.mode)?
+    .Reported { name, alternate, plan }
+}

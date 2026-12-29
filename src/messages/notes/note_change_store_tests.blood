@@ -1,0 +1,164 @@
+namespace vena_core
+
+priv fn updated_note_file() -> str { caption_entry(8, 91, .File, "new") }
+
+priv fn note_delete_subset() -> str {
+    let a = remove_entry(edited_note(note_entry(18, "new")))
+    let b = remove_entry(updated_note_file())
+    deletion_response("$a,$b")
+}
+
+test "note changes reopen preserves caption versions and partial deletion retires both identities without resurrecting files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-note-change-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 771, key, .Create)?
+        let changed = edit_envelope("chatItemUpdated", updated_note_file())
+        let frame = caption_info(updated_note_file(), .File, "new")
+        let (old_edit, old_info, old_delete) = {
+            errdefer LocalStore.release(move first)
+            let folder = first.transaction { mut e => try caption_folder(mut e) }?
+            let p = first.engine.prepare_note_caption(folder, 8, "new", .File)?
+            let text = first.engine.prepare_edit(folder, 18, "new")?
+            assert first.apply_edit(p, changed)? is .Updated(_)
+            assert first.apply_edit(text, note_update(18, "new"))? is .Updated(_)
+            let info = first.engine.prepare_item_info(folder, 8)?
+            assert first.record_item_info(info, frame)? is .Versions(_)
+            let before = std.sys.Fs.read(path)?
+            assert first.apply_edit(p, changed)? is .Replay(_)
+            assert first.record_item_info(info, frame)? is .Versions(_)
+            assert (try first.record_item_info(info, frame.replace("caption", "other"))) is .Err(.InvalidItem)
+            assert before == std.sys.Fs.read(path)?
+            let delete = first.engine.prepare_delete(folder, [18, 14, 8], .Internal, 0)?
+            (p, info, delete)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 771, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let session = second.transaction { mut e => try startup(mut e) }?
+            let folder = note_folder(session)
+            let r = second.transaction { mut e => try e.begin_receive(session) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try second.apply_edit(old_edit, changed)) is .Err(.StaleSession)
+            assert (try second.record_item_info(old_info, frame)) is .Err(.StaleSession)
+            let reply = note_delete_subset()
+            assert (try second.apply_delete(old_delete, reply)) is .Err(.StaleSession)
+            let info = second.engine.prepare_item_info(folder, 8)?
+            assert second.record_item_info(info, frame)? is .Versions(_)
+            let history = second.engine.text_versions(folder, 8)?
+            assert history[0].text == "new" && history[1].text == "caption" && history[1].stamp is .Some(_)
+            assert second.engine.text_versions(folder, 18)?[1].text == "start"
+            let p = second.engine.prepare_note_removal(folder, [18, 14, 8], .InternalMark)?
+            assert (try second.reconcile_delete(r, p, reply, [FILE_ERRORS])) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            let result = second.reconcile_delete(r, p, reply, [STORE_EVENT])?
+            assert result.result == .Partial { changes: [.Removed(18), .Removed(8)], missing: [14] }
+            let after = std.sys.Fs.read(path)?
+            assert before != after
+            assert second.reconcile_delete(r, p, reply, [STORE_EVENT])?.result is .Replay { .. }
+            assert after == std.sys.Fs.read(path)?
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 771, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let session = third.transaction { mut e => try startup(mut e) }?
+            let folder = note_folder(session)
+            let saved = third.engine.state.chats[locate_chat(third.engine, folder)?]
+            assert saved.retired_ids == [18, 8] && saved.retired_files == [91] && saved.edits.is_empty()
+            assert third.engine.file_jobs(folder)?.len() == 3 && third.engine.file_transfer(folder, 14)?.file_id == 94
+            assert (try third.engine.text_versions(folder, 8)) is .Err(.UnknownItem)
+            let a = file_access(folder)
+            let pending = third.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+            let before = std.sys.Fs.read(path)?
+            assert (try third.apply_messages(a, pending, as_stored_note(mixed_reply()))) is .Err(.AlreadyExists)
+            let files = third.engine.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+            assert (try third.apply_attachments(a, files, item_batch(note_file_entry(70, 91, .File)))) is .Err(.AlreadyExists)
+            let new_text = third.engine.prepare_notes(folder, ["start"])?
+            assert (try third.apply_text(new_text, item_batch(note_entry(18, "start")))) is .Err(.AlreadyExists)
+            assert before == std.sys.Fs.read(path)?
+        }
+        close_clean(move third)?
+    }
+}
+
+priv fn publish_note_changes(mut e: LocalEngine, folder: LocalChat, step: u64) fails { LocalError } {
+    if step == 0 {
+        let update = e.prepare_edit(folder, 18, "new")?
+        let _ = e.apply_edit(update, note_update(18, "new"))?
+        let file = e.prepare_note_caption(folder, 8, "new", .File)?
+        let _ = e.apply_edit(file, edit_envelope("chatItemUpdated", updated_note_file()))?
+    } else if step == 1 {
+        let info = e.prepare_item_info(folder, 8)?
+        let _ = e.record_item_info(info, caption_info(updated_note_file(), .File, "new"))?
+    } else {
+        let r = e.begin_receive(folder.session)?
+        let p = e.prepare_note_removal(folder, [18, 14, 8], .History)?
+        let _ = e.reconcile_delete(r, p, note_delete_subset(), [STORE_EVENT])?
+        e.end_receive(r)?
+    }
+}
+
+test "note changes interruptions preserve the complete old or new chat across edits version stamping and partial removal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for step in 0..3 {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 771, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let folder = first.transaction { mut e => try caption_folder(mut e) }?
+                        for n in 0..step {
+                            let _ = first.transaction { mut e => try publish_note_changes(mut e, folder, n) }?
+                        }
+                        let old = first.engine.state.clone()
+                        let expected = first.engine.clone()
+                        publish_note_changes(mut expected, folder, step)?
+                        assert expected.state.chats != old.chats
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try first.transaction { mut e => try publish_note_changes(mut e, folder, step) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.transaction { mut e => try publish_note_changes(mut e, folder, step) }) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 771, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let session = opened.transaction { mut e => try startup(mut e) }?
+                    let folder = note_folder(session)
+                    if opened.engine.state.chats == next {
+                        committed += 1
+                        if step == 2 {
+                            assert opened.engine.file_jobs(folder)?.len() == 3
+                            assert (try opened.engine.item(folder, 8)) is .Err(.UnknownItem)
+                        } else {
+                            let versions = opened.engine.text_versions(folder, 8)?
+                            assert versions.len() == 2 && (versions[0].stamp is .Some(_)) == (step == 1)
+                        }
+                    } else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

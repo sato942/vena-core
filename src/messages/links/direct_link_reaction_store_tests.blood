@@ -1,0 +1,131 @@
+namespace vena_core
+
+test "direct link reactions reopen with opaque identity and reject old reviews and malformed counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-reaction-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 873, key, .Create)?
+        let entry = link_entry(10, REACTION_OPAQUE, PREVIEW)
+        let local = reaction_response(entry, "❤", true, reaction_count("❤", true, 1))
+        let peer = peer_reaction(entry, "❤", true, reaction_count("❤", true, 2))
+            .replace("00:00:01Z", "00:00:02Z")
+        let (previous, prior, expected, current) = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = store.engine.decode_event(r, item_batch(entry))?
+            let _ = store.record_direct_messages(chat, event, FILE_LIMIT)?
+            let a = ReactionAccess { chat, enabled: true }
+            let p = store.engine.prepare_reaction(a, 10, .Heart, true)?
+            assert store.apply_reaction(a, p, local)? is .Applied { .. }
+            let first = std.sys.Fs.read(path)?
+            assert store.apply_reaction(a, p, local)? is .Replay { .. }
+            assert first == std.sys.Fs.read(path)?
+            let received = store.engine.review_received_reaction(r, chat, 10, 0)?
+            assert store.apply_received_reaction(received, 0, peer)? is .Applied { .. }
+            let both = std.sys.Fs.read(path)?
+            assert store.apply_received_reaction(received, 0, peer)? is .Replay { .. }
+            assert both == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            (p, received, store.engine.item(chat, 10)?, std.json.encode(store.engine.state))
+        }
+        close_clean(move store)?
+        assert !current.contains("opaque") && !current.contains(SAMPLE_URI) && !current.contains(PREVIEW)
+        let opened = LocalStore.open(dir, 873, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let row = opened.engine.item(chat, 10)?
+            assert row == expected && row.unread && row.reaction_revision == 2 && row.last_reaction_at == .Some(2000000)
+            assert row.reactions == [DirectReactionCount { reaction: .Heart, user_reacted: true, total: 2 }]
+            let before = std.sys.Fs.read(path)?
+            let a = ReactionAccess { chat, enabled: true }
+            assert (try opened.apply_reaction(a, previous, local)) is .Err(.Unauthorized)
+            assert (try opened.apply_received_reaction(prior, 0, peer)) is .Err(.InvalidReceiver)
+            let change = opened.engine.review_received_reaction(r, chat, 10, 0)?
+            let off = peer_reaction(entry, "❤", false, reaction_count("❤", true, 1))
+            assert (try opened.apply_received_reaction(change, 0, off.replace("2.00", "2.0"))) is .Err(.InvalidItem)
+            assert before == std.sys.Fs.read(path)?
+            assert opened.apply_received_reaction(change, 0, off)? is .Applied { .. }
+            let undo = opened.engine.prepare_reaction(a, 10, .Heart, false)?
+            assert opened.apply_reaction(a, undo, reaction_response(entry, "❤", false, ""))? is .Applied { .. }
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let final_store = LocalStore.open(dir, 873, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+            let row = final_store.engine.item(chat, 10)?
+            assert row.reactions.is_empty() && row.reaction_revision == 4 && row.link_preview == expected.link_preview
+        }
+        close_clean(move final_store)?
+        let zero = current.replace("reaction_revision\":2", "reaction_revision\":0")
+        for bad in [zero, zero.replace("last_reaction_at\":2000000", "last_reaction_at\":null"),
+            current.replace("total\":2", "total\":3"), current.replace("\"fake-10\"", "null")] {
+            assert bad != current
+            publish_snapshot(path, 873, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 873, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "direct link reactions recover a whole quoted message and either count across twenty interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let local = reaction_response(reaction_link_entry(true), "✅", true, reaction_count("✅", true, 1))
+        let peer = peer_reaction(reaction_link_entry(false), "✅", true, reaction_count("✅", false, 1))
+        for receive in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 874, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try reaction_link_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let a = ReactionAccess { chat, enabled: true }
+                        let p = store.engine.prepare_reaction(a, 8, .Check, true)?
+                        let change = store.engine.review_received_reaction(r, chat, 10, 0)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        if receive { assert expected.apply_received_reaction(change, 0, peer)? is .Applied { .. } }
+                        else { assert expected.apply_reaction(a, p, local)? is .Applied { .. } }
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = if receive { try store.apply_received_reaction(change, 0, peer) }
+                            else { try store.apply_reaction(a, p, local) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && old == store.engine.state
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.apply_reaction(a, p, local)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let recovered = LocalStore.open(".", 874, key, .Existing)?
+                    defer LocalStore.release(move recovered)
+                    if recovered.engine.state.chats == next { committed += 1 }
+                    else { assert recovered.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

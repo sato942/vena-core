@@ -1,0 +1,124 @@
+namespace vena_core
+
+test "support raw preparation requires the separately selected thread, canonical payload and a live receiver" {
+    let e = LocalEngine.new()
+    let info = support_actor("admin", GROUP_SIMPLE)?
+    let s = support_setup(mut e, info, roster_row(17))?
+    let thread = private_thread(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let text = e.prepare_support_text(thread, ["one", "two\nΩ"])?.command(e)?
+    assert raw.prepare_support_text(e, thread, text)?.command(e)? == text
+    for bad in [text.replace("(_support:17)", ""), text.replace(":17", ":18"), text.replace(":17", ""),
+        text.replace("mentions", "extra"), text.replace("json ", "json  "), text.replace("one", "one\""), "$text\n/_leave #42"] {
+        assert (try raw.prepare_support_text(e, thread, bad)) is .Err(_)
+    }
+    assert (try raw.prepare_support_text(e, roster_room(s), text)) is .Err(.Unauthorized)
+    assert (try raw.prepare_support_text(e, own_thread(s), text)) is .Err(_)
+    e.end_receive(r)?
+    assert (try raw.prepare_support_text(e, thread, text)) is .Err(.InvalidReceiver)
+}
+
+test "support reopen preserves separate rows without persisting private counters or reopening a revoked thread" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-support-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("owner", NO_SUPPORT)?
+        let row = with_summary(roster_row(17))
+        let reply = support_batch(support_entry(support_info(info, .Some(row.clone())), 12, "test"))
+        let first = LocalStore.open(dir, 918, key, .Create)?
+        let original = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try support_setup(mut e, info, row) }?
+            let chat = private_thread(s)
+            let pending = first.engine.prepare_support_text(chat, ["test"])?
+            assert first.apply_text(pending, reply)? == .Accepted([12])
+            let state = std.json.encode(first.engine.state)
+            assert !state.contains("chatTs") && !state.contains("memberAttention") && !state.contains("demo-token-17")
+            pending
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 918, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let chat = private_thread(s)
+            assert (try original.command(second.engine)) is .Err(.StaleSession)
+            assert (try second.engine.item(chat, 12)) is .Err(.Unavailable)
+            assert (try second.engine.prepare_support_text(chat, ["test"])) is .Err(.Unavailable)
+            let demoted = support_actor("member", NO_SUPPORT)?
+            let _ = second.record_roster(second.engine.prepare_roster(group)?, peer_list(demoted, row))?
+            assert (try second.engine.item(chat, 12)) is .Err(.Unauthorized)
+            let _ = second.record_roster(second.engine.prepare_roster(group)?, peer_list(info, row))?
+            assert second.engine.item(chat, 12)?.text == "test"
+            assert (try second.engine.item(group, 12)) is .Err(.UnknownItem)
+            let next = second.engine.prepare_support_text(chat, ["test"])?
+            assert second.apply_text(next, reply)? == .Replay([12])
+        }
+        close_clean(move second)?
+    }
+}
+
+test "support interrupted publication restores a whole private batch or no rows and requires fresh review" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("moderator", GROUP_SIMPLE)?
+        let row = roster_row(17)
+        let scope = support_info(info, .Some(row.clone()))
+        let a = support_entry(scope, 11, "first")
+        let b = support_entry(scope, 12, "last")
+        let reply = support_batch("$a,$b")
+        let uncertain: u64 = 0
+        let committed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 919, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try support_setup(mut e, info, row) }?
+                    let send = store.engine.prepare_support_text(private_thread(s), ["first", "last"])?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.apply_text(send, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && (try store.engine.item(private_thread(s), 11)) is .Err(.UnknownItem)
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.apply_text(send, reply)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 919, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let s = restored.transaction { mut e => try startup(mut e) }?
+                let group = roster_room(s)
+                let chat = private_thread(s)
+                assert (try restored.engine.item(chat, 11)) is .Err(.Unavailable)
+                let _ = restored.record_roster(restored.engine.prepare_roster(group)?, peer_list(info, row))?
+                let page = restored.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+                assert (try restored.engine.item(group, 11)) is .Err(.UnknownItem)
+                let pending = restored.engine.prepare_support_text(chat, ["first", "last"])?
+                if page.items.is_empty() {
+                    assert restored.apply_text(pending, reply)? == .Accepted([11, 12])
+                } else {
+                    assert ids(page) == [11, 12]
+                    assert restored.apply_text(pending, reply)? == .Replay([11, 12])
+                    committed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

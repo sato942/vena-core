@@ -1,0 +1,145 @@
+namespace vena_core
+
+priv fn mixed_text(body: str) -> MessageInput {
+    .Text(DirectText { text: body.clone() })
+}
+
+priv fn mixed_inputs() -> Vec<MessageInput> {
+    [mixed_text("start"), .Attachment(media_input(.File)), mixed_text("caption"),
+        .Attachment(media_input(.Image(PREVIEW))), .Attachment(media_input(.Video { preview: PREVIEW, seconds: 20 })),
+        .Attachment(media_input(.Voice(65))), mixed_text("end")]
+}
+
+priv fn mixed_reply() -> str {
+    let a = text_entry(18, "start")
+    let b = media_entry(8, 91, "sndStored")
+    let c = text_entry(12, "caption")
+    let d = forward_media_entry(13, 93, .Image)
+    let e = forward_media_entry(14, 94, .Video)
+    let f = forward_media_entry(15, 95, .Voice)
+    let g = text_entry(11, "end")
+    item_batch("$a,$b,$c,$d,$e,$f,$g")
+}
+
+priv fn mixed_accepted() -> SentBatch {
+    SentBatch {
+        item_ids: [18, 8, 12, 13, 14, 15, 11]
+        files: [AttachmentId { item_id: 8, file_id: 91 }, AttachmentId { item_id: 13, file_id: 93 },
+            AttachmentId { item_id: 14, file_id: 94 }, AttachmentId { item_id: 15, file_id: 95 }]
+    }
+}
+
+test "mixed send full results retain request order across text and all media types and preserve completed jobs" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let inputs = mixed_inputs()
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    inputs.clear()
+    let response = mixed_reply()
+    let r = e.begin_receive(chat.session)?
+    let before = e.state.clone()
+    assert e.apply_messages(a, p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_messages(a, p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    let one = text_entry(18, "start")
+    let two = media_entry(8, 91, "sndStored")
+    let three = text_entry(12, "caption")
+    let moved = response.replace("$one,$two,$three", "$one,$three,$two")
+    for bad in [moved, response.replace(three, media_entry(12, 99, "sndStored")), response.replace(two, text_entry(8, "caption")),
+        response.replace("itemId\":18", "itemId\":8"), response.replace("fileId\":91", "fileId\":93"),
+        response.replace("folder/", "other/"), response.replace("duration\":20", "duration\":22"),
+        response.replace(r#""type":"text""#, r#""type":"text","duration":1"#),
+        response.replace(r#""type":"file""#, r#""type":"file","extra":true"#),
+        response.replace("contactId\":42", "contactId\":41"), response.replace("userId\":7", "userId\":8"),
+        response.replace(three, timed_entry(three)), response.replace("end", "wrong"), response.replace(PREVIEW, "bad")] {
+        assert response != bad && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let changed = AttachmentAccess { chat, revision: 2, allowed: true }
+    assert (try p.command(e, changed)) is .Err(.StaleSession)
+    assert (try e.apply_messages(changed, p, response)) is .Err(.StaleSession)
+    assert e.pending(chat, .Outbox)?.is_empty()
+    assert e.apply_messages(a, p, response)? == .Accepted(mixed_accepted())
+    assert e.observe_file(r, chat, 8, .Event, send_complete())?
+    let saved = e.state.clone()
+    assert e.apply_messages(a, p, response)? == .Replay(mixed_accepted())
+    assert e.file_transfer(chat, 8)?.phase == .Completed && e.state == saved
+    assert e.file_jobs(chat)?.len() == 4 && e.item(chat, 12)?.content == .Some(.Text)
+    assert ids(e.history(read_page(chat, .Last(7)))?) == [8, 11, 12, 13, 14, 15, 18]
+    let encoded = std.json.encode(saved)
+    assert !encoded.contains("folder/") && !encoded.contains(PREVIEW)
+    e.end_receive(r)?
+}
+
+test "mixed send canonical typed and raw commands bind independently supplied files and one quote" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let _ = e.append(chat, received_source())?
+    let source = media_input(.File)
+    let quote = DirectText { text: "é😀", quoted_item_id: .Some(7) }
+    let inputs: Vec<MessageInput> = [.Text(quote), .Attachment(source.clone())]
+    let expected = r#"/_send @42 ttl=30 json [{"msgContent": {"type": "text", "text": "\u00e9\ud83d\ude00"}, "mentions": {}, "quotedItemId": 7}, {"fileSource": {"filePath": "folder/demo.bin"}, "msgContent": {"type": "file", "text": "caption"}, "mentions": {}}]"#
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .Some(30))?
+    assert p.command(e, a)? == expected
+    assert (try raw.prepare_messages(e, a, expected, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try raw.prepare_messages(e, a, expected, [source.clone(), source.clone()], FILE_LIMIT)) is .Err(.InvalidRequest)
+    for bad in ["$expected ", expected.replace("@42", "@43"), expected.replace("ttl=30", "ttl=030"),
+        expected.replace("ttl=30", "live=on"), expected.replace("folder/", "private/"), expected.replace("caption", "changed"),
+        expected.replace("mentions\": {}", "mentions\": {\"x\": 3}"), expected.replace("msgContent", "unknown")] {
+        assert (try raw.prepare_messages(e, a, bad, [source.clone()], FILE_LIMIT)) is .Err(_)
+    }
+    let request = raw.prepare_messages(e, a, expected, [source], FILE_LIMIT)?
+    assert request.command(e, a)? == expected
+    let first = reply_entry(9, "é😀", SOURCE_QUOTE)
+    let last = media_entry(8, 91, "sndStored")
+    let result = timed_entry(item_batch("$first,$last"))
+    assert (try e.apply_messages(a, request, item_batch("$first,$last"))) is .Err(.InvalidItem)
+    assert (try e.apply_messages(a, request, result.replace("ttl\":30", "ttl\":10"))) is .Err(.InvalidItem)
+    assert e.apply_messages(a, request, result)? is .Accepted(_)
+    assert e.apply_messages(a, p, result)? is .Replay(_)
+    assert e.resolve_direct_quote(chat, 9)? == .Some(7)
+    e.end_receive(r)?
+    assert (try request.command(e, a)) is .Err(.InvalidReceiver)
+    assert (try raw.prepare_messages(e, a, expected, [], FILE_LIMIT)) is .Err(.InvalidReceiver)
+    e.delete_item(chat, 7)?
+    assert (try p.command(e, a)) is .Err(.UnknownItem)
+    assert (try e.apply_messages(a, p, result)) is .Err(.UnknownItem)
+    assert e.resolve_direct_quote(chat, 9)? is .None
+}
+
+test "mixed send limits, exact scopes and media permissions cover every entry" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let denied = AttachmentAccess { chat, revision: 1, allowed: false }
+    assert (try e.prepare_messages(denied, mixed_inputs(), FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    assert (try e.prepare_messages(a, [], FILE_LIMIT, .None)) is .Err(.InvalidRequest)
+    assert (try e.prepare_messages(a, [mixed_text("")], FILE_LIMIT, .None)) is .Err(.InvalidRequest)
+    assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .Some(0))) is .Err(.InvalidRequest)
+    assert (try e.prepare_messages(a, mixed_inputs(), AttachmentLimits { max_bytes: 32 }, .None)) is .Err(.LimitExceeded)
+    let inputs: Vec<MessageInput> = [.Attachment(media_input(.File))]
+    for _ in 1..MAX_TEXT_BATCH_SIZE { inputs.push(mixed_text("a")) }
+    let _ = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    inputs.push(mixed_text("a"))
+    assert (try e.prepare_messages(a, inputs, FILE_LIMIT, .None)) is .Err(.LimitExceeded)
+    let large = std.text.repeat("a", MAX_LOCAL_TEXT_BYTES)
+    let full: Vec<MessageInput> = [.Attachment(media_input(.File))]
+    for _ in 0..16 { full.push(mixed_text(large)) }
+    assert (try e.prepare_messages(a, full, FILE_LIMIT, .None)) is .Err(.LimitExceeded)
+    let p = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    let info = reaction_metadata("always", "no", false, true).replace("reactions", "voice")
+    record_initial(mut e, chat, direct_info_frame(info))?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.apply_messages(a, p, mixed_reply())) is .Err(.StaleSession)
+    assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    let fresh = e.prepare_messages(a, [mixed_text("a"), .Attachment(media_input(.File))], FILE_LIMIT, .None)?
+    assert fresh.command(e, a)?.starts_with("/_send @42 json ")
+    let text = text_entry(11, "a")
+    let file = media_entry(8, 91, "sndStored")
+    let result = item_batch("$text,$file")
+    assert (try e.apply_messages(a, fresh, result)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, fresh, timed_entry(result))? is .Accepted(_)
+}

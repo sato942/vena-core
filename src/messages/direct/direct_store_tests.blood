@@ -1,0 +1,112 @@
+namespace vena_core
+
+test "schema four migration preserves quotes and edits and requires every schema five field" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-direct-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let engine = LocalEngine.with_owner(77)
+        let chat = edit_fixture(mut engine)?
+        let edit = engine.prepare_edit(chat, 8, "after")?
+        let _ = engine.apply_edit(edit, edit_response("after"))?
+        assert engine.append(chat, received_source())?
+        let reply = engine.prepare_reply(chat, 7, "reply")?
+        let _ = engine.apply_text(reply, item_batch(reply_entry(9, "reply", SOURCE_QUOTE)))?
+        let older = engine.state.clone()
+        older.version = 4
+        older.chats[locate_chat(engine, chat)?].edits.clear()
+        let legacy = before_direct_mutations(std.json.encode(older))
+        assert !legacy.contains("retired_ids") && !legacy.contains("reaction_revision")
+        publish_snapshot(path, 77, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 77, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let opened = LocalStore.open(dir, 77, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move opened)
+            let active = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            assert opened.engine.item(active, 8)? == engine.item(chat, 8)?
+            assert opened.engine.item(active, 9)? == engine.item(chat, 9)?
+            assert opened.engine.state.version == LOCAL_SCHEMA
+            std.json.encode(opened.engine.state)
+        }
+        close_clean(move opened)?
+        for field in ["retired_ids", "deleted_at", "reactions", "reaction_revision", "last_reaction_at", "timer"] {
+            let invalid = current.replace("\"$field\":", "\"missing\":")
+            assert invalid != current
+            publish_snapshot(path, 77, key.expose_bytes(), invalid)?
+            assert cannot_open(dir, 77, key, .Migrate)? == LocalError.InvalidStore
+        }
+        for invalid in [
+            current.replace("\"version\":$LOCAL_SCHEMA", r#""version":4"#),
+            current.replace(r#""retired_ids":[]"#, r#""retired_ids":[8]"#),
+            current.replace(r#""retired_ids":[]"#, r#""retired_ids":[99,99]"#)
+        ] {
+            assert invalid != current
+            publish_snapshot(path, 77, key.expose_bytes(), invalid)?
+            assert cannot_open(dir, 77, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}
+
+test "direct mutation effects persist, exact replays do not rewrite and retired IDs survive reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-direct-effects-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let heart = reaction_count("❤", true, 1)
+        let good = reaction_response(old_entry(), "❤", true, heart)
+        let removed = deletion_response(remove_entry(incoming_original()))
+        let (access, add, remove) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try edit_fixture(mut e) }?
+            let source = received_source()
+            let _ = store.transaction { mut e => try e.append(chat, source) }?
+            let access = ReactionAccess { chat, enabled: true }
+            let add = store.engine.prepare_reaction(access, 8, .Heart, true)?
+            let remove = store.engine.prepare_delete(chat, [7], .Internal, 0)?
+            let _ = store.apply_reaction(access, add, good)?
+            let _ = store.apply_delete(remove, removed)?
+            let snapshot = std.sys.Fs.read(path)?
+            let _ = store.apply_reaction(access, add, good)?
+            let _ = store.apply_delete(remove, removed)?
+            assert std.sys.Fs.read(path)? == snapshot
+            let mark = store.engine.prepare_delete(chat, [8], .InternalMark, 0)?
+            let _ = store.apply_delete(mark, deletion_response(mark_entry(old_entry())))?
+            let timed = store.engine.prepare_text(chat, ["temporary"])?
+            let _ = store.apply_text(timed, item_batch(timed_entry(text_entry(9, "temporary"))))?
+            (access, add, remove)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            assert (try opened.apply_reaction(access, add, good)) is .Err(.StaleSession)
+            assert (try opened.apply_delete(remove, removed)) is .Err(.StaleSession)
+            let saved = opened.engine.item(chat, 8)?
+            assert saved.deleted_at == .Some(1000000) && saved.reaction_revision == 1
+            assert user_reacted(saved.reactions, .Heart) && !saved.editable
+            assert (try opened.engine.item(chat, 7)) is .Err(.UnknownItem)
+            let source = received_source()
+            assert (try opened.transaction { mut e => try e.append(chat, source) }) is .Err(.AlreadyExists)
+            assert opened.expire_direct(chat, 1767225630000000)? == [9]
+        }
+        close_clean(move opened)?
+        let again = LocalStore.open(dir, 77, key, .Existing)?
+        defer LocalStore.release(move again)
+        let active = text_chat(again.transaction { mut e => try startup(mut e) }?)
+        assert again.expire_direct(active, std.i64.MAX)?.is_empty()
+        let resend = again.engine.prepare_text(active, ["temporary"])?
+        assert (try again.apply_text(resend, item_batch(timed_entry(text_entry(9, "temporary"))))) is .Err(.AlreadyExists)
+    }
+}

@@ -1,0 +1,238 @@
+namespace vena_core
+
+/// A request before first use can legitimately have no active user. Retain
+/// the store owner and generation in that case too.
+@derive(Eq)
+pub struct UserRead {
+    priv owner: Option<u64>
+    priv generation: u64
+    priv active: Option<i64>
+    priv registered: Vec<i64>
+    priv known: Vec<KnownUser>
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct UserIdentity {
+    pub user_id: i64
+    pub agent_user_id: i64
+    pub user_contact_id: i64
+    pub profile_id: i64
+}
+
+/// Selected SDK fields only. Never copy the password verifier or salt.
+@derive(Eq, std.Json)
+pub struct UserRecord {
+    pub identity: UserIdentity
+    pub local_display_name: str
+    pub display_name: str
+    pub full_name: str
+    pub local_alias: str
+    pub active: bool
+    pub active_order: i64
+    pub hidden: bool
+    pub show_notifications: bool
+    pub send_receipts_contacts: bool
+    pub send_receipts_small_groups: bool
+    pub auto_accept_member_contacts: bool
+    pub auto_accept_group_invitations: bool
+    pub chat_relay: bool
+    pub client_service: bool
+}
+
+@derive(Eq)
+pub enum UserEntry {
+    Visible { user: UserRecord, unread_count: i64 }
+    Hidden { user_id: i64 }
+}
+
+@derive(Eq)
+pub struct UserDirectory {
+    priv read: UserRead
+    priv entries: Vec<UserEntry>
+    priv identities: Vec<UserIdentity>
+    priv highest_order: i64
+}
+
+@derive(Eq)
+pub enum ActiveUserResult {
+    Active { user: UserRecord }
+    Absent
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+@derive(Eq)
+pub enum UsersResult {
+    Listed { directory: UserDirectory }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+pub fn LocalEngine.prepare_user_read(engine: LocalEngine) -> UserRead fails { LocalError } {
+    if engine.closed { fail .Closed }
+    if engine.stopping { fail .Stopping }
+    UserRead {
+        owner: engine.owner, generation: engine.state.generation
+        active: engine.state.active, registered: engine.state.users.clone()
+        known: known_users(engine.state)
+    }
+}
+
+priv fn check_user_read(engine: LocalEngine, read: UserRead) fails { LocalError } {
+    if engine.prepare_user_read()? != read { fail .StaleSession }
+}
+
+pub fn UserRead.active_command(read: UserRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_user_read(engine, read)?
+    "/user"
+}
+
+pub fn UserRead.list_command(read: UserRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_user_read(engine, read)?
+    "/users"
+}
+
+pub fn UserDirectory.entries(directory: UserDirectory, engine: LocalEngine) -> Vec<UserEntry> fails { LocalError } {
+    check_user_read(engine, directory.read)?
+    directory.entries.clone()
+}
+
+priv fn user_record(node: std.json.DocNode) -> UserRecord fails { LocalError } {
+    let .Some(profile) = node.get("profile") else { fail .InvalidItem }
+    let identity = UserIdentity {
+        user_id: contact_id_field(node, "userId")?, agent_user_id: contact_id_field(node, "agentUserId")?
+        user_contact_id: contact_id_field(node, "userContactId")?, profile_id: contact_id_field(profile, "profileId")?
+    }
+    let .Some(order) = node.get("activeOrder") else { fail .InvalidItem }
+    // The core can rebase activation orders below zero at signed overflow.
+    let .Some(active_order) = order.as_i64() else { fail .InvalidItem }
+    let hidden = node.get("viewPwdHash") is .Some(_)
+    if node.get("viewPwdHash") is .Some(verifier) {
+        for field in ["hash", "salt"] {
+            let .Some(value) = verifier.get(field) else { fail .InvalidItem }
+            let .Some(data) = value.as_str() else { fail .InvalidItem }
+            if data.is_empty() { fail .InvalidItem }
+        }
+    }
+    UserRecord {
+        identity, active_order, hidden, active: contact_flag(node, "activeUser")?
+        local_display_name: contact_string(node, "localDisplayName")?
+        display_name: contact_string(profile, "displayName")?, full_name: contact_string(profile, "fullName")?
+        local_alias: contact_string(profile, "localAlias")?
+        show_notifications: contact_flag(node, "showNtfs")?
+        send_receipts_contacts: contact_flag(node, "sendRcptsContacts")?
+        send_receipts_small_groups: contact_flag(node, "sendRcptsSmallGroups")?
+        auto_accept_member_contacts: contact_flag(node, "autoAcceptMemberContacts")?
+        auto_accept_group_invitations: contact_flag(node, "autoAcceptGroupInvitations")?
+        chat_relay: contact_flag(node, "userChatRelay")?, client_service: contact_flag(node, "clientService")?
+    }
+}
+
+// User operations lack the normal active-session wrapper. Activation
+// returns the newly selected user. Removal returns no user at all.
+priv fn user_result(root: std.json.DocNode, read: UserRead, tag: str) -> std.json.DocNode from { root }
+    fails { DirectFailure } {
+    let result = client_envelope(root) catch {
+        HistoryError.ApiError(kind) => fail .Api(kind)
+        _ => fail .Invalid
+    }
+    let actual = discriminator(result) catch { _ => fail .Invalid }
+    if actual == "chatCmdError" {
+        if result.get("user") is .Some(user) {
+            let .Some(id) = read.active else { fail .Invalid }
+            if (number(user, "userId") catch { _ => fail .Invalid }) != id { fail .Invalid }
+            let .Some(active) = user.get("activeUser") else { fail .Invalid }
+            if active.as_bool() != .Some(true) || result.len() != 3 { fail .Invalid }
+        } else if result.len() != 2 { fail .Invalid }
+        let .Some(error) = result.get("chatError") else { fail .Invalid }
+        let kind = error_kind(error) catch { _ => fail .Invalid }
+        fail .Command(kind)
+    }
+    if actual != tag { fail .Invalid }
+    if tag == "cmdOk" {
+        if result.len() != 1 { fail .Invalid }
+    } else if result.len() != 2 { fail .Invalid }
+    result
+}
+
+priv fn active_user_response(read: UserRead, expected: Option<i64>, allow_absent: bool, envelope: str)
+    -> ActiveUserResult fails { LocalError } {
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    let result = user_result(root, read, "activeUser") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => {
+            if allow_absent && kind == .Chat && root.get("error") is .Some(err) &&
+                err.get("errorType") is .Some(reason) && file_text(reason, "type")? == "noActiveUser" {
+                if expected is .Some(_) { fail .StaleSession }
+                return .Absent
+            }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let .Some(node) = result.get("user") else { fail .InvalidItem }
+    let user = user_record(node)?
+    match_known(read, user.identity)?
+    if !user.active { fail .InvalidProfile }
+    if expected is .Some(id) {
+        if id != user.identity.user_id { fail .InvalidProfile }
+    } else if allow_absent { fail .InvalidProfile }
+    .Active(user)
+}
+
+pub fn LocalEngine.decode_active_user(engine: LocalEngine, read: UserRead, envelope: str) -> ActiveUserResult fails { LocalError } {
+    check_user_read(engine, read)?
+    active_user_response(read, read.active, true, envelope)?
+}
+
+/// Compare the whole provisioned roster. A supplied user never registers
+/// another profile. Keep the controller's order and notification-aware total.
+pub fn LocalEngine.decode_users(engine: LocalEngine, read: UserRead, envelope: str) -> UsersResult fails { LocalError } {
+    check_user_read(engine, read)?
+    read_directory(read, envelope)?
+}
+
+priv fn read_directory(read: UserRead, envelope: str) -> UsersResult fails { LocalError } {
+    let doc = direct_document(envelope)?
+    let result = user_result(doc.root(), read, "usersList") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let .Some(users) = result.get("users") else { fail .InvalidItem }
+    if !users.is_array() { fail .InvalidItem }
+    if users.len() > 32 { fail .LimitExceeded }
+    if users.len() != read.registered.len() { fail .InvalidProfile }
+    let directory = UserDirectory { read: read.clone(), entries: [], identities: [], highest_order: std.i64.MIN }
+    let nodes = users.elems()
+    while nodes.next(users) is .Some(entry) {
+        let .Some(node) = entry.get("user") else { fail .InvalidItem }
+        let unread_count = contact_id_field(entry, "unreadCount")?
+        let user = user_record(node)?
+        match_known(read, user.identity)?
+        let id = user.identity.user_id
+        if !read.registered.contains(id) || user.active != (read.active == .Some(id)) { fail .InvalidProfile }
+        for old in directory.identities {
+            if identity_collision(old, user.identity) { fail .InvalidProfile }
+        }
+        if user.active_order > directory.highest_order { directory.highest_order = user.active_order }
+        directory.identities.push(user.identity)
+        if user.hidden && !user.active {
+            directory.entries.push(.Hidden(id))
+        } else {
+            directory.entries.push(.Visible { user, unread_count })
+        }
+    }
+    .Listed(directory)
+}
+
+priv fn identity_collision(a: UserIdentity, b: UserIdentity) -> bool {
+    a.user_id == b.user_id || a.agent_user_id == b.agent_user_id ||
+        a.user_contact_id == b.user_contact_id || a.profile_id == b.profile_id
+}
+
+priv fn next_active_order(directory: UserDirectory) -> i64 {
+    if directory.identities.is_empty() { return 1 }
+    if directory.highest_order == std.i64.MAX { 0 } else { directory.highest_order + 1 }
+}

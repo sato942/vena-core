@@ -1,0 +1,160 @@
+namespace vena_core
+
+priv const MUTATION_API_ERROR: str = r#"{"error":{"type":"errorAgent","agentError":{"type":"other"}}}"#
+priv const MUTATION_COMMAND_ERROR: str = r#"{"result":{"type":"chatCmdError","chatError":{"type":"errorStore","storeError":{"type":"other"}}}}"#
+
+priv fn old_entry() -> str {
+    editable_entry(text_entry(8, "before"), false)
+}
+
+priv fn incoming_original() -> str {
+    text_entry(7, "source").replace("directSnd", "directRcv").replace("sndMsgContent", "rcvMsgContent")
+        .replace("sndNew", "rcvNew").replace(r#""hasLink":false"#, r#""hasLink":false,"itemSharedMsgId":"original""#)
+        .replace("1970-01-01T01:00:00.000123+01:00", "1970-01-01T00:00:00.000009Z")
+        .replace("2026-01-01T00:00:00Z", "1970-01-01T00:00:01.234567Z")
+}
+
+priv fn deletion_response(entries: str) -> str {
+    "{\"result\":{\"type\":\"chatItemsDeleted\",\"user\":{\"userId\":7,\"activeUser\":true},\"byUser\":true,\"timed\":false,\"chatItemDeletions\":[$entries]}}"
+}
+
+priv fn remove_entry(old: str) -> str {
+    "{\"deletedChatItem\":$old}"
+}
+
+priv fn mark_entry(old: str) -> str {
+    let marked = old.replace(r#""editable":true"#, r#""editable":false"#)
+        .replace(r#""hasLink":false"#, r#""hasLink":false,"deletable":false,"itemDeleted":{"type":"deleted","chatType":"direct","deletedTs":"1970-01-01T00:00:01Z"}"#)
+    "{\"deletedChatItem\":$old,\"toChatItem\":$marked}"
+}
+
+test "direct delete preserves reviewed order, reports missing successes and prevents restoration" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let before = engine.item(chat, 8)?
+    assert engine.append(chat, received_source())?
+    let send = engine.prepare_text(chat, ["before"])?
+    let remove = engine.prepare_delete(chat, [8, 7], .Internal, 0)?
+    assert remove.command(engine, 0)? == "/_delete item @42 8,7 internal"
+    let a = remove_entry(old_entry())
+    let b = remove_entry(incoming_original())
+    assert engine.apply_delete(remove, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert engine.apply_delete(remove, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert engine.apply_delete(remove, deletion_response(""))? == .Partial { changes: [], missing: [8, 7] }
+    for entries in ["$b,$a", "$a,$a", "$a,$b,$b", "$a,${b.replace("source", "wrong")}", mark_entry(old_entry())] {
+        assert (try engine.apply_delete(remove, deletion_response(entries))) is .Err(_)
+        assert engine.item(chat, 8)? == before && engine.item(chat, 7)? == received_source()
+    }
+    let partial = deletion_response(b)
+    assert engine.apply_delete(remove, partial)? == .Partial { changes: [.Removed(7)], missing: [8] }
+    assert engine.apply_delete(remove, partial)? == .Replay { changes: [.Removed(7)], missing: [8] }
+    assert (try engine.apply_delete(remove, deletion_response("$a,$b"))) is .Err(.InvalidItem)
+    assert (try remove.command(engine, 0)) is .Err(.UnknownItem)
+    assert engine.item(chat, 8)? == before && (try engine.item(chat, 7)) is .Err(.UnknownItem)
+    let retry = engine.prepare_delete(chat, [8], .Internal, 0)?
+    assert engine.apply_delete(retry, deletion_response(a))? == .Applied([.Removed(8)])
+    assert (try engine.append(chat, before)) is .Err(.AlreadyExists)
+    assert (try engine.apply_text(send, item_batch(old_entry()))) is .Err(.AlreadyExists)
+    assert engine.history(read_page(chat, .Last(3)))?.items.is_empty()
+}
+
+test "direct marking validates replacement scope, flags, time and identity and blocks future use" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let before = engine.item(chat, 8)?
+    let mark = engine.prepare_delete(chat, [8], .InternalMark, 0)?
+    assert mark.command(engine, 0)? == "/_delete item @42 8 internalMark"
+    let good = deletion_response(mark_entry(old_entry()))
+    for bad in [
+        deletion_response(remove_entry(old_entry())),
+        good.replace(r#""userId":7"#, r#""userId":8"#),
+        good.replace(r#""result":"#, r#""remoteHostId":1,"result":"#),
+        good.replace(r#""contactId":42"#, r#""contactId":43"#),
+        good.replace(r#""byUser":true"#, r#""byUser":false"#),
+        good.replace(r#""timed":false"#, r#""timed":true"#),
+        good.replace(r#""timed":false"#, r#""timed":true,"timed":false"#),
+        good.replace(r#""editable":false"#, r#""editable":true"#),
+        good.replace(r#""deletable":false"#, r#""deletable":true"#),
+        good.replace("deletedTs", "missing"), good.replace("directSnd", "directRcv"),
+        good.replace("1970-01-01T00:00:01Z", "no-time"),
+        good.replace("chatType", "unknown"), good.replace("sent-ref", "wrong"),
+        good.replace("before", "after"), good.replace("itemEdited", "other"),
+        good.replace(r#""toChatItem":{"chatInfo":{"type":"direct","contact":{"contactId":42"#,
+            r#""toChatItem":{"chatInfo":{"type":"direct","contact":{"contactId":43"#)
+    ] {
+        assert (try engine.apply_delete(mark, bad)) is .Err(_)
+        assert engine.item(chat, 8)? == before
+    }
+    let changes: Vec<DeletionEffect> = [.Marked { item_id: 8, deleted_at: 1000000 }]
+    assert engine.apply_delete(mark, good)? == .Applied(changes.clone())
+    assert engine.apply_delete(mark, good)? == .Replay { changes: changes.clone(), missing: [] }
+    let kept = engine.item(chat, 8)?
+    assert kept.text == "before" && !kept.editable && kept.deleted_at == .Some(1000000)
+    assert (try engine.prepare_reply(chat, 8, "reply")) is .Err(.InvalidItem)
+    assert (try engine.prepare_edit(chat, 8, "after")) is .Err(.Unauthorized)
+    assert (try engine.prepare_delete(chat, [8], .InternalMark, 0)) is .Err(.InvalidItem)
+    let access = ReactionAccess { chat, enabled: true }
+    assert (try engine.prepare_reaction(access, 8, .Heart, true)) is .Err(.InvalidItem)
+}
+
+test "direct broadcast requires a shared sent message within the command window and accepts either policy" {
+    for marking in [false, true] {
+        let engine = LocalEngine.new()
+        let chat = edit_fixture(mut engine)?
+        let limit = engine.item(chat, 8)?.item_ts + 108000000000
+        assert engine.append(chat, received_source())?
+        let plain = engine.prepare_text(chat, ["plain"])?
+        let _ = engine.apply_text(plain, item_batch(text_entry(9, "plain")))?
+        for id in [7i64, 9] {
+            assert (try engine.prepare_delete(chat, [id], .Broadcast, 0)) is .Err(.Unauthorized)
+        }
+        assert (try engine.prepare_delete(chat, [8], .Broadcast, limit)) is .Err(.Unauthorized)
+        let request = engine.prepare_delete(chat, [8], .Broadcast, limit - 1)?
+        assert request.command(engine, limit - 1)? == "/_delete item @42 8 broadcast"
+        assert (try request.command(engine, limit)) is .Err(.Unauthorized)
+        let entry = if marking { mark_entry(old_entry()) } else { remove_entry(old_entry()) }
+        let result = engine.apply_delete(request, deletion_response(entry))?
+        if marking { assert result == .Applied([.Marked { item_id: 8, deleted_at: 1000000 }]) }
+        else { assert result == .Applied([.Removed(8)]) }
+    }
+}
+
+test "direct deletion is sensitive to queue, edits, invalid lists, scopes and session changes" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let invalid: Vec<Vec<i64>> = [[], [-1], [8, 8]]
+    for ids in invalid {
+        assert (try engine.prepare_delete(chat, ids, .Internal, 0)) is .Err(.InvalidRequest)
+    }
+    assert (try engine.prepare_delete(chat, [8, 7], .Internal, 0)) is .Err(.UnknownItem)
+    assert (try engine.prepare_delete(chat, [8], .History, 0)) is .Err(.Unsupported)
+    let group = LocalChat { session: chat.session, target: .Group(42) }
+    assert (try engine.prepare_delete(group, [8], .Internal, 0)) is .Err(.Unsupported)
+    let pending = engine.prepare_delete(chat, [8], .Internal, 0)?
+    let good = deletion_response(remove_entry(old_entry()))
+    assert engine.enqueue(chat, PendingItem { side: .Outbox, logical_id: 1, body: [1] })?
+    assert (try engine.prepare_delete(chat, [8], .Internal, 0)) is .Err(.PendingWork)
+    assert (try pending.command(engine, 0)) is .Err(.PendingWork)
+    assert (try engine.apply_delete(pending, good)) is .Err(.PendingWork)
+    assert engine.acknowledge(chat, .Outbox, 1)?
+    let edit = engine.prepare_edit(chat, 8, "after")?
+    let _ = engine.apply_edit(edit, edit_response("after"))?
+    assert (try pending.command(engine, 0)) is .Err(.InvalidItem)
+    assert (try engine.apply_delete(pending, good)) is .Err(.InvalidItem)
+    assert engine.item(chat, 8)?.text == "after"
+    let _ = engine.activate(7)?
+    assert (try engine.apply_delete(pending, good)) is .Err(.StaleSession)
+}
+
+test "direct removal keeps a committed quote but invalidates a prepared reply" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    assert engine.append(chat, received_source())?
+    let reply = engine.prepare_reply(chat, 7, "reply")?
+    let _ = engine.apply_text(reply, item_batch(reply_entry(9, "reply", SOURCE_QUOTE)))?
+    let pending = engine.prepare_delete(chat, [7, 8], .Internal, 0)?
+    let entries = "${remove_entry(incoming_original())},${remove_entry(old_entry())}"
+    assert engine.apply_delete(pending, deletion_response(entries))? == .Applied([.Removed(7), .Removed(8)])
+    assert engine.item(chat, 9)?.quote == .Some(text_snapshot(received_source()))
+    assert (try reply.command(engine)) is .Err(.UnknownItem)
+}

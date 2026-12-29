@@ -1,0 +1,101 @@
+namespace vena_core
+
+test "direct forward reconciles source and send errors and resolves matching text by attribution" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let batch = e.prepare_text(a.source, ["before"])?
+    let _ = e.apply_text(batch, item_batch(text_entry(9, "before")))?
+    let p = e.prepare_forward(a, [8, 7, 9], .None, 0)?
+    let entry = forwarded_entry(23, "before", 9, "snd")
+    let frame = item_batch(entry)
+    assert e.apply_forward(a, p, 0, frame)? == .Incomplete { requested: 3, returned: 1 }
+    assert (try e.reconcile_forward(r, a, p, 0, frame, [STORE_EVENT])) is .Err(.InvalidItem)
+    assert (try e.reconcile_forward(r, a, p, 0, frame, [STORE_EVENT, AGENT_EVENT, STORE_EVENT])) is .Err(.InvalidRequest)
+    let both: Vec<str> = [STORE_EVENT, AGENT_EVENT]
+    let short = e.prepare_forward(a, [8, 7], .None, 0)?
+    assert e.reconcile_forward(r, a, short, 0, item_batch(""), both)? ==
+        .NoItems { missing_indexes: [0, 1], errors: [.Store, .Agent] }
+    assert e.history(read_page(a.destination, .Last(3)))?.items.is_empty()
+    assert e.reconcile_forward(r, a, p, 0, frame, both)? ==
+        .Applied { item_ids: [23], missing_indexes: [0, 1], errors: [.Store, .Agent] }
+    assert e.reconcile_forward(r, a, p, 0, frame, both)? ==
+        .Replay { item_ids: [23], missing_indexes: [0, 1], errors: [.Store, .Agent] }
+    assert e.item(a.destination, 23)?.forwarded == .Some(.Contact { chat_name: "alias", sent: true, contact_id: 42, item_id: 9 })
+    let all = item_batch("${first_forward()},${second_forward()},$entry")
+    assert (try e.apply_forward(a, p, 0, all)) is .Err(.AlreadyExists)
+    assert ids(e.history(read_page(a.destination, .Last(3)))?) == [23]
+    e.end_receive(r)?
+    let fresh = e.begin_receive(a.source.session)?
+    assert (try e.reconcile_forward(r, a, p, 0, frame, both)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+}
+
+test "direct forward again keeps the known original after removal and refuses ambiguous copies" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    let _ = e.apply_forward(a, p, 0, item_batch(first_forward()))?
+    let _ = e.apply_forward(a, p, 0, item_batch(forwarded_entry(25, "before", 8, "snd")))?
+    e.delete_item(a.source, 8)?
+    let third = LocalChat { session: a.source.session, target: .Direct(44) }
+    e.register(third, .None)?
+    let b = e.forward_access(forward_contact(e, a.destination, "second")?, third, 1, true)?
+    let again = e.prepare_forward(b, [21, 25], .None, 0)?
+    let copy = forwarded_entry(31, "before", 8, "snd").replace("contactId\":43", "contactId\":44")
+    let reattributed = copy.replace("alias", "second").replace("chatItemId\":8", "chatItemId\":21")
+        .replace("contactId\":42", "contactId\":43")
+    assert (try e.apply_forward(b, again, 0, item_batch(reattributed))) is .Err(.InvalidItem)
+    let r = e.begin_receive(a.source.session)?
+    assert e.reconcile_forward(r, b, again, 0, item_batch(copy), [STORE_EVENT])? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert e.history(read_page(third, .Last(3)))?.items.is_empty()
+    let other = copy.replace("itemId\":31", "itemId\":32")
+    assert e.apply_forward(b, again, 0, item_batch("$copy,$other"))? == .Accepted([31, 32])
+    assert e.item(third, 31)?.forwarded == e.item(a.destination, 21)?.forwarded
+    e.end_receive(r)?
+}
+
+test "direct forward attributes a received unknown forward to the current contact without trusting private source IDs" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let received = received_text(13, "example")
+    let event = received.replace(r#""hasLink":false"#, r#""hasLink":false,"itemForwarded":{"type":"unknown"}"#)
+    let leaked = event.replace(r#"{"type":"unknown"}"#, r#"{"type":"contact","chatName":"other","msgDir":"rcv","contactId":99,"chatItemId":1}"#)
+    let bad = e.decode_event(r, item_batch(leaked))?
+    assert (try e.record_direct_text(a.source, bad)) is .Err(.InvalidItem)
+    let good = e.decode_event(r, item_batch(event))?
+    assert e.record_direct_text(a.source, good)?.inserted == [13]
+    assert e.item(a.source, 13)?.forwarded == .Some(.Unknown)
+    let changed = e.decode_event(r, item_batch(received))?
+    assert (try e.record_direct_text(a.source, changed)) is .Err(.AlreadyExists)
+    let p = e.prepare_forward(a, [13], .None, 0)?
+    let response = item_batch(forwarded_entry(41, "example", 13, "rcv"))
+    assert e.apply_forward(a, p, 0, response)? == .Accepted([41])
+    assert e.item(a.destination, 41)?.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 13 })
+    e.end_receive(r)?
+}
+
+test "direct forward raw preparation requires the exact reviewed pair and canonical grammar" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let commands = e.local_commands(r)?
+    let before = e.state.clone()
+    let plan = "/_forward plan @42 7,8"
+    let command = "/_forward @43 @42 7,8 ttl=60"
+    let review = commands.prepare_forward_plan(e, a, plan, 0)?
+    assert review.plan_command(e, a, 0)? == plan
+    let pending = commands.prepare_forward(e, a, command, 0)?
+    assert pending.command(e, a, 0)? == command
+    assert (try commands.execute(mut e, command)) is .Err(.Unsupported)
+    for bad in ["/_forward @42 @43 7", "/_forward @43 #42 7", "/_forward #43 @42 7", "/_forward @43 @42 8,8",
+        "/_forward @43 @42 7 ttl=0", "/_forward @43 @42 7 ttl=060", "/_forward @43 @42 7 ttl=default",
+        "/_forward @43 @42 7 ", "/_forward @43 @42 7\n", "/_forward @43 as_group=on @42 7"] {
+        assert (try commands.prepare_forward(e, a, bad, 0)) is .Err(_)
+    }
+    assert (try commands.prepare_forward_plan(e, a, "/_forward plan @43 7", 0)) is .Err(.Unauthorized)
+    assert e.state == before
+    e.end_receive(r)?
+    assert (try commands.prepare_forward(e, a, command, 0)) is .Err(.InvalidReceiver)
+}

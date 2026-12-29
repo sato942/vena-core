@@ -1,0 +1,221 @@
+namespace vena_core
+
+pub const MAX_FILE_JOBS: u64 = 4096
+pub const MAX_FILE_PREVIEW_BYTES: u64 = 65536
+
+/// The application chooses its own file-size ceiling. Preview limits count
+/// encoded UTF-8 bytes including the data URI header.
+@derive(Copy, Eq)
+pub struct AttachmentLimits {
+    pub max_bytes: i64
+    pub max_preview_bytes: u64 = MAX_FILE_PREVIEW_BYTES
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum FileProtocol { Xftp, Smp, Local }
+
+@derive(Copy, Eq, std.Json)
+pub struct FileProgress {
+    pub transferred: i64
+    pub total: i64
+}
+
+@derive(Eq, std.Json)
+pub struct FileDescriptor {
+    pub descriptor_id: i64
+    pub part: i64
+    priv digest: str
+}
+
+/// The journal stores metadata. It contains no usable path, descriptor text,
+/// transfer key, full preview or agent error payload.
+@derive(Eq, std.Json)
+pub struct FileTransfer {
+    pub item_id: i64
+    pub file_id: i64
+    pub name: str
+    pub size: i64
+    pub protocol: FileProtocol
+    pub kind: MsgContentTag
+    pub duration: Option<i64> = .None
+    pub phase: FilePhase
+    pub cancel_pending: bool = false
+    pub progress: Option<FileProgress> = .None
+    pub descriptor: Option<FileDescriptor> = .None
+    pub warning: bool = false
+    priv preview_hash: Option<str> = .None
+    priv path_hash: Option<str> = .None
+}
+
+priv fn file_digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+priv fn valid_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for c in digest.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn file_component(name: str) fails { LocalError } {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 { fail .InvalidItem }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == '/' || c == '\\' { fail .InvalidItem }
+    }
+}
+
+priv fn check_size(size: i64, limits: AttachmentLimits) fails { LocalError } {
+    if limits.max_bytes < 0 || limits.max_preview_bytes > MAX_FILE_PREVIEW_BYTES { fail .InvalidRequest }
+    if size < 0 { fail .InvalidItem }
+    if size > limits.max_bytes { fail .LimitExceeded }
+}
+
+priv fn receiving(direction: HistoryDirection) -> bool {
+    direction is .DirectReceived | .GroupReceived(_) | .ChannelReceived
+}
+
+priv fn validate_transfer(file: FileTransfer, row: LocalItem) fails { LocalError } {
+    if row.caption_media is .Some(_) { fail .InvalidItem }
+    if file.file_id < 0 || file.size < 0 || file.item_id != row.item_id || row.content != .Some(file.kind) { fail .InvalidItem }
+    if !(file.kind is .File | .Image | .Video | .Voice) { fail .InvalidItem }
+    if row.deleted_at is .Some(_) {
+        if !(row.direction is .DirectSent | .DirectReceived) || !terminal_file(file.phase) { fail .InvalidItem }
+    } else if file.phase == .StoppedByDeletion { fail .InvalidItem }
+    if row.quote is .Some(_) && row.direction != .DirectSent { fail .InvalidItem }
+    if row.forwarded is .Some(_) || row.forward_media is .Some(_) || row.direction == .LocalSent {
+        if row.forward_media != .Some(.File(file.file_id)) { fail .InvalidItem }
+    }
+    if row.timer is .Some(timer) {
+        if !(row.direction is .DirectSent | .DirectReceived) { fail .InvalidItem }
+        if row.unread != (timer.delete_at is .None) { fail .InvalidItem }
+    }
+    file_component(file.name)?
+    if (file.kind is .Image | .Video) != (file.preview_hash is .Some(_)) { fail .InvalidItem }
+    if (file.kind is .Video | .Voice) != (file.duration is .Some(_)) { fail .InvalidItem }
+    if file.duration is .Some(n) { if n < 0 { fail .InvalidItem } }
+    if file.preview_hash is .Some(hash) { if !valid_digest(hash) { fail .InvalidItem } }
+    if file.path_hash is .Some(hash) { if !valid_digest(hash) { fail .InvalidItem } }
+    if (file.protocol == .Local) != (row.direction == .LocalSent) { fail .InvalidItem }
+    if file.protocol == .Local {
+        if file.phase != .Stored || file.path_hash is .None || file.cancel_pending || file.warning ||
+            file.descriptor is .Some(_) || file.progress is .Some(_) { fail .InvalidItem }
+    } else if receiving(row.direction) {
+        if file.size == 0 || file.phase == .Stored { fail .InvalidItem }
+        if file.phase == .Offered && file.path_hash is .Some(_) { fail .InvalidItem }
+        if file.phase is .Requested | .Accepted | .Started | .Completed && file.path_hash is .None { fail .InvalidItem }
+    } else {
+        if !(row.direction is .DirectSent | .GroupSent) || file.protocol != .Xftp { fail .InvalidItem }
+        if file.path_hash is .None || file.descriptor is .Some(_) { fail .InvalidItem }
+        if file.phase is .Offered | .Requested | .Accepted | .SenderCancelled { fail .InvalidItem }
+    }
+    if file.descriptor is .Some(descriptor) {
+        if descriptor.descriptor_id < 0 || descriptor.part < 0 || !valid_digest(descriptor.digest) || file.protocol != .Xftp { fail .InvalidItem }
+    }
+    if file.progress is .Some(progress) {
+        if progress.total <= 0 || progress.transferred < 0 || progress.transferred > progress.total { fail .InvalidItem }
+        if file.protocol != .Xftp || file.phase is .Stored | .Offered | .Requested | .Accepted { fail .InvalidItem }
+    }
+    if terminal_file(file.phase) && file.cancel_pending { fail .InvalidItem }
+}
+
+priv fn find_transfer(stored: StoredChat, item_id: i64) -> Option<u64> {
+    for i in 0..stored.files.len() {
+        if stored.files[i].item_id == item_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn transfer_index(stored: StoredChat, item_id: i64) -> u64 fails { LocalError } {
+    let .Some(index) = find_transfer(stored, item_id) else { fail .UnknownItem }
+    index
+}
+
+pub fn LocalEngine.file_transfer(engine: LocalEngine, chat: LocalChat, item_id: i64) -> FileTransfer fails { LocalError } {
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    stored.files[transfer_index(stored, item_id)?].clone()
+}
+
+/// Recover the bounded list of transfers for this conversation only.
+pub fn LocalEngine.file_jobs(engine: LocalEngine, chat: LocalChat) -> Vec<FileTransfer> fails { LocalError } {
+    engine.state.chats[locate_chat(engine, chat)?].files.clone()
+}
+
+/// Native file commands have no chat argument. A file ID must resolve to
+/// only one transfer within its profile, including after local cleanup.
+priv fn check_file_ids(engine: LocalEngine, session: HistorySession, ids: Map<i64, bool>) fails { LocalError } {
+    for stored in engine.state.chats {
+        if stored.user_id != session.user_id { continue }
+        for job in stored.files { if ids.contains(job.file_id) { fail .AlreadyExists } }
+        for id in stored.retired_files { if ids.contains(id) { fail .AlreadyExists } }
+    }
+}
+
+priv fn requires_file_job(row: LocalItem) -> bool {
+    if row.caption_media is .Some(_) { return false }
+    row.forward_media is .Some(.File(_)) || group_caption_item(row) ||
+        (row.public_post is .Some(_) && row.content != .Some(.Text) && row.forward_media is .None) ||
+        (row.forward_mentions is .Some(_) && row.content != .Some(.Text) && row.forward_media is .None && row.link_preview is .None) ||
+        (direct_caption_item(row) && (row.editable || row.edit_revision > 0 || row.reaction_revision > 0 || row.deleted_at is .Some(_))) ||
+        ((row.quote is .Some(_) || row.received_quote is .Some(_)) && row.content != .Some(.Text) && row.link_preview is .None)
+}
+
+priv fn validate_journal(state: LocalState) fails { LocalError } {
+    let seen: Map<str, bool> = Map.new()
+    let destinations: Map<str, bool> = Map.new()
+    for stored in state.chats {
+        if stored.files.len() > MAX_FILE_JOBS || stored.retired_files.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        for id in stored.retired_files {
+            let key = "${stored.user_id}/$id"
+            if id < 0 || seen.contains(key) { fail .InvalidStore }
+            seen.insert(key, true)
+        }
+        let required: u64 = 0
+        for row in stored.rows { if requires_file_job(row) { required += 1 } }
+        if required > stored.files.len() { fail .InvalidStore }
+        if stored.files.is_empty() { continue }
+        let rows: Map<i64, u64> = Map.new()
+        for j in 0..stored.rows.len() { rows.insert(stored.rows[j].item_id, j) }
+        let items: Map<i64, bool> = Map.new()
+        let authors: Map<i64, str> = Map.new()
+        for job in stored.files {
+            let key = "${stored.user_id}/${job.file_id}"
+            if seen.contains(key) || items.contains(job.item_id) { fail .InvalidStore }
+            let index = rows.get(job.item_id) catch { _ => fail .InvalidStore }
+            validate_transfer(job, stored.rows[index]) catch { _ => fail .InvalidStore }
+            if group_caption_item(stored.rows[index]) {
+                check_saved_group_edit(state, stored, stored.rows[index], .Some(job.clone()), mut authors)?
+            }
+            if stored.rows[index].direct_caption_origin is .Some(_) {
+                check_saved_direct_caption(state, stored, stored.rows[index], .Some(job.clone()))?
+            }
+            if requires_file_job(stored.rows[index]) { required -= 1 }
+            if receiving(stored.rows[index].direction) && !terminal_file(job.phase) && job.path_hash is .Some(hash) {
+                if destinations.contains(hash) { fail .InvalidStore }
+                destinations.insert(hash.clone(), true)
+            }
+            seen.insert(key, true)
+            items.insert(job.item_id, true)
+        }
+        if required != 0 { fail .InvalidStore }
+    }
+}
+
+// A locally stored file has no transfer to finish or cancel.
+priv fn active_transfer(file: FileTransfer) -> bool {
+    file.protocol != .Local && !terminal_file(file.phase)
+}
+
+priv fn release_file_rows(mut stored: StoredChat, all: bool, selected: Map<i64, bool>, confirmed_delete: bool) fails { LocalError } {
+    let removed: Vec<i64> = []
+    for file in stored.files {
+        if !all && !selected.contains(file.item_id) { continue }
+        if active_transfer(file) && (!confirmed_delete || file.cancel_pending || file.phase == .Requested) { fail .PendingWork }
+        removed.push(file.file_id)
+    }
+    if removed.is_empty() { return }
+    if stored.retired_files.len() + removed.len() > MAX_CHAT_ROWS { fail .LimitExceeded }
+    stored.files.retain { file => !all && !selected.contains(file.item_id) }
+    for id in removed { stored.retired_files.push(id) }
+}

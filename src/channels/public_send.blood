@@ -1,0 +1,108 @@
+namespace vena_core
+
+/// A public destination always requires a deliberate choice. Member exposes
+/// the local membership. Only an owner can use the group's identity.
+@derive(Copy, Eq)
+pub enum PublicSender { Member, Group }
+
+/// sign requests the native command flag. Group preferences can also
+/// require signing. Neither preparation nor a supplied report signs data.
+@derive(Copy, Eq)
+pub struct PublicSend {
+    pub sender: PublicSender
+    pub sign: bool = false
+}
+
+priv fn public_writer(engine: LocalEngine, chat: LocalChat, sender: PublicSender) -> GroupRole fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    public_read_authority(engine, chat)?
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if rank(actor.role) < rank(.Author) || (sender == .Group && actor.role != .Owner) { fail .Unauthorized }
+    actor.role
+}
+
+// The native send parser puts as_group inside the send reference.
+// The forward parser takes a separate switch after the destination.
+priv fn send_argument(chat: LocalChat, post: Option<PublicSend>) -> str fails { LocalError } {
+    let arg = chat.target.command_arg()
+    if post is .Some(choice) {
+        if !(chat.target is .Group(_)) { fail .Unauthorized }
+        if choice.sender == .Group { arg.push("(as_group=on)") }
+        if choice.sign { arg.push(" sign=on") }
+    }
+    arg
+}
+
+priv fn forward_as_group(access: ForwardAccess) -> bool {
+    access.group is .Some(GroupSendPolicy { post: .Some(PublicSend { sender: .Group, .. }), .. })
+}
+
+pub fn LocalEngine.prepare_public_text(engine: LocalEngine, chat: LocalChat, post: PublicSend, messages: Vec<DirectText>)
+    -> PendingTextBatch fails { LocalError } {
+    composed_group_text(engine, chat, messages, .Some(post))?
+}
+
+pub fn LocalCommands.prepare_public_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    post: PublicSend, text: str) -> PendingTextBatch fails { LocalError } {
+    let messages = raw_group_text(commands, engine, chat, text, .Some(post))?
+    let batch = engine.prepare_public_text(chat, post, messages)?
+    if batch.command(engine)? != text { fail .InvalidRequest }
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}
+
+pub fn LocalEngine.prepare_public_messages(engine: LocalEngine, access: AttachmentAccess, post: PublicSend,
+    messages: Vec<MessageInput>, limits: AttachmentLimits) -> PendingMessages fails { LocalError } {
+    prepare_message_batch(engine, access, messages, limits, .None, .Some(post))?
+}
+
+pub fn LocalEngine.prepare_public_attachments(engine: LocalEngine, access: AttachmentAccess, post: PublicSend,
+    files: Vec<AttachmentInput>, limits: AttachmentLimits) -> PendingAttachments fails { LocalError } {
+    prepare_file_batch(engine, access, files, limits, .None, .Some(post))?
+}
+
+pub fn LocalCommands.prepare_public_messages(commands: LocalCommands, engine: LocalEngine, access: AttachmentAccess,
+    post: PublicSend, text: str, files: Vec<AttachmentInput>, limits: AttachmentLimits) -> PendingMessages fails { LocalError } {
+    raw_message_batch(commands, engine, access, text, files, limits, .Some(post))?
+}
+
+/// As with ordinary forwarding, supply each source's own authorization.
+/// A public destination cannot be selected by a raw command alone.
+pub enum PublicForwardSource {
+    Contact { contact: ContactRecord }
+    Notes { chat: LocalChat }
+    Group { chat: LocalChat, ids: Vec<i64>, observation: str }
+}
+
+pub fn LocalEngine.public_forward_access(engine: LocalEngine, source: PublicForwardSource, destination: LocalChat,
+    sender: PublicSender, revision: u64, allowed: bool) -> ForwardAccess fails { LocalError } {
+    if !allowed || !(destination.target is .Group(_)) { fail .Unauthorized }
+    let post = Option.Some(PublicSend { sender })
+    match source {
+        .Contact(contact) => contact_forward_access(engine, contact, destination, revision, allowed, post)?
+        .Notes(chat) => folder_forward_access(engine, chat, destination, revision, allowed, post)?
+        .Group { chat, ids, observation } => reviewed_group_forward(engine, chat, destination, revision, allowed, ids, observation, post)?
+    }
+}
+
+// Bind the response only after checking the caller's selection and the
+// supplied group identity. sent_items checks shared IDs for all groups.
+priv fn check_public_send_item(policy: GroupSendPolicy, meta: std.json.DocNode)
+    fails { LocalError } {
+    let .Some(post) = policy.post else { fail .Unauthorized }
+    if contact_flag(meta, "showGroupAsSender")? != (post.sender == .Group) || contact_flag(meta, "userMention")? ||
+        contact_flag(meta, "itemEdited")? || meta.get("forwardedByMember") is .Some(_) { fail .InvalidItem }
+    let expected: Option<PublicSignatureReport> = if policy.signed { .Some(.Verified) } else { .None }
+    if public_signature_report(meta)? != expected { fail .InvalidItem }
+}
+
+priv fn bind_public_send(engine: LocalEngine, entry: ClientItem, mut row: LocalItem, group: Option<GroupSendPolicy>)
+    fails { LocalError } {
+    let .Some(policy) = group else { return }
+    if policy.post is .None { return }
+    let doc = direct_document(entry.item.record.encode())?
+    let .Some(meta) = doc.root().get("meta") else { fail .InvalidItem }
+    row.public_post = .Some(observe_public_post(engine, entry.chat, row.direction, meta)?)
+    validate_local_item(entry.chat.target, row)?
+}

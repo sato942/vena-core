@@ -1,0 +1,87 @@
+namespace vena_core
+
+pub struct PendingRelayAllowance {
+    priv read: MetadataRead
+}
+
+/// Unlike a normal roster read, this single operation requires a relay
+/// that has already left. It never exposes other members or rejoins.
+pub fn LocalEngine.prepare_relay_allowance(engine: LocalEngine, chat: LocalChat)
+    -> PendingRelayAllowance fails { LocalError } {
+    let _ = reviewed_roster_index(engine, chat)?
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let .Some(public) = data.public_group else { fail .Unsupported }
+    if actor.role != .Relay || actor.status != "left" || public.own_relay_status != .Some(.Rejected) {
+        fail .Unauthorized
+    }
+    public_identity(data, .Some(group_writer(engine, chat.session)?))?
+    PendingRelayAllowance { read: move read }
+}
+
+pub fn PendingRelayAllowance.command(pending: PendingRelayAllowance, engine: LocalEngine)
+    -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let _ = reviewed_roster_index(engine, pending.read.chat)?
+    "/_relay allow ${pending.read.chat.target.command_arg()}"
+}
+
+pub fn LocalCommands.prepare_relay_allowance(commands: LocalCommands, engine: LocalEngine, chat: LocalChat, text: str)
+    -> PendingRelayAllowance fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    let pending = engine.prepare_relay_allowance(chat)?
+    if text != pending.command(engine)? {
+        if !text.starts_with("/group allow ") || text != "/group allow ${raw_link_name(engine, chat)?}" {
+            fail .InvalidRequest
+        }
+    }
+    pending
+}
+
+/// The core clears rejected records sharing the private request link for
+/// this user. Only the returned group's transition is observable here.
+pub fn LocalEngine.apply_relay_allowance(mut engine: LocalEngine, pending: PendingRelayAllowance, envelope: str)
+    -> MetadataResult fails { LocalError } {
+    let read = pending.read
+    let chat = read.chat
+    let i = metadata_index(engine, read)?
+    let current = engine.state.chats[i].metadata == read.reviewed
+    if current { let _ = pending.command(engine)? }
+    else if roster_revision(engine.state.chats[i]) != next_epoch(read.roster_epoch)? { fail .StaleSession }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "relayGroupAllowed") catch {
+        DirectFailure.Command(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let identity = group_writer_result(engine, chat.session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    if result.len() != 3 || chat.target != .Group(contact_id_field(info, "groupId")?) { fail .Unauthorized }
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let .Some(public) = before.public_group else { fail .Unavailable }
+    let after = group_metadata(info)?
+    public_identity(after, .Some(identity))?
+    reconcile_metadata(mut after, before)?
+    let expected = before.clone()
+    let inactive = public.clone()
+    inactive.own_relay_status = .Some(.Inactive)
+    expected.public_group = .Some(move inactive)
+    expected.updated_at = after.updated_at
+    if after != expected { fail .InvalidItem }
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+pub fn LocalStore.apply_relay_allowance(mut store: LocalStore, pending: PendingRelayAllowance, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_relay_allowance(pending, envelope) }?
+}

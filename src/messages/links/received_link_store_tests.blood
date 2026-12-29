@@ -1,0 +1,163 @@
+namespace vena_core
+
+test "received link reopens with its identity and running clock but without raw image or extension data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let known = quoted_file_entry(timed_link(10), SOURCE_QUOTE)
+        let extra = link_entry(11, r#"{"type":"sample","nested":[{"text":"private-extension"}]}"#)
+        let frame = item_batch("$known,$extra")
+        let first = LocalStore.open(dir, 857, key, .Create)?
+        let (old, rows) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+            let lease = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = first.engine.decode_event(lease, frame)?
+            assert first.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10, 11]
+            assert first.transaction { mut e => try e.mark_read_at(chat, [10], 38) }? == 1
+            let encoded = std.json.encode(first.engine.state)
+            assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI) && !encoded.contains("private-extension")
+            first.end_receive(lease)?
+            (event, first.engine.history(read_page(chat, .Last(5)))?.items)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 857, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let lease = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try second.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let event = second.engine.decode_event(lease, frame)?
+            let replay = second.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert replay.replayed == [10, 11] && replay.inserted.is_empty() && replay.offers.is_empty()
+            assert second.engine.history(read_page(chat, .Last(5)))?.items == rows
+            assert second.engine.resolve_direct_quote(chat, 10)? == .Some(7)
+            assert second.engine.file_jobs(chat)?.is_empty() && second.engine.next_direct_expiry(chat)? == .Some(30000038)
+            for bad in [frame.replace("Summary", "different"), frame.replace("private-extension", "changed"),
+                frame.replace("duration\":19", "duration\":20"), frame.replace(PREVIEW, "")] {
+                let conflict = second.engine.decode_event(lease, bad)?
+                assert (try second.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.AlreadyExists)
+            }
+            assert saved == std.sys.Fs.read(path)?
+            assert second.expire_direct(chat, 30000038)? == [10]
+            second.end_receive(lease)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 857, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let chat = text_chat(third.transaction { mut e => try startup(mut e) }?)
+            let lease = third.transaction { mut e => try e.begin_receive(chat.session) }?
+            let reused = third.engine.decode_event(lease, item_batch(known.replace("itemId\":10", "itemId\":12")))?
+            assert (try third.record_direct_messages(chat, reused, FILE_LIMIT)) is .Err(.AlreadyExists)
+            assert third.engine.item(chat, 11)?.link_preview is .Some(_) && third.engine.next_direct_expiry(chat)? is .None
+            third.end_receive(lease)?
+        }
+        close_clean(move third)?
+    }
+}
+
+test "received link migration preserves legacy link labels and refuses malformed preview fields before rewriting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(858)
+        let chat = text_chat(client_fixture(mut e)?)
+        let old = received_source()
+        old.has_link = true
+        old.content = .Some(.Link)
+        assert e.append(chat, old)?
+        let state = e.state.clone()
+        state.version = 21
+        let legacy = before_received_links(std.json.encode(state))
+        assert !legacy.contains("link_preview")
+        publish_snapshot(path, 858, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 858, key, .Existing)? == LocalError.MigrationRequired
+        assert saved == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 858, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let active = text_chat(store.transaction { mut engine => try startup(mut engine) }?)
+            let lease = store.transaction { mut engine => try engine.begin_receive(active.session) }?
+            assert store.engine.state.version == LOCAL_SCHEMA && store.engine.item(active, 7)? == old
+            let new = link_entry(8, SAMPLE_VIDEO, PREVIEW)
+            let batch = store.engine.decode_event(lease, item_batch(new))?
+            assert store.record_direct_messages(active, batch, FILE_LIMIT)?.inserted == [8]
+            assert store.engine.item(active, 7)?.link_preview is .None
+            store.end_receive(lease)?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 858, key, .Existing)?
+        close_clean(move opened)?
+        let image_hash = file_digest(PREVIEW)
+        let uri_hash = file_digest(SAMPLE_URI)
+        for bad in [current.replace("link_preview", "missing_field"), current.replace("uri_digest", "unknown"),
+            current.replace(uri_hash, "wrong"), current.replace(image_hash, "wrong"),
+            current.replace("title\":\"Title\"", "title\":\"Title\",\"extra\":true"),
+            current.replace("has_link\":true", "has_link\":false"),
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":21")] {
+            assert bad != current
+            publish_snapshot(path, 858, key.expose_bytes(), bad)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 858, key, .Migrate)? == LocalError.InvalidStore
+            assert prior == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "received link publication cuts recover the previous history or the entire preview text and file invitation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 859, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                    let lease = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let event = first.engine.decode_event(lease, link_batch())?
+                    let old = first.engine.state.clone()
+                    let expected = first.engine.clone()
+                    let added = expected.record_direct_messages(chat, event, FILE_LIMIT)?
+                    assert added.inserted == [10, 8, 9] && added.offers.len() == 1
+                    assert expected.item(chat, 10)?.link_preview is .Some(_) && expected.file_transfer(chat, 8)?.phase == .Offered
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try first.record_direct_messages(chat, event, FILE_LIMIT)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 859, key, .Existing)?
+                defer LocalStore.release(move opened)
+                if opened.engine.state.chats == next { committed += 1 }
+                else { assert opened.engine.state.chats == prior }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

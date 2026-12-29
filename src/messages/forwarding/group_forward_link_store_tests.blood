@@ -1,0 +1,156 @@
+namespace vena_core
+
+priv fn group_link_copy_plan() -> str { room_forward_plan(3, "11,7,10") }
+
+priv fn mixed_group_copies(info: str, partial: bool) -> str {
+    let file = forwarded_media(11, .File)
+    let link = forwarded_link(25, 10, "rcv")
+    if partial { return group_copies(info, "$file,$link") }
+    group_copies(info, "$file,${second_forward()},$link")
+}
+
+priv fn approved_group_link_copy(e: LocalEngine, group: LocalChat) -> (ForwardAccess, PendingForward) fails { LocalError } {
+    let a = media_pair(e, group_pair(e, group)?, [11], true)?
+    let ready = approve_media(e, a, [11, 7, 10], group_link_copy_plan())?
+    (a, ready)
+}
+
+priv fn check_group_link_copy(e: LocalEngine, group: LocalChat, partial: bool) fails { LocalError } {
+    let link = e.item(group, 25)?
+    assert link.link_preview == e.item(text_chat(group.session), 10)?.link_preview
+    assert link.forward_anchor is .Some(_) && link.group_preview_origin is .Some(_) && link.group_edit_origin is .None
+    assert e.file_jobs(group)?.len() == 1 && e.file_transfer(group, 31)?.file_id == 201
+    if partial { assert (try e.item(group, 22)) is .Err(.UnknownItem) }
+    else { assert e.item(group, 22)?.text == "source" }
+}
+
+test "group link forward requires exact raw file approval and checks every partial result before committing" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let group = group_link_forward_setup(mut e, info)?
+    let pair = group_pair(e, group)?
+    let a = media_pair(e, pair, [11], true)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let plan = group_link_copy_plan()
+    let command = "/_forward #42 @42 11,7,10"
+    let pending = raw.prepare_forward_plan(e, a, "/_forward plan @42 11,7,10", 0)?
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert items[0].disposition == .Attachment && items[1].disposition == .Text && confirmation is .None
+    assert items[2].disposition == .Link && items[2].file_id is .None
+    assert (try raw.prepare_forward(e, pair, command, 0)) is .Err(.Unsupported)
+    assert (try raw.prepare_forward(e, a, command, 0)) is .Err(.Unauthorized)
+    let short = mixed_group_copies(info, true)
+    assert (try e.reconcile_forward(r, a, pending, 0, short, [STORE_EVENT])) is .Err(.Unauthorized)
+    let other = room_forward_plan(3, "11,10")
+    assert (try raw.approve_file_forward(e, a, pending, 0, other, answer, command)) is .Err(.StaleSession)
+    let ready = raw.approve_file_forward(e, a, pending, 0, plan, answer, command)?
+    let before = e.state.clone()
+    let copy = room_link_copy(info, 25, 10, "rcv")
+    for bad in [short.replace("copy-25", ""), short.replace("Title", "Else"), short.replace("folder/", "other/"),
+        short.replace(copy, copy.replace("demo-creator", "changed")), short.replace(copy, copy.replace(ordinary_info(info), support_info(info, .None)))] {
+        assert bad != short && (try e.reconcile_forward(r, a, ready, 0, bad, [STORE_EVENT])) is .Err(_)
+    }
+    assert e.apply_forward(a, ready, 0, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert e.state == before
+    assert e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [31, 25], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, a, ready, 0, short, [STORE_EVENT])? is .Replay { .. }
+    assert (try e.apply_forward(a, ready, 0, mixed_group_copies(info, false))) is .Err(.AlreadyExists)
+    check_group_link_copy(e, group, true)?
+    e.end_receive(r)?
+}
+
+test "group link forward reopens complete and partial batches and requires a new roster before lookup or replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("author", GROUP_SIMPLE)?
+        for partial in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-group-link-copy-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let first = LocalStore.open(dir, 743, key, .Create)?
+            let result = mixed_group_copies(info, partial)
+            let (old, request, read) = {
+                errdefer LocalStore.release(move first)
+                let group = first.transaction { mut e => try group_link_forward_setup(mut e, info) }?
+                let (a, p) = approved_group_link_copy(first.engine, group)?
+                if partial {
+                    let r = first.transaction { mut e => try e.begin_receive(group.session) }?
+                    assert first.reconcile_forward(r, a, p, 0, result, [STORE_EVENT])? is .Applied { .. }
+                    first.end_receive(r)?
+                } else { assert first.apply_forward(a, p, 0, result)? == .Accepted([31, 22, 25]) }
+                (a, p, first.engine.prepare_forward_info(group, 25, text_chat(group.session), 0)?)
+            }
+            close_clean(move first)?
+            let second = LocalStore.open(dir, 743, key, .Existing)?
+            {
+                errdefer LocalStore.release(move second)
+                let session = second.transaction { mut e => try startup(mut e) }?
+                let group = roster_room(session)
+                let chat = text_chat(session)
+                check_group_link_copy(second.engine, group, partial)?
+                assert (try second.apply_forward(old, request, 0, result)) is .Err(.StaleSession)
+                assert (try read.command(second.engine, 0)) is .Err(.StaleSession)
+                assert (try group_pair(second.engine, group)) is .Err(.Unavailable)
+                assert (try second.engine.prepare_forward_info(group, 25, chat, 0)) is .Err(.Unavailable)
+                let _ = second.transaction { mut e => try refresh_support(mut e, session, info, roster_row(17)) }?
+                let (a, p) = approved_group_link_copy(second.engine, group)?
+                let r = second.transaction { mut e => try e.begin_receive(session) }?
+                let before = std.sys.Fs.read(path)?
+                if partial {
+                    assert second.reconcile_forward(r, a, p, 0, result, [STORE_EVENT])? is .Replay { .. }
+                } else { assert second.apply_forward(a, p, 0, result)? == .Replay([31, 22, 25]) }
+                let fresh = second.engine.prepare_forward_info(group, 25, chat, 0)?
+                let copy = room_link_copy(info, 25, 10, "rcv")
+                let reply = profile_observation(link_forward_detail(copy, link_version(25, "Title"), link_entry(10, SAMPLE_VIDEO, PREVIEW)))
+                assert second.engine.decode_forward_info(fresh, 0, reply)? is .Group { .. }
+                assert before == std.sys.Fs.read(path)?
+                let encoded = std.json.encode(second.engine.state)
+                assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI) && !encoded.contains("folder/")
+                second.end_receive(r)?
+            }
+            close_clean(move second)?
+        }
+    }
+}
+
+test "group link forward rejects damaged actor, attribution, anchor, shared identity, preview and edit evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-link-binding-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(749)
+        let info = support_actor("author", GROUP_SIMPLE)?
+        let group = group_link_forward_setup(mut e, info)?
+        let a = group_pair(e, group)?
+        let p = e.prepare_forward(a, [8], .None, 0)?
+        let _ = e.apply_forward(a, p, 0, group_copies(info, forwarded_link(21, 8, "snd")))?
+        validate_state(e.state)?
+        let index = locate_chat(e, group)?
+        for mode in 0..7 {
+            let damaged = e.state.clone()
+            let row = e.item(group, 21)?
+            match mode {
+                0 => { row.group_preview_origin = .Some(file_digest("other actor")) }
+                1 => { row.forwarded = .Some(.Contact { chat_name: "alias", contact_id: 42, sent: true, item_id: 10 }) }
+                2 => { row.forward_anchor = .Some(file_digest("unrelated")) }
+                3 => { row.shared_msg_id = .Some("other") }
+                4 => { row.link_preview = .Some(reviewed_preview(changed_preview("Other"), FILE_LIMIT)?) }
+                5 => { row.group_edit_origin = .Some(file_digest("new")) }
+                _ => { row.forward_anchor = .None }
+            }
+            damaged.chats[index].rows[0] = move row
+            publish_snapshot(path, 749, key.expose_bytes(), std.json.encode(damaged))?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 749, key, .Existing)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}

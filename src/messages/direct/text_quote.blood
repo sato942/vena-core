@@ -1,0 +1,131 @@
+namespace vena_core
+
+/// A quote belongs to the destination's direct conversation. Explicit
+/// member references are available only in ordinary group sends.
+pub struct DirectText {
+    pub text: str
+    pub quoted_item_id: Option<i64> = .None
+    pub mentions: Vec<GroupMention> = []
+}
+
+/// Immutable by value. A reply keeps the original quotation even if its
+/// source is later deleted. Quoting a reply never embeds a chain of quotes.
+@derive(std.Json, Eq)
+pub struct TextQuote {
+    pub item_id: i64
+    pub direction: HistoryDirection
+    pub sent_at: i64
+    pub text: str
+    pub shared_msg_id: Option<str> = .None
+    pub media: Option<QuoteMedia> = .None
+    pub link_preview: Option<ReceivedLinkPreview> = .None
+}
+
+priv fn validate_shared_id(id: Option<str>) fails { LocalError } {
+    if id is .Some(value) {
+        if value.is_empty() { fail .InvalidItem }
+        if value.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    }
+}
+
+priv fn validate_text_metadata(row: LocalItem) fails { LocalError } {
+    validate_shared_id(row.shared_msg_id)?
+    if row.editable || row.edit_revision > 0 {
+        if !(row.direction is .DirectSent | .DirectReceived | .LocalSent | .GroupSent | .GroupReceived(_)) { fail .InvalidItem }
+        if row.content != .Some(.Text) && row.link_preview is .None && row.forward_media is .None &&
+            !direct_caption_item(row) && !group_caption_item(row) { fail .InvalidItem }
+        if direct_caption_item(row) && row.edit_revision > 0 &&
+            ((row.direction == .DirectSent && !row.editable && row.deleted_at is .None) ||
+                (!row.original_unseen && row.edit_revision >= MAX_HISTORY_COUNT)) { fail .InvalidItem }
+        if row.editable && row.direction == .DirectReceived { fail .InvalidItem }
+        if row.direction == .LocalSent {
+            if row.shared_msg_id is .Some(_) || !row.editable || row.edit_revision >= MAX_HISTORY_COUNT { fail .InvalidItem }
+        } else if row.edit_revision > 0 && row.shared_msg_id is .None { fail .InvalidItem }
+    }
+    if row.quote is .Some(quote) {
+        if row.direction != .DirectSent { fail .InvalidItem }
+        if row.link_preview is .None && !(row.content is .Some(.Text) | .Some(.File) | .Some(.Voice) | .Some(.Image) | .Some(.Video)) { fail .InvalidItem }
+        let reply = quote_reply_kind(row)
+        if reply is .Some(.Image) | .Some(.Video) | .Some(.Link) && quote.media is .Some(_) { fail .InvalidItem }
+        if quote.item_id < 0 || quote.item_id == row.item_id { fail .InvalidItem }
+        if !(quote.direction is .DirectSent | .DirectReceived) { fail .InvalidItem }
+        if quote.text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        validate_shared_id(quote.shared_msg_id)?
+        validate_quote_media(quote.media)?
+        validate_quote_link(reply, quote.media, quote.link_preview)?
+    }
+}
+
+// Read markers, timer activation and reaction changes do not alter a quote.
+priv fn quote_source(engine: LocalEngine, chat: LocalChat, id: i64) -> LocalItem fails { LocalError } {
+    if id < 0 { fail .InvalidRequest }
+    let source = engine.item(chat, id)?
+    if source.deleted_at is .Some(_) { fail .InvalidItem }
+    if !(source.direction is .DirectReceived | .DirectSent) {
+        fail .Unsupported
+    }
+    source.viewed = false
+    source.unread = false
+    source.reactions.clear()
+    source.reaction_revision = 0
+    source.last_reaction_at = .None
+    if source.timer is .Some(timer) {
+        source.timer = .Some(DirectTimer { ttl_seconds: timer.ttl_seconds, delete_at: .None })
+    }
+    source
+}
+
+priv fn text_snapshot(source: LocalItem) -> TextQuote {
+    TextQuote {
+        item_id: source.item_id, direction: source.direction, sent_at: source.item_ts
+        text: source.text.clone(), shared_msg_id: source.shared_msg_id.clone()
+    }
+}
+
+priv fn check_pending_text(batch: PendingTextBatch, engine: LocalEngine) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, batch.chat)?
+    if batch.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    if batch.users is .Some(users) { check_user_read(engine, users)? }
+    check_support_send(engine, batch.chat, batch.support)?
+    check_group_send(engine, batch.chat, batch.group)?
+    if batch.contact_revision is .Some(old) && old != metadata_revision(engine.state.chats[i]) { fail .StaleSession }
+    if batch.contact_revision is .Some(_) { check_saved_timing(engine, batch.chat, engine.state.chats[i])? }
+    if batch.source is .Some(reviewed) {
+        if review_quote(engine, batch.chat, reviewed.row.item_id)? != reviewed { fail .InvalidItem }
+    }
+    i
+}
+
+priv fn shared_id(node: std.json.Value, key: str) -> Option<str> fails { LocalError } {
+    let .Some(value) = node.get_view(key) else { return .None }
+    let .Some(id) = value.as_str() else { fail .InvalidItem }
+    .Some(id)
+}
+
+// The pinned direct-send path supplies both direction and local ID even
+// though a received quote in the general SDK can lack a local item ID.
+priv fn project_quote(item: HistoryItem, source: Option<TextQuote>) -> Option<TextQuote> fails { LocalError } {
+    let .Some(quote) = item.record.get_view("quotedItem") else { return .None }
+    let .Some(original) = source else { fail .Unsupported }
+    let .Some(id) = quote.get_view("itemId") else { fail .InvalidItem }
+    if id.as_i64() != .Some(original.item_id) { fail .InvalidItem }
+    if shared_id(quote, "sharedMsgId")? != original.shared_msg_id { fail .InvalidItem }
+    let .Some(dir) = quote.get_view("chatDir") else { fail .InvalidItem }
+    let expected = if original.direction == .DirectSent { "directSnd" } else { "directRcv" }
+    if dir.len() != 1 || nested_label(dir, ["type"])? != expected { fail .InvalidItem }
+    if text_micros(nested_label(quote, ["sentAt"])?)? != original.sent_at { fail .InvalidItem }
+    let kind = match original.media {
+        .Some(media) => content_token(media.kind)
+        .None => if original.link_preview is .Some(_) { "link" } else { "text" }
+    }
+    if nested_label(quote, ["content", "type"])? != kind { fail .InvalidItem }
+    let (text, media, link_preview) = quoted_body(item, quote)?
+    if text != original.text || media != original.media || link_preview != original.link_preview { fail .InvalidItem }
+    .Some(original.clone())
+}
+
+/// Single-message convenience path for api_send_text_message(in_reply_to=...).
+pub fn LocalEngine.prepare_reply(engine: LocalEngine, chat: LocalChat, item_id: i64, text: str) -> PendingTextBatch fails { LocalError } {
+    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    engine.prepare_composed_text(chat, [DirectText { text: text.clone(), quoted_item_id: .Some(item_id) }])?
+}

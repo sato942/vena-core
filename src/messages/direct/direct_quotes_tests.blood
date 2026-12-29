@@ -1,0 +1,120 @@
+namespace vena_core
+
+priv fn reply_observation(id: i64, quote: str) -> str {
+    received_text(id, "reply").replace(r#""mentions":{}"#, "\"mentions\":{},\"quotedItem\":$quote")
+}
+
+priv fn sent_quote(id: i64, content: str) -> str {
+    "{\"itemId\":$id,\"chatDir\":{\"type\":\"directSnd\"},\"sentAt\":\"2026-01-01T00:00:00Z\",\"content\":$content}"
+}
+
+test "direct quote from an incoming reply stays unlinked without full identity and cannot jump chats" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let _ = e.append(other, received_source())?
+    let full = reply_observation(8, SOURCE_QUOTE)
+    let absent = reply_observation(9, SOURCE_QUOTE.replace(r#""itemId":7,"#, ""))
+    let event = e.decode_event(r, item_batch("$full,$absent"))?
+    assert e.record_direct_text(chat, event)?.inserted == [8, 9]
+    assert e.resolve_direct_quote(chat, 8)? is .None
+    let .Some(saved) = e.item(chat, 8)?.received_quote else { fail LocalError.InvalidItem }
+    assert saved.text == "source" && saved.direction == .Some(.DirectReceived)
+    assert e.append(chat, received_source())?
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7)
+    assert e.resolve_direct_quote(chat, 9)? is .None
+    let changed = e.decode_event(r, item_batch(full.replace("source", "other")))?
+    assert (try e.record_direct_text(chat, changed)) is .Err(.AlreadyExists)
+    e.delete_item(chat, 7)?
+    let replacement = received_source()
+    replacement.shared_msg_id = .Some("reused")
+    assert e.append(chat, replacement)?
+    assert e.resolve_direct_quote(chat, 8)? is .None
+    assert e.item(chat, 8)?.received_quote == .Some(saved.clone())
+    for bad in [SOURCE_QUOTE.replace("directRcv", "groupRcv"), SOURCE_QUOTE.replace("1970", "bad"),
+        SOURCE_QUOTE.replace("itemId\":7", "itemId\":10"), SOURCE_QUOTE.replace("itemId\":7", "itemId\":-1")] {
+        let invalid = e.decode_event(r, item_batch(reply_observation(10, bad)))?
+        assert (try e.record_direct_text(chat, invalid)) is .Err(.InvalidItem)
+    }
+    e.end_receive(r)?
+}
+
+test "direct quote of a journaled file, image, video or voice checks the core caption and preview rules" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let access = file_access(chat)
+    let file = media_input(.File)
+    file.text = ""
+    let image = media_input(.Image(PREVIEW))
+    image.text = ""
+    let files: Vec<AttachmentInput> = [file, image, media_input(.Video { preview: PREVIEW, seconds: 8 }), media_input(.Voice(65))]
+    let pending = e.prepare_attachments(access, files, FILE_LIMIT)?
+    let one = media_entry(11, 21, "sndStored").replace("caption", "")
+    let two = media_entry(12, 22, "sndStored").replace("caption", "")
+        .replace(r#""type":"file""#, "\"type\":\"image\",\"image\":\"$PREVIEW\"")
+    let three = media_entry(13, 23, "sndStored").replace(r#""type":"file""#, "\"type\":\"video\",\"image\":\"$PREVIEW\",\"duration\":8")
+    let four = media_entry(14, 24, "sndStored").replace(r#""type":"file""#, r#""type":"voice","duration":65"#)
+        .replace(r#""itemText":"caption""#, r#""itemText":"voice message (01:05); caption""#)
+    assert e.apply_attachments(access, pending, item_batch("$one,$two,$three,$four"))? is .Accepted(_)
+    let qfile = sent_quote(11, r#"{"type":"file","text":"demo.bin"}"#)
+    let qimage = sent_quote(12, "{\"type\":\"image\",\"text\":\"demo.bin\",\"image\":\"$PREVIEW\"}")
+    let qvideo = sent_quote(13, "{\"type\":\"video\",\"text\":\"caption\",\"image\":\"$PREVIEW\",\"duration\":8}")
+    let qvoice = sent_quote(14, r#"{"type":"voice","text":"caption","duration":65}"#)
+    for (id, quote, altered) in [
+        (11i64, qfile.clone(), qfile.replace("demo.bin", "")),
+        (12i64, qimage.clone(), qimage.replace(PREVIEW, "data:image/jpeg;base64,/9j/")),
+        (13i64, qvideo.clone(), qvideo.replace("duration\":8", "duration\":9")),
+        (14i64, qvoice.clone(), qvoice.replace("caption", "voice message (01:05); caption"))
+    ] {
+        let p = e.prepare_reply(chat, id, "reply")?
+        let wrong = item_batch(reply_entry(id + 10, "reply", altered))
+        assert (try e.apply_text(p, wrong)) is .Err(.InvalidItem)
+        let frame = item_batch(reply_entry(id + 10, "reply", quote))
+        assert e.apply_text(p, frame)? == .Accepted([id + 10])
+        let .Some(snapshot) = e.item(chat, id + 10)?.quote else { fail LocalError.InvalidItem }
+        assert snapshot.media is .Some(_)
+    }
+    assert !std.json.encode(e.state).contains(PREVIEW)
+}
+
+test "direct quote on incoming text preserves an unattached preview across reopen without creating a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quote-media-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let quote = "{\"sentAt\":\"2026-01-01T00:00:00Z\",\"content\":{\"type\":\"image\",\"image\":\"$PREVIEW\",\"text\":\"caption\"}}"
+        let frame = item_batch(reply_observation(31, quote))
+        {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = store.engine.decode_event(r, frame)?
+            assert store.record_direct_text(chat, event)?.inserted == [31]
+            assert store.engine.file_jobs(chat)?.is_empty()
+            assert !std.json.encode(store.engine.state).contains(PREVIEW)
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = opened.engine.decode_event(r, frame)?
+            assert opened.record_direct_text(chat, event)?.replayed == [31]
+            let .Some(saved) = opened.engine.item(chat, 31)?.received_quote else { fail LocalError.InvalidItem }
+            assert saved.item_id is .None && saved.direction is .None && saved.text == "caption"
+            let .Some(media) = saved.media else { fail LocalError.InvalidItem }
+            assert media.kind == .Image && media.preview_hash == .Some(file_digest(PREVIEW))
+            assert opened.engine.resolve_direct_quote(chat, 31)? is .None
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}

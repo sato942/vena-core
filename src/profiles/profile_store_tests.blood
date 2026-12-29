@@ -1,0 +1,133 @@
+namespace vena_core
+
+test "profile store resumes bot setup across address creation, settings, partial update and retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-profile-sync-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 34, key, .Create)?
+        let stale = {
+            errdefer LocalStore.release(move store)
+            let session = store.transaction { mut e => try profile_setup(mut e) }?
+            let read = setup_step(store.engine, session)?
+            let _ = store.apply_profile(read, ADDRESS_ABSENT)?
+            let create = setup_step(store.engine, session)?
+            let _ = store.apply_profile(create, address_creation())?
+            assert profile_data(store.engine, session)?.address is .Created(_)
+            create
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 34, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let session = second.transaction { mut e => try startup(mut e) }?
+            assert (try second.apply_profile(stale, address_creation())) is .Err(.StaleSession)
+            let read = setup_step(second.engine, session)?
+            assert read.command(second.engine)? == "/_show_address 7"
+            let _ = second.apply_profile(read, address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))?
+            let change = setup_step(second.engine, session)?
+            let ack = address_frame("userContactLinkUpdated", SIMPLE_PROFILE, MENU_SETTINGS)
+            assert second.apply_profile(change, ack)? == .Applied(.None)
+            let before = std.sys.Fs.read(path)?
+            assert second.apply_profile(change, ack)? == .Replay(.None)
+            let update = setup_step(second.engine, session)?
+            assert second.apply_profile(update, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+            assert before == std.sys.Fs.read(path)?
+        }
+        close_clean(move second)?
+        let desired = setup_options().profile(.Some("sample-short"))?.encode()
+        let third = LocalStore.open(dir, 34, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let session = third.transaction { mut e => try startup(mut e) }?
+            let pending = setup_step(third.engine, session)?
+            assert pending.command(third.engine)?.starts_with("/_profile 7 ")
+            let result = changed_frame(SIMPLE_PROFILE, desired, contact_entry(42))
+            let .Applied(.Some(summary)) = third.apply_profile(pending, result)? else { fail LocalError.InvalidProfile }
+            assert summary.failures == 2 && summary.successes == 1
+            let accept = third.engine.prepare_profile(session, .AutoAccept { kind: .MemberContacts, enabled: true })?
+            let user = profile_user(desired).replace("autoAcceptMemberContacts\":false", "autoAcceptMemberContacts\":true")
+            assert third.confirm_auto_accept(accept, USER_REMOVED_OK, accept_roster(user))? == .Applied(.None)
+            assert third.engine.next_bot_setup(session, setup_options())? is .None
+        }
+        close_clean(move third)?
+        let final_store = LocalStore.open(dir, 34, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let session = final_store.transaction { mut e => try startup(mut e) }?
+            let saved = profile_data(final_store.engine, session)?
+            assert saved.user.auto_accept_member_contacts && equal_settings(saved.profile, desired)?
+            let .Available(address) = saved.address else { fail LocalError.InvalidItem }
+            assert equal_settings(address.settings, MENU_SETTINGS)? && address.link_id == 12
+            assert final_store.engine.next_bot_setup(session, setup_options())? is .None
+        }
+        close_clean(move final_store)?
+    }
+}
+
+test "profile store migrates schema seven without guessing identity and rejects damaged settings or verifier data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-profile-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(40)
+        let chat = edit_fixture(mut e)?
+        let edit = e.prepare_edit(chat, 8, "after")?
+        let _ = e.apply_edit(edit, edit_response("after"))?
+        let older = e.state.clone()
+        older.version = 7
+        let legacy = before_profiles(std.json.encode(older))
+        assert !legacy.contains("profiles")
+        publish_snapshot(path, 40, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 40, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let store = LocalStore.open(dir, 40, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut local => try startup(mut local) }?
+            assert store.engine.profile_snapshot(s)? is .None
+            assert store.engine.text_versions(text_chat(s), 8)?.len() == 2
+            let read = store.engine.prepare_user_read()?
+            let observed = hidden_demo_user(7, true, 1).replace("agentUserId\":17", "agentUserId\":9007199254740993")
+            let frame = active_result(observed)
+            let _ = store.record_active_user(read, frame)?
+            let snapshot = std.json.encode(store.engine.state)
+            assert !snapshot.contains("fixture") && !snapshot.contains("viewPwd") && !snapshot.contains("salt")
+            assert profile_data(store.engine, s)?.user.hidden
+            let after = std.sys.Fs.read(path)?
+            let _ = store.record_active_user(store.engine.prepare_user_read()?, frame)?
+            assert std.sys.Fs.read(path)? == after
+            snapshot
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 40, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut local => try startup(mut local) }?
+            let row = profile_data(reopened.engine, s)?
+            assert row.user.identity.agent_user_id == 9007199254740993 && row.address is .Unknown
+        }
+        close_clean(move reopened)?
+        for invalid in [current.replace("\"version\":$LOCAL_SCHEMA", r#""version":7"#),
+            current.replace(r#""profiles":"#, r#""ignored":"#),
+            current.replace(r#""full_preferences":null"#, r#""missing":null"#),
+            current.replace(r#""hidden":true"#, r#""hidden":true,"viewPwdHash":{}"#),
+            current.replace(r#""user_contact_id":27"#, r#""user_contact_id":-1"#),
+            current.replace(r#""user_id":7,"agent_user_id""#, r#""user_id":1,"agent_user_id""#)] {
+            assert invalid != current
+            publish_snapshot(path, 40, key.expose_bytes(), invalid)?
+            let original = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 40, key, .Migrate)? == LocalError.InvalidStore
+            assert original == std.sys.Fs.read(path)?
+        }
+    }
+}

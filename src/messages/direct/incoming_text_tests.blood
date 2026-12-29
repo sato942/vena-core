@@ -1,0 +1,113 @@
+namespace vena_core
+
+priv fn received_text(id: i64, text: str) -> str {
+    text_entry(id, text).replace("directSnd", "directRcv").replace("sndMsgContent", "rcvMsgContent")
+        .replace("sndNew", "rcvNew").replace(r#""hasLink":false"#, "\"hasLink\":false,\"itemSharedMsgId\":\"fake-$id\"")
+}
+
+priv fn received_timed(id: i64) -> str {
+    received_text(id, "sample").replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+}
+
+test "received events preserve local read clocks on overlapping delivery and retire expired IDs" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let one = received_timed(8)
+    let two = received_text(9, "untimed")
+    let event = e.decode_event(r, item_batch("$one,$two"))?
+    let outcome = e.record_direct_text(chat, event)?
+    assert outcome.inserted == [8, 9] && outcome.replayed.is_empty()
+    assert e.next_direct_expiry(chat)? is .None
+    assert e.history(read_page(chat, .Initial(3)))?.stats.unread_count == 2
+    assert e.mark_read_at(chat, [8], 12)? == 1
+    assert e.next_direct_expiry(chat)? == .Some(30000012)
+    let three = received_timed(10).replace("30}", "10}")
+    let part = e.decode_event(r, item_batch("$one,$three"))?
+    let repeated = e.record_direct_text(chat, part)?
+    assert repeated.inserted == [10] && repeated.replayed == [8]
+    assert e.item(chat, 8)?.viewed && !e.item(chat, 8)?.unread
+    assert e.mark_read_at(chat, [8, 10], 100)? == 1
+    assert e.next_direct_expiry(chat)? == .Some(10000100)
+    assert e.expire_direct(chat, 10000100)? == [10]
+    assert e.next_direct_expiry(chat)? == .Some(30000012)
+    assert (try e.record_direct_text(chat, part)) is .Err(.AlreadyExists)
+    assert e.record_direct_text(chat, event)?.replayed == [8, 9]
+    assert e.expire_direct(chat, 30000012)? == [8]
+    assert e.next_direct_expiry(chat)? is .None
+    assert e.item(chat, 9)?.unread
+    e.end_receive(r)?
+}
+
+test "received text rejects malformed metadata, unsupported items, stale leases and mixed chats atomically" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let chat = text_chat(session)
+    let r = e.begin_receive(session)?
+    let one = received_timed(8)
+    let two = received_timed(9)
+    let group = two.replace(DIRECT, GROUP).replace(r#"{"type":"directRcv"}"#, r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#)
+    for bad in [one.clone(), group, text_entry(9, "sent"), inbound_media("rcvInvitation"),
+        two.replace("fake-9", "fake-8"), two.replace("rcvNew", "rcvRead"), two.replace("30}", "-1}"),
+        two.replace("itemEdited\":false", "itemEdited\":true"), timed_entry(received_text(9, "early")),
+        two.replace(r#""text":"sample""#, r#""text":"wrong""#)] {
+        let event = e.decode_event(r, item_batch("$one,$bad"))?
+        assert (try e.record_direct_text(chat, event)) is .Err(_)
+        assert e.history(read_page(chat, .Last(3)))?.items.is_empty()
+    }
+    let read = timed_entry(received_text(9, "read")).replace("rcvNew", "rcvRead")
+    let valid = e.decode_event(r, item_batch(read))?
+    assert e.record_direct_text(chat, valid)?.inserted == [9]
+    assert !e.item(chat, 9)?.viewed && !e.item(chat, 9)?.unread
+    assert e.next_direct_expiry(chat)? == .Some(1767225630000000)
+    for changed in [read.replace("fake-9", "other"), read.replace("read\"", "changed\""),
+        read.replace(r#""itemId":9"#, r#""itemId":10"#)] {
+        let conflict = e.decode_event(r, item_batch("$one,$changed"))?
+        assert (try e.record_direct_text(chat, conflict)) is .Err(.AlreadyExists)
+        assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    }
+    e.end_receive(r)?
+    let fresh = e.begin_receive(session)?
+    assert (try e.record_direct_text(chat, valid)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+}
+
+test "a received deadline survives reopen, fresh replay is read only and expiry stays retired" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-incoming-text-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let frame = item_batch(received_timed(8))
+        let previous = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = store.engine.decode_event(r, frame)?
+            assert store.record_direct_text(chat, event)?.inserted == [8]
+            assert store.transaction { mut e => try e.mark_read_at(chat, [8], 200) }? == 1
+            store.end_receive(r)?
+            event
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try opened.record_direct_text(chat, previous)) is .Err(.InvalidReceiver)
+            let fresh = opened.engine.decode_event(r, frame)?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert opened.record_direct_text(chat, fresh)?.replayed == [8]
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert opened.engine.next_direct_expiry(chat)? == .Some(30000200)
+            assert opened.expire_direct(chat, 30000200)? == [8]
+            assert (try opened.record_direct_text(chat, fresh)) is .Err(.AlreadyExists)
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}

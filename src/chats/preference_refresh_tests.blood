@@ -1,0 +1,225 @@
+namespace vena_core
+
+priv const CHANGED_PERMISSIONS: str = r#"{"displayName":"first","fullName":"","preferences":{"timedMessages":{"allow":"no","ttl":90},"fullDelete":{"allow":"always"},"reactions":{"allow":"no"},"voice":{"allow":"no"},"files":{"allow":"no"},"calls":{"allow":"no"},"sessions":{"allow":"always"}}}"#
+
+priv fn inherited_field(key: str, mine: str, peer: str, user: bool, contact: bool) -> str {
+    let flags = "{\"forUser\":$user,\"forContact\":$contact}"
+    let local = "{\"type\":\"user\",\"preference\":{\"allow\":\"$mine\"}}"
+    "\"$key\":{\"enabled\":$flags,\"userPreference\":$local,\"contactPreference\":{\"allow\":\"$peer\"}}"
+}
+
+priv fn inherited_contact(id: i64, fresh: bool, all: bool) -> str {
+    let on = !fresh
+    let allow = if fresh { "no" } else { "yes" }
+    let both = if fresh { "no" } else { "always" }
+    let peer_only = if fresh { "always" } else { "no" }
+    let fields: Vec<str> = [inherited_field("timedMessages", allow, "yes", on, on)]
+    if all {
+        fields.push(inherited_field("fullDelete", peer_only, "no", false, fresh))
+        fields.push(inherited_field("reactions", allow, "yes", on, on))
+        fields.push(inherited_field("voice", allow, "yes", on, on))
+        fields.push(inherited_field("files", both, "always", true, on))
+        fields.push(inherited_field("calls", allow, "yes", on, on))
+        fields.push(inherited_field("sessions", peer_only, "no", false, fresh))
+    }
+    let merged = std.text.join(fields, ",")
+    let extra = "\"createdAt\":\"1970-01-01T00:00:00Z\",\"userPreferences\":{},\"mergedPreferences\":{$merged},"
+    contact_entry(id).replace("\"contactId\":$id,", "\"contactId\":$id,$extra")
+}
+
+priv fn inherited_reply(profile: str, contact: str) -> str {
+    direct_info_frame(contact).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(profile))
+}
+
+priv fn inheritance_setup(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = profile_setup(mut e)?
+    for id in [43i64, 42, 44, 45] {
+        let chat = LocalChat { session: s, target: .Direct(id) }
+        e.register(chat, .None)?
+        if id == 45 { continue }
+        let contact = if id == 44 {
+            metadata_direct(30, "").replace("contactId\":42", "contactId\":44").replace("entityId\":42", "entityId\":44")
+        } else { inherited_contact(id, false, id == 42) }
+        record_initial(mut e, chat, inherited_reply(SIMPLE_PROFILE, contact))?
+    }
+    e.register(roster_room(s), .None)?
+    s
+}
+
+priv fn change_permissions(mut e: LocalEngine, s: HistorySession) -> ProfileUpdateSummary fails { LocalError } {
+    let pending = e.prepare_profile(s, .Update(CHANGED_PERMISSIONS))?
+    let frame = changed_frame(SIMPLE_PROFILE, CHANGED_PERMISSIONS, inherited_contact(42, true, true))
+    let .Applied(.Some(summary)) = e.apply_profile(pending, frame)? else { fail .InvalidProfile }
+    summary
+}
+
+test "inherited refresh finds contacts omitted by the delivery summary and preserves local overrides and running deadlines" {
+    let e = LocalEngine.new()
+    let s = inheritance_setup(mut e)?
+    let chat = text_chat(s)
+    let fixed = LocalChat { session: s, target: .Direct(44) }
+    let old = e.saved_contact(chat)?
+    let fixed_contact = e.saved_contact(fixed)?
+    let r = e.begin_receive(s)?
+    let incoming = item_batch(received_timed(8)).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+    let event = e.decode_event(r, incoming)?
+    let _ = e.record_direct_text(chat, event)?
+    assert e.mark_read_at(chat, [8], 20)? == 1
+    e.end_receive(r)?
+    let messages: Vec<DirectText> = [DirectText { text: "new" }]
+    let timed = e.prepare_contact_text(old, messages, .Some(7))?
+    let independent = e.prepare_contact_text(fixed_contact, messages, .None)?
+    assert e.inherited_contact_reads(s)?.is_empty()
+    let summary = change_permissions(mut e, s)?
+    assert summary.failures == 2 && summary.changed_contacts.len() == 1 && summary.changed_contacts[0].chat == chat
+    assert e.saved_contact(chat)? == old
+    assert (try timed.command(e)) is .Err(.StaleSession)
+    let reads = e.inherited_contact_reads(s)?
+    assert reads.len() == 2 && reads[0].chat().target == .Direct(43) && reads[1].chat() == chat
+    assert reads[0].features() == [.TimedMessages]
+    assert reads[1].features() == [.TimedMessages, .FullDelete, .Reactions, .Voice, .Files, .Calls, .Sessions]
+    assert reads[0].command(e)? == "/_info @43" && reads[1].command(e)? == "/_info @42"
+    assert (try e.prepare_preference_refresh(fixed)) is .Err(.Unavailable)
+    assert (try e.prepare_preference_refresh(roster_room(s))) is .Err(.Unsupported)
+    let first = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(42, true, true))
+    let second = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(43, true, false))
+    assert e.record_preference_refresh(reads[1], first)? == .Applied
+    let applied = e.state.clone()
+    assert e.record_preference_refresh(reads[1], first)? == .Replay
+    assert (try reads[1].command(e)) is .Err(.StaleSession)
+    assert (try e.record_preference_refresh(reads[1], MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    assert e.record_preference_refresh(reads[0], MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.record_preference_refresh(reads[0], MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.state == applied && e.inherited_contact_reads(s)?.len() == 1
+    assert e.record_preference_refresh(reads[0], second)? == .Applied
+    assert e.inherited_contact_reads(s)?.is_empty() && e.saved_contact(fixed)? == fixed_contact
+    assert e.next_direct_expiry(chat)? == .Some(30000020)
+    let fresh = e.saved_contact(chat)?
+    assert fresh.timing is .Some(DirectTiming { source: .User, for_user: false, ttl_seconds: .None, .. })
+    assert (try e.prepare_contact_text(fresh, messages, .Some(7))) is .Err(.Unauthorized)
+    let plain = e.prepare_contact_text(fresh, messages, .None)?
+    assert e.apply_text(plain, item_batch(text_entry(9, "new")))? == .Accepted([9])
+    assert e.item(chat, 9)?.timer is .None
+    let override = timed_entry(item_batch(text_entry(10, "new"))).replace("contactId\":42", "contactId\":44")
+    assert e.apply_text(independent, override)? == .Accepted([10])
+    assert e.item(fixed, 10)?.timer is .Some(DirectTimer { ttl_seconds: 30, .. })
+    assert e.expire_direct(chat, 30000020)? == [8]
+    validate_state(e.state)?
+}
+
+test "inherited refresh rejects stale partial and contradictory contact projections without changing the profile" {
+    let e = LocalEngine.new()
+    let s = inheritance_setup(mut e)?
+    let _ = change_permissions(mut e, s)?
+    let chat = text_chat(s)
+    let pending = e.prepare_preference_refresh(chat)?
+    let contact = inherited_contact(42, true, true)
+    let reply = inherited_reply(CHANGED_PERMISSIONS, contact)
+    let before = e.state.clone()
+    let incorrect = contact.replace(inherited_field("voice", "no", "yes", false, false),
+        inherited_field("voice", "yes", "yes", true, true))
+    let peer = contact.replace(inherited_field("voice", "no", "yes", false, false),
+        inherited_field("voice", "no", "no", false, false))
+    for bad in [inherited_reply(SIMPLE_PROFILE, contact), inherited_reply(CHANGED_PERMISSIONS, incorrect),
+        inherited_reply(CHANGED_PERMISSIONS, peer), inherited_reply(CHANGED_PERMISSIONS, inherited_contact(42, true, false)),
+        inherited_reply(CHANGED_PERMISSIONS, inherited_contact(43, true, true)), direct_info_frame(contact),
+        reply.replace("profileId\":5", "profileId\":6"), reply.replace("connId\":11", "connId\":12"),
+        reply.replace("connId\":11", "connId\":11,\"customUserProfileId\":12"),
+        reply.replace("contactId\":42,", "contactId\":42,\"customData\":{\"a\":1},"),
+        reply.replace("contactId\":42,", "contactId\":42,\"contactRequestId\":9,"),
+        reply.replace("contactStatus\":\"active", "contactStatus\":\"deleted"),
+        reply.replace("localDisplayName\":\"local", "localDisplayName\":\"other"),
+        reply.replace("00:00:01Z", "00:00:00Z"), reply.replace("contactInfo", "contactPrefsUpdated"),
+        reply.replace("type\":\"user\"", "type\":\"contact\""),
+        reply.replace("contactInfo\"", "contactInfo\",\"customUserProfile\":{}"),
+        reply.replace(r#""preference":{"allow":"no"}"#, r#""preference":{"allow":"no","ttl":90}"#),
+        reply.replace("forContact\":false", "forContact\":true")] {
+        assert bad != reply
+        assert (try e.record_preference_refresh(pending, bad)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.record_preference_refresh(pending, reply)? == .Applied
+    validate_state(e.state)?
+}
+
+test "inherited refresh binds raw scope and lease and rejects concurrent profile contact and owner replacement" {
+    let e = LocalEngine.with_owner(100)
+    let s = inheritance_setup(mut e)?
+    let _ = change_permissions(mut e, s)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let commands = e.local_commands(r)?
+    let pending = commands.prepare_preference_refresh(e, chat, "/_info @42")?
+    for bad in ["/_info @43", "/_info #42", "/_info @042", "/_info @42 extra", "/_info @42\n"] {
+        assert (try commands.prepare_preference_refresh(e, chat, bad)) is .Err(.InvalidRequest)
+    }
+    let reply = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(42, true, true))
+    let review = e.prepare_preference_refresh(chat)?
+    let other = LocalEngine.with_owner(101)
+    let os = inheritance_setup(mut other)?
+    let _ = change_permissions(mut other, os)?
+    assert (try other.record_preference_refresh(review, reply)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.record_preference_refresh(pending, reply)) is .Err(.InvalidReceiver)
+    e.set_available(chat, false)?
+    assert e.inherited_contact_reads(s)?.len() == 1
+    assert (try e.record_preference_refresh(review, reply)) is .Err(.Unavailable)
+    e.set_available(chat, true)?
+    let latest = e.prepare_metadata(chat)?
+    let changed = inherited_contact(42, false, true).replace("connId\":11", "connId\":12")
+    assert e.record_metadata(latest, inherited_reply(CHANGED_PERMISSIONS, changed))? == .Applied
+    assert (try e.record_preference_refresh(review, reply)) is .Err(.StaleSession)
+    let next = e.prepare_preference_refresh(chat)?
+    let revert = e.prepare_profile(s, .Update(SIMPLE_PROFILE))?
+    assert e.apply_profile(revert, changed_frame(CHANGED_PERMISSIONS, SIMPLE_PROFILE, ""))? is .Applied(_)
+    assert e.inherited_contact_reads(s)?.is_empty()
+    assert (try next.command(e)) is .Err(.StaleSession)
+    assert (try e.record_preference_refresh(next, reply)) is .Err(.StaleSession)
+    let _ = change_permissions(mut e, s)?
+    assert (try e.record_preference_refresh(next, reply)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "inherited refresh leaves a profile duration alone and reports no missing settings as grants" {
+    let e = LocalEngine.new()
+    let s = inheritance_setup(mut e)?
+    let profile = r#"{"displayName":"first","fullName":"","preferences":{"timedMessages":{"allow":"yes","ttl":90}}}"#
+    let pending = e.prepare_profile(s, .Update(profile.clone()))?
+    assert e.apply_profile(pending, changed_frame(SIMPLE_PROFILE, profile, ""))? is .Applied(_)
+    assert e.inherited_contact_reads(s)?.is_empty()
+    let contact = e.saved_contact(text_chat(s))?
+    assert contact.timing is .Some(DirectTiming { source: .User, ttl_seconds: .None, .. })
+    let other = LocalEngine.new()
+    let unknown = client_fixture(mut other)?
+    assert (try other.inherited_contact_reads(unknown)) is .Err(.Unavailable)
+}
+
+test "inherited refresh keeps a timer override in the same contact and excludes an incognito connection" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    let other = LocalChat { session: s, target: .Direct(43) }
+    e.register(chat, .None)?
+    e.register(other, .None)?
+    let initial = inherited_field("reactions", "yes", "yes", true, true)
+    let revised = inherited_field("reactions", "no", "yes", false, false)
+    let mixed = metadata_direct(30, "").replace("\"mergedPreferences\":{", "\"mergedPreferences\":{$initial,")
+    let hidden = inherited_contact(43, false, false).replace("contactId\":43", "contactId\":43,\"contactUsed\":true")
+        .replace("connId\":11", "connId\":11,\"connLevel\":0,\"customUserProfileId\":27")
+    record_initial(mut e, chat, inherited_reply(SIMPLE_PROFILE, mixed))?
+    record_initial(mut e, other, inherited_reply(SIMPLE_PROFILE, hidden))?
+    let _ = change_permissions(mut e, s)?
+    let reads = e.inherited_contact_reads(s)?
+    assert reads.len() == 1 && reads[0].chat() == chat && reads[0].features() == [.Reactions]
+    assert (try e.prepare_preference_refresh(other)) is .Err(.Unavailable)
+    let fresh = mixed.replace(initial, revised)
+    let before = e.state.clone()
+    let changed = inherited_reply(CHANGED_PERMISSIONS, fresh.replace("ttl\":30", "ttl\":90"))
+    assert (try e.record_preference_refresh(reads[0], changed)) is .Err(.Unauthorized)
+    assert before == e.state
+    assert e.record_preference_refresh(reads[0], inherited_reply(CHANGED_PERMISSIONS, fresh))? == .Applied
+    assert e.inherited_contact_reads(s)?.is_empty()
+    assert e.saved_contact(chat)?.timing is .Some(DirectTiming { source: .Contact, ttl_seconds: .Some(30), .. })
+    validate_state(e.state)?
+}

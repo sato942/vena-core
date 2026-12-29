@@ -1,0 +1,205 @@
+namespace vena_core
+
+priv fn roster_room(s: HistorySession) -> LocalChat { LocalChat { session: s, target: .Group(42) } }
+
+priv fn roster_actor() -> str { metadata_group("").replace("\"member\"", "\"admin\"") }
+
+priv fn roster_row(id: i64) -> str {
+    let names = "\"groupId\":42,\"groupMemberId\":$id,\"memberId\":\"demo-token-$id\",\"memberProfile\":{\"profileId\":${id + 2}}"
+    let fields = r#""memberRole":"member","memberCategory":"invitee","memberStatus":"connected","blockedByAdmin":false"#
+    let times = r#""createdAt":"1970-01-01T00:00:01Z","updatedAt":"1970-01-01T00:00:02Z""#
+    "{$names,$fields,$times}"
+}
+
+priv fn roster_frame(info: str, members: str) -> str {
+    connection_response("groupMembers", "\"group\":{\"groupInfo\":$info,\"members\":[$members]}")
+}
+
+priv fn observe_members(mut engine: LocalEngine, room: LocalChat, members: str) fails { LocalError } {
+    let pending = engine.prepare_roster(room)?
+    let _ = engine.record_roster(pending, roster_frame(roster_actor(), members))?
+}
+
+test "group roster scopes the member list, excludes self and keeps exact identities in stable order" {
+    let e = LocalEngine.with_owner(4)
+    let s = client_fixture(mut e)?
+    let room = roster_room(s)
+    let p = e.prepare_roster(room)?
+    assert p.command(e)? == "/_members #42"
+    assert (try e.saved_roster(room)) is .Err(.Unavailable)
+    for target in [ChatRef.GroupSupport(42), private_thread(s).target, ChatRef.Direct(42)] {
+        assert (try e.prepare_roster(LocalChat { session: s, target })) is .Err(.Unauthorized)
+    }
+    let absent = LocalChat { session: s, target: .Group(43) }
+    assert (try e.prepare_roster(absent)) is .Err(.Unauthorized)
+    let a = roster_row(17)
+    let b = roster_row(9007199254740993)
+    let info = roster_actor()
+    let frame = roster_frame(info, "$b,$a")
+    let error = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+    assert e.record_roster(p, error)? is .CommandError(_)
+    assert e.record_roster(p, NO_ACTIVE_USER)? is .ApiError(_)
+    for bad in [frame.replace("userId\":7", "userId\":8"), frame.replace("groupId\":42", "groupId\":43"),
+        frame.replace("groupMembers", "groupsList"), frame.replace("members\":[", "extra\":false,\"members\":["),
+        roster_frame(info, "$a,$a"), roster_frame(info, roster_row(3)), roster_frame(info, a.replace("demo-token-17", "test")),
+        roster_frame(info, a.replace("invitee", "user")), roster_frame(info, a.replace("connected", "invented")),
+        roster_frame(info, a.replace("groupId\":42", "groupId\":41")), roster_frame(info, a.replace("memberRole", "missing")),
+        roster_frame(info, a.replace("profileId\":19", "profileId\":19,\"profileId\":20")),
+        frame.replace("demo-token-17", "demo-token-9007199254740993")] {
+        assert (try e.record_roster(p, bad)) is .Err(_)
+        assert e.chat_metadata(room)? is .None
+    }
+    assert e.record_roster(p, frame)? == .Applied
+    assert e.record_roster(p, frame)? == .Replay
+    assert (try p.command(e)) is .Err(.StaleSession)
+    let read = e.prepare_roster(room)?
+    assert e.record_roster(read, roster_frame(info, "$a,$b"))? == .Unchanged
+    let roster = e.saved_roster(room)?
+    assert roster.actor.member_id == 3 && roster.actor.role == .Admin && roster.members.len() == 2
+    assert roster.members[0].member_id == 17 && roster.members[1].member_id == 9007199254740993
+    assert e.saved_member(room, 9007199254740993)?.profile_id == 9007199254740995
+    assert (try e.saved_member(private_thread(s), 17)) is .Err(.Unauthorized)
+    assert (try e.saved_member(room, 3)) is .Err(.UnknownItem)
+    assert !std.json.encode(e.state).contains("demo-token")
+    assert (try e.prepare_roster(absent)) is .Err(.Unauthorized)
+    let action = roster.prepare(e, .Block(true), [17, 9007199254740993])?
+    assert action.command(e, roster)? == "/_block #42 17,9007199254740993 blocked=on"
+}
+
+test "group roster rejects replacements, resurrections, stale reviews and caller overrides atomically" {
+    let e = LocalEngine.new()
+    let room = roster_room(client_fixture(mut e)?)
+    let a = roster_row(17)
+    let b = roster_row(18)
+    observe_members(mut e, room, "$a,$b")?
+    let old = e.saved_roster(room)?
+    let action = old.prepare(e, .Remove(false), [17])?
+    let forged = old.clone()
+    forged.members[1].role = .Observer
+    assert (try forged.prepare(e, .Block(true), [18])) is .Err(.StaleSession)
+    let p = e.prepare_roster(room)?
+    let info = roster_actor()
+    let elevated = info.replace("admin", "owner")
+    for bad in [b.replace("profileId\":20", "profileId\":19"), b.replace("demo-token-18", "new"),
+        b.replace("00:00:01Z", "00:00:00Z"), b.replace("00:00:02Z", "00:00:01Z")] {
+        assert (try e.record_roster(p, roster_frame(elevated, "$a,$bad"))) is .Err(_)
+        assert e.saved_roster(room)? == old
+    }
+    for bad in [info.replace("rosterVersion\":4", "rosterVersion\":3"), info.replace("test", "replacement")] {
+        assert (try e.record_roster(p, roster_frame(bad, "$a,$b"))) is .Err(_)
+    }
+    let removed = a.replace("connected", "removed")
+    observe_members(mut e, room, "$removed,$b")?
+    assert (try action.command(e, old)) is .Err(.StaleSession)
+    assert (try e.saved_roster(room)?.prepare(e, .Block(true), [18, 17])) is .Err(.Unsupported)
+    assert (try observe_members(mut e, room, "$a,$b")) is .Err(.StaleSession)
+    observe_members(mut e, room, b)?
+    assert (try e.saved_member(room, 17)) is .Err(.UnknownItem)
+    for bad in [a.clone(), a.replace("demo-token-17", "new"), a.replace("groupMemberId\":17", "groupMemberId\":22")] {
+        assert (try observe_members(mut e, room, "$bad,$b")) is .Err(_)
+    }
+    assert (try e.record_roster(p, roster_frame(info, b))) is .Err(.StaleSession)
+    let prior = e.saved_roster(room)?
+    record_initial(mut e, room, group_list(info.replace("admin", "observer")))?
+    assert (try prior.prepare(e, .Block(true), [18])) is .Err(.StaleSession)
+    let read = e.prepare_roster(room)?
+    assert e.record_roster(read, roster_frame(info.replace("admin", "observer"), b))? == .Applied
+    assert (try e.saved_roster(room)?.prepare(e, .Block(true), [18])) is .Err(.Unauthorized)
+}
+
+test "group roster maps all 15 membership states and only approves pending invitees with a usable connection" {
+    let e = LocalEngine.new()
+    let room = roster_room(client_fixture(mut e)?)
+    let rows = ""
+    let statuses = ["connected","complete","creator","announced","introduced","intro-inv","accepted",
+        "pending_approval","pending_review","invited","unknown","rejected","left","removed","deleted"]
+    for i in 0..statuses.len() {
+        if i > 0 { rows.push(",") }
+        rows.push(roster_row(i.to_i64() + 10).replace("connected", statuses[i]))
+    }
+    observe_members(mut e, room, rows)?
+    let roster = e.saved_roster(room)?
+    for i in 0..7 { assert roster.members[i].state == .Current }
+    assert roster.members[7].state == .PendingApproval
+    assert roster.members[8].state == .PendingReview
+    assert roster.members[9].state == .Invited
+    for i in 10..15 { assert roster.members[i].state == .Inactive }
+    assert (try roster.prepare(e, .Approve(.Member), [17])) is .Err(.Unauthorized)
+    assert roster.prepare(e, .Approve(.Member), [18])?.command(e, roster)? == "/_accept member #42 18 member"
+    let conn = r#""activeConn":{"connType":"member","connId":5,"entityId":17,"connStatus":{"type":"ready"}}"#
+    let with_conn = rows.replace("\"groupMemberId\":17", "\"groupMemberId\":17,$conn")
+    assert (try observe_members(mut e, room, with_conn.replace("entityId\":17", "entityId\":18"))) is .Err(.Unauthorized)
+    observe_members(mut e, room, with_conn)?
+    let ready = e.saved_roster(room)?
+    assert ready.prepare(e, .Approve(.Member), [17])?.command(e, ready)? == "/_accept member #42 17 member"
+    observe_members(mut e, room, with_conn.replace("invitee", "host"))?
+    assert (try e.saved_roster(room)?.prepare(e, .Approve(.Member), [17])) is .Err(.Unauthorized)
+}
+
+test "group roster binds full profile identity and refuses earlier sessions and unobserved actions" {
+    let e = LocalEngine.with_owner(5)
+    let _ = e.create_profile(8)?
+    let room = roster_room(client_fixture(mut e)?)
+    let manual = sample_roster(room.session)
+    manual.actor.member_id = 3
+    manual.members = [GroupParticipant { member_id: 17, role: .Member }]
+    let old = manual.prepare(e, .Block(true), [17])?
+    let row = roster_row(17)
+    observe_members(mut e, room, row)?
+    assert e.saved_roster(room)? == manual
+    assert (try old.command(e, manual)) is .Err(.StaleSession)
+    let p = e.prepare_roster(room)?
+    let user = demo_user(7, true, 0)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(user))?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    let frame = roster_frame(roster_actor(), row).replace(r#"{"userId":7,"activeUser":true}"#, user)
+    let bound = e.prepare_roster(room)?
+    let bad = frame.replace("agentUserId\":17", "agentUserId\":99")
+    assert (try e.record_roster(bound, bad)) is .Err(.InvalidProfile)
+    assert e.record_roster(bound, frame)? == .Applied
+    let second = roster_room(e.activate(8)?)
+    e.register(second, .None)?
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    assert (try e.saved_member(second, 17)) is .Err(.Unavailable)
+    assert (try e.record_roster(e.prepare_roster(second)?, frame)) is .Err(.InvalidItem)
+    let restored = roster_room(e.activate(7)?)
+    assert e.saved_member(restored, 17)?.member_id == 17
+}
+
+test "group roster events revoke pending member contacts, metadata edits and earlier reads without granting support" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    let room = roster_room(s)
+    e.register(room, .None)?
+    e.register(text_chat(s), .None)?
+    let a = roster_row(17).replace("\"groupId\":42", "\"groupId\":42,\"memberContactId\":42")
+    observe_members(mut e, room, a)?
+    let current = e.saved_roster(room)?
+    let edit = e.prepare_custom_data(room, .Some("{}"))?
+    let old = e.prepare_roster(room)?
+    let client = e.start_dispatch(s)?
+    assert (try client.begin_member_contact(e, current, 17, 43)) is .Err(.Unauthorized)
+    let attempt = client.begin_member_contact(e, current, 17, 42)?
+    let event = observation_cases()[16].1
+    let input = delivery_input(client.receiver(), event, 1)
+    let decoded = e.decode_event(client.receiver(), event)?
+    assert (try client.dispatch(e, decoded, 1, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    assert e.saved_roster(room)? == current
+    let result = deliver_sample(mut client, mut e, input)?
+    assert result.event.effect() is .RosterRefresh(group) && group == room
+    assert (try attempt.command(client, e, current)) is .Err(.StaleSession)
+    assert (try edit.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_custom_data(room, .None)) is .Err(.StaleSession)
+    assert (try e.record_roster(old, roster_frame(roster_actor(), a))) is .Err(.StaleSession)
+    let next = e.prepare_roster(room)?
+    let _ = deliver_sample(mut client, mut e, input)?
+    assert (try next.command(e)) is .Err(.StaleSession)
+    observe_members(mut e, room, a)?
+    let ack = connection_response("memberContactAccepted", r#""contact":{"contactId":42}"#)
+    assert (try client.member_contact_accepted(e, attempt, ack)) is .Err(.StaleSession)
+    assert (try e.chat_metadata(private_thread(s))) is .Err(.Unauthorized)
+    let report = client.finish_report(mut e)?
+    assert report.member_contacts[0].phase == .Pending
+}

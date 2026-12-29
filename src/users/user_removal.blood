@@ -1,0 +1,118 @@
+namespace vena_core
+
+@derive(Copy)
+pub struct UserRemovalOptions {
+    pub delete_smp: bool
+    pub approve_local_removal: bool = false
+}
+
+pub struct PendingUserRemoval {
+    priv selection: PendingActivation
+    priv delete_smp: bool
+    priv survivors: Vec<UserIdentity>
+}
+
+/// The native success contains no target. It can authorize a roster read
+/// but cannot on its own remove any profile from the local store.
+pub struct RemovalReceipt {
+    priv pending: PendingUserRemoval
+}
+
+pub enum RemovalResult {
+    Verify { receipt: RemovalReceipt }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn require_idle_chat(chat: StoredChat) fails { LocalError } {
+    if !chat.queue.is_empty() { fail .PendingWork }
+    if chat.sender is .Some(_) || chat.recipient is .Some(_) { fail .PendingWork }
+    for job in chat.files { if active_transfer(job) { fail .PendingWork } }
+}
+
+priv fn removal_ready(engine: LocalEngine, selection: PendingActivation) fails { LocalError } {
+    selection_ready(engine, selection.read)?
+    let id = selection.target.user_id
+    let active = selection.read.active == .Some(id)
+    // A local store cannot have only hidden users and no active selection.
+    if active && selection.read.registered.len() > 1 { fail .Unauthorized }
+    for entry in engine.state.contact_decisions {
+        if entry.request.user_id == id && unresolved_contact(entry.status) { fail .PendingWork }
+    }
+    for chat in engine.state.chats {
+        if chat.user_id != id { continue }
+        require_idle_chat(chat)?
+        // An inactive scope cannot change without invalidating this review.
+        // The last active scope may still receive rows until the final read.
+        if active && !chat.rows.is_empty() { fail .PendingWork }
+    }
+}
+
+pub fn LocalEngine.prepare_user_removal(engine: LocalEngine, users: UserDirectory, id: i64,
+    options: UserRemovalOptions) -> PendingUserRemoval fails { LocalError } {
+    if !options.approve_local_removal { fail .Unauthorized }
+    let selection = engine.prepare_activation(users, id)?
+    removal_ready(engine, selection)?
+    let survivors: Vec<UserIdentity> = []
+    for old in users.identities { if old.user_id != id { survivors.push(old) } }
+    PendingUserRemoval { selection, delete_smp: options.delete_smp, survivors }
+}
+
+pub fn PendingUserRemoval.command(pending: PendingUserRemoval, engine: LocalEngine, view_password: Option<str>)
+    -> str fails { LocalError } {
+    removal_ready(engine, pending.selection)?
+    let setting = if pending.delete_smp { "on" } else { "off" }
+    let base = "/_delete user ${pending.selection.target.user_id} del_smp=$setting"
+    user_command_password(base, pending.selection, view_password)?
+}
+
+pub fn LocalEngine.decode_user_removal(engine: LocalEngine, pending: PendingUserRemoval, envelope: str)
+    -> RemovalResult fails { LocalError } {
+    removal_ready(engine, pending.selection)?
+    let doc = direct_document(envelope)?
+    let _ = user_result(doc.root(), pending.selection.read, "cmdOk") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    .Verify(RemovalReceipt { pending: pending.clone() })
+}
+
+pub fn RemovalReceipt.list_command(receipt: RemovalReceipt, engine: LocalEngine) -> str fails { LocalError } {
+    removal_ready(engine, receipt.pending.selection)?
+    "/users"
+}
+
+/// Consume a separately supplied post-removal roster. Require the original
+/// selection to be absent and every surviving identity to remain unchanged.
+pub fn LocalEngine.apply_user_removal(mut engine: LocalEngine, receipt: RemovalReceipt, users_envelope: str)
+    -> Option<HistorySession> fails { LocalError } {
+    let selection = receipt.pending.selection
+    removal_ready(engine, selection)?
+    let id = selection.target.user_id
+    let expected = selection.read.clone()
+    expected.registered.retain { old => old != id }
+    if expected.active == .Some(id) { expected.active = .None }
+    let .Listed(remaining) = read_directory(expected, users_envelope)? else { fail .InvalidItem }
+    for old in receipt.pending.survivors {
+        if !remaining.identities.contains(old) { fail .InvalidProfile }
+    }
+    let generation = next_epoch(engine.state.generation)?
+    engine.state.chats.retain { chat => chat.user_id != id }
+    engine.state.profiles.retain { row => row.user.identity.user_id != id }
+    engine.state.contact_decisions.retain { row => row.request.user_id != id }
+    engine.state.users = expected.registered.clone()
+    engine.state.active = expected.active
+    engine.state.generation = generation
+    engine.events.clear()
+    engine.history_changes.clear()
+    engine.support.clear()
+    engine.public_names.clear()
+    if expected.active is .None { engine.running = .None }
+    engine.current()?
+}
+
+pub fn LocalStore.apply_user_removal(mut store: LocalStore, receipt: RemovalReceipt, users_envelope: str)
+    -> Option<HistorySession> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_user_removal(receipt, users_envelope) }?
+}

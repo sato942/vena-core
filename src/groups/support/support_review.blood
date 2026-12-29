@@ -1,0 +1,162 @@
+namespace vena_core
+
+/// Counters from the last reviewed member list, separate from local history.
+@derive(Copy, Eq)
+pub struct SupportSummary {
+    pub chat_ts: i64
+    pub unread: i64
+    pub member_attention: i64
+    pub mentions: i64
+    pub last_from_member: Option<i64>
+}
+
+@derive(Eq)
+priv struct SupportPeer {
+    member_id: i64
+    summary: Option<SupportSummary>
+    pending_approval: bool
+}
+
+// Session-only. Never write private counters or implied permissions into
+// a public member record. The roster epoch also binds the member tokens.
+@derive(Eq)
+priv struct SupportReview {
+    group: LocalChat
+    revision: u64
+    actor: GroupRole
+    enabled: bool
+    voice: Option<GroupRole>
+    own: Option<SupportSummary>
+    attention: Option<i64>
+    peers: Vec<SupportPeer> = []
+    moderators: Vec<MemberVersion> = []
+    mention_names: Vec<MentionProfile> = []
+}
+
+priv fn support_summary_field(member: std.json.DocNode) -> Option<SupportSummary> fails { LocalError } {
+    let .Some(s) = member.get("supportChat") else { return .None }
+    only_fields(s, ["chatTs", "unread", "memberAttention", "mentions", "lastMsgFromMemberTs"])?
+    let last: Option<i64> = .None
+    if s.get("lastMsgFromMemberTs") is .Some(_) { last = .Some(text_micros(contact_string(s, "lastMsgFromMemberTs")?)?) }
+    .Some(SupportSummary {
+        chat_ts: text_micros(contact_string(s, "chatTs")?)?, unread: contact_id_field(s, "unread")?
+        member_attention: contact_id_field(s, "memberAttention")?, mentions: contact_id_field(s, "mentions")?
+        last_from_member: last
+    })
+}
+
+priv fn review_support(group: LocalChat, revision: u64, identity: Option<UserIdentity>, data: ChatMetadata,
+    info: std.json.DocNode) -> Option<SupportReview> fails { LocalError } {
+    let .Some(user) = identity else { return .None }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.blocked || actor.use_relays || actor.role == .Relay || data.group_profile is .None { return .None }
+    if !active_actor(actor.status) && !(member_state(actor.status) is .PendingApproval | .PendingReview) { return .None }
+    let .Some(member) = info.get("membership") else { fail .InvalidItem }
+    // Reduced lists still serve the public projection. They cannot grant
+    // private access, even if a previous list supplied the missing fields.
+    if optional_contact_id(member, "memberContactId")? != .Some(user.user_contact_id) ||
+        optional_contact_id(member, "memberContactProfileId")? != .Some(user.profile_id) ||
+        info.get("preparedGroup") is .Some(_) || info.get("relayOwnStatus") is .Some(_) { return .None }
+    let .Some(full) = info.get("fullGroupPreferences") else { fail .InvalidItem }
+    let .Some(support) = full.get("support") else { fail .InvalidItem }
+    let .Some(voice) = full.get("voice") else { fail .InvalidItem }
+    .Some(SupportReview {
+        group, revision, actor: actor.role, enabled: contact_string(support, "enable")? == "on"
+        voice: group_minimum_role(voice)?, own: support_summary_field(member)?
+        attention: optional_contact_id(info, "membersRequireAttention")?
+    })
+}
+
+priv fn review_support_peer(mut peers: Vec<SupportPeer>, mut moderators: Vec<MemberVersion>, data: ChatMetadata,
+    member: MemberRecord, node: std.json.DocNode, version: Option<MemberVersion>) fails { LocalError } {
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let state = member_state(member.status)
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .Unavailable }
+    if member.role == .Relay || member.blocked || member.profile_id == actor.profile_id || member.profile_id == contact_profile_id ||
+        !(state is .Current | .PendingApproval | .PendingReview) { return }
+    if rank(actor.role) >= rank(.Moderator) && active_actor(actor.status) {
+        peers.push(SupportPeer {
+            member_id: member.member_id, pending_approval: state == .PendingApproval
+            summary: support_summary_field(node)?
+        })
+    }
+    if state != .Current || rank(member.role) < rank(.Moderator) { return }
+    if version is .Some(active) {
+        moderators.push(active)
+    } else if member.connection_id is .None && node.get("memberChatVRange") is .Some(range) {
+        moderators.push(member_version_range(range, member.member_id)?)
+    }
+}
+
+priv fn sort_support(mut review: SupportReview) {
+    review.mention_names.sort_by { a, b => a.member_id.cmp(b.member_id) }
+    review.peers.sort_by { a, b => a.member_id.cmp(b.member_id) }
+    review.moderators.sort_by { a, b => a.member_id.cmp(b.member_id) }
+}
+
+priv fn same_support(engine: LocalEngine, group: LocalChat, next: Option<SupportReview>) -> bool {
+    for prior in engine.support {
+        if prior.group != group { continue }
+        let .Some(now) = next else { return false }
+        return prior.actor == now.actor && prior.enabled == now.enabled && prior.voice == now.voice &&
+            prior.own == now.own && prior.attention == now.attention && prior.peers == now.peers &&
+            prior.moderators == now.moderators && prior.mention_names == now.mention_names
+    }
+    next is .None
+}
+
+priv fn install_support(mut engine: LocalEngine, group: LocalChat, move review: Option<SupportReview>) {
+    engine.support.retain { old => old.group.session == group.session && old.group != group }
+    match move review {
+        .Some(current) => engine.support.push(move current)
+        .None => {}
+    }
+}
+
+priv fn support_peer(review: SupportReview, id: i64) -> SupportPeer fails { LocalError } {
+    let lo: u64 = 0
+    let hi = review.peers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let peer = review.peers[mid]
+        if peer.member_id == id { return peer.clone() }
+        if peer.member_id < id { lo = mid + 1 } else { hi = mid }
+    }
+    fail .Unauthorized
+}
+
+// Standalone local scopes have no observed group. Once there is a
+// public observation, caller registration cannot override the roster.
+priv fn support_index(engine: LocalEngine, chat: LocalChat) -> Option<u64> fails { LocalError } {
+    let id = match chat.target {
+        .GroupSupport(group) | .MemberSupport { group_id: group, .. } => group
+        _ => fail .Unauthorized
+    }
+    let group = LocalChat { session: chat.session, target: .Group(id) }
+    let identity = roster_identity(engine.state, group.session.user_id)
+    for saved in engine.state.chats {
+        if saved.user_id != group.session.user_id || saved.target != group.target { continue }
+        if !saved.available { fail .Unavailable }
+        if saved.metadata is .None && saved.roster is .None { return .None }
+        let .Some(roster) = saved.roster else { fail .Unavailable }
+        if roster.metadata_revision == 0 || roster.metadata_revision != metadata_revision(saved) ||
+            roster.identity != identity { fail .StaleSession }
+        for i in 0..engine.support.len() {
+            let review = engine.support[i]
+            if review.group != group { continue }
+            if review.revision != roster.revision { fail .StaleSession }
+            if chat.target is .MemberSupport { member_id, .. } { let _ = support_peer(review, member_id)? }
+            return .Some(i)
+        }
+        fail .Unavailable
+    }
+    .None
+}
+
+pub fn LocalEngine.support_summary(engine: LocalEngine, chat: LocalChat) -> Option<SupportSummary> fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    let .Some(i) = support_index(engine, chat)? else { fail .Unavailable }
+    let review = engine.support[i]
+    if chat.target is .MemberSupport { member_id, .. } { return support_peer(review, member_id)?.summary }
+    review.own
+}

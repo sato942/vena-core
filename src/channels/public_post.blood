@@ -1,0 +1,121 @@
+namespace vena_core
+
+/// Reports from a supplied CIMeta. These values never verify a signature.
+@derive(Copy, Eq, std.Json)
+pub enum PublicSignatureReport { Verified, SignedNoKey, Missing }
+
+/// Immutable evidence about one public item. A missing member represents
+/// the group itself. A forwarding relay is never the author.
+@derive(Eq, std.Json)
+pub struct PublicPost {
+    pub kind: PublicGroupKind
+    pub signature_report: Option<PublicSignatureReport>
+    priv group_id: i64
+    priv identity: str
+    priv member: Option<str>
+    priv via: Option<str>
+}
+
+pub fn PublicPost.as_group(post: PublicPost) -> bool { post.member is .None }
+
+priv fn public_signature_report(meta: std.json.DocNode) -> Option<PublicSignatureReport> fails { LocalError } {
+    let .Some(report) = meta.get("msgVerified") else { return .None }
+    match contact_string(report, "type")? {
+        "sigMissing" => {
+            if report.len() != 1 { fail .InvalidItem }
+            .Some(.Missing)
+        }
+        "signed" => {
+            if report.len() != 2 { fail .InvalidItem }
+            match contact_string(report, "sigStatus")? {
+                "verified" => .Some(.Verified)
+                "signedNoKey" => .Some(.SignedNoKey)
+                _ => fail .Unsupported
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn validate_public_post(target: ChatRef, row: LocalItem) fails { LocalError } {
+    let .Some(post) = row.public_post else { return }
+    if row.forwarded is .Some(origin) && !(origin is .Unknown) &&
+        !(remote_origin(row.forwarded) && receiving(row.direction)) &&
+        (row.direction != .GroupSent || row.shared_msg_id is .None) { fail .InvalidItem }
+    if row.user_mention && !(row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })) { fail .InvalidItem }
+    if !(row.content is .Some(.Text) | .Some(.File) | .Some(.Image) | .Some(.Voice) | .Some(.Video)) { fail .InvalidItem }
+    if row.forward_media is .Some(.Preview(_)) && (row.direction != .GroupSent || row.shared_msg_id is .None) { fail .InvalidItem }
+    if target != .Group(post.group_id) || !valid_digest(post.identity) || row.timer is .Some(_) ||
+        row.deleted_at is .Some(_) || row.quote is .Some(_) || row.received_quote is .Some(_) { fail .InvalidItem }
+    if post.member is .Some(member) && !valid_digest(member) { fail .InvalidItem }
+    if post.via is .Some(via) && (!valid_digest(via) || row.direction == .GroupSent) { fail .InvalidItem }
+    match row.direction {
+        .GroupReceived(_) => { if post.as_group() { fail .InvalidItem } }
+        .ChannelReceived => { if !post.as_group() { fail .InvalidItem } }
+        .GroupSent => { if row.user_mention || row.unread { fail .InvalidItem } }
+        _ => fail .InvalidItem
+    }
+}
+
+priv fn check_post_entity(data: ChatMetadata, post: PublicPost) fails { LocalError } {
+    let .Some(public) = data.public_group else { fail .Unauthorized }
+    if public.identity != post.identity || public.kind != post.kind { fail .Unauthorized }
+}
+
+priv fn public_read_authority(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if !actor.use_relays || data.public_group is .None { fail .Unsupported }
+    if actor.blocked || !active_actor(actor.status) || actor.role == .Relay { fail .Unauthorized }
+    public_identity(data, .Some(group_writer(engine, chat.session)?))?
+}
+
+priv fn group_read_authority(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if engine.state.chats[i].metadata is .Some(data) && data.public_group is .Some(_) {
+        public_read_authority(engine, chat)?
+    } else { let _ = ordinary_actor(engine, chat, .Observer)? }
+}
+
+// Use the active roster even for a previously observed post. A member
+// visible to a moderator may be hidden after that reviewer is demoted.
+priv fn post_author(engine: LocalEngine, chat: LocalChat, direction: HistoryDirection, as_group: bool)
+    -> Option<str> fails { LocalError } {
+    match direction {
+        .ChannelReceived => {
+            if !as_group { fail .InvalidItem }
+            .None
+        }
+        .GroupSent => {
+            if as_group { return .None }
+            let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+            let .Group(actor) = data.subject else { fail .Unauthorized }
+            .Some(actor.member_fingerprint.clone())
+        }
+        .GroupReceived(id) => {
+            if as_group { fail .InvalidItem }
+            let author = engine.saved_member(chat, id)?
+            if author.blocked || author.role == .Relay || member_state(author.status) != .Current { fail .Unauthorized }
+            .Some(author.fingerprint.clone())
+        }
+        _ => fail .Unauthorized
+    }
+}
+
+priv fn observe_public_post(engine: LocalEngine, chat: LocalChat, direction: HistoryDirection, meta: std.json.DocNode)
+    -> PublicPost fails { LocalError } {
+    let .Group(group_id) = chat.target else { fail .Unauthorized }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Some(public) = data.public_group else { fail .Unsupported }
+    let member = post_author(engine, chat, direction, contact_flag(meta, "showGroupAsSender")?)?
+    let via: Option<str> = .None
+    if meta.get("forwardedByMember") is .Some(_) {
+        if direction == .GroupSent { fail .InvalidItem }
+        let relay = engine.saved_member(chat, contact_id_field(meta, "forwardedByMember")?)?
+        if relay.blocked || member_state(relay.status) != .Current { fail .Unauthorized }
+        via = .Some(relay.fingerprint.clone())
+    }
+    PublicPost { group_id, kind: public.kind, identity: public.identity.clone(), member, via,
+        signature_report: public_signature_report(meta)? }
+}

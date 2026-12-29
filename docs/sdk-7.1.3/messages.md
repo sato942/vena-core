@@ -1,8 +1,39 @@
-# Responses and events
+# Python response and event payloads
 
 [SDK map](README.md) · [Commands](commands.md) · [Event handling](client.md) · [Types](records.md)
 
-Each [response](#responses) or [event](#events) heading gives the exact required string in the `type` field. Each entry identifies the source, record class and all remaining fields. A question mark marks an optional key. `CR.ChatResponse` and `CEvt.ChatEvent` are separate unions, even for identical tags. Their respective `_Tag` literals list these headings in order.
+The [73 response](#responses) and [54 event](#events) headings give the exact `type` strings from `CR.ChatResponse` and `CEvt.ChatEvent` in declaration order. Each row preserves the source, record class and other fields. A question mark marks an optional key. A tag can occur in both unions.
+
+**Choose the consumer by origin.** Vena requires the caller to distinguish a synchronous result from an event. Outer error handling is separate from the generated tags. The following paths read selected fields from supplied envelopes.
+
+| Supplied result | Blood consumer and output |
+| --- | --- |
+| `activeUser` and `usersList` | [User reads](../../src/users/user_reads.blood) check the active profile and complete roster. [Creation](../../src/users/user_creation.blood) and [selection](../../src/users/user_activation.blood) each validate a different expected user. A bare `cmdOk` for [removal](../../src/users/user_removal.blood) needs a second list. |
+| `userProfileUpdated` and `userProfileNoChange` | [Profile results](../../src/profiles/profile_results.blood) verify the returned user and distinguish partial contact success from unchanged results. [Inherited settings](../independent.md#refreshing-inherited-permissions) require a separate `contactInfo` read for each stale contact. |
+| `userContactLink`, `userContactLinkCreated`, `userContactLinkUpdated` and `userContactLinkDeleted` | [Address state](../../src/profiles/address_fields.blood) separates creation from a full observation. The public link is checked on deletion. |
+| `groupsList`, `contactInfo`, `contactPrefsUpdated` and `cmdOk` | [Chat metadata](../independent.md#chat-metadata-and-custom-data) requires a registered target to save changes. A separate [contactUpdated event](../independent.md#contact-preference-refresh) requires the saved prior contact and its original receiver. A generic acknowledgment for custom data or [auto-accept](../../src/profiles/profile_accept.blood) requires a confirmation read. |
+| `groupCreated` and `groupUpdated` | [Creation](../../src/groups/group_creation.blood) checks the initial owner and group before registering one public target. [Updates](../../src/groups/group_update.blood) require the previous and resulting group, a boolean signature flag and no acting peer. [Public edits](../../src/channels/channel_profile.blood) also check the access fields and domain report. |
+| `newMemberContact` and `newMemberContactSentInv` | [Member contact results](../../src/groups/member_contacts/member_chat_results.blood) compare the current group's actor, peer, contact and connection. The [publication path](../../src/groups/member_contacts/member_chat_commit.blood) invalidates related rosters on creation. [Acceptance](../../src/groups/member_contacts/member_acceptance.blood) uses a separate native tag. |
+| `groupLinkCreated`, `groupLink` and `groupLinkDeleted` | [Link results](../../src/groups/links/group_link_results.blood) check the current profile, group, actor, action and prior link. A lost reply requires a new inspection. Only a [matched missing result](../../src/groups/links/group_link_errors.blood) on inspection confirms absence. |
+| `groupMembers` | [Roster reads](../../src/groups/roster_reads.blood) match `group.groupInfo` and `group.members` to a reviewed public group and save the complete selected projection together. |
+| `sentGroupInvitation` and `sentGroupInvitationViaGroup` | [Invitation results](../../src/groups/invitations/invitation_results.blood) check the reviewed source and returned member. The report requires a fresh member list. |
+| `userAcceptedGroupSent` and `leftMemberUser` | [Group transitions](../../src/groups/invitations/group_transition.blood) compare the group, actor and expected status. A supplied host contact on acceptance must match a reviewed direct inviter. |
+| `membersRoleUser`, `membersBlockedForAllUser`, `userDeletedMembers` and `memberAccepted` | [Member results](../../src/groups/member_results.blood) compare identities and requested changes. Check the [follow-up list](../independent.md#member-change-results) before reusing the roster. |
+| `apiChat` or `chatCmdError` | [HistoryRequest.decode](../../src/engine/history.blood) returns a scoped page or a classified command error. A top-level `error` fails separately. |
+| `newChatItems` | [LocalEngine.decode_send](../../src/client/client_events.blood) checks outgoing content for one chat. [`apply_text`](../../src/messages/direct/text_batch.blood) requires a matching pending text batch for insertion and distinguishes incomplete results, `chatCmdError` and outer errors. [`apply_attachments`](../../src/files/outgoing_file.blood) matches reviewed media to ordered item and file IDs. [`apply_messages`](../../src/messages/message_results.blood) matches mixed batches to one direct chat, [ordinary group](../independent.md#ordinary-group-sends), private support thread or [note folder](../independent.md#local-notes). [Direct](../independent.md#outgoing-direct-links) and [ordinary group links](../independent.md#outgoing-group-link-previews) match the preview on complete and partial results. [Quoted links](../independent.md#quoted-direct-links) retain the preview on text, file and voice replies. Ordinary and [public group results](../independent.md#posting-to-public-groups-and-channels) require the reviewed actor on every item. Public sends also check the sender flag, shared ID and signature report. [Explicit mentions](../independent.md#composing-group-mentions) require the matching labels, member references and formatted positions. [Forward results](../../src/messages/forwarding/forward_results.blood) check the expected attribution or its absence and ordered content, including any approved file, caption or preview. [Partial attachment and mixed results](../../src/files/attachment_partial.blood) require an explicit error list. The [event path](events.md#which-events-vena-can-consume) can contain multiple authorized chats and directions. [Direct intake](../../src/messages/direct/incoming_messages.blood) requires one registered contact. [Link identity](../../src/messages/links/received_link.blood) includes the supplied preview. [Group intake](../independent.md#receiving-ordinary-group-messages) accepts one ordinary group on the current receiver. [Received group previews](../independent.md#received-group-link-previews) use the original JSON and the sending member’s permissions. |
+| `chatItemUpdated` or `chatItemNotChanged` | [`apply_edit`](../../src/messages/edits/text_edit.blood) requires the corresponding pending direct, [ordinary group](../independent.md#ordinary-group-edits) or [note edit](../independent.md#note-edits-and-versions) and a single scoped `AChatItem`. [Direct links](../independent.md#direct-link-edits) and [sent group links](../independent.md#sent-group-link-edits) compare text and preview together. A group mention change alone keeps the original map. [Direct captions](../independent.md#direct-attachment-captions) match the original media. [Recovery of a missing caption](../independent.md#recovering-direct-captions) requires matching current items and a separate version list. [Received direct changes](../../src/messages/edits/received_change.blood) use a separate review. [Received group edits](../../src/messages/edits/received_group_edit.blood) use the original captured at decode. [Incoming group links](../independent.md#received-group-link-edits) compare the text, full preview and current member references. A [missing group original](../independent.md#group-edits-without-a-local-original) requires a separate history read. For [rich links](../independent.md#recovering-group-link-edits), the two current items must agree on the full preview. The unchanged event is native only. |
+| `chatItemsDeleted` | [`apply_delete`](../../src/messages/direct/direct_delete.blood) validates text, [link previews](../independent.md#deleting-direct-links), attachment metadata and any replacement in request order. [Received deletion](../independent.md#received-text-changes) accepts one reviewed incoming item with `byUser` and `timed` false. [Folder removal](../independent.md#note-removal) requires `byUser=true`, `timed=false` and no replacement. |
+| `chatItemReaction` | [`apply_reaction`](../../src/messages/direct/direct_reaction.blood) checks the local actor, exact item, any file and updated counts. [`apply_received_reaction`](../../src/messages/direct/received_reaction.blood) checks the peer actor and preserves local choices. Both require the [original link preview](../../src/messages/links/direct_link_reaction_tests.blood) on a direct link. |
+| `chatItemInfo` | [`decode_item_info`](../../src/messages/edits/direct_versions.blood) validates supplied direct text versions, [link previews and text-only versions](../independent.md#direct-item-versions), [caption history](../independent.md#direct-attachment-captions) and [note history](../independent.md#note-edits-and-versions) against the reviewed row and [known versions](../../src/messages/edits/direct_history.blood). [Sent group results](../independent.md#ordinary-group-item-details) check the original version or the full edit history and can include supplied member statuses. [Rendered group versions](../independent.md#sent-group-link-edits) leave previously observed previews intact. [Received direct checks](../independent.md#checking-delayed-direct-edits) also require a valid clock and the original receiver. [Direct](../independent.md#direct-edits-without-a-local-original) and [ordinary group recovery](../independent.md#group-edits-without-a-local-original) can retain a single observed edit without assigning it revision zero. A [recovered group preview](../../src/messages/links/missing_group_link_history_tests.blood) can have one rendered version at revision one. A [direct](../independent.md#recovering-direct-captions) or [group invitation](../independent.md#recovering-group-captions) also requires an earlier version and the same file in both observations. [Received group checks](../independent.md#checking-delayed-group-edits) compare the current item and version IDs with a separate event. [A delayed preview](../../src/messages/links/received_group_link_check_tests.blood) requires a unique complete match in the gap. [Forward details](../../src/messages/forwarding/forward_info.blood) require an explicit source read and check any [mention binding](../independent.md#forwarding-group-mentions). [Copied direct links](../independent.md#forwarding-direct-links) require a full synthetic version and an empty server list. [Group copies](../../src/messages/forwarding/group_forward_link_info_tests.blood) check the first contact and optional member observations. [Media results](../../src/messages/forwarding/forward_media_info.blood) validate the forwarded version, both current projections and the supplied server count without returning addresses. A [local copy](../independent.md#forwarding-notes) requires an empty server list. |
+| `connectionPlan` and `newPreparedChat` | [Link plans](../../src/connections/connection_plan.blood) and [chat preparation](../../src/connections/link_preparation.blood) check the reviewed link and expected target kind. [Prepared contacts](../independent.md#prepared-contact-profiles) also check the returned direct or business profile and [welcome content](../independent.md#prepared-welcome-messages). The immediate row can omit the prepared record’s shared welcome ID. [Public links](../independent.md#prepared-public-links) bind the profile, advertised count and host or channel direction. [Names](../independent.md#reported-name-plans) and [owner reports](../independent.md#link-owner-reports) remain observations. |
+| `invitation`, `sentConfirmation`, `sentInvitation`, `contactAlreadyExists` and `sentInvitationToContact` | [Connection observations](../../src/connections/connection_results.blood) distinguish pending connections, preferred links and existing contacts. |
+| `startedConnectionToContact` and `startedConnectionToGroup` | [Prepared starts](../../src/connections/prepared_connection.blood) check the supplied direct or public group target. |
+| `contactsList`, `contactInfo`, `acceptingContactRequest` and `contactRequestRejected` | Use [contact reads](../../src/contacts/contact_reads.blood) for observations. Apply [decisions](../../src/contacts/contact_requests.blood) on the original lease. [Recovery](../independent.md#recovering-direct-contact-decisions) checks a scoped list or rejection receipt against a saved reservation. |
+| `serviceReplyAccepted` | [`reconcile_service`](../../src/client/client_services.blood) binds the supplied connection ID to the outstanding request and checks an exact replay. A userless `serviceReplySent` must refer to that connection on the same lease. |
+| `rcvFileAccepted`, `rcvFileAcceptedSndCancelled`, `rcvFileCancelled` and `sndFileCancelled` | [Journal observations](../../src/files/file_events.blood) distinguish receive and cancellation results from events. [Transient offers](../../src/files/incoming_file.blood) handle the receive direction only. |
+| `networkConfig` | [LocalCommands.record_network](../../src/commands/network_settings.blood) checks selected settings and retains a receiver-local snapshot. |
+
+The [raw parser guide](raw.md) also covers `chatTags` and `memberContactAccepted` outside the generated response list. The remaining entries below document the comparison surface.
 
 The [event decorator](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L410) has one positional tag overload per event, plus a string fallback over `ChatEvent`. Each returns a decorator that preserves an asynchronous handler receiving the matching record and returning no value. See [event meanings](events.md) and [dispatch order](client.md#event-dispatch).
 
@@ -172,11 +203,15 @@ Declared by [APINewGroup](commands.md#apinewgroup)
 
 ### Response publicGroupCreated
 
+[Local creation](../../src/channels/public_group_creation.blood) checks a single creator, public count one, roster version zero and one relay per requested ID in request order. The link is transient.
+
 [L149](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L149) · `PublicGroupCreated` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay)
 
 Declared by [APINewPublicGroup](commands.md#apinewpublicgroup)
 
 ### Response publicGroupCreationFailed
+
+[Relay attempts](../../src/channels/relay_attempts.blood) retain the account ID and optional error category. The envelope supplies no group ID and cannot confirm cleanup.
 
 [L156](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L156) · `PublicGroupCreationFailed` · `user: User` → [User](records.md#user) · `addRelayResults: list[AddRelayResult]` → [AddRelayResult](records.md#addrelayresult)
 
@@ -188,7 +223,11 @@ Declared by [APINewPublicGroup](commands.md#apinewpublicgroup)
 
 Declared by [APIGetGroupRelays](commands.md#apigetgrouprelays)
 
+The [Vena projection](../../src/channels/channel_relays.blood) requires distinct relay and member identities. It omits the address and reports only whether a link exists.
+
 ### Response groupRelaysAdded
+
+[Owner additions](../../src/channels/relay_addition.blood) match the entire returned set by ID and preserve its order. A fresh member list must establish the new members.
 
 [L167](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L167) · `GroupRelaysAdded` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `groupLink: GroupLink` → [GroupLink](records.md#grouplink) · `groupRelays: list[GroupRelay]` → [GroupRelay](records.md#grouprelay)
 
@@ -196,11 +235,15 @@ Declared by [APIAddGroupRelays](commands.md#apiaddgrouprelays)
 
 ### Response groupRelaysAddFailed
 
+Rows are in request order. Some can lack an error. [Refresh the channel](../independent.md#channel-relay-management) before relying on the resulting membership or retrying.
+
 [L174](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L174) · `GroupRelaysAddFailed` · `user: User` → [User](records.md#user) · `addRelayResults: list[AddRelayResult]` → [AddRelayResult](records.md#addrelayresult)
 
 Declared by [APIAddGroupRelays](commands.md#apiaddgrouprelays)
 
 ### Response relayGroupAllowed
+
+[Operator allowance](../../src/channels/relay_allowance.blood) observes the selected group only. Other rows sharing a request link need separate evidence.
 
 [L179](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L179) · `RelayGroupAllowed` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
 
@@ -230,6 +273,8 @@ Declared by [APIListGroups](commands.md#apilistgroups)
 
 Declared by [APIVerifyGroupDomain](commands.md#apiverifygroupdomain)
 
+The [Vena decoder](../../src/channels/channel_queries.blood) requires `groupInfo.groupDomainVerified` and a nonempty `verificationFailure` only on a mismatch. No saved metadata changes during decoding.
+
 ### Response invitation
 
 [L208](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L208) · `Invitation` · `user: User` → [User](records.md#user) · `connLinkInvitation: CreatedConnLink` → [CreatedConnLink](records.md#createdconnlink) · `connection: PendingContactConnection` → [PendingContactConnection](records.md#pendingcontactconnection)
@@ -241,6 +286,8 @@ Declared by [APIAddContact](commands.md#apiaddcontact)
 [L214](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L214) · `ItemsReadForChat` · `user: User` → [User](records.md#user) · `chatInfo: ChatInfo` → [ChatInfo](variants.md#chatinfo)
 
 Declared by [APIChatItemsRead](commands.md#apichatitemsread)
+
+The [group branch](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1337-L1348) omits the support scope even for a scoped request. Vena rejects this result for [whole-thread changes](../../src/groups/support/support_change.blood). The core-only responses `memberSupportChatRead` and `memberSupportChatDeleted` include [a separate member](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L944-L945).
 
 ### Response leftMemberUser
 
@@ -606,6 +653,8 @@ Declared by [APIGetChats](commands.md#apigetchats)
 
 ### Event acceptingBusinessRequest
 
+**Vena** can [review a new business group](../independent.md#incoming-business-requests) on the receiving lease. This event cannot complete an [APIAcceptContact](commands.md#apiacceptcontact) command.
+
 [L269](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L269) · `AcceptingBusinessRequest` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo)
 
 ### Event contactConnecting
@@ -615,6 +664,8 @@ Declared by [APIGetChats](commands.md#apigetchats)
 ### Event businessLinkConnecting
 
 [L279](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L279) · `BusinessLinkConnecting` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `hostMember: GroupMember` → [GroupMember](records.md#groupmember) · `fromContact: Contact` → [Contact](records.md#contact)
+
+[Customer review](../independent.md#customer-side-business-links) binds the originating card here. The later [userJoinedGroup](#event-userjoinedgroup) supplies the group and host without that card.
 
 ### Event joinedGroupMemberConnecting
 

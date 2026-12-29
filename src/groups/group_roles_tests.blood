@@ -1,0 +1,115 @@
+namespace vena_core
+
+priv fn sample_roster(s: HistorySession) -> GroupRoster {
+    GroupRoster {
+        chat: LocalChat { session: s, target: .Group(42) }, revision: 1
+        actor: GroupParticipant { member_id: 7, role: .Admin }
+        members: [
+            GroupParticipant { member_id: 17, role: .Member },
+            GroupParticipant { member_id: 18, role: .Admin },
+            GroupParticipant { member_id: 19, role: .Moderator },
+            GroupParticipant { member_id: 20, role: .Observer, state: .PendingReview },
+            GroupParticipant { member_id: 21, role: .Observer, state: .PendingApproval },
+            GroupParticipant { member_id: 22, role: .Relay }
+        ]
+    }
+}
+
+test "group observed and assignable roles remain distinct and batches validate atomically" {
+    for role in ["admin", "member", "observer", "moderator", "owner"] {
+        assert GroupRole.observed(role)?.argument()? == role
+    }
+    for role in ["author", "relay"] { assert (try GroupRole.observed(role)?.argument()) is .Err(.Unsupported) }
+    assert (try GroupRole.observed("unknown")) is .Err(.Unsupported)
+    let engine = LocalEngine.new()
+    let group = sample_roster(client_fixture(mut engine)?)
+    let action = group.prepare(engine, .Assign(.Member), [19, 17])?
+    assert action.command(engine, group)? == "/_member role #42 19,17 member"
+    assert group.prepare(engine, .Remove(true), [17])?.command(engine, group)? == "/_remove #42 17 messages=on"
+    assert group.prepare(engine, .Invite(.Member), [42])?.command(engine, group)? == "/_add #42 42 member"
+    assert (try group.prepare(engine, .Block(true), [7])) is .Err(.Unauthorized)
+    assert (try group.prepare(engine, .Block(true), [17, 20])) is .Err(.Unauthorized)
+    assert (try group.prepare(engine, .Assign(.Admin), [17, 19])) is .Err(.InvalidRequest)
+    assert (try group.prepare(engine, .Assign(.Owner), [17])) is .Err(.Unauthorized)
+    assert (try group.prepare(engine, .Assign(.Author), [17])) is .Err(.Unsupported)
+    assert (try group.prepare(engine, .Remove(false), [17, 18])) is .Err(.InvalidRequest)
+    assert (try group.prepare(engine, .Remove(false), [17, 17])) is .Err(.InvalidRequest)
+    assert (try group.prepare(engine, .Assign(.Member), [22])) is .Err(.Unsupported)
+    assert (try group.prepare(engine, .Block(true), [17, 51])) is .Err(.UnknownItem)
+}
+
+test "group operation refuses stale roles, wrong channel authority and private support fallback" {
+    let engine = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut engine)?)
+    let action = roster.prepare(engine, .Assign(.Moderator), [17])?
+    roster.revision = 2
+    assert (try action.command(engine, roster)) is .Err(.StaleSession)
+    roster.revision = 1
+    roster.members[0].role = .Owner
+    assert (try action.command(engine, roster)) is .Err(.Unauthorized)
+    roster.members[0].role = .Member
+    roster.actor.role = .Moderator
+    assert (try action.command(engine, roster)) is .Err(.StaleSession)
+    assert (try roster.prepare(engine, .Assign(.Member), [17])) is .Err(.Unauthorized)
+    assert roster.prepare(engine, .Block(true), [17])?.command(engine, roster)? == "/_block #42 17 blocked=on"
+    assert roster.prepare(engine, .Approve(.Member), [20])?.command(engine, roster)? == "/_accept member #42 20 member"
+    assert (try roster.prepare(engine, .Approve(.Moderator), [20])) is .Err(.Unauthorized)
+    assert (try roster.prepare(engine, .Approve(.Member), [21])) is .Err(.Unauthorized)
+    roster.actor.role = .Admin
+    roster.channel = true
+    assert (try roster.prepare(engine, .Assign(.Moderator), [17])) is .Err(.Unauthorized)
+    roster.actor.role = .Owner
+    assert (try roster.prepare(engine, .Assign(.Owner), [17])) is .Err(.Unsupported)
+    assert roster.prepare(engine, .Assign(.Moderator), [17])?.command(engine, roster)? == "/_member role #42 17 moderator"
+    roster.chat.target = .MemberSupport { group_id: 42, member_id: 17 }
+    assert (try roster.prepare(engine, .Block(true), [17])) is .Err(.Unauthorized)
+}
+
+test "moderation resolves item authors from current public history only" {
+    let e = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut e)?)
+    roster.actor.role = .Moderator
+    let _ = e.append(roster.chat, local_row(1, .GroupReceived(17), true))?
+    let _ = e.append(roster.chat, local_row(2, .GroupReceived(19), true))?
+    let support = LocalChat { session: roster.chat.session, target: .MemberSupport { group_id: 42, member_id: 17 } }
+    let _ = e.append(support, local_row(3, .GroupReceived(17), true))?
+    assert (try roster.prepare(e, .Moderate, [1, 2])) is .Err(.Unauthorized)
+    assert (try roster.prepare(e, .Moderate, [3])) is .Err(.UnknownItem)
+    let action = roster.prepare(e, .Moderate, [1])?
+    assert e.mark_read(roster.chat, [1])? == 1
+    assert action.command(e, roster)? == "/_delete member item #42 1"
+    e.delete_item(roster.chat, 1)?
+    assert (try action.command(e, roster)) is .Err(.UnknownItem)
+    let replacement = local_row(1, .GroupReceived(17), true)
+    replacement.text = "a different item"
+    let _ = e.append(roster.chat, replacement)?
+    assert (try action.command(e, roster)) is .Err(.StaleSession)
+}
+
+test "member contact helper rejects replay and preserves a failed connection update separately" {
+    for success in [true, false] {
+        let e = LocalEngine.new()
+        let s = client_fixture(mut e)?
+        let roster = sample_roster(s)
+        let client = e.start_dispatch(s)?
+        let attempt = client.begin_member_contact(e, roster, 17, 42)?
+        assert attempt.command(client, e, roster)? == "/_accept member contact @42"
+        let revised = roster.clone()
+        revised.revision = 2
+        assert (try attempt.command(client, e, revised)) is .Err(.StaleSession)
+        let response = r#"{"result":{"type":"memberContactAccepted","user":{"userId":7,"activeUser":true},"contact":{"contactId":42}}}"#
+        assert (try client.member_contact_accepted(e, attempt, response.replace("42", "43"))) is .Err(.Unauthorized)
+        if success {
+            let contact = client.member_contact_accepted(e, attempt, response)?
+            assert contact.get("contactId")?.as_i64() == .Some(42)
+        } else {
+            let event = r#"{"result":{"type":"chatInfoUpdated","user":{"userId":7,"activeUser":true},"chatInfo":{"type":"direct","contact":{"contactId":42}}}}"#
+            let updated = client.member_contact_update(e, attempt, event)?
+            assert updated.get("contact")?.get("contactId")?.as_i64() == .Some(42)
+        }
+        assert (try client.member_contact_accepted(e, attempt, response)) is .Err(.UnknownItem)
+        assert (try client.begin_member_contact(e, roster, 17, 42)) is .Err(.AlreadyExists)
+        assert (try attempt.command(client, e, roster)) is .Err(.UnknownItem)
+        let _ = client.finish(mut e)?
+    }
+}

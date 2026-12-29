@@ -1,0 +1,143 @@
+namespace vena_core
+
+priv fn acceptance_reply(direct: str) -> str {
+    profile_frame("memberContactAccepted", SIMPLE_PROFILE, ",\"contact\":$direct")
+}
+
+test "member chat incoming invitation binds group, member, connection, link and dispatch before acceptance" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, chat_peer(true))?
+    let contact = text_chat(group.session)
+    let row = peer_received(false)
+    let before = e.state.clone()
+    for bad in [row.replace("\"fromGroupId_\":42", "\"fromGroupId_\":43"),
+        row.replace("\"fromGroupMemberId_\":17", "\"fromGroupMemberId_\":42"),
+        row.replace("\"fromGroupMemberConnId_\":18", "\"fromGroupMemberConnId_\":19"),
+        row.replace("simplex:/synthetic-inv", "not a link"), row.replace("prepared", "joined"),
+        row.replace("\"contactGrpInvSent\":false", "\"contactGrpInvSent\":true"),
+        row.replace("\"profileId\":19", "\"profileId\":20")] {
+        assert bad != row && (try peer_review(mut e, group, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let report = peer_review(mut e, group, row)?
+    assert report.phase == .Received && report.registered
+    assert !std.json.encode(e.state).contains("synthetic-inv")
+    assert (try e.begin_member_chat(group, 17, peer_invite(group.session, .None))) is .Err(.PendingWork)
+    let client = e.start_dispatch(group.session)?
+    let roster = e.saved_roster(group)?
+    assert (try client.begin_member_contact(e, roster, 17, 42)) is .Err(.AlreadyExists)
+    let attempt = e.begin_member_acceptance(mut client, group, 17, contact)?
+    assert attempt.command(client, e, roster)? == "/_accept member contact @42"
+    assert (try e.begin_member_acceptance(mut client, group, 17, contact)) is .Err(.AlreadyExists)
+    let success = acceptance_reply(peer_received(true))
+    assert (try client.member_contact_accepted(e, attempt, success)) is .Err(.InvalidRequest)
+    for bad in [success.replace("synthetic-inv", "changed-inv"), success.replace("sndReady", "prepared"),
+        success.replace("\"connId\":11", "\"connId\":20"), acceptance_reply(row)] {
+        assert (try e.apply_member_acceptance(mut client, attempt, bad)) is .Err(_)
+    }
+    let .Success(result) = e.apply_member_acceptance(mut client, attempt, success)? else { fail LocalError.InvalidItem }
+    assert result.phase == .Started && result.contact.connection_status == .Some(.SendReady)
+    assert (try e.apply_member_acceptance(mut client, attempt, success)) is .Err(.UnknownItem)
+    let ended = client.finish_report(mut e)?
+    assert ended.member_contacts[0].phase == .Accepted
+    let later = e.start_dispatch(group.session)?
+    assert (try e.begin_member_acceptance(mut later, group, 17, contact)) is .Err(.PendingWork)
+    assert (try peer_review(mut e, group, row)) is .Err(.StaleSession)
+    let _ = later.finish(mut e)?
+}
+
+test "member chat failure update cannot authorize a second acceptance and automatic starts need no action" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    for auto in [false, true] {
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, chat_peer(true))?
+        let contact = text_chat(group.session)
+        let _ = peer_review(mut e, group, peer_received(auto))?
+        let client = e.start_dispatch(group.session)?
+        if auto {
+            assert (try e.begin_member_acceptance(mut client, group, 17, contact)) is .Err(.PendingWork)
+        } else {
+            let attempt = e.begin_member_acceptance(mut client, group, 17, contact)?
+            let frame = profile_frame("chatInfoUpdated", SIMPLE_PROFILE, ",\"chatInfo\":$DIRECT")
+            let input = delivery_input(client.receiver(), frame, 9)
+            input.member_contact = .Some(attempt.clone())
+            assert deliver_sample(mut client, mut e, input)?.event.effect() is .MemberRefresh(_)
+            assert (try e.apply_member_acceptance(mut client, attempt, acceptance_reply(peer_received(true)))) is .Err(.UnknownItem)
+            let ambiguous = peer_received(false).replace("prepared", "joined")
+            assert peer_review(mut e, group, ambiguous)?.phase == .Accepting
+        }
+        let ended = client.finish_report(mut e)?
+        if !auto { assert ended.member_contacts[0].phase == .NeedsRefresh }
+        let later = e.start_dispatch(group.session)?
+        assert (try e.begin_member_acceptance(mut later, group, 17, contact)) is .Err(.PendingWork)
+        assert peer_review(mut e, group, peer_received(true))?.phase == .Started
+        let _ = later.finish(mut e)?
+    }
+}
+
+test "member chat lost creation resolves from a new roster and never guesses the direct ID" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    for exists in [false, true] {
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, chat_peer(false))?
+        let pending = e.begin_member_chat(group, 17, .Create)?
+        if exists { e.mark_member_chat_uncertain(pending)? }
+        else { assert e.apply_member_chat(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store) }
+        let check = e.check_member_creation(group, 17)?
+        assert check.command(e)? == "/_members #42"
+        assert e.resolve_member_creation(check, NO_ACTIVE_USER)? is .ApiError(.Chat)
+        assert (try e.resolve_member_creation(check, peer_list(info, ""))) is .Err(.Unavailable)
+        let result = e.resolve_member_creation(check, peer_list(info, chat_peer(exists)))?
+        assert (try check.command(e)) is .Err(.StaleSession)
+        assert (try e.apply_member_chat(pending, peer_creation(info, false))) is .Err(.StaleSession)
+        if exists {
+            let .Success(.Some(chat)) = result else { fail LocalError.InvalidItem }
+            assert chat == text_chat(group.session) && (try e.saved_contact(chat)) is .Err(.Unauthorized)
+            let _ = peer_review(mut e, group, peer_direct(false, false))?
+            let _ = e.begin_member_chat(group, 17, peer_invite(group.session, .None))?
+        } else {
+            assert result is .Success(.None)
+            assert e.member_chat_state(group, 17)? is .None
+            let _ = e.begin_member_chat(group, 17, .Create)?
+            assert (try pending.command(e)) is .Err(.StaleSession)
+        }
+    }
+}
+
+test "member chat failed send cannot be repeated even if the stored sent flag remains false" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, chat_peer(true))?
+    let direct = peer_direct(false, false)
+    let _ = peer_review(mut e, group, direct)?
+    let action = peer_invite(group.session, .None)
+    let send = e.begin_member_chat(group, 17, action)?
+    assert e.apply_member_chat(send, NO_ACTIVE_USER)? is .ApiError(.Chat)
+    assert (try send.command(e)) is .Err(.StaleSession)
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, chat_peer(true)))?
+    assert peer_review(mut e, group, direct)?.phase == .Sending
+    assert (try e.begin_member_chat(group, 17, action)) is .Err(.PendingWork)
+    assert peer_review(mut e, group, peer_direct(false, true))?.phase == .Sent
+    let ready = direct.replace("\"contactGroupMemberId\":17,", "").replace("\"new\"", "\"ready\"")
+    assert (try peer_review(mut e, group, ready.replace("\"connId\":11", "\"connId\":34"))) is .Err(.Unauthorized)
+    assert peer_review(mut e, group, ready)?.phase == .Connected
+    assert (try e.begin_member_chat(group, 17, action)) is .Err(.PendingWork)
+}
+
+test "member chat creation invalidates other public lists that project the same profile without granting them access" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, chat_peer(false))?
+    let other = via_room(group.session)
+    e.register(other, .None)?
+    let frame = peer_list(info, chat_peer(false)).replace("\"groupId\":42", "\"groupId\":43")
+        .replace("demo-token-17", "other-token").replace("demo-creator", "other-actor")
+    let _ = e.record_roster(e.prepare_roster(other)?, frame)?
+    let change = e.begin_member_chat(group, 17, .Create)?
+    assert (try e.begin_member_chat(other, 17, .Create)) is .Err(.AlreadyExists)
+    let _ = e.apply_member_chat(change, peer_creation(info, false))?
+    assert (try e.saved_roster(other)) is .Err(.StaleSession)
+    let _ = e.record_roster(e.prepare_roster(other)?, frame)?
+    assert (try e.begin_member_chat(other, 17, .Create)) is .Err(.AlreadyExists)
+}

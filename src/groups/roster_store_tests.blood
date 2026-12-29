@@ -1,0 +1,121 @@
+namespace vena_core
+
+test "group roster invalidates reviewed work before callbacks and across reopen while retaining retired identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-roster-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 241, key, .Create)?
+        let a = roster_row(17)
+        let b = roster_row(9007199254740993)
+        let first = roster_frame(roster_actor(), "$a,$b")
+        let last = roster_frame(roster_actor(), b)
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let room = roster_room(s)
+            let p = store.engine.prepare_roster(room)?
+            assert store.record_roster(p, first)? == .Applied
+            let revised = store.engine.prepare_roster(room)?
+            assert store.record_roster(revised, last)? == .Applied
+            let bytes = std.sys.Fs.read(path)?
+            assert store.record_roster(revised, last)? == .Replay
+            let again = store.engine.prepare_roster(room)?
+            assert store.record_roster(again, last)? == .Unchanged
+            assert (try store.record_roster(again, first)) is .Err(_)
+            assert std.sys.Fs.read(path)? == bytes
+            again
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 241, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert (try old.command(opened.engine)) is .Err(.StaleSession)
+            assert opened.engine.saved_member(room, 9007199254740993)?.profile_id == 9007199254740995
+            let current = opened.engine.saved_roster(room)?
+            assert current.revision == 2 && current.members.len() == 1
+            let p = opened.engine.prepare_roster(room)?
+            let action = current.prepare(opened.engine, .Block(true), [9007199254740993])?
+            let client = opened.transaction { mut e => try e.start_dispatch(s) }?
+            client.register(Handler { id: 1, route: .Event("leftMember") })?
+            let input = delivery_input(client.receiver(), observation_cases()[18].1, 1)
+            let bytes = std.sys.Fs.read(path)?
+            let result = opened.receive_event(mut client, input) { event, _ =>
+                assert event.effect() is .RosterRefresh(chat) && chat == room
+                .Failed
+            }?
+            assert result.report.failures == 1 && std.sys.Fs.read(path)? != bytes
+            assert (try action.command(opened.engine, current)) is .Err(.StaleSession)
+            assert (try opened.record_roster(p, last)) is .Err(.StaleSession)
+            let _ = opened.finish_dispatch(mut client)?
+        }
+        close_clean(move opened)?
+        let resumed = LocalStore.open(dir, 241, key, .Existing)?
+        {
+            errdefer LocalStore.release(move resumed)
+            let s = resumed.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert (try resumed.engine.saved_roster(room)) is .Err(.StaleSession)
+            let p = resumed.engine.prepare_roster(room)?
+            assert (try resumed.record_roster(p, first)) is .Err(_)
+            assert resumed.record_roster(p, last)? == .Applied
+            assert resumed.engine.saved_roster(room)?.revision == 4
+        }
+        close_clean(move resumed)?
+    }
+}
+
+test "group roster migrates schema 8 explicitly and rejects corrupt, incomplete and downgraded member data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-roster-format-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(242)
+        let room = roster_room(client_fixture(mut e)?)
+        assert (try record_initial(mut e, room, group_list(roster_actor()))) is .Ok(_)
+        let earlier = e.state.clone()
+        earlier.version = 8
+        let legacy = before_rosters(std.json.encode(earlier))
+        assert !legacy.contains("\"roster\":")
+        publish_snapshot(path, 242, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 242, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        assert (try open_snapshot(prior, 242, key.expose_bytes(), .Migrate)) is .Ok(_)
+        let store = LocalStore.open(dir, 242, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut local => try startup(mut local) }?
+            let chat = roster_room(s)
+            assert store.engine.chat_metadata(chat)? == e.chat_metadata(room)?
+            assert (try store.engine.saved_roster(chat)) is .Err(.Unavailable)
+            assert (try sample_roster(s).prepare(store.engine, .Block(true), [17])) is .Err(.Unavailable)
+            let p = store.engine.prepare_roster(chat)?
+            assert (try store.record_roster(p, roster_frame(roster_actor(), roster_row(17)))) is .Ok(.Applied)
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", r#""version":8"#), before_rosters(current),
+            current.replace(r#""retired":[]"#, r#""ignored":[]"#), current.replace(r#""member_id":17"#, r#""member_id":3"#),
+            current.replace(r#""metadata_revision":1"#, r#""metadata_revision":2"#),
+            current.replace(r#""member_id":17,"group_id":42"#, r#""member_id":17,"group_id":43"#),
+            current.replace(r#""category":"invitee""#, r#""category":"user""#)] {
+            assert bad != current
+            publish_snapshot(path, 242, key.expose_bytes(), bad)?
+            let original = std.sys.Fs.read(path)?
+            assert (try open_snapshot(original, 242, key.expose_bytes(), .Migrate)) is .Err(.InvalidStore)
+            assert (try cannot_open(dir, 242, key, .Migrate)) is .Ok(.InvalidStore)
+            assert original == std.sys.Fs.read(path)?
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace vena_core
+
+test "missing group edit reopens with the same mention and requires a fresh lease and roster before replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-unseen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = received_group_mention(info, 18)
+        let reply = missing_mention_reply(info, 18)
+        let first = LocalStore.open(dir, 855, key, .Create)?
+        let (old, row, versions) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let read = first.engine.prepare_missing_group_edit(group, 7, event)?
+            let saved = std.sys.Fs.read(path)?
+            assert (try first.record_missing_group_edit(read, missing_mention_reply(info, 19))) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == saved
+            assert first.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+            let _ = first.transaction { mut e => try e.mark_read(group, [7]) }?
+            first.end_receive(r)?
+            (read, first.engine.item(group, 7)?, first.engine.text_versions(group, 7)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 855, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.record_missing_group_edit(old, reply)) is .Err(.InvalidReceiver)
+            let early = second.engine.decode_event(r, frame)?
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.engine.prepare_missing_group_edit(group, 7, early)) is .Err(.Unavailable)
+            let event = second.engine.decode_event(r, frame)?
+            let read = second.engine.prepare_missing_group_edit(group, 7, event)?
+            let saved = std.sys.Fs.read(path)?
+            assert second.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+            assert second.engine.item(group, 7)? == row && row.viewed && row.original_unseen
+            assert second.engine.text_versions(group, 7)? == versions && std.sys.Fs.read(path)? == saved
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            assert (try second.record_missing_group_edit(read, reply)) is .Err(_)
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 855, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = last.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            assert last.engine.item(group, 7)? == row
+            assert (try last.engine.text_versions(group, 7)) is .Err(_)
+        }
+        close_clean(move last)?
+    }
+}
+
+test "missing group edit validates the first stamp sender origin and gap and never reuses a replay after local removal" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "first")
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let reply = missing_group_reply(info)
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let i = locate_chat(e, group)?
+    let missing = e.state.clone()
+    missing.chats[i].edits.clear()
+    let unstamped = e.state.clone()
+    unstamped.chats[i].edits[0].current_stamp = .None
+    let altered = e.state.clone()
+    altered.chats[i].edits[0].current_stamp = .Some(VersionStamp { version_id: 10, item_version_ts: 0, created_at: 123 })
+    let forged = e.state.clone()
+    forged.chats[i].rows[0].original_unseen = false
+    let switched = e.state.clone()
+    switched.chats[i].rows[0].direction = .GroupReceived(18)
+    let shared = e.state.clone()
+    shared.chats[i].rows[0].shared_msg_id = .Some("other")
+    for bad in [missing, unstamped, altered, forged, switched, shared] {
+        assert (try validate_state(bad)) is .Err(.InvalidStore)
+    }
+    let replay = e.decode_event(r, frame)?
+    let pending = e.prepare_missing_group_edit(group, 7, replay)?
+    e.delete_item(group, 7)?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.record_missing_group_edit(pending, reply)) is .Err(.StaleSession)
+    assert (try e.prepare_missing_group_edit(group, 7, replay)) is .Err(.StaleSession)
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.StaleSession)
+    assert (try e.prepare_missing_group_edit(group, 7, event)) is .Err(.StaleSession)
+    assert e.state.chats[i].edits.is_empty()
+    validate_state(e.state)?
+}
+
+test "missing group edit interrupted publication recovers absence or the whole stamped history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        for mode in 0..5 {
+            let id: i64 = if mode == 0 { 7 } else if mode >= 3 { 10 } else { 13 }
+            let entry = if mode >= 3 { revised_preview(info, "Recovered", GROUP_UNKNOWN_PREVIEW) }
+                else { unseen_caption(info, .Video, "second", mode == 2) }
+            let frame = if mode == 0 { incoming_group_update(info, "third") } else { group_change(entry) }
+            let reply = if mode == 0 { missing_middle(info) } else if mode == 1 { recreated_detail(entry, "second") }
+                else if mode == 2 { profile_observation(displayed_captions(entry, .Video, "second")) }
+                else if mode == 3 { recovered_group_detail(entry, displayed_version(12)) }
+                else { preview_sequence(entry, link_version(14, "Earlier")) }
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 856, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let (group, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+                        let event = first.engine.decode_event(r, frame)?
+                        let read = first.engine.prepare_missing_group_edit(group, id, event, .Some(FILE_LIMIT))?
+                        let old = first.engine.state.clone()
+                        let expected = first.engine.clone()
+                        assert expected.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try first.record_missing_group_edit(read, reply)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.record_missing_group_edit(read, reply)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 856, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == next {
+                        committed += 1
+                        if mode >= 3 {
+                            let s = opened.transaction { mut e => try startup(mut e) }?
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            let chat = roster_room(s)
+                            let history = opened.engine.text_versions(chat, 10)?
+                            assert opened.engine.item(chat, 10)?.original_unseen && opened.engine.file_jobs(chat)?.is_empty()
+                            assert history[0].link_preview is .Some(_) && history[0].stamp is .Some(_)
+                            if mode == 3 { assert history.len() == 1 && history[0].revision == 1 }
+                            else {
+                                assert history.len() == 3 && history[2].revision == 1 && history[2].display_only
+                                assert history[1].link_preview is .Some(_) && history[2].stamp is .Some(_)
+                            }
+                        }
+                    }
+                    else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

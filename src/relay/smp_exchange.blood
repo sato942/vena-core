@@ -1,0 +1,121 @@
+namespace vena_core
+
+/// Private input from the TLS boundary. Today only synthetic tests supply it.
+/// The caller must obtain the key from the validated TLS leaf, independently
+/// of the fields in the SMP server hello. There is no public constructor.
+priv struct SmpTlsInputs {
+    alpn: SmpAlpn
+    finished: [u8; 32]
+    chain: Vec<Vec<u8>>
+    verification_key: [u8; 32]
+}
+
+priv linear struct SmpExchange {
+    version: u16
+    information: SmpInformation
+    client_hello: Vec<u8>
+    receive: std.crypto.Secret<[u8; 32]>
+    send: std.crypto.Secret<[u8; 32]>
+}
+
+priv fn wipe_exchange(move exchange: SmpExchange) {
+    let SmpExchange { receive, send, .. } = move exchange
+    receive.wipe()
+    send.wipe()
+}
+
+priv fn parse_x25519_spki(der: [u8]) -> [u8; 32] fails { SmpError } {
+    if der.len != 44 { fail .Malformed }
+    let algorithm: Vec<u8> = [48, 42, 48, 5, 6, 3, 43, 101, 110, 3, 33, 0]
+    if !std.crypto.ct_eq(der[0..12], algorithm) { fail .Malformed }
+    let key = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut key, der[12..44])
+    key
+}
+
+/// crypton-x509 wraps the complete SubjectPublicKeyInfo in one additional
+/// sequence. Verify exactly that signed slice. Accept only the canonical
+/// X25519 object and Ed25519 AlgorithmIdentifier with absent parameters.
+priv fn relay_exchange_key(der: [u8], verifier: [u8; 32]) -> [u8; 32] fails { SmpError } {
+    if der.len != 122 { fail .Malformed }
+    if !std.crypto.ct_eq(der[0..4], [48, 120, 48, 44]) { fail .Malformed }
+    let public = parse_x25519_spki(der[4..48])?
+    let signature_header: Vec<u8> = [48, 5, 6, 3, 43, 101, 112, 3, 65, 0]
+    if !std.crypto.ct_eq(der[48..58], signature_header) { fail .Malformed }
+    if std.crypto.ed25519_verify_bytes(verifier, der[2..48], der[58..122]) != .Valid {
+        fail .InvalidSignature
+    }
+    public
+}
+
+priv fn chain_bytes(salt: [u8], input: [u8], label: str, mut output: [u8]) fails { SmpError } {
+    let extracted = [0u8; 64]
+    defer std.mem.volatile_zero(mut extracted)
+    std.crypto.hkdf_sha512_extract_into(salt, input, mut extracted)
+    std.crypto.hkdf_sha512_expand_into(extracted, label, mut output) catch { _ => fail .KeySetupFailed }
+}
+
+priv fn chain_secret(source: [u8]) -> std.crypto.Secret<[u8; 32]> requires source.len == 32 {
+    std.crypto.Secret.init_with<[u8; 32]>([0u8; 32], |mut key: [u8; 32]| {
+        let _ = std.slice.copy_bytes(mut key, source)
+    })
+}
+
+/// Construct the ordinary client's reply and directional chain keys together.
+/// This has no socket access and cannot prove the TLS provenance of its input.
+priv fn smp_exchange(block: [u8], endpoint: SmpEndpoint, tls: SmpTlsInputs) -> SmpExchange
+    needs { std.sys.Random } fails { SmpError } {
+    if tls.alpn != endpoint.alpn { fail .InvalidBinding }
+    let hello = inspect_smp_hello(block, tls.finished, endpoint.fingerprint)?
+    if hello.certificates != tls.chain { fail .InvalidChain }
+    let relay_key = relay_exchange_key(hello.signed_key, tls.verification_key)?
+    let random = std.sys.Random.bytes(32) catch { _ => fail .KeySetupFailed }
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != 32 { fail .KeySetupFailed }
+    let private_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut private_key)
+    let _ = std.slice.copy_bytes(mut private_key, random)
+    let public_key = std.crypto.x25519_public(private_key)
+    let shared = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(private_key, relay_key, mut shared) catch { _ => fail .InvalidExchangeKey }
+    let initial = [0u8; 64]
+    defer std.mem.volatile_zero(mut initial)
+    chain_bytes(tls.finished, shared, "SimpleXSbChainInit", mut initial)?
+    let version = hello.common.high
+    let client_hello = encode_smp_hello(version, endpoint.fingerprint, public_key)?
+    // The reference orders the keys as server send, server receive.
+    SmpExchange {
+        version, client_hello, information: hello.information()
+        receive: chain_secret(initial[0..32])
+        send: chain_secret(initial[32..64])
+    }
+}
+
+/// Advancing consumes the old chain key, including on failure. A caller that
+/// loses a block must close the connection and use a fresh handshake.
+priv linear struct SmpBlockStep {
+    next: std.crypto.Secret<[u8; 32]>
+    key: std.crypto.Secret<[u8; 32]>
+    nonce: std.crypto.Secret<Vec<u8>>
+}
+
+priv fn wipe_step(move step: SmpBlockStep) {
+    let SmpBlockStep { next, key, nonce } = move step
+    next.wipe()
+    key.wipe()
+    nonce.wipe()
+}
+
+priv fn advance_smp_chain(move current: std.crypto.Secret<[u8; 32]>) -> SmpBlockStep fails { SmpError } {
+    defer std.crypto.Secret.wipe(move current)
+    let material = [0u8; 88]
+    defer std.mem.volatile_zero(mut material)
+    chain_bytes([], current.expose_bytes(), "SimpleXSbChain", mut material)?
+    let nonce = material[64..88].to_vec()
+    SmpBlockStep {
+        next: chain_secret(material[0..32])
+        key: chain_secret(material[32..64])
+        nonce: std.crypto.Secret.new(move nonce)
+    }
+}

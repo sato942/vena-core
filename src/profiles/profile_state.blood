@@ -1,0 +1,146 @@
+namespace vena_core
+
+/// A durable observation of one profile while active. Every read rechecks
+/// ownership. An inactive user's last observation stays private.
+@derive(Eq, std.Json)
+pub struct ProfileSnapshot {
+    pub revision: u64
+    pub user: UserRecord
+    pub profile: str
+    pub full_preferences: Option<str>
+    pub address: AddressState
+}
+
+@derive(Copy, Eq)
+priv struct KnownUser {
+    identity: UserIdentity
+    revision: u64
+}
+
+priv fn known_users(state: LocalState) -> Vec<KnownUser> {
+    let known: Vec<KnownUser> = []
+    for row in state.profiles {
+        known.push(KnownUser { identity: row.user.identity, revision: row.revision })
+    }
+    known
+}
+
+priv fn match_known(read: UserRead, target: UserIdentity) fails { LocalError } {
+    for old in read.known {
+        if identity_collision(old.identity, target) && old.identity != target { fail .InvalidProfile }
+    }
+}
+
+priv fn profile_index(state: LocalState, user_id: i64) -> Option<u64> {
+    for i in 0..state.profiles.len() {
+        if state.profiles[i].user.identity.user_id == user_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn LocalEngine.profile_snapshot(engine: LocalEngine, session: HistorySession) -> Option<ProfileSnapshot> fails { LocalError } {
+    check_owner(engine, session)?
+    let .Some(i) = profile_index(engine.state, session.user_id) else { return .None }
+    .Some(engine.state.profiles[i].clone())
+}
+
+priv fn validate_profile_snapshot(row: ProfileSnapshot) fails { LocalError } {
+    let user = row.user
+    let id = user.identity
+    if row.revision == 0 || !user.active || id.user_id < 0 || id.agent_user_id < 0 ||
+        id.profile_id < 0 || id.user_contact_id < 0 { fail .InvalidProfile }
+    if user.local_display_name.len() > MAX_LOCAL_TEXT_BYTES || user.local_alias.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let doc = direct_document(row.profile)?
+    let profile = doc.root()
+    if profile_fields(profile, false)? != row.profile || contact_string(profile, "displayName")? != user.display_name ||
+        contact_string(profile, "fullName")? != user.full_name { fail .InvalidProfile }
+    if row.full_preferences is .Some(fields) {
+        let full = direct_document(fields)?
+        validate_preferences(full.root(), true)?
+        if settings_json(full.root())? != fields { fail .InvalidProfile }
+        if !equal_settings(user_defaults(profile)?, fields)? { fail .InvalidProfile }
+    }
+    validate_saved_address(row.address)?
+}
+
+priv fn validate_profiles(state: LocalState) fails { LocalError } {
+    if state.profiles.len() > state.users.len() { fail .InvalidStore }
+    for i in 0..state.profiles.len() {
+        let row = state.profiles[i]
+        if !state.users.contains(row.user.identity.user_id) { fail .InvalidStore }
+        validate_profile_snapshot(row) catch { _ => fail .InvalidStore }
+        for j in 0..i {
+            if identity_collision(row.user.identity, state.profiles[j].user.identity) { fail .InvalidStore }
+        }
+    }
+}
+
+priv fn observed_profile(node: std.json.DocNode, user: UserRecord) -> ProfileSnapshot fails { LocalError } {
+    let .Some(profile) = node.get("profile") else { fail .InvalidItem }
+    let full_preferences: Option<str> = .None
+    if node.get("fullPreferences") is .Some(prefs) {
+        validate_preferences(prefs, true)?
+        full_preferences = .Some(settings_json(prefs)?)
+    }
+    ProfileSnapshot {
+        revision: 1, user: user.clone(), profile: profile_fields(profile, true)?
+        full_preferences, address: .Unknown
+    }
+}
+
+priv fn active_observation(user: UserRecord, envelope: str) -> ProfileSnapshot fails { LocalError } {
+    let doc = direct_document(envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(node) = result.get("user") else { fail .InvalidItem }
+    observed_profile(node, user)?
+}
+
+// Normalize equivalent object order to avoid writing a new revision on retry.
+priv fn keep_order(mut incoming: ProfileSnapshot, old: ProfileSnapshot) fails { LocalError } {
+    if equal_settings(incoming.profile, old.profile)? { incoming.profile = old.profile.clone() }
+    if incoming.full_preferences is .Some(a) && old.full_preferences is .Some(b) && equal_settings(a, b)? {
+        incoming.full_preferences = old.full_preferences.clone()
+    }
+    if incoming.address is .Available(after) && old.address is .Available(before) &&
+        equal_settings(after.settings, before.settings)? {
+        let fresh = after.clone()
+        fresh.settings = before.settings.clone()
+        incoming.address = .Available(fresh)
+    }
+}
+
+priv fn next_observation(state: LocalState, user: UserRecord, envelope: str) -> ProfileSnapshot fails { LocalError } {
+    let fresh = active_observation(user, envelope)?
+    for prior in state.profiles {
+        if !identity_collision(prior.user.identity, user.identity) { continue }
+        if prior.user.identity != user.identity { fail .InvalidProfile }
+        fresh.address = prior.address.clone()
+        fresh.revision = prior.revision
+        keep_order(mut fresh, prior)?
+        if fresh != prior { fresh.revision = next_epoch(prior.revision)? }
+    }
+    validate_profile_snapshot(fresh)?
+    fresh
+}
+
+priv fn save_observation(mut state: LocalState, move fresh: ProfileSnapshot) {
+    if profile_index(state, fresh.user.identity.user_id) is .Some(i) {
+        state.profiles[i] = move fresh
+    } else { state.profiles.push(move fresh) }
+}
+
+/// Explicit refresh. Ordinary active-user and roster decoding are read-only.
+pub fn LocalEngine.record_active_user(mut engine: LocalEngine, read: UserRead, envelope: str)
+    -> ActiveUserResult fails { LocalError } {
+    let result = engine.decode_active_user(read, envelope)?
+    if result is .Active(user) {
+        let fresh = next_observation(engine.state, user, envelope)?
+        save_observation(mut engine.state, move fresh)
+    }
+    result
+}
+
+pub fn LocalStore.record_active_user(mut store: LocalStore, read: UserRead, envelope: str)
+    -> ActiveUserResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_active_user(read, envelope) }?
+}

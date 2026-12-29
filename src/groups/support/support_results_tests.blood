@@ -1,0 +1,248 @@
+namespace vena_core
+
+priv fn support_case() -> str fails { LocalError } {
+    with_summary(support_actor("moderator", GROUP_SIMPLE)?).replace("membersRequireAttention\":0", "membersRequireAttention\":2")
+}
+
+priv fn read_summary(node: str) -> str {
+    node.replace("unread\":2", "unread\":0").replace("memberAttention\":3", "memberAttention\":0")
+        .replace("mentions\":1", "mentions\":0")
+}
+
+priv fn support_reduced(info: str) -> str {
+    info.replace("membersRequireAttention\":2", "membersRequireAttention\":1")
+}
+
+priv fn support_reply(tag: str, info: str, member: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"groupInfo\":$info,\"member\":$member")
+}
+
+priv fn support_list_frame(info: str, rows: str) -> str {
+    profile_frame("memberSupportChats", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"members\":[$rows]")
+}
+
+priv fn support_actor_row(info: str) -> str fails { LocalError } {
+    let doc = direct_document(info)?
+    let .Some(actor) = doc.root().get("membership") else { fail .InvalidItem }
+    actor.to_value().encode()
+}
+
+test "support result list requires a fresh moderator review and an exact set of registered threads" {
+    let e = LocalEngine.new()
+    let info = support_case()?.replace("\"Room\"", "\"Study Hall\"")
+    let a = with_summary(roster_row(17))
+    let b = with_summary(roster_row(18))
+    let c = roster_row(19)
+    let s = support_setup(mut e, info, "$a,$b,$c")?
+    let room = roster_room(s)
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    let name = "/member support chats #'Study Hall'"
+    let list = raw.prepare_support_list(e, room, name)?
+    assert list.command(e)? == name
+    let result = support_list_frame(info, "$b,$a")
+    assert (try list.decode(e, result)) is .Err(.Unauthorized)
+    let second = LocalChat { session: s, target: .MemberSupport { group_id: 42, member_id: 18 } }
+    e.register(second, .None)?
+    let .Success(threads) = list.decode(e, result)? else { fail LocalError.InvalidItem }
+    assert threads.len() == 2 && threads[0].chat == second && threads[1].chat == private_thread(s)
+    assert threads[1].summary.unread == 2 && threads[1].summary.last_from_member == .Some(7)
+    assert list.decode(e, NO_ACTIVE_USER)? is .ApiError(_)
+    assert list.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    let prior = e.state.clone()
+    for bad in [support_list_frame(info, a), support_list_frame(info, "$a,$a"), support_list_frame(info, "$c,$a"),
+        support_list_frame(info, "$a,$b,$c"), result.replace("demo-token-18", "wrong"),
+        result.replace("agentUserId\":17", "agentUserId\":18"), result.replace("groupId\":42", "groupId\":41"),
+        result.replace("unread\":2", "unread\":3"), support_list_frame(support_reduced(info), "$a,$b")] {
+        assert bad != result && (try list.decode(e, bad)) is .Err(_)
+    }
+    for bad in ["/member support chats #42", "/member support chats #Study Hall", "$name\n"] {
+        assert (try raw.prepare_support_list(e, room, bad)) is .Err(.InvalidRequest)
+    }
+    assert e.state == prior
+    let _ = refresh_support(mut e, s, support_reduced(info), "$a,$b,$c")?
+    assert (try list.command(e)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, s, info.replace("moderator", "member"), "$a,$b")?
+    assert (try e.prepare_support_list(room)) is .Err(.Unauthorized)
+    e.end_receive(lease)?
+    assert (try raw.prepare_support_list(e, room, name)) is .Err(.InvalidReceiver)
+}
+
+test "support result read matches own and named identities without touching the other thread or public rows" {
+    for own in [true, false] {
+        let e = LocalEngine.new()
+        let info = support_case()?
+        let row = with_summary(roster_row(17))
+        let s = support_setup(mut e, info, row)?
+        let room = roster_room(s)
+        let thread = if own { own_thread(s) } else { private_thread(s) }
+        let other = if own { private_thread(s) } else { own_thread(s) }
+        for chat in [thread, other, room] { let _ = e.append(chat, local_row(1, .GroupReceived(17), true))? }
+        let _ = e.append(thread, local_row(2, .GroupSent, false))?
+        let _ = e.append(thread, local_row(3, .GroupReceived(18), true))?
+        let after = if own { read_summary(info) } else { support_reduced(info) }
+        let member = if own { support_actor_row(after)? } else { read_summary(row) }
+        let lease = e.begin_receive(s)?
+        let raw = e.local_commands(lease)?
+        let text = if own { "/_read chat #42(_support)" } else { "/_read chat #42(_support:17)" }
+        let pending = raw.prepare_support_change(e, thread, .MarkRead, text)?
+        assert pending.command(e)? == text
+        assert (try raw.prepare_support_change(e, other, .MarkRead, text)) is .Err(.InvalidRequest)
+        assert (try raw.prepare_support_change(e, thread, .MarkRead, "/_read chat #42")) is .Err(.InvalidRequest)
+        assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        let result = support_reply("memberSupportChatRead", after, member)
+        let snapshot = e.state.clone()
+        for bad in [result.replace("memberSupportChatRead", "itemsReadForChat"), result.replace("memberSupportChatRead", "cmdOk"),
+            result.replace("unread\":0", "unread\":1"), result.replace("memberAttention\":0", "memberAttention\":1"),
+            result.replace("mentions\":0", "mentions\":1"), result.replace("000007Z", "000008Z"),
+            result.replace("agentUserId\":17", "agentUserId\":29"), result.replace("groupId\":42", "groupId\":43"),
+            support_reply("memberSupportChatRead", info, member), support_reply("memberSupportChatRead", after, read_summary(with_summary(roster_row(18))))] {
+            assert bad != result && (try e.apply_support_change(pending, bad)) is .Err(_)
+            assert snapshot == e.state
+        }
+        let .Success(report) = e.apply_support_change(pending, result)? else { fail LocalError.InvalidItem }
+        assert report.chat == thread && report.changed_rows == 2 && report.action == .MarkRead
+        assert report.members_require_attention == (if own { 2 } else { 1 })
+        assert report.summary is .Some(SupportSummary { unread: 0, mentions: 0, member_attention: 0, .. })
+        assert (try e.apply_support_change(pending, result)) is .Err(.StaleSession)
+        assert (try e.item(thread, 1)) is .Err(.StaleSession)
+        let _ = refresh_support(mut e, s, after, if own { row } else { member })?
+        assert !e.item(thread, 1)?.unread && e.item(thread, 1)?.viewed && e.item(thread, 3)?.viewed
+        assert e.item(other, 1)?.unread && e.item(room, 1)?.unread && e.item(thread, 2)?.direction == .GroupSent
+        assert e.support_summary(thread)? == report.summary
+        e.end_receive(lease)?
+    }
+}
+
+test "support result pending targets retain attention and cannot be deleted" {
+    for state in ["pending_approval", "pending_review"] {
+        let e = LocalEngine.new()
+        let info = support_case()?
+        let row = with_summary(roster_row(17)).replace("connected", state)
+        let s = support_setup(mut e, info, row)?
+        let chat = private_thread(s)
+        assert (try e.prepare_support_change(chat, .Delete)) is .Err(.Unauthorized)
+        let request = e.prepare_support_change(chat, .MarkRead)?
+        let result = support_reply("memberSupportChatRead", info, read_summary(row))
+        assert (try e.apply_support_change(request, support_reduced(result))) is .Err(.StaleSession)
+        let .Success(report) = e.apply_support_change(request, result)? else { fail LocalError.InvalidItem }
+        assert report.members_require_attention == 2 && report.changed_rows == 0
+    }
+}
+
+test "support result delete binds pending work, late arrivals, identity, status and a single named thread" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let thread = private_thread(s)
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    for chat in [own_thread(s), roster_room(s), thread] { let _ = e.append(chat, local_row(1, .GroupReceived(17), true))? }
+    assert (try e.prepare_support_change(own_thread(s), .Delete)) is .Err(.Unauthorized)
+    let cmd = "/_delete member chat #42 17"
+    let request = raw.prepare_support_change(e, thread, .Delete, cmd)?
+    assert request.command(e)? == cmd
+    for bad in ["/_delete member chat #43 17", "/_delete member chat #42 18", "$cmd ", "/_delete #42(_support:17)"] {
+        assert (try raw.prepare_support_change(e, thread, .Delete, bad)) is .Err(.InvalidRequest)
+    }
+    let after = support_reduced(info)
+    let cleared = roster_row(17).replace("00:00:02Z", "00:00:03Z")
+    let result = support_reply("memberSupportChatDeleted", after, cleared)
+    let _ = e.append(thread, local_row(2, .GroupReceived(17), true))?
+    assert (try e.apply_support_change(request, result)) is .Err(.StaleSession)
+    e.mark_support_change_uncertain(request)?
+    let _ = refresh_support(mut e, s, info, row)?
+    let next = e.prepare_support_change(thread, .Delete)?
+    for bad in [result.replace("demo-token-17", "other"), result.replace("00:00:03Z", "00:00:01Z"),
+        result.replace("\"invitee\"", "\"host\""), result.replace("memberSupportChatDeleted", "memberSupportChatRead"),
+        support_reply("memberSupportChatDeleted", after, read_summary(row)), support_reply("memberSupportChatDeleted", info, cleared)] {
+        assert bad != result && (try e.apply_support_change(next, bad)) is .Err(_)
+        assert e.item(thread, 2)?.unread
+    }
+    let .Success(report) = e.apply_support_change(next, result)? else { fail LocalError.InvalidItem }
+    assert report.changed_rows == 2 && report.action == .Delete && report.summary is .None
+    assert (try next.command(e)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, s, after, cleared)?
+    assert e.support_summary(thread)? is .None && (try e.item(thread, 1)) is .Err(.UnknownItem)
+    assert (try e.prepare_support_change(thread, .Delete)) is .Err(.Unavailable)
+    assert e.item(own_thread(s), 1)?.unread && e.item(roster_room(s), 1)?.unread
+    let _ = refresh_support(mut e, s, info, with_summary(cleared))?
+    let _ = e.enqueue(thread, PendingItem { side: .Inbox, logical_id: 2, body: [1] })?
+    assert (try e.prepare_support_change(thread, .Delete)) is .Err(.PendingWork)
+    e.end_receive(lease)?
+}
+
+test "support result rejects revoked privileges, cross-user errors, stale reviews and late reads" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let thread = private_thread(s)
+    let pending = e.prepare_support_change(thread, .MarkRead)?
+    let _ = e.append(thread, local_row(5, .GroupReceived(17), true))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    for error in [NO_ACTIVE_USER, MUTATION_COMMAND_ERROR] {
+        let read = e.prepare_support_change(thread, .MarkRead)?
+        let malformed = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${profile_user(SIMPLE_PROFILE)},\"chatError\":")
+        assert (try e.apply_support_change(read, malformed.replace("agentUserId\":17", "agentUserId\":19"))) is .Err(_)
+        let outcome = e.apply_support_change(read, error)?
+        if error == NO_ACTIVE_USER { assert outcome is .ApiError(_) } else { assert outcome is .CommandError(.Store) }
+        assert (try e.apply_support_change(read, error)) is .Err(.StaleSession)
+        let _ = refresh_support(mut e, s, info, row)?
+        assert e.item(thread, 5)?.unread
+    }
+    let delete = e.prepare_support_change(thread, .Delete)?
+    let _ = refresh_support(mut e, s, info.replace("moderator", "member"), row)?
+    assert (try delete.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_support_change(thread, .MarkRead)) is .Err(.Unauthorized)
+}
+
+test "support result attention counts members with mentions or unanswered messages and never drops below zero" {
+    for mode in ["mentions", "attention", "unread", "zero"] {
+        let e = LocalEngine.new()
+        let info = support_case()?
+        let row = with_summary(roster_row(17))
+        if mode == "zero" { info = info.replace("membersRequireAttention\":2", "membersRequireAttention\":0") }
+        if mode != "mentions" { row = row.replace("mentions\":1", "mentions\":0") }
+        if mode != "attention" && mode != "zero" { row = row.replace("memberAttention\":3", "memberAttention\":0") }
+        let s = support_setup(mut e, info, row)?
+        let pending = e.prepare_support_change(private_thread(s), .MarkRead)?
+        let after = if mode == "unread" { info } else { support_reduced(info) }
+        let frame = support_reply("memberSupportChatRead", after, read_summary(row))
+        let .Success(report) = e.apply_support_change(pending, frame)? else { fail LocalError.InvalidItem }
+        let expected: i64 = if mode == "unread" { 2 } else if mode == "zero" { 0 } else { 1 }
+        assert report.members_require_attention == expected
+    }
+}
+
+test "support result deletion waits for active files and retires a completed file only in its thread" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let scope = support_info(info, .Some(row.clone()))
+    let access = file_access(chat)
+    let file = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    let entry = media_entry(8, 91, "sndStored").replace(DIRECT, scope).replace("directSnd", "groupSnd")
+    assert e.apply_attachments(access, file, support_batch(entry))? is .Accepted(_)
+    assert (try e.prepare_support_change(chat, .Delete)) is .Err(.PendingWork)
+    let before = e.prepare_support_change(chat, .MarkRead)?
+    let lease = e.begin_receive(s)?
+    let incomplete = send_complete().replace(DIRECT, scope).replace("directSnd", "groupSnd")
+    assert (try e.observe_file(lease, chat, 8, .Event, incomplete)) is .Err(_)
+    let finish = incomplete.replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+    assert e.observe_file(lease, chat, 8, .Event, finish)?
+    assert (try before.command(e)) is .Err(.StaleSession)
+    let delete = e.prepare_support_change(chat, .Delete)?
+    let after = support_reduced(info)
+    let frame = support_reply("memberSupportChatDeleted", after, roster_row(17))
+    let .Success(report) = e.apply_support_change(delete, frame)? else { fail LocalError.InvalidItem }
+    assert report.changed_rows == 1
+    let _ = refresh_support(mut e, s, after, roster_row(17))?
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.state.chats[locate_chat(e, chat)?].retired_files == [91]
+    assert e.state.chats[locate_chat(e, roster_room(s))?].retired_files.is_empty()
+    e.end_receive(lease)?
+}

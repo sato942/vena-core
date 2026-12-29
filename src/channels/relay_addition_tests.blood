@@ -1,0 +1,128 @@
+namespace vena_core
+
+priv fn reviewed_owner(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let room = peer_setup(mut e, info, channel_rows())?
+    let read = e.prepare_group_link(room, .Inspect)?
+    let _ = e.apply_group_link(read, link_frame(info, owner_link(), false))?
+    room
+}
+
+priv fn relay_add(mut e: LocalEngine, info: str) -> PendingRelayAddition fails { LocalError } {
+    let room = reviewed_owner(mut e, info)?
+    let query = e.prepare_public_group_query(room, .Relays)?
+    e.prepare_relay_addition(query, relay_frame(info, channel_relay("active")), [12, 13])?
+}
+
+priv fn relays_added(info: str) -> str {
+    let first = new_relay(13, 102, 29, "accepted")
+    let previous = channel_relay("inactive")
+    let last = new_relay(12, 101, 30, "invited")
+    relay_success("groupRelaysAdded", info, owner_link(), "$first,$previous,$last")
+}
+
+test "relay addition accepts a reordered complete list and requires independent membership and link reads" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let pending = relay_add(mut e, info)?
+    let room = pending.read.chat
+    let expected = "/_add relays #42 12,13"
+    assert pending.command(e)? == expected
+    let old = e.prepare_public_group_query(room, .Relays)?
+    let answer = relays_added(info)
+    let .Added(rows) = e.apply_relay_addition(pending, answer)? else { fail LocalError.InvalidItem }
+    assert rows.len() == 3 && rows[0].member_id == 29 && rows[1].status == .Inactive && rows[2].member_id == 30
+    assert (try e.apply_relay_addition(pending, answer)) is .Err(.StaleSession)
+    assert (try old.command(e)) is .Err(.StaleSession)
+    assert (try e.saved_member(room, 29)) is .Err(.StaleSession)
+    let peers = "${channel_rows()},${channel_peer(29, "relay")},${channel_peer(30, "relay")}"
+    let _ = refresh_support(mut e, room.session, info, peers)?
+    assert e.saved_member(room, 29)?.role == .Relay
+    let query = e.prepare_public_group_query(room, .Relays)?
+    let current = relay_frame(info, "${new_relay(13, 102, 29, "accepted")},${channel_relay("inactive")},${new_relay(12, 101, 30, "invited")}")
+    assert (try e.prepare_relay_addition(query, current, [14])) is .Err(.Unavailable)
+    let read = e.prepare_group_link(room, .Inspect)?
+    let _ = e.apply_group_link(read, link_frame(info, owner_link(), false))?
+    assert (try e.prepare_relay_addition(query, current, [12])) is .Err(.AlreadyExists)
+    let next = e.prepare_relay_addition(query, current, [14])?
+    assert next.command(e)? == "/_add relays #42 14"
+}
+
+test "relay addition rejects mismatched owner links, reused identities and missing or unrelated relay rows" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let pending = relay_add(mut e, info)?
+    let frame = relays_added(info)
+    let old = channel_relay("inactive")
+    let original = e.state.clone()
+    for bad in [frame.replace("userId\":7", "userId\":8"), frame.replace("agentUserId\":17", "agentUserId\":18"),
+        frame.replace("groupId\":42", "groupId\":43"), frame.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        frame.replace("exampleA", "changed"), frame.replace("observer", "member"),
+        frame.replace("groupRelayId\":99", "groupRelayId\":110"), frame.replace("groupMemberId\":19", "groupMemberId\":20"),
+        frame.replace("groupMemberId\":30", "groupMemberId\":3"), frame.replace("groupMemberId\":30", "groupMemberId\":17"),
+        frame.replace("groupMemberId\":30", "groupMemberId\":29"), frame.replace("chatRelayId\":12", "chatRelayId\":14"),
+        frame.replace("chatRelayId\":13", "chatRelayId\":12"), frame.replace("groupRelayId\":102", "groupRelayId\":101"),
+        frame.replace(",$old", ""), frame.replace(old, new_relay(14, 120, 40, "new")),
+        frame.replace("groupRelaysAdded", "publicGroupCreated"), frame.replace("relayCap", "missing")] {
+        assert bad != frame
+        assert (try e.apply_relay_addition(pending, bad)) is .Err(_)
+        assert e.state == original
+    }
+    let edit = e.prepare_group_link(pending.read.chat, .SetRole(.Member))?
+    let link = owner_link().replace("observer", "member")
+    let _ = e.apply_group_link(edit, link_frame(info, link, false))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_relay_addition(pending, frame)) is .Err(.StaleSession)
+}
+
+test "relay addition partial results, missing replies and both error channels suspend the review" {
+    let info = channel_info("owner")?
+    let first = relay_attempt_record(12, "")
+    let second = relay_attempt_record(13, RELAY_ERROR)
+    let failed = relay_failed("groupRelaysAddFailed", "$first,$second")
+    for outcome in [failed.clone(), NO_ACTIVE_USER, MUTATION_COMMAND_ERROR, ""] {
+        let e = LocalEngine.new()
+        let pending = relay_add(mut e, info)?
+        let bad = relay_failed("groupRelaysAddFailed", "$second,$first")
+        assert (try e.apply_relay_addition(pending, bad)) is .Err(.Unauthorized)
+        if outcome.is_empty() {
+            e.mark_relay_addition_uncertain(pending)?
+        } else {
+            let result = e.apply_relay_addition(pending, outcome)?
+            if outcome == failed {
+                let .Failed(rows) = result else { fail LocalError.InvalidItem }
+                assert rows.len() == 2 && rows[0].error == .None && rows[1].error == .Some(.Chat)
+            } else if outcome == NO_ACTIVE_USER { assert result is .ApiError(.Chat) }
+            else { assert result is .CommandError(.Store) }
+        }
+        assert (try pending.command(e)) is .Err(.StaleSession)
+        assert (try e.apply_relay_addition(pending, relays_added(info))) is .Err(.StaleSession)
+        assert (try e.public_group_view(pending.read.chat)) is .Err(.StaleSession)
+    }
+}
+
+test "relay addition raw commands require a current owner, reviewed lookup and explicit new ID order" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = reviewed_owner(mut e, info)?
+    let lease = e.begin_receive(room.session)?
+    let raw = e.local_commands(lease)?
+    let query = e.prepare_public_group_query(room, .Relays)?
+    let before = relay_frame(info, channel_relay("active"))
+    let text = "/_add relays #42 12,13"
+    let pending = raw.prepare_relay_addition(e, query, before, [12, 13], text)?
+    assert pending.command(e)? == text
+    for invalid in [text.replace("#42", "#43"), text.replace("12,13", "13,12"), text.replace("12", "012"), "$text\n/_get relays #42"] {
+        assert (try raw.prepare_relay_addition(e, query, before, [12, 13], invalid)) is .Err(.InvalidRequest)
+    }
+    assert (try e.prepare_relay_addition(query, before, [12, 12])) is .Err(.InvalidRequest)
+    assert (try e.prepare_relay_addition(query, before, [11, 12])) is .Err(.AlreadyExists)
+    let domain = e.prepare_public_group_query(room, .VerifyDomain)?
+    assert (try e.prepare_relay_addition(domain, before, [14])) is .Err(.InvalidRequest)
+    e.end_receive(lease)?
+    assert (try raw.prepare_relay_addition(e, query, before, [12, 13], text)) is .Err(.InvalidReceiver)
+    let lower = channel_info("admin")?
+    let _ = refresh_support(mut e, room.session, lower, channel_rows())?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let fresh = e.prepare_public_group_query(room, .Relays)?
+    assert (try e.prepare_relay_addition(fresh, relay_frame(lower, ""), [13])) is .Err(.Unauthorized)
+}

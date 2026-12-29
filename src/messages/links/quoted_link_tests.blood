@@ -1,0 +1,326 @@
+namespace vena_core
+
+priv fn quoted_link_body(kind: str = SAMPLE_VIDEO) -> str {
+    let extra = if kind.is_empty() { "" } else { ",\"content\":$kind" }
+    let preview = "{\"uri\":\"$SAMPLE_URI\",\"title\":\"Title\",\"description\":\"Summary\",\"image\":\"$PREVIEW\"$extra}"
+    "{\"type\":\"link\",\"text\":\"look\",\"preview\":$preview}"
+}
+
+priv fn link_quote(kind: str = SAMPLE_VIDEO, sent: bool = false) -> str {
+    let q = sent_quote(10, quoted_link_body(kind)).replace("itemId\":10", "itemId\":10,\"sharedMsgId\":\"fake-10\"")
+    if sent { q } else { q.replace("directSnd", "directRcv") }
+}
+
+priv fn add_quote_source(mut e: LocalEngine, chat: LocalChat, r: Receiver, kind: str = SAMPLE_VIDEO) fails { LocalError } {
+    let source = e.decode_event(r, item_batch(link_entry(10, kind, PREVIEW))) catch { _ => fail .InvalidItem }
+    let added = e.record_direct_messages(chat, source, FILE_LIMIT)?
+    assert added.inserted == [10]
+}
+
+priv fn link_quote_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    add_quote_source(mut e, chat, r)?
+    e.end_receive(r)?
+    chat
+}
+
+test "quoted link text reply checks all supplied fields without exposing preview data in command or storage" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let p = e.prepare_reply(chat, 10, "reply")?
+    let command = p.command(e)?
+    assert command == r#"/_send @42 json [{"msgContent": {"type": "text", "text": "reply"}, "mentions": {}, "quotedItemId": 10}]"#
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let parsed = e.local_commands(r)?.prepare_messages(e, a, command, [], FILE_LIMIT)?
+    let q = link_quote()
+    let prior = e.state.clone()
+    for bad in [q.replace("look", "changed"), q.replace("fake-10", "new"), q.replace("directRcv", "directSnd"),
+        q.replace("itemId\":10", "itemId\":11"), q.replace("00:00:00Z", "00:00:01Z"),
+        q.replace("Title", "new"), q.replace("Summary", ""), q.replace(SAMPLE_URI, "other"),
+        q.replace(PREVIEW, "data:image/jpeg;base64,/9j/"), q.replace("duration\":19", "duration\":18"),
+        q.replace(SAMPLE_VIDEO, r#"{"type":"page"}"#), q.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#),
+        q.replace("preview\":", "image\":\"\",\"preview\":"), q.replace(SAMPLE_VIDEO, "null")] {
+        assert bad != q
+        let result = item_batch(reply_entry(8, "reply", bad))
+        assert (try e.apply_text(p, result)) is .Err(_)
+        assert (try e.apply_messages(a, parsed, result)) is .Err(_)
+        assert e.state == prior
+    }
+    let frame = item_batch(reply_entry(8, "reply", q))
+    assert e.apply_text(p, frame)? == .Accepted([8])
+    let reordered = frame.replace(SAMPLE_VIDEO, r#"{"duration":19,"type":"video"}"#)
+    assert e.apply_messages(a, parsed, reordered)? is .Replay(_)
+    let row = e.item(chat, 8)?
+    let .Some(quote) = row.quote else { fail LocalError.InvalidItem }
+    assert quote.link_preview == e.item(chat, 10)?.link_preview && quote.link_preview is .Some(_)
+    assert quote.media is .None && row.link_preview is .None && row.content == .Some(.Text) && !row.has_link
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.file_jobs(chat)?.is_empty()
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+    assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    validate_state(e.state)?
+}
+
+test "quoted link incoming snapshots wait for matching identity without taking evidence from another chat" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let side = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(side, .None)?
+    let r = e.begin_receive(chat.session)?
+    let q = link_quote()
+    let missing = q.replace(r#""itemId":10,"#, "")
+    let one = reply_observation(8, q)
+    let two = reply_observation(9, missing)
+    let three = reply_observation(11, q.replace(r#""chatDir":{"type":"directRcv"},"#, ""))
+    let four = reply_observation(12, q.replace(r#""sharedMsgId":"fake-10","#, ""))
+    let five = reply_observation(13, q.replace("Title", "different"))
+    let event = e.decode_event(r, item_batch("$one,$two,$three,$four,$five"))?
+    assert e.record_direct_text(chat, event)?.inserted == [8, 9, 11, 12, 13]
+    let source = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+    let elsewhere = e.decode_event(r, item_batch(source.replace("contactId\":42", "contactId\":43")))?
+    let _ = e.record_direct_messages(side, elsewhere, FILE_LIMIT)?
+    assert e.resolve_direct_quote(chat, 8)? is .None
+    let before = e.item(chat, 8)?
+    let .Some(snapshot) = before.received_quote else { fail LocalError.InvalidItem }
+    let .Some(preview) = snapshot.link_preview else { fail LocalError.InvalidItem }
+    assert preview.title == "Title" && preview.matches_uri(SAMPLE_URI) && preview.has_image()
+    add_quote_source(mut e, chat, r)?
+    assert e.item(chat, 8)? == before && e.resolve_direct_quote(chat, 8)? == .Some(10)
+    for id in [9i64, 11, 12, 13] { assert e.resolve_direct_quote(chat, id)? is .None }
+    let conflict = e.decode_event(r, item_batch(one.replace(SAMPLE_URI, "other")))?
+    assert (try e.record_direct_text(chat, conflict)) is .Err(.AlreadyExists)
+    e.delete_item(chat, 10)?
+    let changed = e.decode_event(r, item_batch(source.replace("Title", "changed")))?
+    let _ = e.record_direct_messages(chat, changed, FILE_LIMIT)?
+    assert e.resolve_direct_quote(chat, 8)? is .None && e.item(chat, 8)? == before
+    assert e.record_direct_text(chat, event)?.replayed == [8, 9, 11, 12, 13]
+    validate_state(e.state)?
+}
+
+test "quoted link file and voice results require the retained preview through transfer completion" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let q = link_quote()
+    let reduced = q.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+    let file = quoted_file_input(.File, 10)
+    let p = e.prepare_attachments(a, [file.clone()], FILE_LIMIT)?
+    let cmd = p.command(e, a)?
+    let raw = e.local_commands(r)?.prepare_messages(e, a, cmd, [file.clone()], FILE_LIMIT)?
+    let entry = quoted_file_entry(media_entry(8, 91, "sndStored"), q)
+    let result = item_batch(entry)
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    let limited = e.prepare_attachments(a, [file], small)?
+    assert (try e.apply_attachments(a, limited, result)) is .Err(.LimitExceeded)
+    assert (try e.apply_attachments(a, p, result.replace(q, reduced))) is .Err(.InvalidItem)
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.apply_attachments(a, p, result)? is .Accepted(_)
+    let voice = e.prepare_attachments(a, [quoted_file_input(.Voice(65), 10)], FILE_LIMIT)?
+    let clip = item_batch(quoted_file_entry(forward_media_entry(9, 92, .Voice), q))
+    assert (try e.apply_attachments(a, voice, clip.replace("Title", "other"))) is .Err(.InvalidItem)
+    assert e.apply_attachments(a, voice, clip)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 9)? == .Some(10) && e.file_jobs(chat)?.len() == 2
+    assert (try e.observe_file(r, chat, 8, .Event, send_complete())) is .Err(.InvalidItem)
+    let done = quoted_file_entry(send_complete(), q)
+    assert (try e.observe_file(r, chat, 8, .Event, done.replace("Summary", "other"))) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 8, .Event, done)?
+    assert e.apply_messages(a, raw, result)? is .Replay(_)
+    assert e.file_transfer(chat, 8)?.phase == .Completed && e.resolve_direct_quote(chat, 8)? == .Some(10)
+}
+
+test "quoted link received invitations validate the selected preview before any job and keep consent separate" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let q = link_quote()
+    let offer = quoted_offer("rcvInvitation").replace(SOURCE_QUOTE, q)
+    let text = reply_observation(9, q)
+    let event = e.decode_event(r, item_batch("$text,$offer"))?
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_file_offer(event, 1, small)) is .Err(.LimitExceeded)
+    assert (try e.record_direct_messages(chat, event, small)) is .Err(.LimitExceeded)
+    assert e.history(read_page(chat, .Last(3)))?.items.is_empty()
+    assert e.record_file_offer(event, 1, FILE_LIMIT)? is .Accepted(_)
+    let added = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert added.inserted == [9] && added.replayed == [8] && added.offers.is_empty()
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.resolve_direct_quote(chat, 8)? is .None
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    assert e.observe_file(r, chat, 8, .Event, receive_progress(1, 33))?
+    let done = quoted_offer("rcvComplete").replace(SOURCE_QUOTE, q)
+    let frame = transfer_frame("rcvFileComplete", "\"chatItem\":$done")
+    assert (try e.observe_file(r, chat, 8, .Event, frame.replace(PREVIEW, ""))) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 8, .Event, frame)?
+    add_quote_source(mut e, chat, r)?
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.resolve_direct_quote(chat, 9)? == .Some(10)
+    assert e.file_jobs(chat)?.len() == 1 && e.file_transfer(chat, 8)?.phase == .Completed
+    validate_state(e.state)?
+}
+
+test "quoted link partial text and mixed matches distinguish repeated bodies and reject replacement before submission" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let plain = DirectText { text: "same" }
+    let quoted = DirectText { text: "same", quoted_item_id: .Some(10) }
+    let pending = e.prepare_composed_text(chat, [plain.clone(), quoted, plain])?
+    let mixed = e.local_commands(r)?.prepare_messages(e, a, pending.command(e)?, [], FILE_LIMIT)?
+    let response = item_batch(reply_entry(8, "same", link_quote()))
+    let other = response.replace("Summary", "substitution")
+    let before = e.state.clone()
+    assert e.apply_text(pending, response)? == .Incomplete { requested: 3, returned: 1 }
+    assert (try e.reconcile_text(r, pending, other, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, mixed, other, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.reconcile_text(r, pending, item_batch(text_entry(8, "same")), FILE_ERRORS)? is .Ambiguous { .. }
+    assert before == e.state
+    assert e.reconcile_text(r, pending, response, FILE_ERRORS)? ==
+        .Applied { item_ids: [8], missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.reconcile_messages(r, a, mixed, response, FILE_ERRORS)? ==
+        .Replay { batch: SentBatch { item_ids: [8], files: [] }, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.mark_read_at(chat, [10], 35)? == 1
+    let _ = pending.command(e)?
+    e.delete_item(chat, 10)?
+    let replaced = link_entry(10, SAMPLE_VIDEO, PREVIEW).replace("Summary", "substitution")
+    let _ = e.record_direct_messages(chat, e.decode_event(r, item_batch(replaced))?, FILE_LIMIT)?
+    assert (try pending.command(e)) is .Err(.InvalidItem)
+    assert (try mixed.command(e, a)) is .Err(.InvalidItem)
+    assert (try e.reconcile_text(r, pending, response, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.resolve_direct_quote(chat, 8)? is .None
+}
+
+test "quoted link text and file paths bind a current contact, shared identities and a timed reply" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let source = missing_card(item_batch(link_entry(10, SAMPLE_VIDEO, PREVIEW)))
+    let original = e.decode_event(r, source)?
+    let _ = e.record_direct_messages(chat, original, FILE_LIMIT)?
+    let pending = e.prepare_reply(chat, 10, "reply")?
+    let response = missing_card(item_batch(reply_entry(8, "reply", link_quote())))
+    let timed = timed_entry(response)
+    assert !pending.command(e)?.contains("ttl=")
+    let wrong = timed.replace("connId\":11", "connId\":12")
+    let reused = timed.replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"fake-10\"")
+    assert (try e.apply_text(pending, response)) is .Err(.InvalidItem)
+    assert (try e.apply_text(pending, wrong)) is .Err(.StaleSession)
+    assert (try e.apply_text(pending, reused)) is .Err(.AlreadyExists)
+    let offer = quoted_offer("rcvInvitation").replace(SOURCE_QUOTE, link_quote())
+    let other = missing_card(item_batch(offer)).replace("connId\":11", "connId\":12")
+    let event = e.decode_event(r, other)?
+    assert (try e.record_file_offer(event, 0, FILE_LIMIT)) is .Err(.StaleSession)
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.apply_text(pending, timed)? == .Accepted([8])
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_text(pending, timed)) is .Err(.StaleSession)
+    assert e.expire_direct(chat, 1767225630000000)? == [8]
+    assert e.item(chat, 10)?.link_preview is .Some(_)
+}
+
+test "quoted link keeps native and wrapped unfamiliar previews exact through replay including number tokens" {
+    for wrapped in [false, true] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let inner = r#"{"type":"wave","number":9007199254740993,"parts":[1,2.00,"opaque-sample"]}"#
+        let kind = if wrapped { "{\"type\":\"unknown\",\"tag\":\"wave\",\"json\":$inner}" } else { inner.clone() }
+        add_quote_source(mut e, chat, r, kind)?
+        let q = link_quote(kind)
+        let p = e.prepare_reply(chat, 10, "reply")?
+        let response = item_batch(reply_entry(8, "reply", q))
+        let received = item_batch(reply_observation(9, q))
+        let event = e.decode_event(r, received)?
+        assert e.record_direct_text(chat, event)?.inserted == [9]
+        assert e.apply_text(p, response)? == .Accepted([8])
+        assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.resolve_direct_quote(chat, 9)? == .Some(10)
+        let ordered = r#"{"parts":[1,2.00,"opaque-sample"],"number":9007199254740993,"type":"wave"}"#
+        assert e.apply_text(p, response.replace(inner, ordered))? == .Replay([8])
+        let prior = e.state.clone()
+        for altered in [inner.replace("9007199254740993", "9007199254740992"), inner.replace("2.00", "2.0"),
+            inner.replace("opaque-sample", "other"), inner.replace("1,2.00", "2.00,1")] {
+            assert (try e.apply_text(p, response.replace(inner, altered))) is .Err(.InvalidItem)
+            let changed = e.decode_event(r, received.replace(inner, altered))?
+            assert (try e.record_direct_text(chat, changed)) is .Err(.AlreadyExists)
+        }
+        assert prior == e.state && !std.json.encode(e.state).contains("opaque-sample")
+        validate_state(e.state)?
+    }
+}
+
+test "quoted link rejects malformed or unreduced records and keeps image video and link replies text only" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let q = link_quote()
+    let reduced = q.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+    let before = e.state.clone()
+    for bad in [q.replace(SAMPLE_URI, "bad uri"), q.replace(PREVIEW, "data:image/png;base64,YQ=="),
+        q.replace(SAMPLE_VIDEO, r#"{"type":"video","duration":-1}"#), q.replace("description", "another"),
+        q.replace("title\":", "extra\":true,\"title\":"), q.replace("preview\":", "duration\":2,\"preview\":")] {
+        let first = received_text(12, "first")
+        let next = reply_observation(9, bad)
+        let invalid = e.decode_event(r, item_batch("$first,$next"))?
+        assert (try e.record_direct_text(chat, invalid)) is .Err(_) && e.state == before
+    }
+    for entry in [incoming_media_entry(13, 93, .Image), incoming_media_entry(14, 94, .Video), link_entry(15, "")] {
+        let invalid = e.decode_event(r, item_batch(quoted_file_entry(entry, q)))?
+        assert (try e.record_direct_messages(chat, invalid, FILE_LIMIT)) is .Err(_)
+        assert e.state == before
+    }
+    for (id, kind, input) in [(13i64, MsgContentTag.Image, AttachmentContent.Image(PREVIEW)),
+        (14i64, MsgContentTag.Video, AttachmentContent.Video { preview: PREVIEW, seconds: 20 })] {
+        let attachment = quoted_file_input(input, 10)
+        let p = e.prepare_attachments(a, [attachment], FILE_LIMIT)?
+        let record = forward_media_entry(id, id + 80, kind)
+        let bad = item_batch(quoted_file_entry(record, q))
+        assert (try e.apply_attachments(a, p, bad)) is .Err(.InvalidItem)
+        assert e.apply_attachments(a, p, bad.replace(q, reduced))? is .Accepted(_)
+        let .Some(snapshot) = e.item(chat, id)?.quote else { fail LocalError.InvalidItem }
+        assert snapshot.link_preview is .None && snapshot.text == "look" && e.resolve_direct_quote(chat, id)? == .Some(10)
+    }
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(10)
+    let p = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+    let result = item_batch(quoted_file_entry(sent_link_entry(15), q))
+    assert (try e.apply_messages(a, p, result)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, p, result.replace(q, reduced))? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 15)? == .Some(10)
+    validate_state(e.state)?
+}
+
+test "quoted link sent source survives edits to the replies without changing the saved preview" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let source = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+    assert e.apply_messages(a, source, item_batch(sent_link_entry(10)))? is .Accepted(_)
+    let q = link_quote(SAMPLE_VIDEO, true)
+    let p = e.prepare_reply(chat, 10, "reply")?
+    let reply = editable_entry(reply_entry(9, "reply", q), false)
+    assert e.apply_text(p, item_batch(reply))? == .Accepted([9])
+    let event = e.decode_event(r, item_batch(reply_observation(8, q)))?
+    assert e.record_direct_text(chat, event)?.inserted == [8]
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.resolve_direct_quote(chat, 9)? == .Some(10)
+    let old = e.item(chat, 9)?.quote
+    let peer = e.item(chat, 8)?.received_quote
+    e.delete_item(chat, 10)?
+    let edit = e.prepare_edit(chat, 9, "body")?
+    let updated = edit_envelope("chatItemUpdated", editable_entry(reply_entry(9, "body", q), true))
+    let change = e.review_received_text(r, chat, 8, 0)?
+    let inbound = edit_envelope("chatItemUpdated", quoted_file_entry(received_edited("body"), q))
+    assert (try e.apply_edit(edit, updated.replace("Title", "different"))) is .Err(.InvalidItem)
+    assert (try e.apply_received_edit(change, 0, inbound.replace(SAMPLE_URI, "changed"))) is .Err(.InvalidItem)
+    assert e.apply_edit(edit, updated)? is .Updated(_)
+    assert e.apply_received_edit(change, 0, inbound)? is .Updated(_)
+    assert e.item(chat, 9)?.quote == old && e.item(chat, 8)?.received_quote == peer
+    assert e.resolve_direct_quote(chat, 9)? is .None && e.resolve_direct_quote(chat, 8)? is .None
+    validate_state(e.state)?
+}

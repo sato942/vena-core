@@ -1,0 +1,115 @@
+namespace vena_core
+
+priv fn match_group_info(read: MetadataRead, info: std.json.DocNode) fails { LocalError } {
+    if read.chat.target != .Group(contact_id_field(info, "groupId")?) { fail .Unauthorized }
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let now = group_metadata(info)?
+    reconcile_metadata(mut now, before)?
+    if now != before { fail .StaleSession }
+}
+
+priv fn match_invite_contact(read: MetadataRead, node: std.json.DocNode) fails { LocalError } {
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let now = direct_metadata(read.chat, node)?
+    reconcile_metadata(mut now, before)?
+    if now != before { fail .StaleSession }
+}
+
+priv fn match_via_member(engine: LocalEngine, read: MetadataRead, node: std.json.DocNode) -> MemberRecord fails { LocalError } {
+    let .Group(id) = read.chat.target else { fail .Unauthorized }
+    let now = member_record(id, node)?
+    if now != engine.saved_member(read.chat, now.member_id)? { fail .StaleSession }
+    let i = require_roster(engine, read.chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let version = invitation_version(node, now)?
+    let prior: Option<MemberVersion> = .None
+    for peer in roster.versions { if peer.member_id == now.member_id { prior = .Some(peer) } }
+    if version != prior { fail .StaleSession }
+    now
+}
+
+priv fn check_invitation_result(engine: LocalEngine, pending: PendingGroupInvitation, result: std.json.DocNode)
+    -> MemberRecord fails { LocalError } {
+    let read = pending.target.read
+    let .Group(id) = read.chat.target else { fail .Unauthorized }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    match_group_info(read, info)?
+    let .Some(node) = result.get("member") else { fail .InvalidItem }
+    let row = member_record(id, node)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if row.status != "invited" || row.category != "invitee" || row.role != pending.role || row.blocked ||
+        row.member_id == actor.member_id || row.fingerprint == actor.member_fingerprint { fail .InvalidItem }
+    if contact_id_field(node, "invitedByGroupMemberId")? != actor.member_id { fail .Unauthorized }
+    let .Some(inviter) = node.get("invitedBy") else { fail .InvalidItem }
+    if inviter.len() != 1 || contact_string(inviter, "type")? != "user" { fail .Unauthorized }
+    match pending.source {
+        .Contact { contact_id, profile_id } => {
+            let .Some(contact) = result.get("contact") else { fail .InvalidItem }
+            if result.len() != 5 || row.contact_id != .Some(contact_id) || row.profile_id != profile_id ||
+                contact_id_field(node, "memberContactProfileId")? != profile_id { fail .Unauthorized }
+            match_invite_contact(pending.origin, contact)?
+        }
+        .Via { group_id, member_id, .. } => {
+            let .Some(group) = result.get("viaGroupInfo") else { fail .InvalidItem }
+            let .Some(via) = result.get("viaMember") else { fail .InvalidItem }
+            if result.len() != 6 || row.contact_id is .Some(_) || row.member_id == member_id { fail .Unauthorized }
+            match_group_info(pending.origin, group)?
+            let source = match_via_member(engine, pending.origin, via)?
+            if via_identity(group_id, source) != pending.source { fail .Unauthorized }
+        }
+    }
+    if pending.prior is .Some(prior) {
+        if row.member_id != prior { fail .Unauthorized }
+        let old = engine.saved_member(read.chat, prior)?
+        if !same_member_identity(old, row) || row.updated_at < old.updated_at { fail .StaleSession }
+    } else if (try engine.saved_member(read.chat, row.member_id)) is .Ok(_) { fail .AlreadyExists }
+    row
+}
+
+/// A matching receipt records only a route and a refresh requirement. It
+/// cannot grant the new role or establish that an invitation was delivered.
+pub fn LocalEngine.record_group_invitation(mut engine: LocalEngine, pending: PendingGroupInvitation, envelope: str)
+    -> ConnectionResult<MemberReport> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let chat = pending.target.read.chat
+    let i = require_roster(engine, chat)?
+    let tag = if pending.source is .Contact { .. } { "sentGroupInvitation" } else { "sentGroupInvitationViaGroup" }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), chat.session, tag) catch {
+        // A reissue can update the stored role before the send fails.
+        DirectFailure.Command(kind) => {
+            invalidate_roster(mut engine.state.chats[i])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            invalidate_roster(mut engine.state.chats[i])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, chat.session, result)?
+    let row = check_invitation_result(engine, pending, result)?
+    let .Some(saved) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = pending.target.read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let roster = saved.clone()
+    roster.revision = next_epoch(saved.revision)?
+    roster.metadata_revision = 0
+    roster.sent.retain { old => old.member_id != row.member_id }
+    roster.sent.push(SentInvite { source: pending.source.clone(), member_id: row.member_id, profile_id: row.profile_id,
+        fingerprint: row.fingerprint.clone(), created_at: row.created_at })
+    validate_invitation_routes(roster, pending.target.read.reviewed)?
+    let read = pending.target.clone()
+    read.read.roster_epoch = roster.revision
+    engine.state.chats[i].roster = .Some(move roster)
+    .Success(MemberReport {
+        operation: .Invite(pending.role), read, version: actor.roster_version, reported: [row.member_id],
+        omitted: [], signed: .None, pending_review: false, members: [move row]
+    })
+}
+
+pub fn LocalStore.record_group_invitation(mut store: LocalStore, pending: PendingGroupInvitation, envelope: str)
+    -> ConnectionResult<MemberReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.record_group_invitation(pending, envelope) }?
+}

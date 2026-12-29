@@ -1,0 +1,192 @@
+namespace vena_core
+
+test "direct media deletion cannot remove a reused row after local maintenance retired only its file" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = sample_send(mut e, chat)?
+    assert e.observe_file(r, chat, 8, .Event, send_complete())?
+    let row = e.item(chat, 8)?
+    let review = e.prepare_delete(chat, [8], .Internal, 0)?
+    let frame = deletion_response(remove_entry(media_entry(8, 91, "sndComplete")))
+    e.delete_item(chat, 8)?
+    assert e.append(chat, row)?
+    let current = e.state.clone()
+    assert (try review.command(e, 0)) is .Err(.InvalidItem)
+    assert (try e.apply_delete(review, frame)) is .Err(.InvalidItem)
+    assert (try e.prepare_delete(chat, [8], .Internal, 0)) is .Err(.Unsupported)
+    assert e.state == current
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct media deletion respects the broadcast time limit, first expiry and original shared identity" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let edge = e.item(chat, 11)?.item_ts + 108000000000
+    let p = e.prepare_delete(chat, [11], .Broadcast, edge - 1)?
+    assert p.command(e, edge - 1)? == "/_delete item @42 11 broadcast"
+    assert (try p.command(e, edge)) is .Err(.Unauthorized)
+    let a = file_access(chat)
+    let batch = e.prepare_timed_attachments(a, [media_input(.File), media_input(.File)], FILE_LIMIT, 30)?
+    let timed = timed_entry(linked_media(media_entry(31, 201, "sndStored"), 31))
+    let unknown = timed_entry(media_entry(32, 202, "sndStored"))
+    let _ = e.apply_attachments(a, batch, item_batch("$timed,$unknown"))?
+    let due: i64 = 1767225630000000
+    assert (try e.prepare_delete(chat, [32], .Broadcast, due - 1)) is .Err(.Unauthorized)
+    let early = e.prepare_delete(chat, [31], .Broadcast, due - 1)?
+    assert (try early.command(e, due)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(chat, [31], .Broadcast, due)) is .Err(.Unauthorized)
+    assert (try e.expire_direct(chat, due)) is .Err(.PendingWork)
+    let local = e.prepare_delete(chat, [31, 32], .Internal, due)?
+    let one = remove_entry(timed)
+    let two = remove_entry(unknown)
+    assert e.apply_delete(local, deletion_response("$one,$two"))? == .Applied([.Removed(31), .Removed(32)])
+    assert e.next_direct_expiry(chat)? is .None
+    validate_state(e.state)?
+}
+
+priv fn delete_preferences(outgoing: bool) -> str {
+    let row = if outgoing { reaction_metadata("no", "always", true, false) }
+        else { reaction_metadata("always", "no", false, true) }
+    row.replace("\"reactions\":", "\"fullDelete\":")
+}
+
+test "direct media deletion checks fullDelete in opposite directions and rejects a stale contact" {
+    for full in [false, true] {
+        let e = LocalEngine.new()
+        let chat = sent_captions(mut e)?.source
+        let r = e.begin_receive(chat.session)?
+        let outgoing = original_direct_media(.File)
+        let incoming = quoted_offer("rcvInvitation").replace("itemId\":8", "itemId\":18")
+        let event = e.decode_event(r, item_batch(incoming))?
+        let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+        let stale = e.prepare_delete(chat, [11], .Broadcast, 0)?
+        let old = e.review_received_delete(r, chat, 18, 0)?
+        let prefs = delete_preferences(full)
+        record_initial(mut e, chat, direct_info_frame(prefs))?
+        assert (try stale.command(e, 0)) is .Err(.StaleSession)
+        assert (try e.apply_received_delete(old, 0, peer_delete(media_mark(incoming)))) is .Err(.StaleSession)
+        let p = e.prepare_delete(chat, [11], .Broadcast, 0)?
+        let peer = e.review_received_delete(r, chat, 18, 0)?
+        let one = if full { remove_entry(outgoing) } else { media_mark(outgoing) }
+        let two = if full { media_mark(incoming) } else { remove_entry(incoming) }
+        let bad_one = if full { media_mark(outgoing) } else { remove_entry(outgoing) }
+        let bad_two = if full { remove_entry(incoming) } else { media_mark(incoming) }
+        let before = e.state.clone()
+        assert (try e.apply_delete(p, deletion_response(bad_one))) is .Err(.Unauthorized)
+        assert (try e.apply_received_delete(peer, 0, peer_delete(bad_two))) is .Err(.Unauthorized)
+        let conflicting = one.replace("{\"contactId\":42}", delete_preferences(!full))
+        assert one != conflicting && (try e.apply_delete(p, deletion_response(conflicting))) is .Err(.Unauthorized)
+        assert before == e.state
+        let good = deletion_response(one.replace("{\"contactId\":42}", prefs))
+        assert e.apply_delete(p, good)? is .Applied(_)
+        let observed = peer_delete(two.replace("{\"contactId\":42}", prefs))
+        assert e.apply_received_delete(peer, 0, observed)? is .Applied(_)
+        assert e.apply_received_delete(peer, 0, observed)? is .Replay { .. }
+        let kept: i64 = if full { 18 } else { 11 }
+        let gone: i64 = if full { 11 } else { 18 }
+        assert e.file_transfer(chat, kept)?.phase == .StoppedByDeletion
+        assert (try e.item(chat, gone)) is .Err(.UnknownItem)
+        assert (try e.file_transfer(chat, gone)) is .Err(.UnknownItem)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "direct media deletion isolates peer authority, read clocks, attribution and quoted invitations" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = quoted_offer("rcvInvitation")
+    let initial = entry.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+    let event = e.decode_event(r, item_batch(initial))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let stale = e.review_received_delete(r, chat, 8, 0)?
+    assert (try e.prepare_delete(chat, [8], .Broadcast, 0)) is .Err(.Unauthorized)
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    let current = timed_entry(entry).replace("rcvNew", "rcvRead").replace("2026-01-01T00:00:30", "1970-01-01T00:00:30")
+    let frame = peer_delete(media_mark(current))
+    assert (try e.apply_received_delete(stale, 0, frame)) is .Err(_)
+    let p = e.review_received_delete(r, chat, 8, 1)?
+    let before = e.state.clone()
+    assert (try e.apply_received_edit(p, 1, frame)) is .Err(.Unsupported)
+    assert (try e.apply_received_delete(p, 30000000, frame)) is .Err(.Unauthorized)
+    for bad in [frame.replace("source", "else"), frame.replace("mixed-8", "different"),
+        frame.replace("00:00:30Z", "00:00:31Z"), frame.replace("rcvRead", "rcvNew"),
+        frame.replace("rcvInvitation", "rcvAccepted"), frame.replace("byUser\":false", "byUser\":true"),
+        frame.replace("timed\":false", "timed\":true"), frame.replace("userId\":7", "userId\":8"),
+        frame.replace("\"result\":", "\"remoteHostId\":1,\"result\":"), peer_delete("")] {
+        assert bad != frame && (try e.apply_received_delete(p, 1, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_received_delete(p, 1, frame)? is .Applied(_)
+    assert e.file_transfer(chat, 8)?.phase == .StoppedByDeletion
+    assert e.item(chat, 8)?.viewed && e.next_direct_expiry(chat)? == .Some(30000000)
+    assert e.item(chat, 8)?.received_quote is .Some(_)
+    assert (try e.review_received_caption(r, chat, 8, 2)) is .Err(.Unauthorized)
+    assert (try e.cancel_file(r, chat, 8)) is .Err(.Unavailable)
+    assert e.expire_direct(chat, 30000000)? == [8]
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    assert (try e.apply_received_delete(p, 1, frame)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct media deletion blocks conflicting file decisions and stale progress but retains completed jobs on marks" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let files = original_direct_media(.File)
+    let first = e.prepare_delete(chat, [11], .InternalMark, 0)?
+    assert e.observe_file(r, chat, 11, .Event, send_progress(9, 33).replace("fileId\":91", "fileId\":101"))?
+    assert (try first.command(e, 0)) is .Err(.StaleSession)
+    assert (try e.apply_delete(first, deletion_response(media_mark(files)))) is .Err(.StaleSession)
+    let next = e.prepare_delete(chat, [11], .InternalMark, 0)?
+    let running = files.replace(r#""sndStored""#, r#""sndTransfer","sndProgress":9,"sndTotal":33"#)
+    let wrong = running.replace("sndProgress\":9", "sndProgress\":10")
+    assert (try e.apply_delete(next, deletion_response(media_mark(wrong)))) is .Err(.InvalidItem)
+    let complete = files.replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("fileId\":91", "fileId\":101")
+    let event = transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete")
+    assert e.observe_file(r, chat, 11, .Event, event)?
+    assert (try e.apply_delete(next, deletion_response(media_mark(running)))) is .Err(.StaleSession)
+    let done = e.prepare_delete(chat, [11], .InternalMark, 0)?
+    let response = deletion_response(media_mark(complete))
+    assert e.apply_delete(done, response)? is .Applied(_)
+    assert e.file_transfer(chat, 11)?.phase == .Completed
+    let blocked = e.prepare_delete(chat, [12, 13], .Internal, 0)?
+    assert e.cancel_file(r, chat, 13)? == "/fcancel 103"
+    assert (try e.prepare_delete(chat, [12, 13], .Internal, 0)) is .Err(.PendingWork)
+    assert (try blocked.command(e, 0)) is .Err(.StaleSession)
+    let offer = linked_media(incoming_media_entry(17, 107, .Image), 17)
+    let batch = e.decode_event(r, item_batch(offer))?
+    let _ = e.record_direct_messages(chat, batch, FILE_LIMIT)?
+    let receipt = check_receipt(e, r, chat, 17, .Approve)?
+    let _ = request_receipt(mut e, receipt, "synthetic.bin", .None)?
+    assert (try e.review_received_delete(r, chat, 17, 0)) is .Err(.PendingWork)
+    assert (try e.prepare_delete(chat, [17], .Internal, 0)) is .Err(.PendingWork)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct media deletion preserves unrelated original and copy scopes for full files and preview-only images" {
+    for full in [true, false] {
+        let e = LocalEngine.new()
+        let pair = info_media_fixture(mut e, full)?
+        let copy = if full { forwarded_media(12, .Image) } else { info_fallback(12, .Image) }
+        let request = e.prepare_delete(pair.destination, [32], .Internal, 0)?
+        let before = e.item(pair.source, 12)?
+        assert (try e.apply_delete(request, deletion_response(remove_entry(copy.replace("alias", "another"))))) is .Err(_)
+        assert e.apply_delete(request, deletion_response(remove_entry(copy)))? == .Applied([.Removed(32)])
+        assert e.item(pair.source, 12)? == before
+        let source = source_media_entry(11, .File)
+        let remove = e.prepare_delete(pair.source, [11], .Internal, 0)?
+        let read = e.prepare_forward_info(pair.destination, 31, pair.source, 0)?
+        assert e.apply_delete(remove, deletion_response(remove_entry(source)))? == .Applied([.Removed(11)])
+        assert (try read.command(e, 0)) is .Err(.UnknownItem)
+        assert (try e.prepare_forward_info(pair.destination, 31, pair.source, 0)) is .Err(.UnknownItem)
+        assert e.item(pair.destination, 31)?.text == "caption"
+        validate_state(e.state)?
+    }
+}

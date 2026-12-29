@@ -1,0 +1,199 @@
+namespace vena_core
+
+priv fn editable_entry(entry: str, edited: bool) -> str {
+    let record = entry.replace(r#""hasLink":false"#, r#""hasLink":false,"editable":true,"itemSharedMsgId":"sent-ref""#)
+    if edited { record.replace(r#""itemEdited":false"#, r#""itemEdited":true"#) } else { record }
+}
+
+priv fn edit_envelope(tag: str, entry: str) -> str {
+    "{\"result\":{\"type\":\"$tag\",\"user\":{\"userId\":7,\"activeUser\":true},\"chatItem\":$entry}}"
+}
+
+priv fn edit_response(body: str) -> str {
+    edit_envelope("chatItemUpdated", editable_entry(text_entry(8, body), true))
+}
+
+priv fn edit_fixture(mut engine: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut engine)?)
+    let pending = engine.prepare_text(chat, ["before"])?
+    let entry = editable_entry(text_entry(8, "before"), false)
+    let _ = engine.apply_text(pending, item_batch(entry))?
+    chat
+}
+
+test "direct edit uses the pinned format and distinguishes changed, unchanged and replayed results" {
+    let engine = LocalEngine.with_owner(23)
+    let chat = edit_fixture(mut engine)?
+    let original = engine.item(chat, 8)?
+    assert original.editable && original.shared_msg_id == .Some("sent-ref")
+    let same = engine.prepare_edit(chat, 8, "before")?
+    let unchanged = edit_envelope("chatItemNotChanged", editable_entry(text_entry(8, "before"), false))
+    assert engine.apply_edit(same, unchanged)? == .Unchanged(original.clone())
+    let edit = engine.prepare_edit(chat, 8, "Ω\n\"edit\"")?
+    assert edit.command(engine)? == r#"/_update item @42 8 json {"msgContent": {"type": "text", "text": "\u03a9\n\"edit\""}, "mentions": {}}"#
+    let response = edit_response("Ω\n\"edit\"").replace(r#""hasLink":false"#, r#""hasLink":true"#)
+    let .Updated(row) = engine.apply_edit(edit, response)? else { fail LocalError.InvalidItem }
+    assert row.text == "Ω\n\"edit\"" && row.has_link && row.edit_revision == 1
+    assert row.shared_msg_id == original.shared_msg_id && row.item_ts == original.item_ts
+    assert row.created_at == original.created_at && row.item_id == original.item_id
+    assert (try edit.command(engine)) is .Err(.InvalidItem)
+    assert engine.apply_edit(edit, response)? == .Replay(row.clone())
+    assert (try engine.apply_edit(same, unchanged)) is .Err(.InvalidItem)
+    assert ids(engine.history(read_page(chat, .Last(2)))?) == [8]
+    let repeat = engine.prepare_edit(chat, 8, row.text)?
+    let no_change = response.replace("chatItemUpdated", "chatItemNotChanged")
+    assert engine.apply_edit(repeat, no_change)? == .Unchanged(row.clone())
+    assert engine.pending(chat, .Outbox)?.is_empty()
+}
+
+test "direct edit requires an eligible source, shared ID, current generation and exact owner" {
+    let engine = LocalEngine.with_owner(1)
+    let chat = edit_fixture(mut engine)?
+    let source = received_source()
+    assert engine.append(chat, source)?
+    assert (try engine.prepare_edit(chat, 7, "next")) is .Err(.Unauthorized)
+    let outgoing = local_row(2, .DirectSent, false)
+    outgoing.editable = true
+    assert engine.append(chat, outgoing)?
+    assert (try engine.prepare_edit(chat, 2, "next")) is .Err(.Unauthorized)
+    outgoing.item_id = 3
+    outgoing.editable = false
+    outgoing.shared_msg_id = .Some("ineligible")
+    assert engine.append(chat, outgoing)?
+    assert (try engine.prepare_edit(chat, 3, "next")) is .Err(.Unauthorized)
+    assert (try engine.prepare_edit(chat, 4, "next")) is .Err(.UnknownItem)
+    assert (try engine.prepare_edit(chat, 8, "")) is .Err(.InvalidRequest)
+    let group = LocalChat { session: chat.session, target: .Group(42) }
+    assert engine.append(group, local_row(8, .GroupSent, false))?
+    assert (try engine.prepare_edit(group, 8, "next")) is .Err(.Unsupported)
+    let edit = engine.prepare_edit(chat, 8, "next")?
+    let other = LocalEngine.with_owner(2)
+    let _ = edit_fixture(mut other)?
+    assert (try edit.command(other)) is .Err(.StaleSession)
+    assert (try other.apply_edit(edit, edit_response("next"))) is .Err(.StaleSession)
+    engine.set_available(chat, false)?
+    assert (try engine.apply_edit(edit, edit_response("next"))) is .Err(.Unavailable)
+    engine.set_available(chat, true)?
+    engine.delete_item(chat, 8)?
+    assert (try engine.apply_edit(edit, edit_response("next"))) is .Err(.UnknownItem)
+    let _ = engine.activate(7)?
+    assert (try edit.command(engine)) is .Err(.StaleSession)
+}
+
+test "direct edit rejects mismatched results and separates error families without changing history" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let original = engine.item(chat, 8)?
+    let edit = engine.prepare_edit(chat, 8, "next")?
+    let command = r#"{"result":{"type":"chatCmdError","chatError":{"type":"errorStore","storeError":{"type":"other"}}}}"#
+    let api = r#"{"error":{"type":"errorAgent","agentError":{"type":"other"}}}"#
+    assert engine.apply_edit(edit, command)? == .CommandError(.Store)
+    assert engine.apply_edit(edit, api)? == .ApiError(.Agent)
+    let good = edit_response("next")
+    for bad in [
+        good.replace("chatItemUpdated", "chatItemNotChanged"),
+        good.replace("chatItemUpdated", "newChatItems"),
+        good.replace(r#""result":"#, r#""remoteHostId":1,"result":"#),
+        good.replace(r#""userId":7"#, r#""userId":8"#),
+        good.replace(r#""contactId":42"#, r#""contactId":43"#),
+        good.replace("sent-ref", "different"), good.replace("itemSharedMsgId", "missing"),
+        good.replace(r#""itemId":8"#, r#""itemId":9"#), good.replace("next", "unexpected"),
+        good.replace("1970-01-01", "1970-01-02"), good.replace("2026-01-01", "2026-01-02"),
+        good.replace(r#""editable":true"#, r#""editable":false"#),
+        good.replace(r#""itemEdited":true"#, r#""itemEdited":false"#),
+        good.replace("sndNew", "sndErrorAuth"), good.replace("directSnd", "directRcv"),
+        good.replace(r#""chatItem":{"chatInfo""#, r#""chatItems":[],"chatItem":{"chatInfo""#)
+    ] {
+        assert (try engine.apply_edit(edit, bad)) is .Err(_)
+        assert engine.item(chat, 8)? == original
+    }
+    let wrong = engine.prepare_edit(chat, 8, original.text)?
+    assert (try engine.apply_edit(wrong, good)) is .Err(.InvalidItem)
+    assert engine.item(chat, 8)? == original
+}
+
+test "direct edit invalidates pending quotes but retains existing snapshots through repeated body changes" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let old = engine.prepare_reply(chat, 8, "old reply")?
+    let stale = engine.prepare_reply(chat, 8, "late reply")?
+    let quote = r#"{"itemId":8,"chatDir":{"type":"directSnd"},"content":{"type":"text","text":"before"},"sharedMsgId":"sent-ref","sentAt":"2026-01-01T00:00:00Z"}"#
+    let record = reply_entry(9, "old reply", quote)
+    assert engine.apply_text(old, item_batch(record))? == .Accepted([9])
+    let first = engine.prepare_edit(chat, 8, "next")?
+    let competing = engine.prepare_edit(chat, 8, "other")?
+    assert engine.apply_edit(first, edit_response("next"))? is .Updated(_)
+    assert (try stale.command(engine)) is .Err(.InvalidItem)
+    assert (try engine.apply_text(stale, item_batch(reply_entry(10, "late reply", quote)))) is .Err(.InvalidItem)
+    let second = engine.prepare_edit(chat, 8, "before")?
+    assert engine.apply_edit(second, edit_response("before"))? is .Updated(_)
+    assert (try competing.command(engine)) is .Err(.InvalidItem)
+    assert (try engine.apply_edit(competing, edit_response("other"))) is .Err(.InvalidItem)
+    assert (try engine.apply_edit(first, edit_response("next"))) is .Err(.InvalidItem)
+    assert (try stale.command(engine)) is .Err(.InvalidItem)
+    assert engine.item(chat, 8)?.edit_revision == 2
+    let .Some(snapshot) = engine.item(chat, 9)?.quote else { fail LocalError.InvalidItem }
+    assert snapshot.text == "before" && snapshot.item_id == 8
+}
+
+test "direct edit of a saved reply retains its quote even after source deletion" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    assert engine.append(chat, received_source())?
+    let pending = engine.prepare_reply(chat, 7, "reply")?
+    let first = editable_entry(reply_entry(8, "reply", SOURCE_QUOTE), false)
+    assert engine.apply_text(pending, item_batch(first))? == .Accepted([8])
+    engine.delete_item(chat, 7)?
+    let edit = engine.prepare_edit(chat, 8, "next")?
+    let result = edit_envelope("chatItemUpdated", editable_entry(reply_entry(8, "next", SOURCE_QUOTE), true))
+    assert (try engine.apply_edit(edit, edit_response("next"))) is .Err(.InvalidItem)
+    assert (try engine.apply_edit(edit, result.replace("original", "changed"))) is .Err(.InvalidItem)
+    let .Updated(row) = engine.apply_edit(edit, result)? else { fail LocalError.InvalidItem }
+    assert row.text == "next" && row.edit_revision == 1
+    let .Some(quote) = row.quote else { fail LocalError.InvalidItem }
+    assert quote.text == "source" && quote.item_id == 7
+}
+
+test "direct edit persists its revision and skips writes on failure, replay and unchanged content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-edit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 91, key, .Create)?
+        let response = edit_response("saved")
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try edit_fixture(mut e) }?
+            let edit = store.transaction { mut e => try e.prepare_edit(chat, 8, "saved") }?
+            let before = std.sys.Fs.read(path)?
+            assert (try store.apply_edit(edit, edit_response("wrong"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            assert store.apply_edit(edit, response)? is .Updated(_)
+            let committed = std.sys.Fs.read(path)?
+            assert committed != before
+            assert store.apply_edit(edit, response)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == committed
+            edit
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 91, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+        let before = std.sys.Fs.read(path)?
+        let saved = reopened.transaction { mut e => try e.item(chat, 8) }?
+        assert saved.text == "saved" && saved.edit_revision == 1 && saved.editable
+        assert saved.shared_msg_id == .Some("sent-ref")
+        assert (try reopened.apply_edit(old, response)) is .Err(.StaleSession)
+        let same = reopened.transaction { mut e => try e.prepare_edit(chat, 8, "saved") }?
+        let unchanged = response.replace("chatItemUpdated", "chatItemNotChanged")
+        assert reopened.apply_edit(same, unchanged)? == .Unchanged(saved.clone())
+        assert std.sys.Fs.read(path)? == before
+        let next = reopened.transaction { mut e => try e.prepare_edit(chat, 8, "later") }?
+        let .Updated(row) = reopened.apply_edit(next, edit_response("later"))? else { fail LocalError.InvalidItem }
+        assert row.text == "later" && row.edit_revision == 2
+    }
+}

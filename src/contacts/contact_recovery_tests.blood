@@ -1,0 +1,247 @@
+namespace vena_core
+
+priv fn decision_event(linked: bool) -> str {
+    let fields = if linked { REQUEST_FIELDS } else { REQUEST_FIELDS.replace(r#""contactId_":49,"#, "") }
+    profile_frame("receivedContactRequest", SIMPLE_PROFILE, ",$fields")
+}
+
+priv fn decision_contact() -> str {
+    let reference = r#""contactRequestId":33,"contactRequest":{"contactRequestId":33,"rejectionSupported":true},"#
+    contact_entry(49).replace("\"contactId\":", "$reference\"contactId\":")
+}
+
+priv fn recovery_list(entries: str) -> str {
+    profile_frame("contactsList", SIMPLE_PROFILE, ",\"contacts\":[$entries]")
+}
+
+priv fn decision_receipt(tag: str, contact: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"contact\":$contact")
+}
+
+priv fn rejection_receipt(linked: bool) -> str {
+    let frame = decision_event(linked).replace("receivedContactRequest", "contactRequestRejected")
+    if !linked { return frame }
+    let contact = decision_contact()
+    frame.replace("\"contactRequest\":", "\"contact_\":$contact,\"contactRequest\":")
+}
+
+priv fn recover_after_release(mut e: LocalEngine, lease: Receiver) -> ContactRecovery fails { LocalError } {
+    e.end_receive(lease)?
+    let next = e.begin_receive(lease.session)?
+    e.contact_decision(next, 33)?
+}
+
+priv fn new_decision(mut e: LocalEngine, decision: ContactDecision, linked: bool) -> PendingContactDecision fails { LocalError } {
+    let s = profile_setup(mut e)?
+    let lease = e.begin_receive(s)?
+    let request = e.review_contact_request(lease, decision_event(linked))?
+    e.decide_contact(request, decision)?
+}
+
+test "contact recovery reserves a lost decision across leases and isolates the old handle" {
+    let e = LocalEngine.with_owner(82)
+    let pending = new_decision(mut e, .Accept, true)?
+    let lease = pending.review.receiver
+    let s = lease.session
+    let old = e.contact_decision(lease, 33)?
+    assert old.status() == .AwaitingResult && old.decision() == .Accept
+    assert old.profile_id() == 5 && old.original_contact_id() == .Some(49)
+    assert (try old.contacts_command(e)) is .Err(.PendingWork)
+    assert (try e.abandon_contact_decision(old)) is .Err(.PendingWork)
+    assert pending.command(e)? == "/_accept 33"
+    let review = recover_after_release(mut e, lease)?
+    let r = review.receiver
+    let connected = decision_receipt("contactConnected", decision_contact())
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.register_accepted_contact(pending, connected)) is .Err(.InvalidReceiver)
+    assert (try e.contact_decisions(lease)) is .Err(.InvalidReceiver)
+    assert (try old.contacts_command(e)) is .Err(.InvalidReceiver)
+    assert (try e.contact_decision(r, 32)) is .Err(.UnknownItem)
+    assert e.contact_decisions(r)?.len() == 1 && review.request_id() == 33
+    assert review.contacts_command(e)? == "/_contacts 7"
+    let repeated = e.review_contact_request(r, decision_event(true))?
+    for choice in [ContactDecision.Accept, .Reject] {
+        assert (try e.decide_contact(repeated, choice)) is .Err(.AlreadyExists)
+    }
+    assert (try e.connection_command(s, .Reject { request_id: 33, notify: false })) is .Err(.AlreadyExists)
+    let original = decision_event(true)
+    for bad in [original.replace("synthetic", "changed"), original.replace("contactRequestId\":33", "contactRequestId\":34"),
+        original.replace("agentUserId\":17", "agentUserId\":18"), original.replace("profileId\":37", "profileId\":38"),
+        original.replace("contactId_\":49", "contactId_\":50"), original.replace("00:00:01Z", "00:00:02Z")] {
+        assert bad != original && (try e.review_contact_request(r, bad)) is .Err(_)
+    }
+    let second = original.replace("contactRequestId\":33", "contactRequestId\":34").replace("synthetic", "another")
+    assert (try e.review_contact_request(r, second)) is .Err(.AlreadyExists)
+    assert e.state.chats.is_empty()
+}
+
+test "contact recovery requires explicit linkage without an accepting response and scans the whole list" {
+    let e = LocalEngine.new()
+    let pending = new_decision(mut e, .Accept, true)?
+    let review = recover_after_release(mut e, pending.review.receiver)?
+    let prior = e.state.clone()
+    let linked = decision_contact()
+    let other = contact_entry(50).replace("connId\":11", "connId\":12")
+    for entries in ["", other.clone(), contact_entry(49), linked.replace("ready", "sndReady"), linked.replace("ready", "new"),
+        linked.replace("ready", "failed"), linked.replace("active\"", "rejected\""), linked.replace("chatDeleted\":false", "chatDeleted\":true")] {
+        assert e.reconcile_contact_decision(review, recovery_list(entries))? is .Success(.Unresolved)
+    }
+    let list = recovery_list(linked)
+    for bad in [
+        list.replace("agentUserId\":17", "agentUserId\":18"), list.replace("userContactId\":27", "userContactId\":28"),
+        list.replace("profileId\":5", "profileId\":6"), list.replace("contactRequestId\":33", "contactRequestId\":42"),
+        list.replace("contactId\":49", "contactId\":50").replace("entityId\":49", "entityId\":50"),
+        list.replace("entityId\":49", "other\":49"), list.replace("connType\":\"contact", "connType\":\"member"),
+        list.replace("contactId\":49", "contactId\":49,\"preparedContact\":{}"),
+        list.replace("contacts\":", "contactRequest\":{},\"contacts\":"),
+        recovery_list("$linked,$linked"), recovery_list("$linked,{}"), recovery_list("$linked,${contact_entry(50)}"),
+        decision_receipt("acceptingContactRequest", linked), decision_receipt("contactConnected", linked)
+    ] {
+        assert (try e.reconcile_contact_decision(review, bad)) is .Err(_)
+    }
+    assert e.reconcile_contact_decision(review, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.reconcile_contact_decision(review, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert e.state == prior
+    let good = recovery_list("$other,$linked")
+    let .Success(.Ready { chat, connection_id }) = e.reconcile_contact_decision(review, good)? else { fail LocalError.InvalidItem }
+    assert connection_id == 11 && chat.target == .Direct(49)
+    assert (try e.reconcile_contact_decision(review, good)) is .Err(.StaleSession)
+    assert (try e.abandon_contact_decision(review)) is .Err(.StaleSession)
+    let ready = e.contact_decision(review.receiver, 33)?
+    assert ready.status() is .Ready { contact_id: 49, connection_id: 11 }
+    let unchanged = e.state.clone()
+    assert e.reconcile_contact_decision(ready, good)? is .Success(.Ready { .. })
+    assert unchanged == e.state && (try e.contact_info_command(chat)) is .Err(.Unauthorized)
+}
+
+test "contact recovery preserves an accepting connection and requires both evidence sources for registration" {
+    let e = LocalEngine.new()
+    let pending = new_decision(mut e, .Accept, false)?
+    let accept = decision_receipt("acceptingContactRequest", contact_entry(49).replace("ready", "new"))
+    assert (try e.apply_contact_decision(pending, accept.replace("agentUserId\":17", "agentUserId\":18"))) is .Err(.InvalidProfile)
+    let .Success(.Accepting { chat, .. }) = e.apply_contact_decision(pending, accept)? else { fail LocalError.InvalidItem }
+    let review = recover_after_release(mut e, pending.review.receiver)?
+    assert review.status() is .Accepting { contact_id: 49, connection_id: 11 }
+    let list = recovery_list(contact_entry(49))
+    let connected = decision_receipt("contactConnected", contact_entry(49))
+    assert (try e.register_reconciled_contact(review, chat, list, connected)) is .Err(.InvalidRequest)
+    for bad in [list.replace("connId\":11", "connId\":12"), list.replace("contactId\":49", "contactId\":50").replace("entityId\":49", "entityId\":50")] {
+        assert (try e.reconcile_contact_decision(review, bad)) is .Err(.InvalidItem)
+    }
+    assert e.reconcile_contact_decision(review, list)? is .Success(.Ready { .. })
+    let ready = e.contact_decision(review.receiver, 33)?
+    let before = e.state.clone()
+    for target in [ChatRef.Group(49), .Direct(50), .GroupSupport(49)] {
+        let wrong = LocalChat { session: chat.session, target }
+        assert (try e.register_reconciled_contact(ready, wrong, list, connected)) is .Err(.Unauthorized)
+    }
+    for bad in [connected.replace("connId\":11", "connId\":12"), connected.replace("ready", "sndReady"),
+        connected.replace("contactId\":49", "contactGroupMemberId\":8,\"contactId\":49"),
+        connected.replace("profileId\":5", "profileId\":6"), connected.replace("userContactId\":27", "userContactId\":28"),
+        connected.replace("contactConnected", "contactSndReady"), connected.replace("activeUser\":true", "activeUser\":false")] {
+        assert (try e.register_reconciled_contact(ready, chat, list, bad)) is .Err(_)
+    }
+    assert (try e.register_reconciled_contact(ready, chat, recovery_list(""), connected)) is .Err(.PendingWork)
+    assert before == e.state && e.register_reconciled_contact(ready, chat, list, connected)?
+    assert !e.register_reconciled_contact(ready, chat, list, connected)?
+    assert e.contact_decision(review.receiver, 33)?.status() is .Registered { contact_id: 49, connection_id: 11 }
+    assert e.state.chats.len() == 1 && e.contact_info_command(chat)? == "/_info @49"
+    e.set_available(chat, false)?
+    assert (try e.register_reconciled_contact(ready, chat, list, connected)) is .Err(.Unavailable)
+}
+
+test "contact recovery preserves the reserved connection when a second request competes or tracking ends" {
+    let e = LocalEngine.new()
+    let first = new_decision(mut e, .Accept, false)?
+    let lease = first.review.receiver
+    let second = decision_event(false).replace("contactRequestId\":33", "contactRequestId\":34")
+        .replace("synthetic", "different").replace("profileId\":5", "profileId\":6")
+    let request = e.review_contact_request(lease, second)?
+    let pending = e.decide_contact(request, .Accept)?
+    let accept = decision_receipt("acceptingContactRequest", contact_entry(49))
+    assert e.apply_contact_decision(first, accept)? is .Success(.Accepting { .. })
+    let other = contact_entry(50).replace("profileId\":5", "profileId\":6")
+    let next = decision_receipt("acceptingContactRequest", other)
+    assert (try e.apply_contact_decision(pending, next)) is .Err(.AlreadyExists)
+    let old = recover_after_release(mut e, lease)?
+    let review = e.contact_decision(old.receiver, 34)?
+    let linked = other.replace("contactId\":50", "contactRequestId\":34,\"contactId\":50")
+    assert (try e.reconcile_contact_decision(review, recovery_list(linked))) is .Err(.AlreadyExists)
+    e.abandon_contact_decision(old)?
+    let abandoned = e.contact_decision(old.receiver, 33)?
+    assert abandoned.status() is .AbandonedConnection { contact_id: 49, connection_id: 11 }
+    assert (try e.reconcile_contact_decision(abandoned, recovery_list(contact_entry(49)))) is .Err(.AlreadyExists)
+    assert (try e.reconcile_contact_decision(review, recovery_list(linked))) is .Err(.AlreadyExists)
+    let separate = recovery_list(linked.replace("connId\":11", "connId\":12"))
+    assert e.reconcile_contact_decision(review, separate)? is .Success(.Ready { connection_id: 12, .. })
+    assert e.contact_decisions(old.receiver)?.len() == 2
+    validate_state(e.state)?
+}
+
+test "contact recovery cannot transfer an unbound review to a subsequently observed SDK identity" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    let r = e.begin_receive(s)?
+    let review = e.review_contact_request(r, connection_response("receivedContactRequest", REQUEST_FIELDS))?
+    let pending = e.decide_contact(review, .Accept)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    assert (try pending.command(e)) is .Err(.InvalidProfile)
+    let old = recover_after_release(mut e, r)?
+    assert (try old.contacts_command(e)) is .Err(.InvalidProfile)
+    assert (try e.reconcile_contact_decision(old, recovery_list(decision_contact()))) is .Err(.InvalidProfile)
+    e.abandon_contact_decision(old)?
+    assert e.contact_decision(old.receiver, 33)?.status() == .Abandoned && e.state.chats.is_empty()
+}
+
+test "contact recovery never infers rejection from disappearance or an unrelated response" {
+    for linked in [true, false] {
+        let e = LocalEngine.new()
+        let pending = new_decision(mut e, .Reject, linked)?
+        let review = recover_after_release(mut e, pending.review.receiver)?
+        let receipt = rejection_receipt(linked)
+        assert (try review.contacts_command(e)) is .Err(.InvalidRequest)
+        let before = e.state.clone()
+        for bad in [recovery_list(""), MUTATION_COMMAND_ERROR, MUTATION_API_ERROR, rejection_receipt(!linked),
+            receipt.replace("synthetic", "changed"), receipt.replace("00:00:01Z", "00:00:02Z"),
+            receipt.replace("\"test\"", "\"different\""), receipt.replace("contactRequestId\":33", "contactRequestId\":35"),
+            receipt.replace("agentUserId\":17", "agentUserId\":18"), decision_event(linked)] {
+            assert (try e.reconcile_contact_decision(review, bad)) is .Err(_)
+        }
+        assert before == e.state && e.reconcile_contact_decision(review, receipt)? is .Success(.Rejected)
+        assert e.reconcile_contact_decision(review, receipt)? is .Success(.Rejected)
+        assert e.contact_decision(review.receiver, 33)?.status() == .Rejected && e.state.chats.is_empty()
+        assert (try e.abandon_contact_decision(review)) is .Err(.AlreadyExists)
+    }
+}
+
+test "contact recovery isolates profiles and abandonment leaves a replay guard until explicit user removal" {
+    let e = LocalEngine.new()
+    let pending = new_decision(mut e, .Accept, false)?
+    let lease = pending.review.receiver
+    let review = recover_after_release(mut e, lease)?
+    assert e.reconcile_contact_decision(review, recovery_list(contact_entry(49)))? is .Success(.Unresolved)
+    e.end_receive(review.receiver)?
+    assert (try e.prepare_user_removal(sole_user(e)?, 7, REMOVE_LOCAL)) is .Err(.PendingWork)
+    let r = e.begin_receive(lease.session)?
+    let ready = e.contact_decision(r, 33)?
+    e.abandon_contact_decision(ready)?
+    let repeated = e.review_contact_request(r, decision_event(false))?
+    assert (try e.decide_contact(repeated, .Accept)) is .Err(.AlreadyExists)
+    assert e.contact_decision(r, 33)?.status() == .Abandoned
+    assert (try e.reconcile_contact_decision(ready, recovery_list(decision_contact()))) is .Err(.StaleSession)
+    e.end_receive(r)?
+    let p = e.prepare_user_removal(sole_user(e)?, 7, REMOVE_LOCAL)?
+    let .Verify(receipt) = e.decode_user_removal(p, USER_REMOVED_OK)? else { fail LocalError.InvalidItem }
+    assert e.apply_user_removal(receipt, roster_result(""))? is .None
+    assert e.state.contact_decisions.is_empty()
+    let fresh = new_decision(mut e, .Reject, false)?
+    e.end_receive(fresh.review.receiver)?
+    e.stop()?
+    let s = e.create_profile(8)?
+    let _ = e.start(s, StartOptions {})?
+    let other = e.begin_receive(s)?
+    assert e.contact_decisions(other)?.is_empty()
+    assert (try e.contact_decision(other, 33)) is .Err(.UnknownItem)
+    assert (try e.abandon_contact_decision(ready)) is .Err(.InvalidReceiver)
+}

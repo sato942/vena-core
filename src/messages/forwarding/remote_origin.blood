@@ -1,0 +1,88 @@
+namespace vena_core
+
+/// A received attribution, never a local chat reference. Keep the label for
+/// display and compare the supplied identifiers by digest. No link is opened.
+@derive(Eq, std.Json)
+pub struct RemoteGroupLink {
+    pub chat_name: str
+    pub kind: Option<PublicGroupKind>
+    priv link: str
+    priv public_id: str
+    priv member: Option<str>
+    priv shared: str
+}
+
+pub fn RemoteGroupLink.has_member(report: RemoteGroupLink) -> bool { report.member is .Some(_) }
+
+priv fn remote_origin(origin: Option<DirectAttribution>) -> bool {
+    origin is .Some(.GroupLink(_) | .GroupName(_) | .GroupReference { .. })
+}
+
+priv fn carries_group_link(origin: Option<DirectAttribution>) -> bool {
+    origin is .Some(.GroupLink(_) | .GroupReference { .. })
+}
+
+priv fn check_remote_name(name: str) fails { LocalError } {
+    if name.is_empty() || name.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+}
+
+priv fn validate_remote_link(report: RemoteGroupLink) fails { LocalError } {
+    check_remote_name(report.chat_name)?
+    if !valid_digest(report.link) || !valid_digest(report.public_id) || !valid_digest(report.shared) { fail .InvalidItem }
+    if report.member is .Some(member) && !valid_digest(member) { fail .InvalidItem }
+}
+
+// The core assigns MDRcv to these reports and preserves it when copying.
+// The restricted form has exactly three fields and no group or item ID.
+priv fn read_remote_origin(value: std.json.Value, linked: bool) -> DirectAttribution fails { LocalError } {
+    if nested_label(value, ["msgDir"])? != "rcv" { fail .InvalidItem }
+    let name = nested_label(value, ["chatName"])?
+    check_remote_name(name)?
+    if !linked && value.len() == 3 { return .GroupName(name) }
+    let doc = direct_document(value.encode())?
+    let node = doc.root()
+    if linked {
+        only_fields(node, ["type", "chatName", "msgDir", "groupLink", "publicGroupId", "memberId", "sharedMsgId", "groupType"])?
+    } else {
+        only_fields(node, ["type", "chatName", "msgDir", "groupId", "memberId", "sharedMsgId_", "groupType"])?
+    }
+    let kind: Option<PublicGroupKind> = .None
+    if node.get("groupType") is .Some(_) {
+        kind = .Some(match contact_string(node, "groupType")? {
+            "group" => .Group
+            "channel" => .Channel
+            _ => fail .Unsupported
+        })
+    }
+    let member = shared_id(value, "memberId")?
+    if member is .Some(token) { check_link_token(token) catch { _ => fail .InvalidItem } }
+    if !linked {
+        // The reporting core knew a group but could not find the item.
+        // Bind its number for replay without creating a Vena chat reference.
+        let group = contact_id_field(node, "groupId")?
+        return .GroupReference {
+            chat_name: name, kind, group_fingerprint: file_digest("$group")
+            member_fingerprint: group_shared_fingerprint(member), shared_fingerprint: file_digest(public_token(node, "sharedMsgId_")?)
+        }
+    }
+    .GroupLink(RemoteGroupLink {
+        chat_name: name, kind, link: file_digest(public_token(node, "groupLink")?)
+        public_id: public_group_identity(node)?, member: group_shared_fingerprint(member)
+        shared: file_digest(public_token(node, "sharedMsgId")?)
+    })
+}
+
+// A group sender may lack link permission even when the receiver is an
+// owner. For anonymous channel posts the core applies the owner's role.
+priv fn check_received_link(engine: LocalEngine, chat: LocalChat, row: LocalItem) fails { LocalError } {
+    if !carries_group_link(row.forwarded) { return }
+    let role = match row.direction {
+        .ChannelReceived => GroupRole.Owner
+        .GroupReceived(id) => engine.saved_member(chat, id)?.role
+        _ => fail .Unauthorized
+    }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let settings = group_send_preferences(data)?
+    let doc = direct_document(settings)?
+    if !group_feature_allowed(doc.root(), "simplexLinks", role)? { fail .Unauthorized }
+}

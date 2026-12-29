@@ -1,0 +1,98 @@
+namespace vena_core
+
+priv fn saved_customer(engine: LocalEngine, s: HistorySession) fails { LocalError } {
+    let room = roster_room(s)
+    assert engine.state.chats.len() == 1
+    let .Some(group) = engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert group.display_name == "Room" && group.group_profile is .None
+    let .Some(roster) = engine.state.chats[0].roster else { fail LocalError.InvalidItem }
+    assert roster.members.len() == 1 && roster.metadata_revision == 0
+    assert roster.members[0].fingerprint == file_digest("demo-token-8") && roster.members[0].connection_id == .Some(58)
+    assert (try engine.saved_member(room, 8)) is .Err(.StaleSession)
+    let state = std.json.encode(engine.state)
+    assert !state.contains("demo-creator") && !state.contains("demo-token-8") && !state.contains("acceptingBusinessRequest")
+}
+
+test "business request store review stays transient and registration reopens with the customer and no roster authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-customer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = customer_group()?
+        let accept = customer_accept(info)
+        let joined = customer_join(info, customer_member())
+        let first = LocalStore.open(dir, 345, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let client = first.transaction { mut e => try e.start_dispatch(s) }?
+            let prior = std.sys.Fs.read(path)?
+            let input = delivery_input(client.receiver(), accept, 1)
+            let received = first.receive_event(mut client, input) { _, _ => .Continue }?
+            let .BusinessRequest(review) = received.event.effect() else { fail LocalError.InvalidItem }
+            assert (try first.register_business_request(review, roster_room(s), joined.replace("connected", "left"))) is .Err(_)
+            assert prior == std.sys.Fs.read(path)?
+            first.register_business_request(review, roster_room(s), joined)?
+            saved_customer(first.engine, s)?
+            first.end_receive(client.receiver())?
+            review
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 345, key, .Existing)?
+        defer LocalStore.release(move next)
+        let s = next.transaction { mut e => try startup(mut e) }?
+        let lease = next.transaction { mut e => try e.begin_receive(s) }?
+        saved_customer(next.engine, s)?
+        assert (try next.register_business_request(old, old.chat(), joined)) is .Err(.InvalidReceiver)
+        assert (try next.engine.review_business_request(lease, accept)) is .Err(.AlreadyExists)
+    }
+}
+
+test "business request publication cuts recover both group and customer or neither" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = customer_group()?
+        let accept = customer_accept(info)
+        let joined = customer_join(info, customer_member())
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 346, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try profile_setup(mut e) }?
+                    let lease = store.transaction { mut e => try e.begin_receive(s) }?
+                    let review = store.engine.review_business_request(lease, accept)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.register_business_request(review, roster_room(s), joined)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.register_business_request(review, roster_room(s), joined)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    assert store.engine.state.chats.is_empty()
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 346, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let session = restored.transaction { mut e => try startup(mut e) }?
+                if restored.engine.state.chats.is_empty() { continue }
+                saved_customer(restored.engine, session)?
+                committed += 1
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

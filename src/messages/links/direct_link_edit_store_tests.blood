@@ -1,0 +1,173 @@
+namespace vena_core
+
+test "direct link edit reopens both directions with prior preview identities and rejects mixed layouts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-edits-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 877, key, .Create)?
+        let local = edit_envelope("chatItemUpdated", changed_link(true, "New"))
+        let peer = edit_envelope("chatItemUpdated", changed_link(false, "Next"))
+        let (edit, review, sent, received, state) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try reaction_link_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = store.engine.prepare_link_edit(chat, 8, "look", changed_preview("New"), 0)?
+            let change = store.engine.review_received_link(r, chat, 10, 0)?
+            assert store.apply_edit(p, local)? is .Updated(_)
+            let info = store.engine.prepare_item_info(chat, 8)?
+            let first = link_version(12, "Title")
+            let last = link_version(13, "New")
+            let frame = info_response(changed_link(true, "New"), "$last,$first")
+            assert store.record_item_info(info, frame)? is .Versions(_)
+            assert store.apply_received_edit(change, 0, peer)? is .Updated(_)
+            let snapshot = std.sys.Fs.read(path)?
+            assert store.apply_edit(p, local)? is .Replay(_)
+            assert store.apply_received_edit(change, 0, peer)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == snapshot
+            store.end_receive(r)?
+            (p, change, store.engine.text_versions(chat, 8)?, store.engine.text_versions(chat, 10)?, store.engine.state.clone())
+        }
+        close_clean(move store)?
+        let encoded = std.json.encode(state)
+        assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+        let opened = LocalStore.open(dir, 877, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            assert opened.engine.text_versions(chat, 8)? == sent && sent[1].stamp is .Some(_)
+            assert opened.engine.text_versions(chat, 10)? == received && received[1].stamp is .None
+            assert (try opened.apply_edit(edit, local)) is .Err(.StaleSession)
+            assert (try opened.apply_received_edit(review, 0, peer)) is .Err(.InvalidReceiver)
+            let mark = opened.engine.prepare_delete(chat, [8], .InternalMark, 0)?
+            let result = deletion_response(link_mark(changed_link(true, "New")))
+            assert opened.apply_delete(mark, result)? is .Applied(_)
+            assert (try opened.engine.text_versions(chat, 8)) is .Err(.InvalidItem)
+            let saved = opened.engine.state.chats[locate_chat(opened.engine, chat)?]
+            assert saved.edits.len() == 1 && saved.edits[0].item_id == 10
+        }
+        close_clean(move opened)?
+        let duplicate = state.clone()
+        duplicate.chats[0].edits[0].prior[0].link_preview = sent[0].link_preview.clone()
+        let absent = state.clone()
+        absent.chats[0].edits = []
+        let field = r#""stamp":null,"link_preview":"#
+        for bad in [std.json.encode(duplicate), std.json.encode(absent), encoded.replace(field, r#""stamp":null,"other":"#),
+            encoded.replace(field, r#""stamp":null,"link_preview":{"unknown":true},"other":"#),
+            encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":23")] {
+            assert bad != encoded
+            publish_snapshot(path, 877, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 877, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "direct link edit migrates schema 23 prior text without inferring a preview or losing a stamp" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-version-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(878)
+        let chat = edit_fixture(mut e)?
+        let edit = e.prepare_edit(chat, 8, "after")?
+        let _ = e.apply_edit(edit, edit_response("after"))?
+        let read = e.prepare_item_info(chat, 8)?
+        let first = version_entry(12, "before", "2026-01-01T00:00:00Z")
+        let last = version_entry(13, "after", "2026-01-01T00:00:01Z")
+        let frame = info_response(editable_entry(text_entry(8, "after"), true), "$last,$first")
+        let _ = e.record_item_info(read, frame)?
+        let expected = e.text_versions(chat, 8)?
+        let old = e.state.clone()
+        old.version = 23
+        let mixed = before_caption_media(std.json.encode(old)).replace(r#","display_only":false"#, "")
+        let legacy = mixed.replace(r#""created_at":123},"link_preview":null"#, r#""created_at":123}"#)
+        assert mixed != legacy
+        publish_snapshot(path, 878, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 878, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 878, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 878, key, .Existing)? == LocalError.MigrationRequired
+        assert before == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 878, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let target = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.text_versions(target, 8)? == expected
+            assert migrated.engine.state.version == LOCAL_SCHEMA && expected[1].link_preview is .None
+            let p = migrated.engine.prepare_link_edit(target, 8, "look", changed_preview("New"), 0)?
+            let entry = edited_note(sent_link_entry(8)).replace("fake-8", "sent-ref")
+                .replace("hasLink\":true", "hasLink\":false").replace("Title", "New")
+            assert migrated.apply_edit(p, edit_envelope("chatItemUpdated", entry))? is .Updated(_)
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 878, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let target = text_chat(opened.transaction { mut engine => try startup(mut engine) }?)
+            let versions = opened.engine.text_versions(target, 8)?
+            assert versions.len() == 3 && versions[0].link_preview is .Some(_)
+            assert versions[1] == expected[0] && versions[2] == expected[1]
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "direct link edit interruptions recover the original or complete preview and version history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let local = edit_envelope("chatItemUpdated", changed_link(true, "New"))
+        let peer = edit_envelope("chatItemUpdated", changed_link(false, "New"))
+        for receive in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 879, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try reaction_link_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = store.engine.prepare_link_edit(chat, 8, "look", changed_preview("New"), 0)?
+                        let change = store.engine.review_received_link(r, chat, 10, 0)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        if receive { assert expected.apply_received_edit(change, 0, peer)? is .Updated(_) }
+                        else { assert expected.apply_edit(p, local)? is .Updated(_) }
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = if receive { try store.apply_received_edit(change, 0, peer) }
+                            else { try store.apply_edit(p, local) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && old == store.engine.state
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.apply_edit(p, local)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let recovered = LocalStore.open(".", 879, key, .Existing)?
+                    defer LocalStore.release(move recovered)
+                    if recovered.engine.state.chats == next { committed += 1 }
+                    else { assert recovered.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

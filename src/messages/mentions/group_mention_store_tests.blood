@@ -1,0 +1,152 @@
+namespace vena_core
+
+test "group mentions migrate schema fifteen and bind replay after reopen without storing member tokens or aliases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-mentions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(731)
+        let info = mention_info()?
+        let peers = mention_roster("New Name")
+        let room = peer_setup(mut e, info, peers)?
+        let _ = e.append(room, LocalItem {
+            item_id: 5, created_at: 1, item_ts: 1, direction: .GroupSent, content: .Some(.Text), text: "prior"
+        })?
+        e.state.version = 15
+        let legacy = before_forward_mentions(std.json.encode(e.state))
+        assert !legacy.contains("forward_mentions")
+        publish_snapshot(path, 731, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 731, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        let original = mention_original(info, "New Name")
+        let frame = support_batch(original)
+        let copy = mention_same_copy(info)
+        let reply = support_batch(copy)
+        let first = LocalStore.open(dir, 731, key, .Migrate)?
+        let (old, pending) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            let _ = first.transaction { mut engine => try refresh_support(mut engine, s, info, peers) }?
+            let r = first.transaction { mut engine => try engine.begin_receive(s) }?
+            let event = first.engine.decode_event(r, frame)?
+            assert first.record_group_messages(group, event, FILE_LIMIT)?.inserted == [7]
+            let a = first.engine.group_forward_access(group, group, 1, true, [7], frame)?
+            let p = first.engine.prepare_forward(a, [7], .None, 0)?
+            assert first.apply_forward(a, p, 0, reply)? == .Accepted([22])
+            first.end_receive(r)?
+            (a, p)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 731, key, .Existing)?
+        let (encoded, malformed) = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            assert opened.engine.item(group, 5)?.forward_mentions is .None
+            assert (try opened.apply_forward(old, pending, 0, reply)) is .Err(.StaleSession)
+            assert (try opened.engine.group_forward_access(group, group, 1, true, [7], frame)) is .Err(.Unavailable)
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, peers) }?
+            let a = opened.engine.group_forward_access(group, group, 1, true, [7], frame)?
+            let p = opened.engine.prepare_forward(a, [7], .None, 0)?
+            let saved = std.sys.Fs.read(path)?
+            assert opened.apply_forward(a, p, 0, reply)? == .Replay([22])
+            assert saved == std.sys.Fs.read(path)?
+            let read = opened.engine.prepare_forward_info(group, 22, group, 0)?
+            let detail = origin_read(copy, original, 22, "Hi @'New Name'!")
+            assert opened.engine.decode_forward_info(read, 0, detail)? is .Group { .. }
+            let current = std.json.encode(opened.engine.state)
+            assert !current.contains("private-alias") && !current.contains("demo-token")
+            let i = locate_chat(opened.engine, group)?
+            let invalid = opened.engine.state.clone()
+            for row in mut invalid.chats[i].rows {
+                if row.item_id == 22 { row.forward_mentions = .Some(ForwardMentions { source: "bad", retained: .None }) }
+            }
+            (current, std.json.encode(invalid))
+        }
+        close_clean(move opened)?
+        for bad in [before_forward_mentions(encoded), malformed, encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":15")] {
+            assert bad != encoded
+            publish_snapshot(path, 731, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 731, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "group mentions recover incoming text links and files or a same-room forward across thirty interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let reply = support_batch(mention_same_copy(info))
+        for mode in 0..3 {
+            let forward = mode == 1
+            let incoming = if mode == 2 { group_preview_batch(info) } else { incoming_mention_batch(info) }
+            let frame = incoming.replace("\"displayName\":\"New\"", "\"displayName\":\"New Name\"")
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 732, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let group = first.transaction { mut e => try peer_setup(mut e, info, mention_roster("New Name")) }?
+                        let r = first.transaction { mut e => try e.begin_receive(group.session) }?
+                        let event = first.engine.decode_event(r, frame)?
+                        if forward { let _ = first.record_group_messages(group, event, FILE_LIMIT)? }
+                        let expected = first.engine.clone()
+                        let old = first.engine.state.clone()
+                        let result = if forward {
+                            let a = first.engine.group_forward_access(group, group, 1, true, [7], frame)?
+                            let p = first.engine.prepare_forward(a, [7], .None, 0)?
+                            assert expected.apply_forward(a, p, 0, reply)? == .Accepted([22])
+                            let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                            let .Err(error) = try first.apply_forward(a, p, 0, reply) else { fail LocalError.InvalidStore }
+                            error
+                        } else {
+                            let ids: Vec<i64> = if mode == 2 { [10, 7, 14] } else { [7, 14] }
+                            assert expected.record_group_messages(group, event, FILE_LIMIT)?.inserted == ids
+                            let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                            let .Err(error) = try first.record_group_messages(group, event, FILE_LIMIT) else { fail LocalError.InvalidStore }
+                            error
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match result {
+                            .StoreFailure => {}
+                            .CommitUncertain => {
+                                uncertain += 1
+                                assert (try first.record_group_messages(group, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 732, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let group = roster_room(opened.transaction { mut e => try startup(mut e) }?)
+                    if opened.engine.state.chats == next {
+                        committed += 1
+                        let id: i64 = if forward { 22 } else if mode == 2 { 10 } else { 7 }
+                        if mode == 2 {
+                            assert opened.engine.item(group, 10)?.link_preview is .Some(_)
+                            assert opened.engine.item(group, 7)?.text == "theirs"
+                        }
+                        assert opened.engine.item(group, id)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+                        assert opened.engine.file_transfer(group, 14)?.phase == .Offered
+                    } else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

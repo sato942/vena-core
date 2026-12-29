@@ -1,0 +1,94 @@
+namespace vena_core
+
+test "member chat interruption recovers whole registration, send reservation and acceptance without premature dispatch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let created = peer_creation(info, false)
+        let accepted = acceptance_reply(peer_received(true))
+        for stage in ["create", "send", "accept"] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 917, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let row = chat_peer(stage != "create")
+                        let room = store.transaction { mut e => try peer_setup(mut e, info, row) }?
+                        let s = room.session
+                        let client = store.transaction { mut e => try e.start_dispatch(s) }?
+                        let prior: Option<PendingMemberContact> = .None
+                        let attempt: Option<MemberContactAttempt> = .None
+                        if stage == "create" { prior = .Some(store.begin_member_chat(room, 17, .Create)?) }
+                        else {
+                            let direct = if stage == "send" { peer_direct(false, false) } else { peer_received(false) }
+                            let _ = store.transaction { mut e => try peer_review(mut e, room, direct) }?
+                            if stage == "accept" {
+                                attempt = .Some(store.begin_member_acceptance(mut client, room, 17, text_chat(s))?)
+                            }
+                        }
+                        let previous = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if prior is .Some(request) {
+                            let .Err(reason) = try store.apply_member_chat(request, created) else { fail LocalError.InvalidStore }
+                            reason
+                        } else if attempt is .Some(token) {
+                            let .Err(reason) = try store.apply_member_acceptance(mut client, token, accepted) else {
+                                fail LocalError.InvalidStore
+                            }
+                            assert client.member_contacts[0].phase == .Pending
+                            reason
+                        } else {
+                            let .Err(reason) = try store.begin_member_chat(room, 17, peer_invite(s, .Text("private"))) else {
+                                fail LocalError.InvalidStore
+                            }
+                            reason
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && previous == store.engine.state
+                        if failure == .CommitUncertain {
+                            assert (try store.begin_member_chat(room, 17, .Create)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        } else { assert failure == .StoreFailure }
+                        let _ = store.finish_dispatch(mut client)?
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 917, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let s = restored.transaction { mut e => try startup(mut e) }?
+                    let room = roster_room(s)
+                    let .Some(state) = restored.engine.member_chat_state(room, 17)? else { fail LocalError.InvalidStore }
+                    assert state.refresh && !std.json.encode(restored.engine.state).contains("private")
+                    if stage == "create" {
+                        if state.phase == .Creating {
+                            assert state.contact is .None && restored.engine.state.chats.len() == 1
+                            let _ = restored.engine.saved_roster(room)?
+                        } else {
+                            assert state.phase == .Created && state.contact == .Some(text_chat(s))
+                            assert restored.engine.saved_contact(text_chat(s))?.connection_status == .Some(.New)
+                            assert (try restored.engine.saved_roster(room)) is .Err(.StaleSession)
+                            committed += 1
+                        }
+                    } else if stage == "send" {
+                        assert state.phase is .Created | .Sending
+                        if state.phase == .Sending { committed += 1 }
+                        assert (try restored.begin_member_chat(room, 17, peer_invite(s, .None))) is .Err(_)
+                    } else {
+                        let status = restored.engine.saved_contact(text_chat(s))?.connection_status
+                        if state.phase == .Accepting { assert status == .Some(.Prepared) }
+                        else {
+                            assert state.phase == .Started && status == .Some(.SendReady)
+                            committed += 1
+                        }
+                    }
+                }
+            }
+            assert uncertain > 0 && committed > 0 && committed < 10
+        }
+    }
+}

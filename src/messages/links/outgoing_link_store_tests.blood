@@ -1,0 +1,157 @@
+namespace vena_core
+
+test "outgoing direct link complete and partial replies reopen with a quote and progress and replay without writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for partial in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-sent-link-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let response = direct_link_result(partial)
+            let store = LocalStore.open(dir, 860, key, .Create)?
+            let (old, pending, rows) = {
+                errdefer LocalStore.release(move store)
+                let chat = store.transaction { mut e => try mixed_store_setup(mut e) }?
+                let a = file_access(chat)
+                let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                let p = direct_link_batch(store.engine, a)?
+                let prior = std.sys.Fs.read(path)?
+                assert (try store.apply_messages(a, p, response.replace(PREVIEW, ""))) is .Err(_)
+                assert store.apply_messages(a, p, direct_link_result(true))? == .Incomplete { requested: 3, returned: 2 }
+                assert std.sys.Fs.read(path)? == prior
+                if partial { assert store.reconcile_messages(r, a, p, response, STORE_EVENT)? is .Applied { .. } }
+                else { assert store.apply_messages(a, p, response)? is .Accepted(_) }
+                assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, send_progress(9, 33)) }?
+                let encoded = std.json.encode(store.engine.state)
+                assert !encoded.contains(SAMPLE_URI) && !encoded.contains(PREVIEW) && !encoded.contains("folder/demo.bin")
+                store.end_receive(r)?
+                (a, p, store.engine.history(read_page(chat, .Last(5)))?.items)
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 860, key, .Existing)?
+            {
+                errdefer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                let a = file_access(chat)
+                let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+                let p = direct_link_batch(opened.engine, a)?
+                let saved = std.sys.Fs.read(path)?
+                assert (try opened.apply_messages(old, pending, response)) is .Err(.StaleSession)
+                if partial { assert opened.reconcile_messages(r, a, p, response, STORE_EVENT)? is .Replay { .. } }
+                else { assert opened.apply_messages(a, p, response)? is .Replay(_) }
+                assert (try opened.apply_messages(a, p, response.replace(SAMPLE_URI, "changed"))) is .Err(_)
+                assert saved == std.sys.Fs.read(path)? && opened.engine.history(read_page(chat, .Last(5)))?.items == rows
+                let .Some(preview) = opened.engine.item(chat, 10)?.link_preview else { fail LocalError.InvalidItem }
+                assert preview.has_image() && preview.matches_uri(SAMPLE_URI) && preview.content == .Some(.Video(.Some(19)))
+                assert opened.engine.resolve_direct_quote(chat, 10)? == .Some(7)
+                assert opened.engine.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 9, total: 33 })
+                opened.end_receive(r)?
+            }
+            close_clean(move opened)?
+        }
+    }
+}
+
+test "outgoing direct link restores deadlines and retired identities and rejects altered persisted fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sent-link-time-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = item_batch(timed_sent_link(10))
+        let first = LocalStore.open(dir, 861, key, .Create)?
+        let original = {
+            errdefer LocalStore.release(move first)
+            let chat = text_chat(first.transaction { mut e => try client_fixture(mut e) }?)
+            let a = file_access(chat)
+            let p = first.engine.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(30))?
+            assert first.apply_messages(a, p, frame)? is .Accepted(_)
+            std.json.encode(first.engine.state)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 861, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            assert next.engine.next_direct_expiry(chat)? == .Some(1767225630000000)
+            assert next.expire_direct(chat, 1767225630000000)? == [10]
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 861, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let a = file_access(chat)
+            let p = last.engine.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(30))?
+            assert (try last.apply_messages(a, p, frame)) is .Err(.AlreadyExists)
+            assert (try last.apply_messages(a, p, frame.replace("itemId\":10", "itemId\":13"))) is .Err(.AlreadyExists)
+            assert last.engine.file_jobs(chat)?.is_empty() && last.engine.next_direct_expiry(chat)? is .None
+        }
+        close_clean(move last)?
+        for bad in [original.replace("viewed\":true", "viewed\":false"), original.replace("edit_revision\":0", "edit_revision\":1"),
+            original.replace(file_digest(SAMPLE_URI), "bad"), original.replace("has_link\":true", "has_link\":false")] {
+            assert original != bad
+            publish_snapshot(path, 861, key.expose_bytes(), bad)?
+            let saved = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 861, key, .Existing)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == saved
+        }
+    }
+}
+
+test "outgoing direct link interrupted writes save the complete or reconciled batch atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for partial in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            let response = direct_link_result(partial)
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 862, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                        let a = file_access(chat)
+                        let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = direct_link_batch(first.engine, a)?
+                        let old = first.engine.state.clone()
+                        let expected = first.engine.clone()
+                        if partial { assert expected.reconcile_messages(r, a, p, response, STORE_EVENT)? is .Applied { .. } }
+                        else { assert expected.apply_messages(a, p, response)? is .Accepted(_) }
+                        assert expected.resolve_direct_quote(chat, 10)? == .Some(7) && expected.file_jobs(chat)?.len() == 1
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let fault = if partial {
+                            let .Err(error) = try first.reconcile_messages(r, a, p, response, STORE_EVENT) else { fail LocalError.InvalidStore }
+                            error
+                        } else {
+                            let .Err(error) = try first.apply_messages(a, p, response) else { fail LocalError.InvalidStore }
+                            error
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        if fault == LocalError.CommitUncertain {
+                            uncertain += 1
+                            assert (try first.apply_messages(a, p, response)) is .Err(.CommitUncertain)
+                        } else { assert fault == LocalError.StoreFailure }
+                        first.end_receive(r)?
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 862, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == next { committed += 1 }
+                    else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

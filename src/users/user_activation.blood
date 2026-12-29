@@ -1,0 +1,88 @@
+namespace vena_core
+
+/// A selection is bound to one checked roster, including the target's full
+/// numeric identity. No password or serialized command is retained here.
+pub struct PendingActivation {
+    priv read: UserRead
+    priv target: UserIdentity
+    priv hidden: bool
+    priv next_order: i64
+}
+
+@derive(Eq)
+pub enum ActivationResult {
+    Activated { session: HistorySession, user: UserRecord }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn selection_ready(engine: LocalEngine, read: UserRead) fails { LocalError } {
+    check_user_read(engine, read)?
+    let .Some(id) = read.active else { fail .InvalidProfile }
+    check_running(engine, HistorySession { user_id: id, generation: read.generation, owner: read.owner })?
+    if engine.receiver is .Some(_) { fail .ReceiverBusy }
+    let _ = next_epoch(read.generation)?
+}
+
+pub fn LocalEngine.prepare_activation(engine: LocalEngine, directory: UserDirectory, id: i64) -> PendingActivation fails { LocalError } {
+    selection_ready(engine, directory.read)?
+    for i in 0..directory.identities.len() {
+        let target = directory.identities[i]
+        if target.user_id != id { continue }
+        let hidden = match directory.entries[i] {
+            .Hidden(_) => true
+            .Visible { user, .. } => user.hidden
+        }
+        let next_order = next_active_order(directory)
+        return PendingActivation { read: directory.read.clone(), target, hidden, next_order }
+    }
+    fail .InvalidProfile
+}
+
+/// Sensitive local controller text. The argument is encoded only for this call.
+/// The caller owns authorization and the returned string.
+pub fn PendingActivation.command(pending: PendingActivation, engine: LocalEngine, view_password: Option<str>)
+    -> str fails { LocalError } {
+    selection_ready(engine, pending.read)?
+    let base = "/_user ${pending.target.user_id}"
+    user_command_password(base, pending, view_password)?
+}
+
+priv fn user_command_password(base: str, pending: PendingActivation, view_password: Option<str>) -> str fails { LocalError } {
+    let .Some(password) = view_password else {
+        if pending.hidden && pending.read.active != .Some(pending.target.user_id) { fail .Unauthorized }
+        return base.clone()
+    }
+    if password.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    out.push_str(" ")
+    std.json.push_str_with(mut out, password, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    out.to_str() catch { _ => fail .InvalidRequest }
+}
+
+/// A trusted application supplies the controller's decision. This does not
+/// authenticate a password, import a user or create a second receive lease.
+pub fn LocalEngine.apply_activation(mut engine: LocalEngine, pending: PendingActivation, envelope: str)
+    -> ActivationResult fails { LocalError } {
+    selection_ready(engine, pending.read)?
+    match active_user_response(pending.read, .Some(pending.target.user_id), false, envelope)? {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Absent => fail .InvalidProfile
+        .Active(user) => {
+            if user.identity != pending.target || user.hidden != pending.hidden || user.active_order != pending.next_order {
+                fail .InvalidProfile
+            }
+            let fresh = next_observation(engine.state, user, envelope)?
+            let session = engine.activate(user.identity.user_id)?
+            save_observation(mut engine.state, move fresh)
+            .Activated { session, user }
+        }
+    }
+}
+
+pub fn LocalStore.apply_activation(mut store: LocalStore, pending: PendingActivation, envelope: str)
+    -> ActivationResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_activation(pending, envelope) }?
+}

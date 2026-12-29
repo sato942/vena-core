@@ -1,0 +1,109 @@
+namespace vena_core
+
+/// One explicitly registered private thread. No member tokens or link
+/// material are returned to a list caller.
+@derive(Eq)
+pub struct SupportThread {
+    pub chat: LocalChat
+    pub summary: SupportSummary
+}
+
+pub struct PendingSupportList {
+    priv read: MetadataRead
+    priv name: str
+}
+
+priv fn support_group_index(engine: LocalEngine, group: LocalChat) -> u64 fails { LocalError } {
+    let .Group(id) = group.target else { fail .Unauthorized }
+    let _ = group_writer(engine, group.session)?
+    let _ = require_roster(engine, group)?
+    let .Some(i) = support_index(engine, LocalChat { session: group.session, target: .GroupSupport(id) })? else {
+        fail .Unavailable
+    }
+    if engine.support[i].attention is .None { fail .Unavailable }
+    i
+}
+
+priv fn support_listing(engine: LocalEngine, group: LocalChat) -> u64 fails { LocalError } {
+    let i = support_group_index(engine, group)?
+    let .Some(data) = engine.chat_metadata(group)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if !active_actor(actor.status) || rank(actor.role) < rank(.Moderator) { fail .Unauthorized }
+    i
+}
+
+pub fn LocalEngine.prepare_support_list(engine: LocalEngine, group: LocalChat) -> PendingSupportList fails { LocalError } {
+    let _ = support_listing(engine, group)?
+    PendingSupportList { read: engine.prepare_metadata(group)?, name: raw_link_name(engine, group)? }
+}
+
+pub fn PendingSupportList.command(pending: PendingSupportList, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let _ = support_listing(engine, pending.read.chat)?
+    if pending.name != raw_link_name(engine, pending.read.chat)? { fail .StaleSession }
+    "/member support chats ${pending.name}"
+}
+
+pub fn LocalCommands.prepare_support_list(commands: LocalCommands, engine: LocalEngine, group: LocalChat, text: str)
+    -> PendingSupportList fails { LocalError } {
+    raw_group_scope(commands, engine, group, text)?
+    let pending = engine.prepare_support_list(group)?
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+priv fn support_result_group(engine: LocalEngine, read: MetadataRead, result: std.json.DocNode,
+    own: Option<SupportSummary>, attention: Option<i64>) fails { LocalError } {
+    let identity = group_writer_result(engine, read.chat.session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    match_group_info(read, info)?
+    group_writer_info(identity, info, data)?
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    if support_summary_field(actor)? != own || optional_contact_id(info, "membersRequireAttention")? != attention {
+        fail .StaleSession
+    }
+}
+
+/// The controller lists members with a support chat in unspecified order.
+/// Validate the entire set before disclosing any thread. A changed list
+/// must be independently reviewed through the normal roster operation.
+pub fn PendingSupportList.decode(pending: PendingSupportList, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<Vec<SupportThread>> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let group = pending.read.chat
+    let .Group(id) = group.target else { fail .Unauthorized }
+    let doc = direct_document(envelope)?
+    check_group_envelope(engine, group.session, doc.root())?
+    let result = direct_result(doc.root(), group.session, "memberSupportChats") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let review = engine.support[support_listing(engine, group)?]
+    support_result_group(engine, pending.read, result, review.own, review.attention)?
+    let .Some(members) = result.get("members") else { fail .InvalidItem }
+    if result.len() != 4 || !members.is_array() { fail .InvalidItem }
+    if members.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let expected: u64 = 0
+    for peer in review.peers { if peer.summary is .Some(_) { expected += 1 } }
+    if members.len() != expected { fail .StaleSession }
+    let .Some(roster) = engine.state.chats[require_roster(engine, group)?].roster else { fail .Unavailable }
+    let positions = member_positions(roster)
+    let seen: Map<i64, bool> = Map.new()
+    let threads: Vec<SupportThread> = []
+    let rows = members.elems()
+    while rows.next(members) is .Some(row) {
+        let member = member_record(id, row)?
+        let key = member.member_id
+        let .Some(index) = positions.lookup(key) else { fail .Unauthorized }
+        if seen.contains(key) || roster.members[index] != member { fail .StaleSession }
+        seen.insert(key, true)
+        let .Some(summary) = support_summary_field(row)? else { fail .InvalidItem }
+        if support_peer(review, key)?.summary != .Some(summary) { fail .StaleSession }
+        let chat = LocalChat { session: group.session, target: .MemberSupport { group_id: id, member_id: key } }
+        let _ = locate_chat(engine, chat)?
+        threads.push(SupportThread { chat, summary })
+    }
+    .Success(move threads)
+}

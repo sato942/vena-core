@@ -1,0 +1,540 @@
+namespace vena_core
+
+/// Private, experimental store for disposable profiles on a trusted local volume.
+/// The application owns the directory, unique store ID and key across reopens.
+@derive(Copy, Eq)
+pub enum OpenMode { Create, Existing, Migrate }
+
+/// A single encrypted file covers chat and agent state at a common revision.
+/// All mutable access goes through a transaction while the lock is held.
+pub linear struct LocalStore {
+    priv lock: std.os.Fd
+    priv key: std.crypto.Secret<Vec<u8>>
+    priv path: str
+    priv owner: u64
+    priv engine: LocalEngine
+    priv uncertain: bool
+}
+
+pub linear enum CloseResult {
+    Closed
+    CloseFailed
+    Retry { store: LocalStore, reason: LocalError }
+}
+
+priv const SNAPSHOT_LIMIT: u64 = 16777216
+priv const LOCAL_SCHEMA: u64 = 28
+
+// The first schema predates pending agent work.
+@derive(std.Json)
+priv struct PreviousChat {
+    user_id: i64
+    target: ChatRef
+    attention: Option<i64>
+    available: bool
+    rows: Vec<LocalItem>
+}
+
+@derive(std.Json)
+priv struct PreviousState {
+    version: u64
+    generation: u64
+    users: Vec<i64>
+    active: Option<i64>
+    chats: Vec<PreviousChat>
+}
+
+priv fn migrate_state(text: str) -> LocalState fails { LocalError } {
+    let old = std.json.decode<PreviousState>(text) catch { _ => fail .InvalidStore }
+    let chats: Vec<StoredChat> = []
+    for chat in move old.chats {
+        chats.push(StoredChat {
+            user_id: chat.user_id, target: chat.target, attention: chat.attention
+            available: chat.available, rows: chat.rows
+        })
+    }
+    LocalState { version: LOCAL_SCHEMA, generation: old.generation, users: old.users, active: old.active, chats }
+}
+
+priv fn validate_state(state: LocalState, source_schema: u64 = LOCAL_SCHEMA) fails { LocalError } {
+    if state.version != LOCAL_SCHEMA || state.users.len() > 32 || state.chats.len() > 512 { fail .InvalidStore }
+    if state.active is .Some(id) {
+        if !state.users.contains(id) { fail .InvalidStore }
+    } else if !state.users.is_empty() { fail .InvalidStore }
+    for i in 0..state.users.len() {
+        if state.users[i] < 0 { fail .InvalidStore }
+        for j in 0..i {
+            if state.users[i] == state.users[j] { fail .InvalidStore }
+        }
+    }
+    validate_profiles(state)?
+    validate_contact_decisions(state)?
+    validate_journal(state)?
+    let member_owners: Map<str, bool> = Map.new()
+    for i in 0..state.chats.len() {
+        let chat = state.chats[i]
+        if !state.users.contains(chat.user_id) { fail .InvalidStore }
+        let session = HistorySession { user_id: chat.user_id, generation: state.generation }
+        let req = HistoryRequest { session, target: chat.target, page: .Last(0) }
+        validate_history_request(req) catch { _ => fail .InvalidStore }
+        if chat.metadata is .Some(data) {
+            validate_metadata(chat.target, data) catch { _ => fail .InvalidStore }
+            public_identity(data, roster_identity(state, chat.user_id)) catch { _ => fail .InvalidStore }
+        }
+        if chat.roster is .Some(roster) {
+            validate_roster(chat.user_id, chat.target, chat.metadata, roster) catch { _ => fail .InvalidStore }
+            if roster.channel_generation.unwrap_or(0) > state.generation { fail .InvalidStore }
+            if roster.identity is .Some(_) && roster.identity != roster_identity(state, chat.user_id) { fail .InvalidStore }
+            validate_member_targets(state, roster, mut member_owners) catch { _ => fail .InvalidStore }
+            if roster.links is .Some(links) {
+                if links.generation > state.generation { fail .InvalidStore }
+                validate_link_scope(state, links, roster.revision) catch { _ => fail .InvalidStore }
+            }
+        }
+        for j in 0..i {
+            let earlier_chat = state.chats[j]
+            if earlier_chat.user_id == chat.user_id && earlier_chat.target == chat.target { fail .InvalidStore }
+        }
+        if chat.attention is .Some(n) {
+            if n < 0 || !(chat.target is .MemberSupport { .. }) { fail .InvalidStore }
+        }
+        if chat.sender is .Some(sender) {
+            if !(chat.target is .Direct(_)) { fail .InvalidStore }
+            validate_stored_sender(sender)?
+        }
+        if chat.recipient is .Some(recipient) {
+            if !(chat.target is .Direct(_)) { fail .InvalidStore }
+            validate_stored_recipient(recipient)?
+        }
+        if chat.rows.len() > MAX_CHAT_ROWS || chat.queue.len() > 256 { fail .InvalidStore }
+        validate_edits(chat, source_schema, roster_identity(state, chat.user_id))?
+        let identifiers: Vec<i64> = []
+        if chat.retired_ids.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        if !chat.retired_ids.is_empty() && !(chat.target is .Direct(_) | .Local(_)) { fail .InvalidStore }
+        if chat.target is .Direct(_) {
+            if chat.retired_direct.len() != chat.retired_ids.len() { fail .InvalidStore }
+        } else if !chat.retired_direct.is_empty() { fail .InvalidStore }
+        let retired: Map<str, bool> = Map.new()
+        let legacy = false
+        for entry in chat.retired_direct {
+            if entry is .Legacy { legacy = true }
+            if entry is .Shared(digest) {
+                if !valid_digest(digest) { fail .InvalidStore }
+                retired.insert(digest.clone(), true)
+            }
+        }
+        for id in chat.retired_ids {
+            if id < 0 { fail .InvalidStore }
+            identifiers.push(id)
+        }
+        let authors: Map<i64, str> = Map.new()
+        for j in 0..chat.rows.len() {
+            let row = chat.rows[j]
+            validate_local_item(chat.target, row) catch { _ => fail .InvalidStore }
+            if row.original_unseen && legacy { fail .InvalidStore }
+            if row.original_unseen && row.shared_msg_id is .Some(id) && retired.contains(file_digest(id)) {
+                fail .InvalidStore
+            }
+            if source_schema < 26 && row.original_unseen && group_caption_item(row) { fail .InvalidStore }
+            if row.group_preview_origin is .Some(_) {
+                if source_schema < 28 { fail .InvalidStore }
+                // Edited previews were checked with their full
+                // version logs and original sender above.
+                if !edited_group_preview(row) { check_saved_group_preview(state, chat, row, mut authors)? }
+            }
+            if row.direct_caption_origin is .Some(_) {
+                if source_schema < 27 { fail .InvalidStore }
+                if row.caption_media is .Some(_) { check_saved_direct_caption(state, chat, row, .None)? }
+            }
+            if row.group_edit_origin is .Some(_) && !edited_group_preview(row) &&
+                (!group_caption_item(row) || row.caption_media is .Some(_)) {
+                check_saved_group_edit(state, chat, row, .None, mut authors)?
+            }
+            if row.public_post is .Some(post) {
+                let .Some(data) = chat.metadata else { fail .InvalidStore }
+                check_post_entity(data, post) catch { _ => fail .InvalidStore }
+            }
+            if j > 0 && !earlier(chat.target, chat.rows[j-1], row) { fail .InvalidStore }
+            identifiers.push(row.item_id)
+        }
+        identifiers.sort()
+        for j in 1..identifiers.len() {
+            if identifiers[j] == identifiers[j-1] { fail .InvalidStore }
+        }
+        for j in 0..chat.queue.len() {
+            let work = chat.queue[j]
+            if work.logical_id < 0 || work.body.is_empty() || work.body.len() > 65536 { fail .InvalidStore }
+            if work.source == .Relay {
+                let _ = read_receipt(work) catch { _ => fail .InvalidStore }
+            }
+            for k in 0..j {
+                let other = chat.queue[k]
+                if work.logical_id == other.logical_id && work.side == other.side { fail .InvalidStore }
+            }
+        }
+    }
+}
+
+priv fn read_snapshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { LocalError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail .StoreFailure
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let length = std.sys.Fs.size(file) catch { _ => fail .StoreFailure }
+    if length < 28 || length > SNAPSHOT_LIMIT { fail .InvalidStore }
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    while bytes.len() < length {
+        let got = std.sys.Fs.read_at(file, bytes.len(), length - bytes.len(), mut bytes) catch { _ => fail .StoreFailure }
+        if got == 0 { fail .InvalidStore }
+    }
+    .Some(bytes.into_vec())
+}
+
+// The schema 10 through 14 additions are top-level fields on the two projections.
+// During migration, require their absence and check every older field.
+priv fn projection_layout(expected: std.json.Value, actual: std.json.Value, schema: u64, added: Vec<str>) -> bool {
+    if schema >= LOCAL_SCHEMA || added.is_empty() { return same_fields(expected, actual) }
+    let .Object { keys, values } = expected else { return false }
+    if !actual.is_object() || actual.len() + added.len() != keys.len() { return false }
+    for i in 0..keys.len() {
+        if added.contains(keys[i]) { continue }
+        let .Ok(field) = try actual.get(keys[i]) else { return false }
+        if !same_fields(values[i], field) { return false }
+    }
+    true
+}
+
+// The decoder supplies defaults for omitted fields and ignores unknown ones.
+// A migration must never invent an empty queue or discard newer work.
+priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { LocalError } {
+    check_decision_layout(root, schema)?
+    let .Some(users) = root.get("users") else { fail .InvalidStore }
+    let .Some(chats) = root.get("chats") else { fail .InvalidStore }
+    if !users.is_array() || users.len() > 32 || !chats.is_array() || chats.len() > 512 { fail .InvalidStore }
+    if schema >= 8 {
+        let .Some(profiles) = root.get("profiles") else { fail .InvalidStore }
+        if !profiles.is_array() || profiles.len() > users.len() { fail .InvalidStore }
+        let rows = profiles.elems()
+        while rows.next(profiles) is .Some(row) {
+            let decoded = std.json.decode<ProfileSnapshot>(row.to_value().encode()) catch { _ => fail .InvalidStore }
+            let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+            if !same_fields(expected.to_value(), row.to_value()) { fail .InvalidStore }
+        }
+    } else if root.get("profiles") is .Some(_) { fail .InvalidStore }
+    let entries = chats.elems()
+    while entries.next(chats) is .Some(chat) {
+        let .Some(rows) = chat.get("rows") else { fail .InvalidStore }
+        if !rows.is_array() || rows.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        if schema >= 8 {
+            let .Some(data) = chat.get("metadata") else { fail .InvalidStore }
+            if !data.is_null() {
+                let decoded = std.json.decode<ChatMetadata>(data.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                let added: Vec<str> = []
+                if schema < 10 { added.push("invitation") }
+                if schema < 11 { added.push("group_profile") }
+                if schema < 14 { added.push("public_group") }
+                if !projection_layout(expected.to_value(), data.to_value(), schema, added) { fail .InvalidStore }
+            }
+        } else if chat.get("metadata") is .Some(_) { fail .InvalidStore }
+        if schema >= 9 {
+            let .Some(data) = chat.get("roster") else { fail .InvalidStore }
+            if !data.is_null() {
+                for field in ["members", "retired"] {
+                    let .Some(list) = data.get(field) else { fail .InvalidStore }
+                    if !list.is_array() || list.len() > MAX_GROUP_MEMBERS { fail .InvalidStore }
+                }
+                if schema >= 10 {
+                    for field in ["versions", "sent"] {
+                        let .Some(list) = data.get(field) else { fail .InvalidStore }
+                        if !list.is_array() || list.len() > MAX_GROUP_MEMBERS { fail .InvalidStore }
+                    }
+                }
+                if schema >= 12 {
+                    let .Some(links) = data.get("links") else { fail .InvalidStore }
+                    if !links.is_null() {
+                        let .Some(list) = links.get("retired") else { fail .InvalidStore }
+                        if !list.is_array() || list.len() > MAX_GROUP_MEMBERS { fail .InvalidStore }
+                    }
+                }
+                if schema >= 13 {
+                    let .Some(entries) = data.get("member_chats") else { fail .InvalidStore }
+                    if !entries.is_array() || entries.len() > MAX_GROUP_MEMBERS { fail .InvalidStore }
+                }
+                let decoded = std.json.decode<StoredRoster>(data.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                let added: Vec<str> = if schema < 10 { ["versions", "sent", "host"] } else { [] }
+                if schema < 12 { added.push("links") }
+                if schema < 13 { added.push("member_chats") }
+                if schema < 14 { added.push("channel_generation") }
+                if !projection_layout(expected.to_value(), data.to_value(), schema, added) {
+                    fail .InvalidStore
+                }
+            }
+        } else if chat.get("roster") is .Some(_) { fail .InvalidStore }
+        if schema >= 5 {
+            let .Some(retired) = chat.get("retired_ids") else { fail .InvalidStore }
+            if !retired.is_array() || retired.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        } else if chat.get("retired_ids") is .Some(_) { fail .InvalidStore }
+        if schema >= 21 {
+            let .Some(identities) = chat.get("retired_direct") else { fail .InvalidStore }
+            if !identities.is_array() || identities.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+            let entries = identities.elems()
+            while entries.next(identities) is .Some(entry) {
+                let decoded = std.json.decode<RetiredDirect>(entry.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                if !same_fields(expected.to_value(), entry.to_value()) { fail .InvalidStore }
+            }
+        } else if chat.get("retired_direct") is .Some(_) { fail .InvalidStore }
+        if schema >= 6 {
+            let .Some(files) = chat.get("files") else { fail .InvalidStore }
+            let .Some(retired) = chat.get("retired_files") else { fail .InvalidStore }
+            if !files.is_array() || files.len() > MAX_FILE_JOBS || !retired.is_array() || retired.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+            let jobs = files.elems()
+            while jobs.next(files) is .Some(job) {
+                for field in ["item_id", "file_id", "name", "size", "protocol", "kind", "duration", "phase", "cancel_pending",
+                    "progress", "descriptor", "warning", "preview_hash", "path_hash"] {
+                    if job.get(field) is .None { fail .InvalidStore }
+                }
+            }
+        } else if chat.get("files") is .Some(_) || chat.get("retired_files") is .Some(_) { fail .InvalidStore }
+        if schema >= 7 {
+            let .Some(edits) = chat.get("edits") else { fail .InvalidStore }
+            if !edits.is_array() || edits.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+            check_saved_versions(edits, schema)?
+        } else if chat.get("edits") is .Some(_) { fail .InvalidStore }
+        // Check versioned fields before the derived decoder can fill in defaults.
+        let records = rows.elems()
+        while records.next(rows) is .Some(row) {
+            if (row.get("forwarded") is .Some(_)) != (schema >= 7) { fail .InvalidStore }
+            if (row.get("received_quote") is .Some(_)) != (schema >= 7) { fail .InvalidStore }
+            if (row.get("forward_anchor") is .Some(_)) != (schema >= 7) { fail .InvalidStore }
+            if (row.get("forward_media") is .Some(_)) != (schema >= 15) { fail .InvalidStore }
+            if (row.get("forward_mentions") is .Some(_)) != (schema >= 16) { fail .InvalidStore }
+            if (row.get("public_post") is .Some(_)) != (schema >= 17) { fail .InvalidStore }
+            if (row.get("group_edit_origin") is .Some(_)) != (schema >= 19) { fail .InvalidStore }
+            if (row.get("original_unseen") is .Some(_)) != (schema >= 21) { fail .InvalidStore }
+            if (row.get("link_preview") is .Some(_)) != (schema >= 22) { fail .InvalidStore }
+            if (row.get("caption_media") is .Some(_)) != (schema >= 26) { fail .InvalidStore }
+            if (row.get("direct_caption_origin") is .Some(_)) != (schema >= 27) { fail .InvalidStore }
+            if (row.get("group_preview_origin") is .Some(_)) != (schema >= 28) { fail .InvalidStore }
+            if row.get("caption_media") is .Some(media) && !media.is_null() {
+                if !media.is_object() || media.len() != 3 || media.get("kind") is .None ||
+                    media.get("duration") is .None || media.get("preview_hash") is .None { fail .InvalidStore }
+            }
+            if row.get("link_preview") is .Some(preview) && !preview.is_null() {
+                if schema < 25 && row.get("original_unseen") is .Some(unseen) && unseen.as_bool() == .Some(true) {
+                    fail .InvalidStore
+                }
+                if schema < 24 {
+                    let .Some(revision) = row.get("edit_revision") else { fail .InvalidStore }
+                    if revision.as_u64() != .Some(0) { fail .InvalidStore }
+                }
+                check_saved_link(preview)?
+            }
+            if row.get("forwarded") is .Some(origin) && !origin.is_null() {
+                let source = std.json.decode<DirectAttribution>(origin.to_value().encode()) catch { _ => fail .InvalidStore }
+                if source is .PublicGroup { .. } | .GroupLink(_) | .GroupName(_) | .GroupReference { .. } {
+                    let introduced: u64 = if source is .PublicGroup { .. } { 17 } else { 18 }
+                    if schema < introduced { fail .InvalidStore }
+                    let expected = std.json.Doc.parse(std.json.encode(source)) catch { _ => fail .InvalidStore }
+                    if !same_fields(expected.to_value(), origin.to_value()) { fail .InvalidStore }
+                }
+            }
+            if row.get("public_post") is .Some(post) && !post.is_null() {
+                let decoded = std.json.decode<PublicPost>(post.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                if !same_fields(expected.to_value(), post.to_value()) { fail .InvalidStore }
+            }
+            if row.get("forward_mentions") is .Some(proof) && !proof.is_null() {
+                if !proof.is_object() || proof.len() != 2 || proof.get("source") is .None ||
+                    proof.get("retained") is .None { fail .InvalidStore }
+            }
+            if row.get("forward_media") is .Some(media) && !media.is_null() {
+                let value = std.json.decode<ForwardMedia>(media.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(value)) catch { _ => fail .InvalidStore }
+                if !same_fields(expected.to_value(), media.to_value()) { fail .InvalidStore }
+            }
+            if row.get("quote") is .Some(quote) && !quote.is_null() {
+                if (quote.get("media") is .Some(_)) != (schema >= 7) { fail .InvalidStore }
+                check_saved_quote_link(quote, schema, false)?
+            }
+            if row.get("received_quote") is .Some(quote) && !quote.is_null() {
+                check_saved_quote_link(quote, schema, true)?
+            }
+            for field in ["quote", "shared_msg_id", "editable", "edit_revision"] {
+                if (row.get(field) is .Some(_)) != (schema >= 4) { fail .InvalidStore }
+            }
+            for field in ["deleted_at", "reactions", "reaction_revision", "last_reaction_at", "timer"] {
+                if (row.get(field) is .Some(_)) != (schema >= 5) { fail .InvalidStore }
+            }
+        }
+        let .Some(available) = chat.get("available") else { fail .InvalidStore }
+        if available.as_bool() is .None { fail .InvalidStore }
+        if schema < 3 && (chat.get("sender") is .Some(_) || chat.get("recipient") is .Some(_)) {
+            fail .InvalidStore
+        }
+        if schema == 1 {
+            if chat.get("queue") is .Some(_) { fail .InvalidStore }
+        } else {
+            let .Some(queue) = chat.get("queue") else { fail .InvalidStore }
+            if !queue.is_array() || queue.len() > 256 { fail .InvalidStore }
+            let jobs = queue.elems()
+            while jobs.next(queue) is .Some(job) {
+                // Early schema 3 used the same bytes for two sources. Recover
+                // ordinary work, but never infer relay authority from a prefix.
+                if schema == 2 && job.get("source") is .Some(_) { fail .InvalidStore }
+                if schema >= 4 && job.get("source") is .None { fail .InvalidStore }
+                if schema == 3 && job.get("source") is .None {
+                    let old = std.json.decode<PendingItem>(job.to_value().encode()) catch { _ => fail .InvalidStore }
+                    if old.body.len() >= 4 && (std.crypto.ct_eq(old.body[0..4], "MSG1") ||
+                        std.crypto.ct_eq(old.body[0..4], "ACK1")) { fail .InvalidStore }
+                }
+            }
+        }
+    }
+}
+
+priv fn open_snapshot(data: [u8], owner: u64, key: [u8], mode: OpenMode) -> LocalState fails { LocalError } {
+    if data.len < 28 || data.len > SNAPSHOT_LIMIT { fail .InvalidStore }
+    let clear = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut clear)
+    std.crypto.aes_gcm_open(key, data[0..12], "vena_core/local/$owner", data[12..data.len], mut clear) catch {
+        _ => fail .Authentication
+    }
+    let plain = clear.to_str() catch { _ => fail .InvalidStore }
+    defer std.text.zeroize(mut plain)
+    let doc = std.json.Doc.parse_with(plain, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
+        _ => fail .InvalidStore
+    }
+    let root = doc.root()
+    check_keys(root) catch { _ => fail .InvalidStore }
+    let .Some(version) = root.get("version") else { fail .InvalidStore }
+    let .Some(schema) = version.as_u64() else { fail .InvalidStore }
+    if schema == 0 { fail .InvalidStore }
+    if schema > LOCAL_SCHEMA { fail .NewerSchema }
+    if schema < LOCAL_SCHEMA && mode != .Migrate { fail .MigrationRequired }
+    check_snapshot_fields(root, schema)?
+    let state = if schema == 1 { migrate_state(plain)? } else {
+        let decoded = std.json.decode<LocalState>(plain) catch { _ => fail .InvalidStore }
+        if schema < 21 {
+            for chat in mut decoded.chats {
+                if chat.target is .Direct(_) {
+                    for _ in 0..chat.retired_ids.len() { chat.retired_direct.push(.Legacy) }
+                }
+            }
+        }
+        decoded.version = LOCAL_SCHEMA
+        decoded
+    }
+    validate_state(state, schema)?
+    state
+}
+
+priv fn publish_snapshot(path: str, owner: u64, key: [u8], plain: str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if plain.len() > SNAPSHOT_LIMIT - 28 { fail .LimitExceeded }
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail .StoreFailure }
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key, nonce, "vena_core/local/$owner", plain, mut sealed) catch { _ => fail .StoreFailure }
+    let stage = std.sys.AtomicFile.create(path, 384) catch { _ => fail .StoreFailure }
+    stage.write_all(sealed) catch {
+        std.sys.IoError { .. } => {
+            stage.abort()
+            fail .StoreFailure
+        }
+    }
+    stage.commit_durable_staged(.Stable) catch {
+        // An interrupted rename can leave the new name visible on recovery.
+        // Require a reopen before any further write from this owner.
+        std.sys.AtomicCommitError.Rename(_) => fail .CommitUncertain
+        std.sys.AtomicCommitError.SyncDir(_) => fail .CommitUncertain
+        _ => fail .StoreFailure
+    }
+}
+
+priv fn save_state(path: str, owner: u64, key: [u8], state: LocalState) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let plain = std.json.encode(state)
+    defer std.text.zeroize(mut plain)
+    publish_snapshot(path, owner, key, plain)?
+}
+
+/// Opening never creates a missing database unless explicitly requested.
+/// On every reopen persist a new generation before handing out a session.
+pub fn LocalStore.open(directory: str, owner: u64, key: std.crypto.Secret<Vec<u8>>, mode: OpenMode) -> LocalStore
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if directory.is_empty() || key.expose_bytes().len != 32 { fail .InvalidRequest }
+    let path = "$directory/vena.snapshot"
+    let lock = std.sys.Fs.open("$directory/vena.owner", .ReadWriteCreateNoFollow) catch { _ => fail .StoreFailure }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .StoreBusy
+        _ => fail .StoreFailure
+    }
+    let engine = LocalEngine.with_owner(owner)
+    match read_snapshot(path)? {
+        .None => if mode != .Create { fail .StoreMissing }
+        .Some(data) => {
+            if mode == .Create { fail .AlreadyExists }
+            engine.state = open_snapshot(data, owner, key.expose_bytes(), mode)?
+            engine.state.generation = next_epoch(engine.state.generation)?
+        }
+    }
+    save_state(path, owner, key.expose_bytes(), engine.state)?
+    let material = key.expose_bytes().to_vec()
+    LocalStore { lock, key: std.crypto.Secret.new(move material), path, owner, engine, uncertain: false }
+}
+
+/// Changes and results become visible together after authenticated publication.
+/// Callback failures discard the candidate, including queued events and work.
+pub fn LocalStore.transaction<T>(mut store: LocalStore, body: (mut LocalEngine) -> Result<T, LocalError> from { body }) -> T
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let candidate = store.engine.clone()
+    let result = body(mut candidate)?
+    if candidate.closed { fail .Closed }
+    if candidate.owner != .Some(store.owner) || candidate.state.generation < store.engine.state.generation { fail .StaleSession }
+    if candidate.state != store.engine.state {
+        validate_state(candidate.state)?
+        save_state(store.path, store.owner, store.key.expose_bytes(), candidate.state) catch {
+            LocalError.CommitUncertain => {
+                store.uncertain = true
+                fail .CommitUncertain
+            }
+            _ => ?
+        }
+    }
+    store.engine = candidate
+    result
+}
+
+/// Leases are transient. Let a poller finish even when writes are suspended
+/// after an uncertain commit and a reopen is mandatory.
+pub fn LocalStore.end_receive(mut store: LocalStore, handle: Receiver) fails { LocalError } {
+    store.engine.end_receive(handle)?
+}
+
+/// A poller still holding its lease keeps the owner and key alive for retry.
+pub fn LocalStore.close(move store: LocalStore) -> CloseResult needs { std.sys.Fs } {
+    let owner = move store
+    let stopped = try owner.engine.stop()
+    if stopped is .Err(reason) {
+        return .Retry { store: move owner, reason }
+    }
+    if (try std.sys.Fs.lock(owner.lock, .Unlock)) is .Err(_) {
+        return .Retry { store: move owner, reason: .StoreFailure }
+    }
+    let LocalStore { lock, key, .. } = move owner
+    key.wipe()
+    if (try std.sys.Fs.close(move lock)) is .Err(_) { return .CloseFailed }
+    .Closed
+}
+
+/// Emergency cleanup after an abort. Every successful transaction is already
+/// committed. No further commands are executed during cleanup.
+pub fn LocalStore.release(move store: LocalStore) needs { std.sys.Fs } {
+    let LocalStore { lock, key, .. } = move store
+    key.wipe()
+    std.sys.Fs.close_quiet(move lock)
+}

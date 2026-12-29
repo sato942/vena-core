@@ -1,0 +1,395 @@
+namespace vena_core
+
+// These permissions intentionally disagree in the two directions.
+priv fn caption_card(allowed: bool = true) -> str {
+    let card = if allowed { reaction_metadata("always", "no", false, true) }
+        else { reaction_metadata("no", "always", true, false) }
+    let mine = if allowed { "always" } else { "no" }
+    card.replace("\"reactions\":", "\"voice\":")
+        .replace("\"type\":\"user\"", "\"type\":\"contact\"")
+        .replace("\"userPreferences\":{", "\"userPreferences\":{\"voice\":{\"allow\":\"$mine\"},")
+}
+
+priv fn caption_envelope(frame: str) -> str {
+    missing_card(frame).replace(metadata_direct(30, ""), caption_card())
+}
+
+priv fn missing_caption_setup(mut e: LocalEngine) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(profile_setup(mut e)?)
+    e.register(chat, .None)?
+    let card = caption_card()
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    (chat, e.begin_receive(chat.session)?)
+}
+
+priv fn direct_update_media(kind: MsgContentTag, text: str, offer: bool = false) -> str {
+    let id = media_info_id(kind)
+    let raw = linked_media(incoming_media_entry(id, id + 90, kind), id).replace("caption", text)
+    if kind == .Voice && text.is_empty() { raw = raw.replace("voice message (01:05); ", "voice message (01:05)") }
+    if offer { edited_note(raw) } else { caption_without_file(raw, id) }
+}
+
+priv fn caption_update_event(entry: str) -> str {
+    caption_envelope(edit_envelope("chatItemUpdated", entry))
+}
+
+priv fn caption_one(entry: str, text: str) -> str {
+    caption_envelope(info_response(entry, note_version(16, text, "2026-01-01T00:00:00Z")))
+}
+
+test "missing direct caption accepts each recreated medium without a transfer and checks later changes and delayed history" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = direct_update_media(kind, "caption")
+        let event = caption_update_event(entry)
+        let body = if kind == .Voice { "voice message (01:05); caption" } else { "caption" }
+        let detail = caption_one(entry, body)
+        let p = e.prepare_missing_direct_edit(r, chat, 0, event)?
+        let line = "/_get item info @42 $id"
+        let raw = e.local_commands(r)?.prepare_missing_direct_edit(e, chat, 0, event, line)?
+        assert p.command_at(e, 0)? == line
+        let .Success(.Inserted(row)) = e.record_missing_direct_edit(raw, 0, detail)? else { fail LocalError.InvalidItem }
+        assert row.original_unseen && row.unread && row.edit_revision == 1 && row.direct_caption_origin is .Some(_)
+        assert row.text == body && !row.editable && row.content == .Some(kind) && row.caption_media is .Some(_)
+        assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+        assert (try check_receipt(e, r, chat, id, .Approve)) is .Err(_)
+        assert (try e.prepare_direct_caption(chat, id, "mine", .File, 1)) is .Err(.Unauthorized)
+        let saved = e.state.clone()
+        let read = e.prepare_item_info(chat, id)?
+        assert e.record_item_info(read, detail)? is .Versions(_)
+        assert e.record_missing_direct_edit(p, 1, detail)? is .Success(.Replay(_))
+        assert saved == e.state
+        let second = direct_update_media(kind, "second")
+        let next = caption_update_event(second)
+        let change = e.review_received_caption(r, chat, id, 1)?
+        let check = e.prepare_received_edit_check(change, 2, next)?
+        let history = caption_envelope(displayed_captions(second, kind, "second"))
+        assert e.record_received_edit_check(check, 3, history)? is .Success(.Updated(_))
+        let now = e.review_received_caption(r, chat, id, 4)?
+        let late = e.prepare_received_edit_check(now, 4, event)?
+        assert e.record_received_edit_check(late, 5, history)? is .Success(.Superseded(_))
+        let blank = caption_update_event(direct_update_media(kind, ""))
+        assert e.apply_received_edit(now, 6, blank)? is .Updated(_)
+        assert e.apply_received_edit(now, 7, blank)? is .Replay(_)
+        assert (try e.record_missing_direct_edit(p, 8, detail)) is .Err(.AlreadyExists)
+        let versions = e.text_versions(chat, id)?
+        assert versions.len() == 3 && versions[2].text == body && versions[2].revision == 1
+        assert versions[2].stamp is .Some(VersionStamp { version_id: 16, .. }) && !versions[2].display_only
+        assert e.item(chat, id)?.caption_media == row.caption_media && e.file_jobs(chat)?.is_empty()
+    }
+    assert !std.json.encode(e.state).contains(PREVIEW)
+    validate_state(e.state)?
+}
+
+test "missing direct caption rejects substituted accounts connections flags previews durations and added files" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = direct_update_media(.Video, "new")
+    let event = caption_update_event(entry)
+    let detail = caption_one(entry, "new")
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: 4 }
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, event, .Some(small))) is .Err(.LimitExceeded)
+    let p = e.prepare_missing_direct_edit(r, chat, 0, event)?
+    let before = e.state.clone()
+    for bad in [detail.replace(PREVIEW, "data:image/jpeg;base64,/9j/"), detail.replace("duration\":20", "duration\":25"),
+        detail.replace("connId\":11", "connId\":12"), detail.replace("profileId\":5", "profileId\":9"),
+        detail.replace("agentUserId\":17", "agentUserId\":19"), detail.replace("file-13", "other"),
+        detail.replace("itemEdited\":true", "itemEdited\":false"), detail.replace("rcvNew", "rcvRead"),
+        detail.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true"),
+        detail.replace("userMention\":false", "userMention\":true"),
+        detail.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unexpected\"]"),
+        caption_one(direct_update_media(.Video, "new", true), "new"),
+        caption_one(quoted_file_entry(entry, SOURCE_QUOTE), "new")] {
+        assert bad != detail && (try e.record_missing_direct_edit(p, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.record_missing_direct_edit(p, 1, detail)? is .Success(.Inserted(_))
+    let change = e.review_received_caption(r, chat, 13, 2)?
+    let info = e.prepare_item_info(chat, 13)?
+    let later = caption_update_event(direct_update_media(.Video, "later"))
+    let other = caption_update_event(direct_update_media(.Video, "later", true))
+    let saved = e.state.clone()
+    for bad in [other, later.replace(PREVIEW, "data:image/jpeg;base64,/9j/"), later.replace("duration\":20", "duration\":25"),
+        later.replace("connId\":11", "connId\":12"), later.replace("agentUserId\":17", "agentUserId\":18")] {
+        assert (try e.apply_received_edit(change, 3, bad)) is .Err(_)
+    }
+    assert (try e.record_item_info(info, detail.replace("connId\":11", "connId\":12"))) is .Err(_)
+    assert e.state == saved
+    e.end_receive(r)?
+    assert (try e.apply_received_edit(change, 4, later)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "missing direct caption checks voice for the contact in saved and supplied preferences and preserves display durations" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = direct_update_media(.Voice, "")
+    let event = caption_update_event(entry)
+    let flip = event.replace(caption_card(), caption_card(false))
+    let pending = e.prepare_missing_direct_edit(r, chat, 0, event)?
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, flip)) is .Err(.Unauthorized)
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, missing_card(edit_envelope("chatItemUpdated", entry)))) is .Err(.Unavailable)
+    let old = note_version(16, "voice message (01:05); one", "2026-01-01T00:00:00Z")
+    let recent = note_version(19, "voice message (01:05)", "2026-01-01T00:00:01Z")
+    let reply = caption_envelope(info_response(entry, "$recent,$old"))
+    let rich = note_media_version(16, .Voice, "one", "2026-01-01T00:00:00Z")
+    for bad in [reply.replace(caption_card(), caption_card(false)), reply.replace(old, old.replace("01:05", "01:06")),
+        reply.replace(old, old.replace("; one", "; ")), reply.replace(old, rich.replace("65", "66"))] {
+        assert bad != reply && (try e.record_missing_direct_edit(pending, 0, bad)) is .Err(_)
+    }
+    let f = e.clone()
+    let denied = caption_card(false)
+    record_initial(mut f, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$denied"))?
+    assert (try pending.command_at(f, 0)) is .Err(.StaleSession)
+    assert (try f.prepare_missing_direct_edit(r, chat, 0, event)) is .Err(.Unauthorized)
+    assert e.record_missing_direct_edit(pending, 1, reply)? is .Success(.Inserted(_))
+    assert e.record_missing_direct_edit(pending, 2, reply.replace(old, rich))? is .Success(.Replay(_))
+    let review = e.review_received_caption(r, chat, 14, 3)?
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$denied"))?
+    assert (try e.apply_received_edit(review, 4, event)) is .Err(.StaleSession)
+    assert (try e.review_received_caption(r, chat, 14, 4)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+test "missing direct caption accepts four genuine invitations only with explicit limits and two matching observations" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = direct_update_media(kind, "second", true)
+        let event = caption_update_event(entry)
+        let detail = caption_envelope(displayed_captions(entry, kind, "second"))
+        let line = "/_get item info @42 $id"
+        assert (try e.prepare_missing_direct_edit(r, chat, 0, event)) is .Err(.Unsupported)
+        let small = AttachmentLimits { max_bytes: 32 }
+        assert (try e.prepare_missing_direct_edit(r, chat, 0, event, .Some(small))) is .Err(.LimitExceeded)
+        let p = e.local_commands(r)?.prepare_missing_direct_edit(e, chat, 0, event, line, .Some(FILE_LIMIT))?
+        let display = if kind == .Voice { "voice message (01:05); second" } else { "second" }
+        let old = e.state.clone()
+        for bad in [caption_one(entry, display), detail.replace("demo.bin", "other.bin"),
+            detail.replace("fileSize\":33", "fileSize\":28"), detail.replace("rcvInvitation", "rcvComplete"),
+            detail.replace("fileProtocol\":", "fileProhibited\":{},\"fileProtocol\":"),
+            detail.replace("fileProtocol\":", "fileSource\":{\"filePath\":\"some/path\"},\"fileProtocol\":"),
+            detail.replace("XFTP", "SMP"), detail.replace("fileId\":", "fileId\":9"),
+            detail.replace("fileProtocol\":", "fileExpires\":\"2026-01-02T00:00:00Z\",\"fileProtocol\":"),
+            caption_envelope(displayed_captions(direct_update_media(kind, "second"), kind, "second"))] {
+            assert bad != detail && (try e.record_missing_direct_edit(p, 0, bad)) is .Err(_)
+        }
+        assert e.state == old
+        let with_server = detail.replace("fileXftpServers\":[]", "fileXftpServers\":[\"server.invalid\"]")
+        let .Success(.Inserted(row)) = e.record_missing_direct_edit(p, 1, with_server)? else { fail LocalError.InvalidItem }
+        assert row.original_unseen && row.caption_media is .None && row.edit_revision == 2 && requires_file_job(row)
+        let job = e.file_transfer(chat, id)?
+        assert job.file_id == id + 90 && job.phase == .Offered && job.path_hash is .None && job.kind == kind
+        assert e.record_missing_direct_edit(p, 2, with_server)? is .Success(.Replay(_))
+        let read = e.prepare_item_info(chat, id)?
+        assert e.record_item_info(read, caption_envelope(caption_info(entry, kind, "second")))? is .Versions(_)
+        let change = e.review_received_caption(r, chat, id, 2)?
+        let later = caption_update_event(direct_update_media(kind, "third", true))
+        assert e.apply_received_edit(change, 2, later)? is .Updated(_)
+        assert e.file_transfer(chat, id)? == job && e.text_versions(chat, id)?.len() == 3
+        assert (try e.record_missing_direct_edit(p, 2, detail)) is .Err(.AlreadyExists)
+    }
+    assert e.file_jobs(chat)?.len() == 4 && !std.json.encode(e.state).contains("server.invalid")
+    validate_state(e.state)?
+}
+
+test "missing direct caption preserves a quote on a retained invitation and rejects a quote on a recreated update" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let file = direct_update_media(.File, "second", true)
+    let entry = quoted_file_entry(file, link_quote())
+    let event = caption_update_event(entry)
+    let detail = caption_envelope(displayed_captions(entry, .File, "second"))
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: 8 }
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, event, .Some(small))) is .Err(.LimitExceeded)
+    let image = sent_quote(7, "{\"type\":\"image\",\"text\":\"example\",\"image\":\"$PREVIEW\"}")
+    let media = caption_update_event(quoted_file_entry(file, image))
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, media, .Some(small))) is .Err(.LimitExceeded)
+    let _ = e.prepare_missing_direct_edit(r, chat, 0, media, .Some(FILE_LIMIT))?
+    let no_file = caption_update_event(quoted_file_entry(direct_update_media(.File, "second"), link_quote()))
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, no_file)) is .Err(.Unsupported)
+    let p = e.prepare_missing_direct_edit(r, chat, 0, event, .Some(FILE_LIMIT))?
+    assert (try e.record_missing_direct_edit(p, 0, detail.replace("Title", "changed"))) is .Err(_)
+    assert (try e.record_missing_direct_edit(p, 0, detail.replace("fake-10", "another"))) is .Err(_)
+    assert e.record_missing_direct_edit(p, 0, detail)? is .Success(.Inserted(_))
+    let row = e.item(chat, 11)?
+    assert row.received_quote is .Some(ReceivedQuote { link_preview: .Some(_), .. })
+    assert e.resolve_direct_quote(chat, 11)? is .None
+    let review = e.review_received_caption(r, chat, 11, 0)?
+    let update = event.replace("second", "later")
+    assert (try e.apply_received_edit(review, 0, update.replace("Title", "wrong"))) is .Err(_)
+    assert e.apply_received_edit(review, 0, update)? is .Updated(_)
+    assert e.item(chat, 11)?.received_quote == row.received_quote && e.file_transfer(chat, 11)?.phase == .Offered
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+    validate_state(e.state)?
+}
+
+test "missing direct caption checks SMP identity file collisions receipt progress and retirement" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = direct_update_media(.File, "second", true).replace("XFTP", "SMP")
+    let event = caption_update_event(entry)
+    let detail = caption_envelope(displayed_captions(entry, .File, "second"))
+    let rival = caption_update_event(direct_update_media(.Video, "second", true)).replace("fileId\":103", "fileId\":101")
+    let competing = e.prepare_missing_direct_edit(r, chat, 0, rival, .Some(FILE_LIMIT))?
+    let p = e.prepare_missing_direct_edit(r, chat, 0, event, .Some(FILE_LIMIT))?
+    let bad = detail.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unrelated\"]")
+    assert (try e.record_missing_direct_edit(p, 0, bad)) is .Err(_)
+    assert e.record_missing_direct_edit(p, 1, detail)? is .Success(.Inserted(_))
+    assert e.file_transfer(chat, 11)?.protocol == .Smp
+    assert (try competing.command_at(e, 1)) is .Err(.AlreadyExists)
+    let review = e.review_received_caption(r, chat, 11, 1)?
+    let slot = check_receipt(e, r, chat, 11, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/other.bin", .None)?
+    assert (try e.record_missing_direct_edit(p, 2, detail)) is .Err(.StaleSession)
+    assert (try e.apply_received_edit(review, 2, event)) is .Err(.PendingWork)
+    let complete = entry.replace("rcvInvitation", "rcvComplete")
+    let observed = caption_envelope(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert e.observe_file(r, chat, 11, .Event, observed)?
+    assert (try e.record_missing_direct_edit(p, 3, detail)) is .Err(.StaleSession)
+    assert e.file_transfer(chat, 11)?.phase == .Completed
+    let change = e.review_received_caption(r, chat, 11, 3)?
+    assert e.apply_received_edit(change, 3, caption_update_event(complete.replace("second", "third")))? is .Updated(_)
+    e.delete_item(chat, 11)?
+    assert (try e.prepare_missing_direct_edit(r, chat, 4, rival, .Some(FILE_LIMIT))) is .Err(.AlreadyExists)
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "missing direct caption preserves first read deadlines on replay and retires shared IDs after expiry" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = direct_update_media(.Image, "")
+    let frame = missing_timer(caption_update_event(entry))
+    let reply = missing_timer(caption_one(entry, ""))
+    let p = e.prepare_missing_direct_edit(r, chat, 1, frame)?
+    assert (try e.record_missing_direct_edit(p, 1, reply.replace("ttl\":30", "ttl\":31"))) is .Err(_)
+    let due = timed_entry(entry).replace("2026-01-01T00:00:30", "1970-01-01T00:00:30")
+    assert (try e.prepare_missing_direct_edit(r, chat, 1, caption_update_event(due))) is .Err(_)
+    let read = due.replace("rcvNew", "rcvRead")
+    let timed = e.prepare_missing_direct_edit(r, chat, 1, caption_update_event(read))?
+    assert (try timed.command_at(e, 30000000)) is .Err(.Unauthorized)
+    assert (try e.record_missing_direct_edit(timed, 30000000, caption_one(read, ""))) is .Err(.Unauthorized)
+    assert e.record_missing_direct_edit(p, 1, reply)? is .Success(.Inserted(_))
+    assert e.next_direct_expiry(chat)? is .None
+    let old = e.review_received_caption(r, chat, 12, 1)?
+    assert e.mark_read_at(chat, [12], 100)? == 1
+    let after = e.state.clone()
+    assert e.record_missing_direct_edit(p, 30000099, reply)? is .Success(.Replay(_))
+    assert e.state == after && e.next_direct_expiry(chat)? == .Some(30000100)
+    assert (try e.record_missing_direct_edit(p, 30000100, reply)) is .Err(.Unauthorized)
+    let changed = timed_entry(direct_update_media(.Image, "later")).replace("rcvNew", "rcvRead")
+        .replace("2026-01-01T00:00:30Z", "1970-01-01T00:00:30.000100Z")
+    let update = caption_update_event(changed)
+    assert (try e.apply_received_edit(old, 200, update)) is .Err(_)
+    let fresh = e.review_received_caption(r, chat, 12, 200)?
+    assert (try e.apply_received_edit(fresh, 30000100, update)) is .Err(.Unauthorized)
+    assert e.apply_received_edit(fresh, 30000099, update)? is .Updated(_)
+    assert e.expire_direct(chat, 30000100)? == [12]
+    assert e.state.chats[0].edits.is_empty() && e.file_jobs(chat)?.is_empty()
+    let other = frame.replace("itemId\":12", "itemId\":22")
+    assert (try e.prepare_missing_direct_edit(r, chat, 30000101, other)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "missing direct caption requires the same contact and media for reactions and both deletion outcomes" {
+    for full in [true, false] {
+        let e = LocalEngine.new()
+        let (chat, r) = missing_caption_setup(mut e)?
+        let entry = direct_update_media(.Video, "new")
+        let request = e.prepare_missing_direct_edit(r, chat, 0, caption_update_event(entry))?
+        assert e.record_missing_direct_edit(request, 0, caption_one(entry, "new"))? is .Success(.Inserted(_))
+        let peer = e.review_received_reaction(r, chat, 13, 0)?
+        let count = reaction_count("❤", false, 1)
+        let reaction = caption_envelope(peer_reaction(entry, "❤", true, count))
+        let before = e.state.clone()
+        for bad in [reaction.replace("connId\":11", "connId\":12"), reaction.replace("duration\":20", "duration\":21"),
+            peer_reaction(entry, "❤", true, count)] {
+            assert (try e.apply_received_reaction(peer, 0, bad)) is .Err(_)
+        }
+        assert before == e.state
+        assert e.apply_received_reaction(peer, 0, reaction)? is .Applied { .. }
+        let current = with_counts(entry, count)
+        let del = e.review_received_delete(r, chat, 13, 0)?
+        let change = if full { remove_entry(current) } else { media_mark(current) }
+        let remove = caption_envelope(peer_delete(change))
+        let saved = e.state.clone()
+        for bad in [remove.replace("connId\":11", "connId\":12"), remove.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+            peer_delete(change)] {
+            assert (try e.apply_received_delete(del, 0, bad)) is .Err(_)
+        }
+        assert e.state == saved
+        assert e.apply_received_delete(del, 0, remove)? is .Applied(_)
+        assert e.apply_received_delete(del, 0, remove)? is .Replay { .. }
+        if full {
+            assert e.state.chats[0].edits.is_empty() && e.state.chats[0].retired_ids == [13]
+        } else {
+            let marked = e.item(chat, 13)?
+            assert marked.deleted_at is .Some(_) && marked.caption_media is .Some(_)
+            assert (try e.review_received_caption(r, chat, 13, 0)) is .Err(_)
+        }
+        assert (try request.command_at(e, 0)) is .Err(_)
+        validate_state(e.state)?
+    }
+}
+
+test "missing direct caption expiry waits for the requested transfer and rejects substituted completion evidence" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = timed_entry(direct_update_media(.Image, "second", true)).replace("rcvNew", "rcvRead")
+        .replace("2026-01-01T00:00:30Z", "1970-01-01T00:00:30Z")
+    let event = caption_update_event(entry)
+    let reply = caption_envelope(displayed_captions(entry, .Image, "second"))
+    let p = e.prepare_missing_direct_edit(r, chat, 0, event, .Some(FILE_LIMIT))?
+    assert e.record_missing_direct_edit(p, 0, reply)? is .Success(.Inserted(_))
+    assert (try check_receipt(e, r, chat, 12, .Approve)) is .Err(.InvalidRequest)
+    assert (try check_receipt_time(e, r, chat, 12, .Approve, .Some(30000000))) is .Err(.Unauthorized)
+    let slot = check_receipt_time(e, r, chat, 12, .Approve, .Some(29999999))?
+    let _ = request_receipt(mut e, slot, "private/picture.bin", .None)?
+    let old = e.state.clone()
+    assert (try e.expire_direct(chat, 30000000)) is .Err(.PendingWork)
+    let complete = entry.replace("rcvInvitation", "rcvComplete")
+    let observed = caption_envelope(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    for bad in [observed.replace("connId\":11", "connId\":12"), observed.replace("itemEdited\":true", "itemEdited\":false"),
+        observed.replace("ttl\":30", "ttl\":31")] {
+        assert bad != observed && (try e.observe_file(r, chat, 12, .Event, bad)) is .Err(_)
+    }
+    assert e.state == old
+    assert e.observe_file(r, chat, 12, .Event, observed)?
+    assert e.expire_direct(chat, 30000001)? == [12]
+    let history = e.state.chats[0]
+    assert history.files.is_empty() && history.edits.is_empty() && history.retired_files == [102]
+    assert history.retired_direct == [RetiredDirect.Shared(file_digest("file-12"))]
+    validate_state(e.state)?
+}
+
+test "missing direct caption respects the full history bound and cannot displace a concurrent original" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = direct_update_media(.File, "$MAX_HISTORY_COUNT")
+    let p = e.prepare_missing_direct_edit(r, chat, 0, caption_update_event(entry))?
+    let other = e.clone()
+    let batch = other.decode_event(r, caption_envelope(item_batch(linked_media(incoming_media_entry(11, 101, .File), 11))))?
+    let _ = other.record_direct_messages(chat, batch, FILE_LIMIT)?
+    assert (try p.command_at(other, 0)) is .Err(.AlreadyExists)
+    let versions = ""
+    let n = MAX_HISTORY_COUNT
+    while n > 0 {
+        if !versions.is_empty() { versions.push(",") }
+        versions.push(version_entry(n.to_i64(), "$n", "2026-01-01T00:00:00Z"))
+        n -= 1
+    }
+    let detail = caption_envelope(info_response(entry, versions))
+    assert e.record_missing_direct_edit(p, 1, detail)? is .Success(.Inserted(_))
+    let row = e.item(chat, 11)?
+    assert row.edit_revision == MAX_HISTORY_COUNT && e.text_versions(chat, 11)?.len() == MAX_HISTORY_COUNT
+    let edit = e.review_received_caption(r, chat, 11, 1)?
+    let next = caption_update_event(direct_update_media(.File, "one more"))
+    assert (try e.apply_received_edit(edit, 2, next)) is .Err(.LimitExceeded)
+    assert e.item(chat, 11)? == row && e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}

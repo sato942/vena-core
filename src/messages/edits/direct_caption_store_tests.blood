@@ -1,0 +1,99 @@
+namespace vena_core
+
+test "direct captions survive reopen with their original job and exact retained versions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-direct-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 518, key, .Create)?
+        let entry = direct_caption_entry(.Image, "new", true)
+        let changed = edit_envelope("chatItemUpdated", entry)
+        let frame = caption_info(entry, .Image, "new")
+        let (prior, read, job, history) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try sent_captions(mut e) }?.source
+            let transfer = first.engine.file_transfer(chat, 12)?
+            let edit = first.engine.prepare_direct_caption(chat, 12, "new", .Image(PREVIEW), 1767225600000000)?
+            assert first.apply_edit(edit, changed)? is .Updated(_)
+            let info = first.engine.prepare_item_info(chat, 12)?
+            assert first.record_item_info(info, frame)? is .Versions(_)
+            let before = std.sys.Fs.read(path)?
+            assert first.apply_edit(edit, changed)? is .Replay(_)
+            assert before == std.sys.Fs.read(path)?
+            (edit, info, transfer, first.engine.text_versions(chat, 12)?)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 518, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            assert opened.engine.file_transfer(chat, 12)? == job
+            assert opened.engine.text_versions(chat, 12)? == history && history.len() == 2
+            let before = std.sys.Fs.read(path)?
+            assert (try opened.apply_edit(prior, changed)) is .Err(.StaleSession)
+            assert (try opened.record_item_info(read, frame)) is .Err(.StaleSession)
+            let fresh = opened.engine.prepare_item_info(chat, 12)?
+            assert opened.record_item_info(fresh, frame)? is .Versions(_)
+            assert before == std.sys.Fs.read(path)?
+            let clear = opened.engine.prepare_direct_caption(chat, 12, "", .Image(PREVIEW), 1767225600000001)?
+            let reply = edit_envelope("chatItemUpdated", direct_caption_entry(.Image, "", true))
+            assert opened.apply_edit(clear, reply)? is .Updated(_)
+            assert opened.engine.text_versions(chat, 12)?[1] == history[0]
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "direct captions publish the new body and previous version together across ten simulated interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let changed = edit_envelope("chatItemUpdated", direct_caption_entry(.File, "new", true))
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 519, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try sent_captions(mut e) }?.source
+                    let p = first.engine.prepare_direct_caption(chat, 11, "new", .File, 1767225600000000)?
+                    let expected = first.engine.clone()
+                    assert expected.apply_edit(p, changed)? is .Updated(_)
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.apply_edit(p, changed)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.apply_edit(p, changed)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 519, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                assert opened.engine.file_transfer(chat, 11)?.file_id == 101
+                let versions = opened.engine.text_versions(chat, 11)?
+                if opened.engine.state.chats == next {
+                    committed += 1
+                    assert versions.len() == 2 && versions[0].text == "new" && versions[1].text == "caption"
+                } else {
+                    assert opened.engine.state.chats == prior && versions.len() == 1 && versions[0].text == "caption"
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

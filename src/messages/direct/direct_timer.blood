@@ -1,0 +1,141 @@
+namespace vena_core
+
+/// Seconds in CITimed, signed UTC microseconds on Vena's local timeline.
+@derive(Copy, Eq, std.Json)
+pub struct DirectTimer {
+    pub ttl_seconds: i64
+    pub delete_at: Option<i64> = .None
+}
+
+priv fn direct_deadline(timer: DirectTimer, start: i64) -> i64 fails { LocalError } {
+    if timer.ttl_seconds <= 0 || timer.ttl_seconds > std.i64.MAX / 1000000 { fail .InvalidItem }
+    let duration = timer.ttl_seconds * 1000000
+    if start > std.i64.MAX - duration { fail .LimitExceeded }
+    start + duration
+}
+
+priv fn direct_timer(meta: std.json.Value) -> Option<DirectTimer> fails { LocalError } {
+    let .Some(field) = meta.get_view("itemTimed") else { return .None }
+    let .Some(seconds) = field.get_view("ttl") else { fail .Unsupported }
+    let .Some(ttl) = seconds.as_i64() else { fail .InvalidItem }
+    let timer = DirectTimer { ttl_seconds: ttl }
+    let _ = direct_deadline(timer, 0)?
+    if field.get_view("deleteAt") is .Some(at) {
+        let .Some(time) = at.as_str() else { fail .InvalidItem }
+        timer.delete_at = .Some(text_micros(time)?)
+    }
+    .Some(timer)
+}
+
+priv fn validate_direct_state(target: ChatRef, row: LocalItem) fails { LocalError } {
+    if row.deleted_at is .Some(_) || row.timer is .Some(_) || !row.reactions.is_empty() || row.reaction_revision > 0 {
+        if !(target is .Direct(_)) { fail .InvalidItem }
+    }
+    if row.deleted_at is .Some(_) && row.editable { fail .InvalidItem }
+    if (row.reaction_revision > 0) != (row.last_reaction_at is .Some(_)) { fail .InvalidItem }
+    if row.timer is .Some(timer) {
+        let _ = direct_deadline(timer, 0)?
+        if timer.delete_at is .None && !row.unread { fail .InvalidItem }
+    }
+    if !row.reactions.is_empty() || row.reaction_revision > 0 {
+        if row.shared_msg_id is .None || row.content is .None { fail .InvalidItem }
+        validate_reactions(row.reactions)?
+    }
+}
+
+// One entry per retired direct item, in retired_ids order. Legacy
+// snapshots kept only the item number. Do not invent a shared ID.
+@derive(Eq, std.Json)
+priv enum RetiredDirect {
+    Legacy
+    WithoutId
+    Shared { digest: str }
+}
+
+// The native lookup uses a shared ID within the contact, even when a
+// later event assigns a different item number. Scan retirements once per
+// batch. Legacy numbers still block their own IDs on every insertion.
+priv fn check_retired_shared(stored: StoredChat, incoming: Map<str, bool>, missing: bool) fails { LocalError } {
+    if incoming.is_empty() { return }
+    for entry in stored.retired_direct {
+        if missing && entry is .Legacy { fail .Unavailable }
+        if entry is .Shared(digest) && incoming.contains(digest) { fail .AlreadyExists }
+    }
+}
+
+priv fn check_retired_message(stored: StoredChat, row: LocalItem, missing: bool) fails { LocalError } {
+    if stored.retired_direct.is_empty() || row.direction != .DirectReceived { return }
+    let .Some(id) = row.shared_msg_id else { return }
+    let incoming: Map<str, bool> = Map.new()
+    incoming.insert(file_digest(id), true)
+    check_retired_shared(stored, incoming, missing)?
+}
+
+priv fn retired_identities(stored: StoredChat, ids: Vec<i64>, removed: Map<i64, bool>)
+    -> Vec<RetiredDirect> fails { LocalError } {
+    let retired: Vec<RetiredDirect> = []
+    if !(stored.target is .Direct(_)) { return retired }
+    let indexes: Map<i64, u64> = Map.new()
+    for i in 0..stored.rows.len() {
+        let id = stored.rows[i].item_id
+        if removed.contains(id) { indexes.insert(id, i) }
+    }
+    for id in ids {
+        let .Some(index) = indexes.lookup(id) else { fail .UnknownItem }
+        if stored.rows[index].shared_msg_id is .Some(shared) { retired.push(.Shared(file_digest(shared))) }
+        else { retired.push(.WithoutId) }
+    }
+    retired
+}
+
+// Never retain removed message bodies for duplicate detection. Only SDK
+// removals and timer expiry retire IDs. Explicit local history tools stay separate.
+priv fn retire_rows(mut stored: StoredChat, ids: Vec<i64>, confirmed_delete: bool) fails { LocalError } {
+    if stored.retired_ids.len() + ids.len() > MAX_CHAT_ROWS { fail .LimitExceeded }
+    let removed: Map<i64, bool> = Map.new()
+    for id in ids { removed.insert(id, true) }
+    let identities = retired_identities(stored, ids, removed)?
+    release_file_rows(mut stored, false, removed, confirmed_delete)?
+    forget_edits(mut stored, removed)
+    stored.rows.retain { row => !removed.contains(row.item_id) }
+    for id in ids { stored.retired_ids.push(id) }
+    for entry in move identities { stored.retired_direct.push(move entry) }
+}
+
+/// The caller can use the earliest active deadline to schedule the next pass.
+/// Recompute after a change to history, read state or the active session.
+pub fn LocalEngine.next_direct_expiry(engine: LocalEngine, chat: LocalChat) -> Option<i64> fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let next: Option<i64> = .None
+    for row in engine.state.chats[i].rows {
+        if row.timer is .Some(timer) && timer.delete_at is .Some(at) {
+            if at <= next.unwrap_or(std.i64.MAX) { next = .Some(at) }
+        }
+    }
+    next
+}
+
+/// One bounded pass per call. Repeat until fewer than MAX_HISTORY_COUNT
+/// IDs are returned. The caller owns scheduling, time and the transaction.
+pub fn LocalEngine.expire_direct(mut engine: LocalEngine, chat: LocalChat, now_us: i64) -> Vec<i64> fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    if !engine.state.chats[i].queue.is_empty() { fail .PendingWork }
+    let ids: Vec<i64> = []
+    for row in engine.state.chats[i].rows {
+        if row.timer is .Some(timer) {
+            if timer.delete_at is .Some(at) {
+                if at <= now_us { ids.push(row.item_id) }
+            }
+        }
+        if ids.len() == MAX_HISTORY_COUNT { break }
+    }
+    if !ids.is_empty() { retire_rows(mut engine.state.chats[i], ids, false)? }
+    ids
+}
+
+pub fn LocalStore.expire_direct(mut store: LocalStore, chat: LocalChat, now_us: i64) -> Vec<i64>
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.expire_direct(chat, now_us) }?
+}

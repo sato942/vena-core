@@ -1,0 +1,150 @@
+namespace vena_core
+
+/// A missing ordinary group item needs a separate current-item result.
+/// The event owns the receiver, the roster and the original observation.
+pub struct PendingMissingGroupEdit {
+    priv owner: Receiver
+    priv origin: MetadataRead
+    priv candidate: LocalItem
+    priv offer: Option<FileTransfer>
+    priv limits: Option<AttachmentLimits>
+    priv history: u64
+}
+
+@derive(Eq)
+pub enum MissingGroupEditResult {
+    Inserted { item: LocalItem }
+    Replay { item: LocalItem }
+}
+
+pub fn PendingMissingGroupEdit.chat(pending: PendingMissingGroupEdit) -> LocalChat { pending.origin.chat }
+pub fn PendingMissingGroupEdit.item_id(pending: PendingMissingGroupEdit) -> i64 { pending.candidate.item_id }
+
+priv fn missing_group_item(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode, limits: Option<AttachmentLimits>)
+    -> MessageRow fails { LocalError } {
+    let _ = group_writer_result(engine, chat.session, result)?
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    if entry.len() != 2 { fail .InvalidItem }
+    let decoded = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    if decoded.chat != chat { fail .Unauthorized }
+    if decoded.message_type == .Some("link") {
+        // Preserve opaque JSON numbers from each original envelope.
+        // Nothing in the separate version list can supply this preview.
+        let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
+        check_size(0, allowed)?
+        let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+        let preview = incoming_group_preview(decoded, record, allowed)?
+        let row = received_body_without_file(decoded, true, limits, .Some(move preview))?
+        bind_group_record(engine, decoded, mut row, .None, info, record)?
+        return MessageRow { row: move row, job: .None }
+    }
+    let observed = if decoded.item.record.get_view("file") is .Some(_) {
+        // Only an explicit invitation can create a journal entry. A
+        // recreated update has media content but no attached file.
+        let .Some(allowed) = limits else { fail .Unsupported }
+        let (item, offer) = project_attachment(decoded, false, false, allowed, .None, true)?
+        bind_group_message(engine, decoded, mut item, .Some(offer.clone()))?
+        MessageRow { row: move item, job: .Some(move offer) }
+    } else {
+        MessageRow { row: incoming_group_body(engine, decoded, true, limits)?, job: .None }
+    }
+    check_group_text_links(group_update_links(engine, chat, observed.row)?, observed.row.text)?
+    observed
+}
+
+priv fn check_missing_group_edit(engine: LocalEngine, pending: PendingMissingGroupEdit)
+    -> (u64, Option<u64>) fails { LocalError } {
+    let chat = pending.chat()
+    partial_lease(engine, pending.owner, chat)?
+    if history_change(engine, chat) != pending.history { fail .StaleSession }
+    let _ = pending.origin.command(engine)?
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    // This also rejects the same author and shared ID under another
+    // item number. A different member can use the same shared ID.
+    match_group_edit_origin(engine, chat, pending.candidate, pending.offer)?
+    let i = locate_chat(engine, chat)?
+    let stored = engine.state.chats[i]
+    if stored.retired_ids.contains(pending.item_id()) { fail .AlreadyExists }
+    for j in 0..stored.rows.len() {
+        let row = stored.rows[j]
+        if row.item_id != pending.item_id() { continue }
+        // Compare the current observation now. Only the paired result
+        // supplies the history needed to reconstruct its durable binding.
+        let current = pending.candidate.clone()
+        current.group_preview_origin = row.group_preview_origin.clone()
+        if !missing_edit_match(row, current) { fail .AlreadyExists }
+        if check_group_edit_origin(engine, chat, row)? != pending.offer { fail .StaleSession }
+        return (i, .Some(j))
+    }
+    if pending.offer is .Some(job) {
+        check_transient_id(engine, chat.session, job.file_id)?
+        if stored.files.len() >= MAX_FILE_JOBS { fail .LimitExceeded }
+    }
+    (i, .None)
+}
+
+pub fn LocalEngine.prepare_missing_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, event: ClientEvent,
+    limits: Option<AttachmentLimits> = .None)
+    -> PendingMissingGroupEdit fails { LocalError } {
+    let review = reviewed_group_event(engine, chat, id, event)?
+    if history_change(engine, chat) != review.history { fail .StaleSession }
+    let doc = direct_document(event.envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = scoped_result(doc.root(), chat.session, "chatItemUpdated")?
+    if result.len() != 3 { fail .InvalidItem }
+    let observed = missing_group_item(engine, chat, result, limits)?
+    let candidate = move observed.row
+    if candidate.item_id != id { fail .Unauthorized }
+    if review.origin is .Some(_) {
+        let current = engine.item(chat, id)?
+        if !current.original_unseen || review.fingerprint != file_digest(std.json.encode(current)) { fail .StaleSession }
+    }
+    let pending = PendingMissingGroupEdit {
+        owner: event.owner, origin: engine.prepare_metadata(chat)?, candidate: move candidate, history: review.history
+        offer: move observed.job, limits
+    }
+    let _ = check_missing_group_edit(engine, pending)?
+    pending
+}
+
+pub fn PendingMissingGroupEdit.command(pending: PendingMissingGroupEdit, engine: LocalEngine)
+    -> str fails { LocalError } {
+    let _ = check_missing_group_edit(engine, pending)?
+    let target = pending.chat().target.command_arg()
+    let id = pending.item_id()
+    "/_get item info $target $id"
+}
+
+pub fn LocalCommands.prepare_missing_group_edit(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    event: ClientEvent, text: str, limits: Option<AttachmentLimits> = .None) -> PendingMissingGroupEdit fails { LocalError } {
+    let body = raw_chat_body(commands, engine, chat, text, "/_get item info ", 128)?
+    if event.owner != commands.owner { fail .InvalidReceiver }
+    let pending = engine.prepare_missing_group_edit(chat, decimal_id(body)?, event, limits)?
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+pub fn LocalEngine.record_missing_group_edit(mut engine: LocalEngine, pending: PendingMissingGroupEdit, reply: str)
+    -> ConnectionResult<MissingGroupEditResult> fails { LocalError } {
+    let (i, existing) = check_missing_group_edit(engine, pending)?
+    let chat = pending.chat()
+    let doc = direct_document(reply)?
+    check_group_envelope(engine, chat.session, doc.root())?
+    let result = direct_result(doc.root(), chat.session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 4 { fail .InvalidItem }
+    let observed = missing_group_item(engine, chat, result, pending.limits)?
+    if observed.row != pending.candidate || observed.job != pending.offer { fail .StaleSession }
+    let saved = restore_edit_history(mut engine, chat, i, existing, move observed.row, result, observed.job, pending.limits)?
+    if existing is .Some(_) { return .Success(.Replay(saved)) }
+    .Success(.Inserted(saved))
+}
+
+pub fn LocalStore.record_missing_group_edit(mut store: LocalStore, pending: PendingMissingGroupEdit, reply: str)
+    -> ConnectionResult<MissingGroupEditResult> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_missing_group_edit(pending, reply) }?
+}

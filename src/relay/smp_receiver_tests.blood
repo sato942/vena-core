@@ -1,0 +1,248 @@
+namespace vena_core
+
+priv fn creation_session(chat: LocalChat, channel: str) -> CreationSession {
+    CreationSession { chat, version: 23, finished: std.crypto.sha256(channel).to_vec(), endpoint: synthetic_endpoint() }
+}
+
+priv fn receiver_link(link: CreationSession, route: ReceiptRoute) -> ReceiptSession {
+    ReceiptSession { chat: link.chat, route: route.clone(), version: link.version, finished: link.finished.clone() }
+}
+
+priv fn simulated_queue(mut owner: LocalStore, sub: bool) -> RecipientConnection
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let chat = owner.transaction { mut e => try setup_direct(mut e) }?
+    let link = creation_session(chat, "first")
+    let creation = begin_creation(mut owner, link, sub)?
+    let route = accept_creation(mut owner, link, creation, queue_ids_example(creation.request))?
+    created_connection(receiver_link(link, route), creation)?
+}
+
+priv fn control_response(connection: RecipientConnection, reply: RecipientReply) -> BrokerTransmission fails { LocalError } {
+    let .Some(sent) = connection.pending else { fail .InvalidRequest }
+    BrokerTransmission { correlation: sent.correlation.clone(), queue: sent.queue.clone(), reply: reply.clone() }
+}
+
+priv fn broker_event(connection: RecipientConnection, reply: RecipientReply) -> BrokerTransmission {
+    BrokerTransmission { correlation: [], queue: connection.link.route.queue.clone(), reply: reply.clone() }
+}
+
+test "SMP unanswered NEW remains uncertain across reopen without allocating a second identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-new-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 27, key, .Create)?
+        let sent = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try setup_direct(mut e) }?
+            let link = creation_session(chat, "first")
+            let attempt = begin_creation(mut store, link, false)?
+            let reply = queue_ids_example(attempt.request)
+            reply[3] = reply[3] ^ 1
+            assert (try accept_creation(mut store, link, attempt, reply)) is .Err(.InvalidResponse)
+            assert (try begin_creation(mut store, link, true)) is .Err(.CreationUncertain)
+            attempt
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 27, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let session = reopened.transaction { mut e => try startup(mut e) }?
+        let link = creation_session(LocalChat { session, target: .Direct(5) }, "second")
+        let answer = queue_ids_example(sent.request)
+        assert (try accept_creation(mut reopened, sent.link, sent, answer)) is .Err(.StaleSession)
+        assert (try accept_creation(mut reopened, link, sent, answer)) is .Err(.InvalidRoute)
+        assert (try begin_creation(mut reopened, link, false)) is .Err(.CreationUncertain)
+        let .Some(pending) = reopened.engine.state.chats[0].recipient else { fail LocalError.InvalidStore }
+        assert pending.address is .None
+        assert pending.binding.correlation == sent.request.correlation
+        assert pending.binding.transport_public == sent.request.recipient_dh
+        assert pending.binding.invitation_public != pending.binding.transport_public
+    }
+}
+
+test "SMP confirmed queue reopens, signs with the original key and enforces GET or SUB per connection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-rcv-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 28, key, .Create)?
+        let (old_link, identity) = {
+            errdefer LocalStore.release(move store)
+            let connection = simulated_queue(mut store, true)?
+            let receiver = bound_receiver(store.engine, connection.link)?
+            assert connection.method == .Subscription
+            assert (try recipient_control(mut connection, store, .Get)) is .Err(.InvalidRequest)
+            let _ = recipient_control(mut connection, store, .Suspend)?
+            assert (try recipient_control(mut connection, store, .Delete)) is .Err(.PendingWork)
+            let rejected = control_response(connection, .Error)?
+            assert receive_control(mut connection, mut store, rejected, .None)? == .Refused
+            assert !bound_receiver(store.engine, connection.link)?.suspended
+            let _ = recipient_control(mut connection, store, .Suspend)?
+            let suspended = control_response(connection, .Ok)?
+            assert receive_control(mut connection, mut store, suspended, .None)? == .Accepted
+            let end = broker_event(connection, .End)
+            assert receive_control(mut connection, mut store, end, .None)? == .Ended
+            assert (try recipient_control(mut connection, store, .Subscribe)) is .Err(.Unavailable)
+            (connection.link, receiver.binding.signing_public)
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 28, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let active = reopened.transaction { mut e => try startup(mut e) }?
+        let chat = LocalChat { session: active, target: .Direct(5) }
+        let link = receiver_link(creation_session(chat, "second"), old_link.route)
+        let current = bound_receiver(reopened.engine, link)?
+        assert current.binding.signing_public == identity && current.suspended
+        assert (try bound_receiver(reopened.engine, old_link)) is .Err(.StaleSession)
+        let connection = RecipientConnection { link: link.clone() }
+        let wire = recipient_control(mut connection, reopened, .Get)?
+        let signed = std.bytes.Bytes.new()
+        signed.push_byte(32)
+        signed.push_bytes(link.finished)
+        signed.push_bytes(wire[66..wire.len()])
+        let public = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut public, identity)
+        assert std.crypto.ed25519_verify_bytes(public, signed.view_of(), wire[1..65]) is .Valid
+        let empty = control_response(connection, .Ok)?
+        assert receive_control(mut connection, mut reopened, empty, .None)? == .Accepted
+        assert (try recipient_control(mut connection, reopened, .Subscribe)) is .Err(.InvalidRequest)
+        let _ = recipient_control(mut connection, reopened, .Delete)?
+        let removed = control_response(connection, .Ok)?
+        assert receive_control(mut connection, mut reopened, removed, .None)? == .Deleted
+        assert reopened.engine.state.chats[0].recipient is .None
+    }
+}
+
+test "SMP deletion racing delivery retains pending ciphertext and disables the queue" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        for before in [true, false] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let owner = LocalStore.open(".", 47, key, .Create)?
+            defer LocalStore.release(move owner)
+            let connection = simulated_queue(mut owner, false)?
+            let _ = recipient_control(mut connection, owner, .Subscribe)?
+            let okay = control_response(connection, .Ok)?
+            assert receive_control(mut connection, mut owner, okay, .None)? == .Accepted
+            let msg = broker_event(connection, .Message { message_id: fake_message_id(), encrypted: [4, 2] })
+            let removed = broker_event(connection, .Deleted)
+            if before {
+                assert receive_control(mut connection, mut owner, msg, .Some(3))? == .Incoming
+                assert receive_control(mut connection, mut owner, msg, .Some(4))? == .Duplicate
+                let conflict = broker_event(connection, .Message { message_id: fake_message_id(), encrypted: [8, 9] })
+                assert (try receive_control(mut connection, mut owner, conflict, .Some(4))) is .Err(.InvalidResponse)
+                assert (try recipient_control(mut connection, owner, .Delete)) is .Err(.PendingWork)
+            }
+            assert receive_control(mut connection, mut owner, removed, .None)? == .Deleted
+            assert (try receive_control(mut connection, mut owner, msg, .Some(4))) is .Err(.Unavailable)
+            let stored = owner.engine.state.chats[0]
+            if before {
+                let .Some(retired) = stored.recipient else { fail LocalError.InvalidStore }
+                assert retired.deleted && !retired.sealed.is_empty()
+                assert stored.queue.len() == 1 && stored.queue[0].logical_id == 3
+                assert (try bound_receiver(owner.engine, connection.link)) is .Err(.Unavailable)
+                let chat = connection.link.chat
+                let denied = try owner.transaction { mut e => try e.acknowledge(chat, .Inbox, 3) }
+                assert denied is .Err(.Unauthorized)
+                let drained = owner.transaction { mut e => try remove_work(mut e, chat, .Inbox, 3, .Relay) }?
+                assert drained && owner.engine.state.chats[0].recipient is .None
+            } else { assert stored.recipient is .None && stored.queue.is_empty() }
+        }
+    }
+}
+
+test "SMP an unconfirmed or refused SUB cannot accept unsolicited deliveries" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Random.Live } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let owner = LocalStore.open(".", 82, key, .Create)?
+        defer LocalStore.release(move owner)
+        let connection = simulated_queue(mut owner, false)?
+        let _ = recipient_control(mut connection, owner, .Subscribe)?
+        let delivery = broker_event(connection, .Message { message_id: fake_message_id(), encrypted: [2] })
+        let refused = control_response(connection, .Error)?
+        assert (try receive_control(mut connection, mut owner, delivery, .Some(10))) is .Err(.InvalidResponse)
+        assert receive_control(mut connection, mut owner, refused, .None)? == .Refused
+        assert (try receive_control(mut connection, mut owner, delivery, .Some(10))) is .Err(.Unavailable)
+        assert owner.engine.state.chats[0].queue.is_empty()
+        let fresh = connection.link.clone()
+        fresh.finished = std.crypto.sha256("reconnected").to_vec()
+        let current = RecipientConnection { link: fresh }
+        let _ = recipient_control(mut current, owner, .Subscribe)?
+        let confirmed = control_response(current, delivery.reply)?
+        assert receive_control(mut current, mut owner, confirmed, .Some(11))? == .Incoming
+        assert current.method == .Subscription
+        assert receive_control(mut current, mut owner, delivery, .Some(12))? == .Duplicate
+        assert owner.engine.state.chats[0].queue.len() == 1
+    }
+}
+
+test "SMP a late ACK reply cannot consume the final receipt after queue deletion" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Random.Live } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let owner = LocalStore.open(".", 83, key, .Create)?
+        defer LocalStore.release(move owner)
+        let connection = simulated_queue(mut owner, true)?
+        let link = connection.link.clone()
+        let item = local_row(11, .DirectReceived, true)
+        let receipt = Receipt { version: 1, route: link.route.clone(), message_id: fake_message_id() }
+        let _ = owner.transaction { mut e => try e.append(link.chat, item) }?
+        let _ = owner.transaction { mut e => try queue_receipt(mut e, link.chat, 11, receipt) }?
+        let (attempt, _) = signed_ack(owner, link, 11)?
+        let deleted = broker_event(connection, .Deleted)
+        assert receive_control(mut connection, mut owner, deleted, .None)? == .Deleted
+        let answer = response_for(attempt, "OK")?
+        let result = try owner.transaction { mut e => try settle_ack(mut e, link, attempt, answer, .None) }
+        assert result is .Err(.Unavailable)
+        assert pending_receipt(owner.engine, link.chat, 11)? == attempt.work
+        let .Some(retired) = owner.engine.state.chats[0].recipient else { fail LocalError.InvalidStore }
+        assert retired.deleted && !retired.sealed.is_empty()
+    }
+}
+
+test "SMP bound ACK requires the durable message, recipient identity and exact route" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Random.Live } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let owner = LocalStore.open(".", 81, key, .Create)?
+        defer LocalStore.release(move owner)
+        let connection = simulated_queue(mut owner, true)?
+        let link = connection.link
+        assert (try signed_ack(owner, link, 11)) is .Err(.UnknownItem)
+        let item = local_row(11, .DirectReceived, true)
+        let receipt = Receipt { version: 1, route: link.route.clone(), message_id: fake_message_id() }
+        let _ = owner.transaction { mut e => try e.append(link.chat, item) }?
+        let _ = owner.transaction { mut e => try queue_receipt(mut e, link.chat, 11, receipt) }?
+        let wrong = link.clone()
+        wrong.route.queue = [88]
+        assert (try signed_ack(owner, wrong, 11)) is .Err(.InvalidRoute)
+        let (attempt, wire) = signed_ack(owner, link, 11)?
+        let recipient = bound_receiver(owner.engine, link)?
+        let public = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut public, recipient.binding.signing_public)
+        let signed = std.bytes.Bytes.new()
+        signed.push_byte(32)
+        signed.push_bytes(link.finished)
+        signed.push_bytes(wire[66..wire.len()])
+        assert std.crypto.ed25519_verify_bytes(public, signed.view_of(), wire[1..65]) is .Valid
+        let answer = response_for(attempt, "OK")?
+        let drained = owner.transaction { mut e => try settle_ack(mut e, link, attempt, answer, .None) }?
+        assert drained
+        assert (try signed_ack(owner, link, 11)) is .Err(.UnknownItem)
+    }
+}

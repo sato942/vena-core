@@ -1,0 +1,116 @@
+namespace vena_core
+
+priv fn addressed_file(content: AttachmentContent, member: i64) -> AttachmentInput {
+    let file = media_input(content)
+    file.text = "@New"
+    file.mentions = [pick_mention("New", member)]
+    file
+}
+
+priv fn addressed_media_entry(info: str, id: i64, file: i64, kind: MsgContentTag, member: i64) -> str {
+    let entry = ordinary_reply(info, linked_media(forward_media_entry(id, file, kind).replace("caption", "@New"), id))
+    with_mentions(entry, mention_key("New", member, "New"), mention_part("New", "@New"))
+}
+
+priv fn addressed_batch() -> Vec<MessageInput> {
+    [.Text(addressed_text(18)), .Attachment(addressed_file(.Voice(65), 19))]
+}
+
+priv fn addressed_result(info: str) -> str {
+    let text = addressed_entry(info, 8, 18)
+    let voice = addressed_media_entry(info, 14, 104, .Voice, 19)
+    support_batch("$text,$voice")
+}
+
+test "explicit mentions bind the separately approved voice caption and completion to one member" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_messages(a, addressed_batch(), FILE_LIMIT, .None)?
+    let command = p.command(e, a)?
+    assert command == r#"/_send #42 json [{"msgContent": {"type": "text", "text": "Hi @New!"}, "mentions": {"New": 18}}, {"fileSource": {"filePath": "folder/demo.bin"}, "msgContent": {"type": "voice", "text": "@New", "duration": 65}, "mentions": {"New": 19}}]"#
+    let file = addressed_file(.Voice(65), 19)
+    let parsed = raw.prepare_messages(e, a, command, [file.clone()], FILE_LIMIT)?
+    assert (try raw.prepare_messages(e, a, command, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try raw.prepare_messages(e, a, command, [addressed_file(.Voice(65), 18)], FILE_LIMIT)) is .Err(.InvalidRequest)
+    assert (try raw.prepare_messages(e, a, command.replace("New\": 19", "New\": 18"), [file], FILE_LIMIT)) is .Err(.InvalidRequest)
+    let reply = addressed_result(info)
+    let prior = e.state.clone()
+    let other = reply.replace("groupMemberId\":19", "groupMemberId\":18").replace("demo-token-19", "demo-token-18")
+    for bad in [other, reply.replace("duration\":65", "duration\":60"), reply.replace("folder/", "wrong/"),
+        reply.replace("New\":{", "Extra\":{"), reply.replace("formattedText", "missing")] {
+        assert bad != reply && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert e.state == prior
+    }
+    let expected = SentBatch { item_ids: [8, 14], files: [AttachmentId { item_id: 14, file_id: 104 }] }
+    assert e.apply_messages(a, parsed, reply)? == .Accepted(expected.clone())
+    assert e.apply_messages(a, p, reply)? == .Replay(expected.clone())
+    assert e.item(group, 14)?.text == "voice message (01:05); @New"
+    let complete = addressed_media_entry(info, 14, 104, .Voice, 19).replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("91", "104")
+    let event = profile_observation(transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete"))
+    let switched = event.replace("groupMemberId\":19", "groupMemberId\":18").replace("demo-token-19", "demo-token-18")
+    assert (try e.observe_file(r, group, 14, .Event, switched)) is .Err(.InvalidItem)
+    assert e.file_transfer(group, 14)?.phase == .Stored
+    assert e.observe_file(r, group, 14, .Event, event)?
+    assert e.apply_messages(a, p, reply)? == .Replay(expected)
+    assert e.file_transfer(group, 14)?.phase == .Completed
+    e.end_receive(r)?
+    assert (try e.apply_messages(a, parsed, reply)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "explicit mentions check each file image video and voice caption with independent group permissions" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let files: Vec<AttachmentInput> = [addressed_file(.File, 18), addressed_file(.Image(PREVIEW), 19),
+        addressed_file(.Video { preview: PREVIEW, seconds: 20 }, 18), addressed_file(.Voice(65), 19)]
+    let p = e.prepare_attachments(a, files, FILE_LIMIT)?
+    let one = addressed_media_entry(info, 11, 101, .File, 18)
+    let two = addressed_media_entry(info, 12, 102, .Image, 19)
+    let three = addressed_media_entry(info, 13, 103, .Video, 18)
+    let four = addressed_media_entry(info, 14, 104, .Voice, 19)
+    let reply = support_batch("$one,$two,$three,$four")
+    let wrong = addressed_media_entry(info, 12, 102, .Image, 18)
+    assert (try e.apply_attachments(a, p, reply.replace(two, wrong))) is .Err(.InvalidItem)
+    assert e.file_jobs(group)?.is_empty()
+    assert e.apply_attachments(a, p, reply)? is .Accepted(_)
+    assert e.apply_attachments(a, p, reply)? is .Replay(_)
+    for id in 11..=14 {
+        let row = e.item(group, id.to_i64())?
+        assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    }
+    let limited = support_actor("author", send_profile(r#""voice":{"enable":"off"}"#))?
+    let _ = refresh_support(mut e, group.session, limited, mention_roster("New"))?
+    assert (try e.apply_attachments(a, p, reply)) is .Err(.StaleSession)
+    assert (try e.prepare_attachments(a, files, FILE_LIMIT)) is .Err(.Unauthorized)
+    let _ = e.prepare_attachments(a, [addressed_file(.File, 19)], FILE_LIMIT)?
+    validate_state(e.state)?
+}
+
+test "explicit mentions reconcile partial caption successes by member even when paths match" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let first = addressed_file(.Image(PREVIEW), 18)
+    let last = addressed_file(.Image(PREVIEW), 19)
+    let p = e.prepare_attachments(a, [first, last.clone()], FILE_LIMIT)?
+    let reply = support_batch(addressed_media_entry(info, 12, 102, .Image, 19))
+    let repeated = e.prepare_attachments(a, [last.clone(), last], FILE_LIMIT)?
+    assert e.apply_attachments(a, p, reply)? == .Incomplete { requested: 2, returned: 1 }
+    assert e.reconcile_attachments(r, a, repeated, reply, STORE_EVENT)? is .Ambiguous { .. }
+    assert e.file_jobs(group)?.is_empty()
+    assert e.reconcile_attachments(r, a, p, reply, STORE_EVENT)? ==
+        .Applied { files: [AttachmentId { item_id: 12, file_id: 102 }], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_attachments(r, a, p, reply, STORE_EVENT)? is .Replay { .. }
+    assert e.file_jobs(group)?.len() == 1
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

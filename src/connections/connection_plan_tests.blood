@@ -1,0 +1,79 @@
+namespace vena_core
+
+priv fn plan_response(plan: str) -> str {
+    connection_response("connectionPlan", "\"connLink\":{\"connFullLink\":\"simplex:/example\",\"connShortLink\":\"short\"},\"connectionPlan\":$plan")
+}
+
+priv fn plan_variant(kind: str, state: str, extra: str) -> str {
+    plan_response("{\"type\":\"$kind\",\"${kind}Plan\":{\"type\":\"$state\"$extra}}")
+}
+
+test "connection plan covers all nested variants and distinguishes a supplied target from permission" {
+    let engine = LocalEngine.new()
+    let session = client_fixture(mut engine)?
+    let pending = engine.prepare_connection_plan(session, "short", .Unknown)?
+    assert pending.command(engine)? == "/_connect plan 7 short"
+    let all = engine.prepare_connection_plan(session, "simplex:/example", .AllGroups)?
+    assert all.command(engine)? == "/_connect plan 7 simplex:/example resolve=allGroups"
+    let never = engine.prepare_connection_plan(session, "short", .Never)?
+    assert never.command(engine)? == "/_connect plan 7 short resolve=never"
+    let contact = r#","contact":{"contactId":49}"#
+    let group = r#","groupInfo":{"groupId":49}"#
+    let options: Vec<(str, str, str, PlanState, Option<ChatRef>)> = [
+        ("invitationLink", "ok", "", .Ok, .None),
+        ("invitationLink", "ownLink", "", .OwnLink, .None),
+        ("invitationLink", "connecting", "", .Connecting, .None),
+        ("invitationLink", "connecting", r#","contact_":{"contactId":49}"#, .Connecting, .Some(.Direct(49))),
+        ("invitationLink", "known", contact.clone(), .Known, .Some(.Direct(49))),
+        ("contactAddress", "ok", "", .Ok, .None),
+        ("contactAddress", "ownLink", "", .OwnLink, .None),
+        ("contactAddress", "connectingConfirmReconnect", "", .ConfirmReconnect, .None),
+        ("contactAddress", "connectingProhibit", contact.clone(), .Prohibited, .Some(.Direct(49))),
+        ("contactAddress", "known", contact.clone(), .Known, .Some(.Direct(49))),
+        ("contactAddress", "contactViaAddress", contact.clone(), .ViaAddress, .Some(.Direct(49))),
+        ("groupLink", "ok", "", .Ok, .None),
+        ("groupLink", "ownLink", group.clone(), .OwnLink, .Some(.Group(49))),
+        ("groupLink", "connectingConfirmReconnect", "", .ConfirmReconnect, .None),
+        ("groupLink", "connectingProhibit", "", .Prohibited, .None),
+        ("groupLink", "connectingProhibit", r#","groupInfo_":{"groupId":49}"#, .Prohibited, .Some(.Group(49))),
+        ("groupLink", "known", "$group,\"groupUpdated\":false,\"linkOwners\":[]", .Known, .Some(.Group(49))),
+        ("groupLink", "noRelays", "", .NoRelays, .None),
+        ("groupLink", "updateRequired", "", .UpdateRequired, .None)
+    ]
+    for (kind, state, extra, expected, target) in options {
+        let input = plan_variant(kind, state, extra)
+        let .Observed(plan) = engine.decode_connection_plan(pending, input)? else { fail LocalError.InvalidItem }
+        assert plan.session == session && plan.link.full == "simplex:/example"
+        assert plan.state == expected && plan.target == target
+        if plan.kind == .GroupLink && plan.state == .Known { assert plan.group_updated == .Some(false) }
+        assert engine.decode_connection_plan(all, input)? is .Observed(_)
+    }
+    assert (try engine.contact_info_command(LocalChat { session, target: .Direct(49) })) is .Err(.Unauthorized)
+}
+
+test "connection plan rejects unpaired links, cross-family payloads, stale requests and ambiguous results" {
+    let engine = LocalEngine.new()
+    let s = client_fixture(mut engine)?
+    for invalid in ["", "two words", "link\nnext"] {
+        assert (try engine.prepare_connection_plan(s, invalid, .Never)) is .Err(.InvalidRequest)
+    }
+    let pending = engine.prepare_connection_plan(s, "short", .Never)?
+    let error = plan_response(r#"{"type":"error","chatError":{"type":"errorAgent","agentError":{"type":"other"}}}"#)
+    assert engine.decode_connection_plan(pending, error)? is .PlanError(.Agent)
+    assert engine.decode_connection_plan(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert engine.decode_connection_plan(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let good = plan_variant("invitationLink", "ok", "")
+    for bad in [
+        good.replace("short", "other"), good.replace("userId\":7", "userId\":8"),
+        good.replace("invitationLinkPlan", "groupLinkPlan"), good.replace("simplex:/example", "invalid"),
+        plan_variant("invitationLink", "noRelays", ""), plan_variant("unknown", "ok", ""),
+        plan_variant("contactAddress", "known", ""), plan_variant("groupLink", "known", r#","groupInfo":{"groupId":7}"#),
+        plan_variant("groupLink", "ownLink", r#","contact":{"contactId":7}"#),
+        plan_variant("contactAddress", "ok", r#","contact":{"contactId":7}"#)
+    ] {
+        assert (try engine.decode_connection_plan(pending, bad)) is .Err(_)
+    }
+    let _ = engine.activate(7)?
+    assert (try pending.command(engine)) is .Err(.StaleSession)
+    assert (try engine.decode_connection_plan(pending, good)) is .Err(.StaleSession)
+}

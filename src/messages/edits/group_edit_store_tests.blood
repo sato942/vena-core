@@ -1,0 +1,261 @@
+namespace vena_core
+
+test "group edit check reopens the supplied history and resists a restamped or replayed late event" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-edit-check-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = incoming_group_update(info, "theirs")
+        let late = incoming_group_update(info, "second")
+        let detail = return_sequence(info)
+        let first = LocalStore.open(dir, 789, key, .Create)?
+        let (old, versions) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try received_group_setup(mut e, info) }?
+            let update = first.engine.decode_event(r, late)?
+            assert first.record_group_edit(group, 7, update)? is .Updated(_)
+            let event = first.engine.decode_event(r, frame)?
+            let before = std.sys.Fs.read(path)?
+            assert (try first.record_group_edit(group, 7, event)) is .Err(.PendingWork)
+            let pending = first.engine.prepare_group_edit_check(group, 7, event)?
+            assert first.record_group_edit_check(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            assert before == std.sys.Fs.read(path)?
+            assert first.record_group_edit_check(pending, detail)? is .Success(.Updated(_))
+            first.end_receive(r)?
+            (pending, first.engine.text_versions(group, 7)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 789, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try second.record_group_edit_check(old, detail)) is .Err(.InvalidReceiver)
+            let event = second.engine.decode_event(r, late)?
+            assert (try second.record_group_edit(group, 7, event)) is .Err(.PendingWork)
+            let pending = second.engine.prepare_group_edit_check(group, 7, event)?
+            assert second.record_group_edit_check(pending, detail)? is .Success(.Superseded(_))
+            let changed = detail.replace("VersionId\":12", "VersionId\":13")
+            assert (try second.record_group_edit_check(pending, changed)) is .Err(.InvalidItem)
+            let fresh = second.engine.decode_event(r, frame)?
+            let stable = second.engine.prepare_group_edit_check(group, 7, fresh)?
+            assert second.record_group_edit_check(stable, detail)? is .Success(.Confirmed(_))
+            assert second.record_group_edit(group, 7, fresh)? is .Replay(_)
+            assert second.engine.text_versions(group, 7)? == versions && versions.len() == 3
+            assert std.sys.Fs.read(path)? == before
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "group edit reopens body mentions and version stamps and requires a fresh session and roster" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-edit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let now = GROUP_EDIT_TIME
+        let entry = editable_group_entry(addressed_entry(info, 8, 18), true)
+        let result = group_change(entry)
+        let detail = group_versions(entry, "Hi @New!")
+        let first = LocalStore.open(dir, 784, key, .Create)?
+        let (old, prior, saved) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try group_edit_setup(mut e, info) }?
+            let change = first.engine.prepare_group_edit(group, 8, "Hi @New!", [pick_mention("New", 18)], now)?
+            assert first.apply_edit(change, result)? is .Updated(_)
+            let read = first.engine.prepare_group_item_info(group, 8)?
+            assert first.record_group_item_info(read, detail)? is .Success(_)
+            let snapshot = std.sys.Fs.read(path)?
+            assert first.apply_edit(change, result)? is .Replay(_)
+            assert first.record_group_item_info(read, detail)? is .Success(_)
+            assert std.sys.Fs.read(path)? == snapshot
+            (change, read, first.engine.text_versions(group, 8)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 784, key, .Existing)?
+        let encoded = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            assert (try second.apply_edit(old, result)) is .Err(.StaleSession)
+            assert (try second.record_group_item_info(prior, detail)) is .Err(.StaleSession)
+            assert (try second.engine.text_versions(group, 8)) is .Err(.Unavailable)
+            assert (try second.engine.prepare_group_edit(group, 8, "new", [], now)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let read = second.engine.prepare_group_item_info(group, 8)?
+            assert second.engine.text_versions(group, 8)? == saved
+            assert saved[0].stamp is .Some(VersionStamp { version_id: 19, .. })
+            let before = std.sys.Fs.read(path)?
+            assert second.record_group_item_info(read, detail)? is .Success(_)
+            assert (try second.record_group_item_info(read, detail.replace("VersionId\":19", "VersionId\":20"))) is .Err(.InvalidItem)
+            let same = second.engine.prepare_group_edit(group, 8, "Hi @New!", [], now)?
+            assert second.apply_edit(same, result.replace("chatItemUpdated", "chatItemNotChanged"))? is .Unchanged(_)
+            assert std.sys.Fs.read(path)? == before
+            let change = second.engine.prepare_group_edit(group, 8, "after", [], now)?
+            assert second.apply_edit(change, group_change(group_edit_entry(info, "after", true)))? is .Updated(_)
+            assert second.engine.text_versions(group, 8)?[1] == saved[0]
+            std.json.encode(second.engine.state)
+        }
+        close_clean(move second)?
+        assert !encoded.contains("demo-creator") && !encoded.contains("demo-token")
+        for bad in [encoded.replace("group_edit_origin", "unknown"), encoded.replace("file-8", "file-9"),
+            encoded.replace("\"editable\":true", "\"editable\":false"), encoded.replace("\"edit_revision\":2", "\"edit_revision\":1"),
+            encoded.replace("\"mine\"", "\"Hi @New!\""), encoded.replace("\"version_id\":19", "\"version_id\":11"),
+            encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":18")] {
+            assert bad != encoded
+            publish_snapshot(path, 784, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 784, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "group edit migration from schema eighteen never manufactures authority for an existing sent row" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-legacy-group-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let e = LocalEngine.with_owner(785)
+        let chat = group_origin_setup(mut e, info)?
+        let row = e.item(chat, 8)?
+        e.state.version = 18
+        let legacy = before_group_edits(std.json.encode(e.state))
+        publish_snapshot(path, 785, key.expose_bytes(), legacy)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 785, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let opened = LocalStore.open(dir, 785, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, roster_row(17)) }?
+            assert opened.engine.state.version == LOCAL_SCHEMA && opened.engine.item(group, 8)? == row
+            assert (try opened.engine.prepare_group_edit(group, 8, "new", [], GROUP_EDIT_TIME)) is .Err(.Unauthorized)
+            let p = opened.engine.prepare_group_text(group, ["mine"])?
+            assert (try opened.apply_text(p, support_batch(group_edit_entry(info, "mine", false)))) is .Err(.AlreadyExists)
+        }
+        close_clean(move opened)?
+        publish_snapshot(path, 785, key.expose_bytes(), legacy.replace("\"editable\":false", "\"editable\":true"))?
+        assert cannot_open(dir, 785, key, .Migrate)? == LocalError.InvalidStore
+    }
+}
+
+test "received group edit reopens with an exact replay under a new receiver and preserves retired author identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-group-edit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let reply = received_group_mention(info, 18)
+        let first = LocalStore.open(dir, 787, key, .Create)?
+        let (old, versions) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try received_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, reply)?
+            assert first.record_group_edit(group, 7, event)? is .Updated(_)
+            first.end_receive(r)?
+            (event, first.engine.text_versions(group, 7)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 787, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.record_group_edit(group, 7, old)) is .Err(.InvalidReceiver)
+            let early = second.engine.decode_event(r, reply)?
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.record_group_edit(group, 7, early)) is .Err(.Unavailable)
+            let event = second.engine.decode_event(r, reply)?
+            let before = std.sys.Fs.read(path)?
+            assert second.record_group_edit(group, 7, event)? is .Replay(_)
+            assert second.engine.text_versions(group, 7)? == versions && std.sys.Fs.read(path)? == before
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 787, key, .Existing)?
+        let encoded = {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = third.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            assert third.engine.item(group, 7)?.edit_revision == 1
+            assert (try third.engine.text_versions(group, 7)) is .Err(_)
+            std.json.encode(third.engine.state)
+        }
+        close_clean(move third)?
+        let bad = encoded.replace(file_digest("demo-token-17"), file_digest("other"))
+        assert !encoded.contains("demo-token-17") && bad != encoded
+        publish_snapshot(path, 787, key.expose_bytes(), bad)?
+        assert cannot_open(dir, 787, key, .Existing)? == LocalError.InvalidStore
+    }
+}
+
+test "group caption edits reopen against the original journal and reject a substituted transfer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let entry = group_caption_entry(info, .Video, "new", true)
+        let frame = profile_observation(caption_info(entry, .Video, "new"))
+        let first = LocalStore.open(dir, 786, key, .Create)?
+        let (jobs, history) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try group_caption_setup(mut e, info) }?
+            let content = AttachmentContent.Video { preview: PREVIEW, seconds: 20 }
+            let p = first.engine.prepare_group_caption(group, 13, "new", content, [], GROUP_EDIT_TIME)?
+            let transfers = first.engine.file_jobs(group)?
+            assert first.apply_edit(p, group_change(entry))? is .Updated(_)
+            let read = first.engine.prepare_group_item_info(group, 13)?
+            assert first.record_group_item_info(read, frame)? is .Success(_)
+            (transfers, first.engine.text_versions(group, 13)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 786, key, .Existing)?
+        let encoded = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert second.engine.file_jobs(group)? == jobs && second.engine.text_versions(group, 13)? == history
+            let read = second.engine.prepare_group_item_info(group, 13)?
+            assert second.record_group_item_info(read, frame)? is .Success(_)
+            std.json.encode(second.engine.state)
+        }
+        close_clean(move second)?
+        assert !encoded.contains(PREVIEW) && !encoded.contains("folder/")
+        let path = "$dir/vena.snapshot"
+        for bad in [encoded.replace("\"file_id\":103", "\"file_id\":999"), encoded.replace("\"duration\":20", "\"duration\":21"),
+            encoded.replace(file_digest("folder/demo.bin"), file_digest("other/demo.bin"))] {
+            assert bad != encoded
+            publish_snapshot(path, 786, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 786, key, .Existing)? == LocalError.InvalidStore
+        }
+    }
+}

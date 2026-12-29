@@ -1,0 +1,303 @@
+namespace vena_core
+
+priv fn missing_group_setup(mut e: LocalEngine, info: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    (group, e.begin_receive(group.session)?)
+}
+
+priv fn missing_group_reply(info: str) -> str {
+    profile_observation(info_response(received_edit_entry(info, "first"), first_missing_version()))
+}
+
+priv fn missing_mention_reply(info: str, id: i64) -> str {
+    let entry = edited_note(origin_member(addressed_entry(info, 7, id)))
+    let version = version_entry(12, "Hi @New!", "2026-01-01T00:00:00Z")
+    profile_observation(info_response(entry, version))
+}
+
+test "missing group edit requires an independent scoped result and keeps the first observed version at one" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, incoming_group_update(info, "first"))?
+    let before = e.state.clone()
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    assert read.chat() == group && read.item_id() == 7 && read.command(e)? == "/_get item info #42 7"
+    assert (try e.record_group_edit(group, 7, event)) is .Err(.UnknownItem)
+    assert (try e.prepare_group_edit_check(group, 7, event)) is .Err(.UnknownItem)
+    assert e.record_missing_group_edit(read, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.record_missing_group_edit(read, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert before == e.state
+    let reply = missing_group_reply(info)
+    let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+    assert row.direction == .GroupReceived(17) && row.original_unseen && !row.editable && row.unread
+    assert row.edit_revision == 1 && row.group_edit_origin is .Some(_) && row.shared_msg_id == .Some("file-7")
+    let versions = e.text_versions(group, 7)?
+    assert versions.len() == 1 && versions[0].revision == 1 && versions[0].text == "first"
+    assert versions[0].stamp is .Some(VersionStamp { version_id: 10, .. })
+    assert (try e.append(group, row)) is .Err(.InvalidRequest)
+    assert (try e.prepare_group_edit(group, 7, "mine", [], GROUP_EDIT_TIME)) is .Err(.Unauthorized)
+    assert e.mark_read(group, [7])? == 1
+    let after = e.state.clone()
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+    assert e.item(group, 7)?.viewed && !e.item(group, 7)?.unread && e.state == after
+    validate_state(e.state)?
+}
+
+test "missing group edit binds the current mention to a reviewed member even for equal display names" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = received_group_mention(info, 18)
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let reply = missing_mention_reply(info, 18)
+    let before = e.state.clone()
+    for bad in [missing_mention_reply(info, 19), reply.replace("demo-token-18", "demo-token-19"),
+        reply.replace("userMention\":false", "userMention\":true"), reply.replace("@New\"", "@Old\""),
+        reply.replace(mention_key("New", 18, "New"), r#""New":{"memberId":"unknown"}"#)] {
+        assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+    }
+    let unresolved = frame.replace(mention_key("New", 18, "New"), r#""New":{"memberId":"unknown"}"#)
+    let unknown = e.decode_event(r, unresolved)?
+    assert (try e.prepare_missing_group_edit(group, 7, unknown)) is .Err(.Unavailable)
+    assert before == e.state
+    let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+    assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains("demo-token-18") && !encoded.contains("private-alias")
+    validate_state(e.state)?
+}
+
+test "missing group edit rejects competing originals numeric collisions and another item from the same sender" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "first")
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let original = origin_text(info, false)
+    let other = original.replace("itemId\":7", "itemId\":8")
+    assert other != original
+    for entry in [original.clone(), original.replace("file-7", "other"), other.clone()] {
+        let f = e.clone()
+        let batch = f.decode_event(r, support_batch(entry))?
+        let _ = f.record_group_messages(group, batch, FILE_LIMIT)?
+        let saved = f.state.clone()
+        assert (try read.command(f)) is .Err(.AlreadyExists)
+        assert (try f.record_missing_group_edit(read, missing_group_reply(info))) is .Err(.AlreadyExists)
+        assert (try f.prepare_missing_group_edit(group, 7, event)) is .Err(_)
+        assert saved == f.state
+    }
+    let sibling = other.replace(roster_row(17), named_peer(18, "New"))
+    let batch = e.decode_event(r, support_batch(sibling))?
+    let _ = e.record_group_messages(group, batch, FILE_LIMIT)?
+    assert e.record_missing_group_edit(read, missing_group_reply(info))? is .Success(.Inserted(_))
+    assert e.item(group, 8)?.direction == .GroupReceived(18) && e.item(group, 7)?.direction == .GroupReceived(17)
+    let late = e.decode_event(r, support_batch(original))?
+    assert (try e.record_group_messages(group, late, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.item(group, 7)?.original_unseen
+    validate_state(e.state)?
+}
+
+test "missing group edit raw and typed reviews expire when the lease or the reviewed roster changes" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "first")
+    let event = e.decode_event(r, frame)?
+    let raw = e.local_commands(r)?
+    let line = "/_get item info #42 7"
+    let read = raw.prepare_missing_group_edit(e, group, event, line)?
+    assert read.command(e)? == line
+    for bad in ["/_get item info #42 07", "/_get item info #42 8", "/_get item info #42(_support) 7",
+        "/_get item info @42 7", "/_get item info #42 7 extra"] {
+        assert (try raw.prepare_missing_group_edit(e, group, event, bad)) is .Err(_)
+    }
+    assert (try e.prepare_missing_group_edit(own_thread(group.session), 7, event)) is .Err(.Unsupported)
+    let f = e.clone()
+    f.end_receive(r)?
+    let next = f.begin_receive(group.session)?
+    assert (try read.command(f)) is .Err(.InvalidReceiver)
+    assert (try f.record_missing_group_edit(read, missing_group_reply(info))) is .Err(.InvalidReceiver)
+    assert (try f.local_commands(next)?.prepare_missing_group_edit(f, group, event, line)) is .Err(.InvalidReceiver)
+    let observer = roster_row(17).replace("\"member\"", "\"observer\"")
+    let _ = refresh_support(mut e, group.session, info, observer)?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_missing_group_edit(group, 7, event)) is .Err(.StaleSession)
+    let changed = e.decode_event(r, frame.replace(roster_row(17), observer))?
+    assert (try e.prepare_missing_group_edit(group, 7, changed)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, group.session, info, "")?
+    let retired = e.decode_event(r, frame)?
+    assert (try e.prepare_missing_group_edit(group, 7, retired)) is .Err(_)
+    assert (try e.item(group, 7)) is .Err(.UnknownItem)
+    validate_state(e.state)?
+}
+
+test "missing group edit requires matching group membership sender shared identity and one current text" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "first")
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let reply = missing_group_reply(info)
+    let before = e.state.clone()
+    for bad in [frame.clone(), reply.replace("agentUserId\":17", "agentUserId\":18"),
+        reply.replace("demo-creator", "wrong"), reply.replace("demo-token-17", "wrong"),
+        reply.replace(roster_row(17), named_peer(18, "New")), reply.replace("groupId\":42", "groupId\":43"),
+        reply.replace("file-7", "file-8"), reply.replace("itemId\":7", "itemId\":9"),
+        reply.replace("rcvNew", "rcvRead"), reply.replace("first", "different"),
+        reply.replace("itemEdited\":true", "itemEdited\":false"), reply.replace("000123", "000124"),
+        reply.replace(ordinary_info(info), support_info(info, .None)),
+        reply.replace(ordinary_info(info), support_info(info, .Some(roster_row(17)))),
+        reply.replace("itemVersions\":", "memberDeliveryStatuses\":[],\"itemVersions\":"),
+        reply.replace("itemVersions\":", "forwardedFromChatItem\":{},\"itemVersions\":"),
+        reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unexpected\"]")] {
+        assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+    }
+    assert before == e.state
+    let seen = frame.replace("rcvNew", "rcvRead")
+    let early = e.decode_event(r, seen)?
+    let received = e.prepare_missing_group_edit(group, 7, early)?
+    let .Success(.Inserted(row)) = e.record_missing_group_edit(received, reply.replace("rcvNew", "rcvRead"))?
+        else { fail LocalError.InvalidItem }
+    assert !row.unread && !row.viewed
+    assert (try read.command(e)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "missing group edit refuses signed public live deleted timed quoted and unreviewed file observations" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "first")
+    let before = e.state.clone()
+    for bad in [frame.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        frame.replace("itemEdited\":true", "itemEdited\":true,\"msgVerified\":{}"),
+        frame.replace("itemEdited\":true", "itemEdited\":true,\"itemDeleted\":{\"type\":\"moderated\"}"),
+        frame.replace("itemEdited\":true", "itemEdited\":true,\"itemTimed\":{\"ttl\":1}"),
+        frame.replace("itemEdited\":true", "itemEdited\":true,\"itemLive\":true"),
+        frame.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true"),
+        frame.replace("itemSharedMsgId\":\"file-7\"", "other\":\"file-7\""),
+        frame.replace("mentions\":{}", "mentions\":{},\"quotedItem\":{}"),
+        frame.replace("mentions\":{}", "mentions\":{},\"file\":{}"),
+        frame.replace("first", ""), frame.replace("demo-token-17", "other")] {
+        assert bad != frame
+        if (try e.decode_event(r, bad)) is .Ok(event) {
+            assert (try e.prepare_missing_group_edit(group, 7, event)) is .Err(_)
+        }
+    }
+    let media = e.decode_event(r, group_change(edited_note(group_edit_offer(info, .Voice, "caption"))))?
+    assert (try e.prepare_missing_group_edit(group, 14, media)) is .Err(_)
+    assert before == e.state && e.file_jobs(group)?.is_empty()
+}
+
+test "missing group edit checks link policy for earlier bodies and rejects inconsistent version lists" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let info = support_actor("owner", profile)?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let link = e.decode_event(r, incoming_group_update(info, "simplex:/"))?
+    assert (try e.prepare_missing_group_edit(group, 7, link)) is .Err(.Unauthorized)
+    let event = e.decode_event(r, incoming_group_update(info, "third"))?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let reply = missing_middle(info)
+    let before = e.state.clone()
+    for bad in [reply.replace("second", "simplex:/"), reply.replace("theirs", ""),
+        reply.replace("second", "third"), reply.replace("VersionId\":12", "VersionId\":15"),
+        reply.replace("itemVersionTs\":\"2026-01-01", "itemVersionTs\":\"2026-01-02"),
+        reply.replace("itemVersions\":", "itemVersions\":[],\"other\":")] {
+        assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+    }
+    assert before == e.state
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let history = e.text_versions(group, 7)?
+    assert history.len() == 3 && history[2].revision == 1 && history[0].revision == 3
+    assert (try e.record_missing_group_edit(read, reply.replace("second", "different"))) is .Err(.InvalidItem)
+    assert (try e.record_missing_group_edit(read, reply.replace("VersionId\":12", "VersionId\":13"))) is .Err(.InvalidItem)
+    assert e.text_versions(group, 7)? == history
+    validate_state(e.state)?
+}
+
+test "missing group edit keeps the gap through ordered updates and subsequent delayed edit reconciliation" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, incoming_group_update(info, "theirs"))?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let first = version_entry(10, "theirs", "2026-01-01T00:00:00Z")
+    let reply = profile_observation(info_response(received_edit_entry(info, "theirs"), first))
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let change = e.decode_event(r, incoming_group_update(info, "third"))?
+    assert e.record_group_edit(group, 7, change)? is .Updated(_)
+    assert e.item(group, 7)?.edit_revision == 2 && e.item(group, 7)?.original_unseen
+    let late = e.decode_event(r, incoming_group_update(info, "second"))?
+    let check = e.prepare_group_edit_check(group, 7, late)?
+    assert e.record_group_edit_check(check, missing_middle(info))? is .Success(.Recovered(_))
+    let versions = e.text_versions(group, 7)?
+    assert versions.len() == 3 && versions[2].revision == 1 && versions[0].revision == 3
+    assert versions[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+    let prior = e.decode_event(r, incoming_group_update(info, "theirs"))?
+    let old = e.prepare_group_edit_check(group, 7, prior)?
+    assert e.record_group_edit_check(old, missing_middle(info))? is .Success(.Superseded(_))
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.AlreadyExists)
+    assert e.text_versions(group, 7)? == versions
+    validate_state(e.state)?
+}
+
+test "missing group edit allows the last available version and rejects a further change" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let n = MAX_HISTORY_COUNT - 1
+    let body = "$n"
+    let event = e.decode_event(r, incoming_group_update(info, body))?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let versions = ""
+    while n > 0 {
+        if !versions.is_empty() { versions.push(",") }
+        versions.push(version_entry(n.to_i64(), "$n", "2026-01-01T00:00:00Z"))
+        n -= 1
+    }
+    let reply = profile_observation(info_response(received_edit_entry(info, body), versions))
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let last = e.decode_event(r, incoming_group_update(info, "last"))?
+    assert e.record_group_edit(group, 7, last)? is .Updated(_)
+    let extra = e.decode_event(r, incoming_group_update(info, "extra"))?
+    assert (try e.record_group_edit(group, 7, extra)) is .Err(.LimitExceeded)
+    assert e.text_versions(group, 7)?.len() == MAX_HISTORY_COUNT && e.item(group, 7)?.text == "last"
+    validate_state(e.state)?
+}
+
+test "missing group edit and direct recovery cannot undo a local history clear with an old review" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let direct = text_chat(group.session)
+    e.register(direct, .None)?
+    let card = metadata_direct(30, "")
+    record_initial(mut e, direct, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    let contact = e.prepare_missing_direct_edit(r, direct, 0, missing_update("first"))?
+    let frame = incoming_group_update(info, "first")
+    let event = e.decode_event(r, frame)?
+    let read = e.prepare_missing_group_edit(group, 7, event)?
+    let reply = missing_group_reply(info)
+    assert e.record_missing_direct_edit(contact, 0, missing_detail())? is .Success(.Inserted(_))
+    e.clear_history(direct)?
+    assert (try e.record_missing_direct_edit(contact, 0, missing_detail())) is .Err(.StaleSession)
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    e.clear_history(group)?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_missing_group_edit(group, 7, event)) is .Err(.StaleSession)
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.StaleSession)
+    assert (try e.item(group, 7)) is .Err(.UnknownItem)
+    let current = e.decode_event(r, frame)?
+    let fresh = e.prepare_missing_group_edit(group, 7, current)?
+    assert e.record_missing_group_edit(fresh, reply)? is .Success(.Inserted(_))
+    e.end_receive(r)?
+    assert history_change(e, direct) == 1 && history_change(e, group) == 1
+    let _ = e.activate(group.session.user_id)?
+    assert e.history_changes.is_empty()
+    validate_state(e.state)?
+}

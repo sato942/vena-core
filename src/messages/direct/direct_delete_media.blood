@@ -1,0 +1,97 @@
+namespace vena_core
+
+// A full deletion and a deletion mark can both stop transfers in the
+// core. Its reply carries the item fetched before the cancellation pass.
+// Treat the stop as a local effect, not as a file cancellation receipt.
+priv fn marked_job(file: FileTransfer) -> FileTransfer {
+    let kept = file.clone()
+    if active_transfer(file) { kept.phase = .StoppedByDeletion }
+    kept
+}
+
+// A repeated result may find the original job stopped by a previous mark
+// or retired by a removal. The row check in commit_deletions must still
+// establish that the entire successful subsequence has already applied.
+priv fn check_deletion_files(stored: StoredChat, pending: PendingDelete) fails { LocalError } {
+    let jobs: Map<i64, u64> = Map.new()
+    for j in 0..stored.files.len() { jobs.insert(stored.files[j].item_id, j) }
+    let missing: Map<i64, bool> = Map.new()
+    let removed: Map<i64, bool> = Map.new()
+    for i in 0..pending.reviewed.len() {
+        let id = pending.reviewed[i].item_id
+        if jobs.lookup(id) is .Some(j) {
+            let .Some(original) = pending.files[i] else { fail .StaleSession }
+            let current = stored.files[j]
+            if current != original && current != marked_job(original) { fail .StaleSession }
+        } else if pending.files[i] is .Some(file) {
+            missing.insert(file.file_id, false)
+            removed.insert(id, false)
+        }
+    }
+    if !missing.is_empty() {
+        // Local maintenance retires only the file ID. The item ID can
+        // then be reused by a row with no job and an identical projection.
+        for id in stored.retired_ids { if removed.contains(id) { removed.insert(id, true) } }
+        for id in stored.retired_files { if missing.contains(id) { missing.insert(id, true) } }
+        for file in pending.files {
+            if file is .Some(job) && (missing.lookup(job.file_id) == .Some(false) ||
+                removed.lookup(job.item_id) == .Some(false)) { fail .InvalidItem }
+        }
+    }
+}
+
+// The core uses forUser on an outgoing broadcast and forContact on
+// a received deletion. A missing observation leaves both outcomes open.
+priv fn full_delete_policy(engine: LocalEngine, chat: LocalChat, by_user: bool) -> Option<bool> fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { return .None }
+    let .Direct(contact) = data.subject else { fail .Unauthorized }
+    deletion_permission(engine, chat, contact, by_user)?
+}
+
+priv fn deletion_permission(engine: LocalEngine, chat: LocalChat, contact: DirectMetadata, by_user: bool)
+    -> Option<bool> fails { LocalError } {
+    if by_user && (contact.status != .Active || contact.chat_deleted) { fail .Unavailable }
+    direct_actor_permission(engine, chat, contact, "fullDelete", by_user)?
+}
+
+priv fn direct_deletion_entry(engine: LocalEngine, entry: std.json.DocNode, chat: LocalChat, row: LocalItem,
+    file: Option<FileTransfer>, broadcast: bool, by_user: bool, marked: bool, mut links: LinkDeletionBatch)
+    -> Option<LinkDeletionEcho> fails { LocalError } {
+    if supplied_direct_contact(engine, chat, entry)? is .Some(contact) {
+        if broadcast && deletion_permission(engine, chat, contact, by_user)? == .Some(marked) { fail .Unauthorized }
+    }
+    let item = direct_record(entry, chat)?
+    if row.direct_caption_origin is .Some(_) { require_caption_identity(engine, chat, entry)? }
+    if links.present {
+        let peer = direct_contact_identity(engine, chat, entry, .None)?
+        observe_link_contact(mut links.contact, peer)?
+        if row.link_preview is .Some(_) {
+            return .Some(deletion_link_echo(entry, item, row, links, peer is .Some(_))?)
+        }
+    }
+    check_stored_content(entry, item, row, file)?
+    .None
+}
+
+// An incoming deletion has separate authority from an edit. A mark
+// or removal can apply to an attributed file that cannot be edited.
+pub fn LocalEngine.review_received_delete(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    item_id: i64, now_us: i64) -> ReceivedChange fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let pending = prepare_deletion(engine, chat, [item_id], .Internal, now_us)?
+    let original = pending.reviewed[0]
+    if original.direction != .DirectReceived || original.shared_msg_id is .None || original.deleted_at is .Some(_) {
+        fail .Unauthorized
+    }
+    let _ = full_delete_policy(engine, chat, false)?
+    if original.link_preview is .Some(_) {
+        check_link_delete_ids(engine.state.chats[locate_chat(engine, chat)?], pending.reviewed, true)?
+    }
+    let change = ReceivedChange {
+        receiver, chat, original: original.clone(), file: pending.files[0].clone(), users: pending.users
+        contact_revision: pending.revision, delete_only: true, link_deletion: .Some(pending.links.clone())
+    }
+    received_available(engine, change, now_us)?
+    change
+}

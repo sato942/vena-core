@@ -1,8 +1,12 @@
-# Native command and result index
+# Native command, response and event index
 
 [SDK map](README.md) · [Raw grammar](raw.md) · [Commands](#commands) · [Responses](#responses) · [Events](#events)
 
-Each row names a constructor at the pinned core revision. The first link opens its declaration. Links at the right of command rows open individual top-level parser branches. Prefixes are search cues, with trailing spaces removed. Use the linked branch for exact operands, defaults and order. A bullet pairs a field name with its native type. Positional types keep their declaration order. SQLite marks a non-PostgreSQL conditional.
+This index preserves 625 native constructors at the [pinned core revision](README.md#source-identity). There are 357 commands, 158 responses and 110 events across conditional builds. The 405 top-level parser alternatives include aliases. The [parser guide](raw.md#parser-index) groups branches by purpose.
+
+**Vena exposes a much smaller local executor.** See the [allowlist](../independent.md#local-raw-operations) and [capability map](../compatibility.md#capability-map) before using the table. For example, `/_get chat` reaches the local history engine. [Member-contact reservations](../../src/groups/member_contacts/member_chat.blood) and [acceptance](../../src/groups/member_contacts/member_acceptance.blood) use the reviewed group, member and direct target outside `LocalCommands.execute`. [Native note creation](../independent.md#local-notes) and [plan and forward](../independent.md#direct-text-forwarding) have separate reviewed preparations and result consumers. Host and database administration are unavailable. There is no native fallback.
+
+Each row's first link opens the native declaration. Links at the right of command rows open the parser branches. Prefixes omit trailing spaces. Use the linked branch for exact operands, defaults and order. A bullet pairs a field name with its native type. Positional types keep their declaration order. SQLite marks a non-PostgreSQL conditional.
 
 The Python column links matching generated names after removing the native response or event prefix. A dash in this column means no exact generated class match. A match does not imply equal fields, a wrapper method, event delivery or successful execution. A dash in the type column means no payload. Native-only types remain native names. For the Python schema follow the generated links.
 

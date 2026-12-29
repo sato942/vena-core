@@ -1,0 +1,130 @@
+namespace vena_core
+
+test "group profile store reopens the creator, full preferences, error refresh and unchanged history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-profile-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let start = owned_group(GROUP_SIMPLE, "Room", true)?
+        let next = owned_group(GROUP_RICH, "مجموعة ٢", true)?
+        let changed = group_update_frame(start, next, true)
+        let original = GroupProfile.parse(GROUP_SIMPLE)?
+        let desired = GroupProfile.parse(GROUP_RICH)?
+        let first = LocalStore.open(dir, 872, key, .Create)?
+        let creation = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let request = first.engine.prepare_group_creation(s, original, true)?
+            let frame = group_created_frame(start)
+            let .Success(report) = first.apply_group_creation(request, frame)? else { fail LocalError.InvalidItem }
+            let bytes = std.sys.Fs.read(path)?
+            assert first.apply_group_creation(request, frame)? is .Success(_)
+            assert bytes == std.sys.Fs.read(path)?
+            let _ = first.transaction { mut e => try e.append(report.chat, local_row(1, .GroupReceived(81), true)) }?
+            request
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 872, key, .Existing)?
+        let pending = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert (try creation.command(second.engine)) is .Err(.StaleSession)
+            assert second.record_roster(second.engine.prepare_roster(room)?, owned_roster_frame(start))? == .Applied
+            let update = second.engine.prepare_group_profile(room, desired)?
+            let .Success(report) = second.apply_group_profile(update, changed)? else { fail LocalError.InvalidItem }
+            assert report.change == .Applied && report.metadata.group_profile == .Some(desired.clone())
+            assert !std.json.encode(second.engine.state).contains("demo-creator")
+            let bytes = std.sys.Fs.read(path)?
+            let .Success(replay) = second.apply_group_profile(update, changed)? else { fail LocalError.InvalidItem }
+            assert replay.change == .Replay && bytes == std.sys.Fs.read(path)?
+            update
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 872, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert (try third.apply_group_profile(pending, changed)) is .Err(.StaleSession)
+            let .Some(data) = third.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+            assert data.group_profile == .Some(desired.clone()) && data.revision == 2
+            assert data.subject is .Group(actor) && actor.profile_id == 98
+            assert data.invitation is .Some(.Group { direct_messages: .Some(.Author), .. })
+            assert (try third.engine.saved_roster(room)) is .Err(.StaleSession)
+            assert third.record_roster(third.engine.prepare_roster(room)?, owned_roster_frame(next))? == .Applied
+            let request = third.engine.prepare_group_profile(room, original)?
+            assert third.apply_group_profile(request, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+        }
+        close_clean(move third)?
+        let last = LocalStore.open(dir, 872, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert (try last.engine.prepare_group_profile(room, original)) is .Err(.StaleSession)
+            assert last.engine.item(room, 1)?.direction == .GroupReceived(81)
+        }
+        close_clean(move last)?
+    }
+}
+
+test "group profile store migrates schema 10 without fabricating a profile or discarding permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(873)
+        let s = profile_setup(mut e)?
+        let info = owned_group(GROUP_RICH, "مجموعة ٢", false)?
+        let request = e.prepare_group_creation(s, GroupProfile.parse(GROUP_RICH)?, false)?
+        let _ = e.apply_group_creation(request, group_created_frame(info))?
+        let room = roster_room(s)
+        let _ = e.record_roster(e.prepare_roster(room)?, owned_roster_frame(info))?
+        let i = locate_chat(e, room)?
+        let .Some(old) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+        let reduced = old.clone()
+        reduced.group_profile = .None
+        e.state.chats[i].metadata = .Some(reduced)
+        e.state.version = 10
+        let legacy = before_group_profiles(std.json.encode(e.state))
+        assert !legacy.contains("group_profile")
+        publish_snapshot(path, 873, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 873, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 873, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let active = store.transaction { mut local => try startup(mut local) }?
+            let chat = roster_room(active)
+            let .Some(data) = store.engine.chat_metadata(chat)? else { fail LocalError.InvalidItem }
+            assert data.group_profile is .None && data.invitation == old.invitation
+            assert store.engine.saved_roster(chat)?.actor.role == .Owner
+            let next = GroupProfile.parse(GROUP_SIMPLE)?
+            assert (try store.engine.prepare_group_profile(chat, next)) is .Err(.Unavailable)
+            assert store.record_roster(store.engine.prepare_roster(chat)?, owned_roster_frame(info))? == .Applied
+            let _ = store.engine.prepare_group_profile(chat, next)?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":10"),
+            current.replace("\"group_profile\"", "\"extra\""), current.replace("Study", "Another").replace("terminal", "bogus"),
+            current.replace("\"direct_messages\":\"Author\"", "\"direct_messages\":\"Owner\""),
+            current.replace("\"display_name\":\"مجموعة ٢\"", "\"display_name\":\"Other\"")] {
+            assert bad != current
+            publish_snapshot(path, 873, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 873, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}

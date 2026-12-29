@@ -1,0 +1,136 @@
+namespace vena_core
+
+@derive(Eq, std.Json)
+priv struct LinkIdentity {
+    token: str
+    full: str
+}
+
+@derive(Eq, std.Json)
+priv struct RetiredGroupLink {
+    identity: LinkIdentity
+    short: Option<str>
+}
+
+@derive(Eq, std.Json)
+priv struct SavedGroupLink {
+    contact_link_id: i64
+    identity: LinkIdentity
+    short: Option<str>
+    short_data: bool
+    large_data: bool
+    role: GroupRole
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum LinkPhase { Reviewed, Refresh, ConfirmDeletion }
+
+@derive(Eq, std.Json)
+priv struct StoredGroupLinks {
+    user_id: i64
+    group_id: i64
+    actor_id: i64
+    generation: u64
+    roster_epoch: u64
+    revision: u64
+    phase: LinkPhase
+    current: Option<SavedGroupLink>
+    retired: Vec<RetiredGroupLink> = []
+}
+
+priv fn saved_group_link(link: GroupLink) -> SavedGroupLink {
+    let short: Option<str> = if link.link.short is .Some(token) { .Some(file_digest(token)) } else { .None }
+    SavedGroupLink {
+        contact_link_id: link.contact_link_id, short, role: link.role, short_data: link.short_data, large_data: link.large_data
+        identity: LinkIdentity { token: file_digest(link.group_link_id), full: file_digest(link.link.full) }
+    }
+}
+
+priv fn checked_link_identity(mut seen: Map<str, bool>, id: LinkIdentity, short: Option<str>) fails { LocalError } {
+    if !valid_digest(id.token) || !valid_digest(id.full) || id.token == id.full ||
+        seen.contains(id.token) || seen.contains(id.full) { fail .InvalidItem }
+    seen.insert(id.token.clone(), true)
+    seen.insert(id.full.clone(), true)
+    if short is .Some(token) {
+        if !valid_digest(token) || seen.contains(token) { fail .InvalidItem }
+        seen.insert(token.clone(), true)
+    }
+}
+
+priv fn validate_group_links(links: StoredGroupLinks, roster: StoredRoster, data: ChatMetadata) fails { LocalError } {
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    if links.user_id != roster.user_id || links.group_id != roster.group_id || links.actor_id != actor.member_id ||
+        roster.identity is .None || links.revision == 0 || links.roster_epoch == 0 ||
+        links.roster_epoch > roster.revision || links.generation == 0 { fail .InvalidItem }
+    if links.retired.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    if actor.use_relays {
+        let .Some(public) = data.public_group else { fail .InvalidItem }
+        if public.kind != .Channel || roster.channel_generation is .None { fail .InvalidItem }
+        if roster.metadata_revision != 0 && links.roster_epoch == roster.revision && links.phase == .Reviewed {
+            if actor.role != .Owner || actor.blocked || !active_actor(actor.status) || public.prepared ||
+                roster.channel_generation != .Some(links.generation) { fail .InvalidItem }
+            if links.current is .Some(link) && !(link.short is .Some(token) && token == public.link_digest) {
+                fail .InvalidItem
+            }
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for retired in links.retired { checked_link_identity(mut seen, retired.identity, retired.short)? }
+    if links.current is .Some(link) {
+        // Leave room to retire this identity even at the configured limit.
+        if links.retired.len() == MAX_GROUP_MEMBERS { fail .LimitExceeded }
+        checked_link_identity(mut seen, link.identity, link.short)?
+        if link.contact_link_id < 0 || !(link.role is .Member | .Observer) ||
+            (link.large_data && !link.short_data) || (link.short_data && link.short is .None) { fail .InvalidItem }
+    } else if links.phase == .ConfirmDeletion { fail .InvalidItem }
+}
+
+// A local database number can be reused after deletion. A previously
+// retired invitation cannot return under that number or any other one.
+priv fn retire_link(mut links: StoredGroupLinks) fails { LocalError } {
+    if links.current is .Some(old) {
+        if links.retired.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+        links.retired.push(RetiredGroupLink { identity: old.identity.clone(), short: old.short.clone() })
+        links.current = .None
+    }
+}
+
+priv fn replace_link(mut links: StoredGroupLinks, observed: SavedGroupLink) fails { LocalError } {
+    if links.current is .Some(old) {
+        if old.identity == observed.identity {
+            if old.contact_link_id != observed.contact_link_id { fail .Unauthorized }
+        } else {
+            if old.identity.token == observed.identity.token || old.identity.full == observed.identity.full ||
+                (old.short is .Some(_) && old.short == observed.short) { fail .Unauthorized }
+            retire_link(mut links)?
+        }
+    }
+    links.current = .Some(observed.clone())
+}
+
+// Check the supplied registration against other group histories in this
+// profile. A different user may know the same group through a shared URL.
+priv fn validate_link_scope(state: LocalState, proposed: StoredGroupLinks, epoch: u64) fails { LocalError } {
+    let .Some(link) = proposed.current else { return }
+    let current = proposed.roster_epoch == epoch && proposed.generation == state.generation && proposed.phase == .Reviewed
+    check_other_links(state, proposed.user_id, proposed.group_id, link, current)?
+}
+
+priv fn check_other_links(state: LocalState, user_id: i64, group_id: i64, link: SavedGroupLink, current: bool)
+    fails { LocalError } {
+    for stored in state.chats {
+        if stored.user_id != user_id || stored.target == .Group(group_id) { continue }
+        let .Some(roster) = stored.roster else { continue }
+        let .Some(other) = roster.links else { continue }
+        for retired in other.retired {
+            if retired.identity.token == link.identity.token || retired.identity.full == link.identity.full ||
+                (retired.short is .Some(_) && retired.short == link.short) { fail .Unauthorized }
+        }
+        if other.current is .Some(prior) {
+            if prior.identity.token == link.identity.token || prior.identity.full == link.identity.full ||
+                (prior.short is .Some(_) && prior.short == link.short) { fail .Unauthorized }
+            if prior.contact_link_id == link.contact_link_id && current && other.phase == .Reviewed &&
+                other.roster_epoch == roster.revision && other.generation == state.generation { fail .AlreadyExists }
+        }
+    }
+}

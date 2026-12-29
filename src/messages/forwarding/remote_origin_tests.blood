@@ -1,0 +1,234 @@
+namespace vena_core
+
+priv const REPORTED_NAME: str = r#"{"type":"group","chatName":"Bulletin","msgDir":"rcv"}"#
+priv const REPORTED_GROUP: str = r#"{"type":"group","chatName":"Bulletin","msgDir":"rcv","groupId":9007199254740993,"sharedMsgId_":"reported-shared","groupType":"group"}"#
+priv const REPORTED_LINK: str = r#"{"type":"groupLink","chatName":"Bulletin","msgDir":"rcv","groupLink":"reported-link","publicGroupId":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","sharedMsgId":"reported-shared","memberId":"reported-member","groupType":"channel"}"#
+
+priv fn reported_entry(entry: str, origin: str) -> str {
+    entry.replace(r#""hasLink":false"#, "\"hasLink\":false,\"editable\":false,\"itemForwarded\":$origin")
+}
+
+priv fn reported_batch() -> str {
+    let text = reported_entry(received_text(9, "story"), REPORTED_LINK)
+    let name = reported_entry(received_text(10, "title"), REPORTED_NAME)
+    let group = reported_entry(received_text(11, "summary"), REPORTED_GROUP)
+    let file = reported_entry(inbound_media("rcvInvitation"), REPORTED_LINK)
+    item_batch("$text,$name,$group,$file")
+}
+
+test "remote origin binds a direct batch, keeps raw identifiers out and requires separate file consent" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let frame = reported_batch()
+    let event = e.decode_event(r, frame)?
+    assert (try event.file_offer(e, 3)) is .Err(.Unsupported)
+    let result = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [9, 10, 11, 8] && result.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    let .Some(.GroupLink(report)) = e.item(chat, 9)?.forwarded else { fail LocalError.InvalidItem }
+    assert report.chat_name == "Bulletin" && report.kind == .Some(.Channel) && report.has_member()
+    assert e.item(chat, 10)?.forwarded == .Some(.GroupName("Bulletin"))
+    assert e.item(chat, 11)?.forwarded is .Some(.GroupReference { kind: .Some(.Group), member_fingerprint: .None, .. })
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.record_file_offer(event, 3, FILE_LIMIT)? is .Replay(_)
+    assert (try check_receipt(e, r, chat, 8, .Refuse)) is .Err(.Unauthorized)
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    let complete = reported_entry(inbound_media("rcvComplete"), REPORTED_LINK)
+    let reply = transfer_frame("rcvFileComplete", "\"chatItem\":$complete")
+    assert (try e.observe_file(r, chat, 8, .Event, reply.replace("reported-member", "other"))) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 8, .Event, reply)?
+    assert e.mark_read(chat, [9])? == 1
+    let before = e.state.clone()
+    let again = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert again.replayed == result.inserted && again.offers.is_empty()
+    assert e.file_transfer(chat, 8)?.phase == .Completed && !e.item(chat, 9)?.unread
+    for changed in [frame.replace("reported-link", "other"), frame.replace(PUBLIC_ID_B, PUBLIC_ID_A),
+        frame.replace("reported-shared", "other"), frame.replace("reported-member", "other"),
+        frame.replace("channel", "group"), frame.replace("Bulletin", "Other"),
+        frame.replace("9007199254740993", "9007199254740992"), frame.replace(REPORTED_NAME, REPORTED_LINK)] {
+        assert changed != frame
+        let other = e.decode_event(r, changed)?
+        assert (try e.record_direct_messages(chat, other, FILE_LIMIT)) is .Err(.AlreadyExists)
+    }
+    assert e.state == before
+    let row = e.item(chat, 9)?
+    assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    assert (try e.record_file_offer(event, 3, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "remote origin rejects mixed fields and local lookup IDs without installing a prefix" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let first = received_text(8, "first")
+    let before = e.state.clone()
+    let link = REPORTED_LINK
+    for bad in [link.replace("rcv", "snd"), link.replace("Bulletin", ""), link.replace("reported-link", "bad link"),
+        link.replace("reported-member", ""), link.replace("reported-shared", ""), link.replace(PUBLIC_ID_B, "short"),
+        link.replace("sharedMsgId", "sharedMsgId_"), link.replace("channel", "other"),
+        link.replace(r#","groupLink":"reported-link""#, ""), link.replace(r#","sharedMsgId":"reported-shared""#, ""),
+        link.replace("{", "{\"groupId\":42,"), link.replace("{", "{\"chatItemId\":7,"),
+        REPORTED_NAME.replace("rcv", "snd"), REPORTED_NAME.replace("{", "{\"groupId\":42,"),
+        REPORTED_NAME.replace("{", "{\"memberId\":\"other\","), REPORTED_GROUP.replace("rcv", "snd"),
+        REPORTED_GROUP.replace("sharedMsgId_", "sharedMsgId"), REPORTED_GROUP.replace("9007199254740993", "-1"),
+        REPORTED_GROUP.replace("{", "{\"chatItemId\":7,"), REPORTED_GROUP.replace("{", "{\"groupLink\":\"other\",")] {
+        let last = reported_entry(received_text(9, "bad"), bad)
+        let event = e.decode_event(r, item_batch("$first,$last"))?
+        assert (try e.record_direct_text(chat, event)) is .Err(_)
+        assert e.state == before
+    }
+    let minimal = link.replace(r#","memberId":"reported-member","groupType":"channel""#, "")
+    let valid = reported_entry(received_text(9, "ok"), minimal)
+    let event = e.decode_event(r, item_batch(valid))?
+    assert e.record_direct_text(chat, event)?.inserted == [9]
+    let .Some(.GroupLink(report)) = e.item(chat, 9)?.forwarded else { fail LocalError.InvalidItem }
+    assert !report.has_member() && report.kind is .None
+}
+
+test "remote origin uses the reviewed group sender for text and individual files even for a local owner" {
+    let e = LocalEngine.new()
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let info = support_actor("owner", limited)?
+    let group = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(group.session)?
+    let text = origin_text(info, false)
+    let file = origin_member(ordinary_reply(info, source_media_entry(14, .Voice)))
+        .replace("sndStored", "rcvInvitation").replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "")
+    let before = e.state.clone()
+    for origin in [REPORTED_LINK, REPORTED_GROUP] {
+        let denied = e.decode_event(r, support_batch(reported_entry(text, origin)))?
+        assert (try e.record_group_messages(group, denied, FILE_LIMIT)) is .Err(.Unauthorized)
+        let offer = e.decode_event(r, support_batch(reported_entry(file, origin)))?
+        assert (try e.record_file_offer(offer, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+        assert (try offer.file_offer(e, 0)) is .Err(.Unsupported)
+        assert (try e.record_group_messages(group, offer, FILE_LIMIT)) is .Err(.Unauthorized)
+        assert e.state == before
+    }
+    let allowed = e.decode_event(r, support_batch(reported_entry(text, REPORTED_NAME)))?
+    assert e.record_group_messages(group, allowed, FILE_LIMIT)?.inserted == [7]
+    let saved = e.state.clone()
+    let admin = roster_row(17).replace("\"member\"", "\"admin\"")
+    let entry = reported_entry(file.replace(roster_row(17), admin), REPORTED_LINK)
+    let updated = e.decode_event(r, support_batch(entry))?
+    assert (try e.record_file_offer(updated, 0, FILE_LIMIT)) is .Err(.StaleSession)
+    assert e.state == saved
+    let _ = refresh_support(mut e, group.session, info, admin)?
+    assert e.record_file_offer(updated, 0, FILE_LIMIT)? is .Accepted(_)
+    assert e.record_group_messages(group, updated, FILE_LIMIT)?.replayed == [14]
+    assert e.file_transfer(group, 14)?.phase == .Offered
+    assert (try check_receipt(e, r, group, 14, .Refuse)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+test "remote origin keeps a channel post separate from the report and requires public capture for its file" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let text = reported_entry(public_source(info), REPORTED_LINK)
+    let file = reported_entry(public_voice(info), REPORTED_GROUP)
+    let batch = support_batch("$text,$file")
+    let event = e.decode_event(r, batch)?
+    let page = origin_page(info, text)?
+    assert e.record_public_posts(r, group, [7], page, FILE_LIMIT)?.inserted == [7]
+    assert e.record_file_offer(event, 1, FILE_LIMIT)? is .Accepted(_)
+    assert e.record_public_posts(r, group, [7, 14], batch, FILE_LIMIT)?.replayed == [7, 14]
+    let row = e.item(group, 7)?
+    assert row.public_post is .Some(PublicPost { member: .None, .. }) && row.forwarded is .Some(.GroupLink(_))
+    let media = e.item(group, 14)?
+    media.public_post = .None
+    assert (try validate_local_item(group.target, media)) is .Err(.InvalidItem)
+    let wrong = batch.replace("reported-link", "mismatch")
+    assert (try e.record_public_posts(r, group, [7], wrong, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.group_forward_access(group, chat, 1, true, [7], wrong)) is .Err(.InvalidItem)
+    let a = e.group_forward_access(group, chat, 1, true, [7], batch)?
+    let p = e.prepare_forward(a, [7], .None, 0)?
+    let substituted = public_origin(text_entry(22, "theirs"), 7, false, false)
+    assert (try e.apply_forward(a, p, 0, support_batch(substituted))) is .Err(.InvalidItem)
+    let copy = reported_entry(text_entry(22, "theirs"), REPORTED_LINK)
+    assert e.apply_forward(a, p, 0, support_batch(copy))? == .Accepted([22])
+    assert (try e.prepare_forward_info(chat, 22, group, 0)) is .Err(.Unsupported)
+    let sent = reported_entry(origin_text(info, true), REPORTED_LINK)
+    assert (try e.record_public_posts(r, group, [8], support_batch(sent), FILE_LIMIT)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}
+
+test "remote origin survives same-group mentions and cross-chat copies without local lookup authority" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New Name"))?
+    let chat = text_chat(group.session)
+    e.register(chat, .None)?
+    let r = e.begin_receive(group.session)?
+    let frame = support_batch(reported_entry(mention_original(info, "New Name"), REPORTED_LINK))
+    let event = e.decode_event(r, frame)?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.inserted == [7]
+    let a = e.group_forward_access(group, group, 1, true, [7], frame)?
+    let raw = e.local_commands(r)?
+    let p = raw.prepare_forward(e, a, "/_forward #42 #42 7", 0)?
+    let body = "Hi @'New Name'!"
+    let base = ordinary_reply(info, reported_entry(text_entry(22, body), REPORTED_LINK))
+    let name = mention_part("New Name", "@'New Name'")
+    let copy = with_mentions(base, mention_key("New Name", 18, "New Name"), "{\"text\":\"Hi \"},$name,{\"text\":\"!\"}")
+    let reply = support_batch(copy)
+    for bad in [support_batch(base), reply.replace("reported-member", "other"), reply.replace("reported-link", "other"),
+        reply.replace(REPORTED_LINK, REPORTED_NAME), reply.replace("demo-token-18", "demo-token-19")] {
+        assert (try e.apply_forward(a, p, 0, bad)) is .Err(_)
+    }
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([22])
+    assert e.apply_forward(a, p, 0, reply)? == .Replay([22])
+    let saved = e.item(group, 22)?
+    assert saved.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. }) && saved.forward_anchor is .None
+    let details = raw.prepare_group_item_info(e, group, "/_get item info #42 22")?
+    let result = profile_observation(info_response(copy, version_entry(22, body, "2026-01-01T00:00:00Z")))
+    assert e.decode_group_item_info(details, result)? is .Success(_)
+    let injected = origin_read(copy, origin_text(info, false), 22, body)
+    assert (try e.decode_group_item_info(details, injected)) is .Err(.InvalidItem)
+    assert (try raw.prepare_forward_info(e, group, group, "/_get item info #42 22", 0)) is .Err(.Unsupported)
+    let b = e.group_forward_access(group, chat, 2, true, [22], reply)?
+    let next = e.prepare_forward(b, [22], .None, 0)?
+    let stripped = reported_entry(text_entry(28, body), REPORTED_LINK)
+    assert e.apply_forward(b, next, 0, support_batch(stripped))? == .Accepted([28])
+    let direct = e.item(chat, 28)?
+    assert direct.forward_mentions is .Some(ForwardMentions { retained: .None, .. }) && direct.forward_anchor is .None
+    assert direct.forwarded == saved.forwarded && (try e.prepare_forward_info(chat, 28, group, 0)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    assert (try details.command(e)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "remote origin checks link permission at destination and preserves withheld names without adding a link" {
+    let e = LocalEngine.new()
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let info = support_actor("author", limited)?
+    let group = peer_setup(mut e, info, roster_row(17))?
+    let chat = text_chat(group.session)
+    e.register(chat, .None)?
+    let folder = note_folder(group.session)
+    e.register(folder, .None)?
+    let r = e.begin_receive(group.session)?
+    let event = e.decode_event(r, profile_observation(reported_batch()))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let a = group_pair(e, group)?
+    for id in [9i64, 11] { assert (try e.prepare_forward(a, [id], .None, 0)) is .Err(.Unauthorized) }
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let name = ordinary_reply(info, reported_entry(text_entry(20, "title"), REPORTED_NAME))
+    assert (try e.apply_forward(a, p, 0, support_batch(name.replace(REPORTED_NAME, REPORTED_LINK)))) is .Err(_)
+    assert e.apply_forward(a, p, 0, support_batch(name))? == .Accepted([20])
+    assert e.item(group, 20)?.forwarded == .Some(.GroupName("Bulletin"))
+    let b = e.forward_access(forward_contact(e, chat, "alias")?, folder, 2, true)?
+    let note = e.prepare_forward(b, [11], .None, 0)?
+    let result = support_batch(as_note(reported_entry(text_entry(21, "summary"), REPORTED_GROUP)))
+    assert e.apply_forward(b, note, 0, result)? == .Accepted([21])
+    let saved = e.item(folder, 21)?
+    assert saved.forward_anchor is .None && saved.forwarded == e.item(chat, 11)?.forwarded
+    assert (try e.prepare_forward_info(folder, 21, group, 0)) is .Err(.Unsupported)
+    let c = e.note_forward_access(folder, group, 3, true)?
+    assert (try e.prepare_forward(c, [21], .None, 0)) is .Err(.Unauthorized)
+    validate_state(e.state)?
+}

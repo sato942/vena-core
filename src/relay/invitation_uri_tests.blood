@@ -1,0 +1,129 @@
+namespace vena_core
+
+// Build one-use fictional link components, with inert key-shaped bytes.
+priv fn escape_field(text: str) -> str {
+    let escaped = ""
+    std.enc.push_percent(mut escaped, text, .Component)
+    escaped
+}
+
+priv fn fake_queue_key() -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([48, 42, 48, 5, 6, 3, 43, 101, 110, 3, 33, 0])
+    bytes.push_bytes(std.crypto.sha256("test queue bytes"))
+    std.enc.base64_str(bytes.view_of(), .Url)
+}
+
+priv fn example_x448(field: u8) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([48, 66, 48, 5, 6, 3, 43, 101, 111, 3, 57, 0])
+    bytes.resize(68, field)
+    std.enc.base64_str(bytes.view_of(), .Url)
+}
+
+priv fn queue_uri(host: str, fragment: str) -> str {
+    let pin = std.enc.base64_str(std.crypto.sha256("test pin"), .Url)
+    let sender = std.enc.base64_str([1, 17, 23, 94], .Url)
+    "smp://$pin@$host/$sender#$fragment"
+}
+
+priv fn ratchet_fields(v: str) -> str {
+    let first = example_x448(31)
+    let second = example_x448(32)
+    "v=$v&x3dh=$first,$second"
+}
+
+priv fn example_link(queues: str, fields: str) -> str {
+    let encoded = escape_field(queues)
+    let parameters = escape_field(fields)
+    "simplex:/invitation#/?v=6-8&smp=$encoded&e2e=$parameters"
+}
+
+test "SMP full invitation preserves nested fields, host order, versions and optional KEM bytes" {
+    let dh = escape_field(fake_queue_key())
+    let first = queue_uri("One.Invalid:9443", "/?v=1-4&dh=$dh&q=m&k=s&srv=alt.invalid")
+    let other = queue_uri("two.invalid,three.invalid", "?v=2-3&dh=$dh&q=m")
+    let keys = ratchet_fields("3")
+    let proposed = std.bytes.Bytes.new()
+    proposed.resize(1158, 21)
+    let kem = std.enc.base64_str(proposed.view_of(), .Url)
+    let uri = example_link("$first;$other", "$keys&kem_key=$kem")
+    let metadata = escape_field("مرحبا + λ&v=99#/?a=%20")
+    let parsed = inspect_invitation("$uri&data=$metadata")?
+    assert parsed.origin is .Simplex
+    assert parsed.client_data == .Some("مرحبا + λ&v=99#/?a=%20")
+    assert parsed.queues.len() == 2
+    let queue = parsed.queues[0]
+    assert queue.hosts == ["one.invalid", "alt.invalid"] && queue.port == .Some(9443)
+    assert queue.mode == .Messaging && queue.sender_id == [1, 17, 23, 94]
+    assert std.crypto.ct_eq(queue.fingerprint, std.crypto.sha256("test pin"))
+    assert std.crypto.ct_eq(queue.public_key, std.crypto.sha256("test queue bytes"))
+    assert parsed.queues[1].hosts == ["two.invalid", "three.invalid"]
+    assert parsed.queues[1].port is .None
+    assert parsed.first_x448.len() == 56 && parsed.first_x448[55] == 31
+    assert parsed.second_x448.len() == 56 && parsed.second_x448[55] == 32
+    let .Some(kem_bytes) = parsed.kem_key else { fail SmpError.MissingField }
+    assert std.crypto.ct_eq(kem_bytes, proposed.view_of())
+    let versions = parsed.common_versions()?
+    assert versions.agent == 8 && versions.client == 4 && versions.end_to_end == 3
+}
+
+test "SMP invitation handles HTTPS, legacy queue fields and the pinned ratchet range adjustment" {
+    let dh = fake_queue_key()
+    let first = queue_uri("first.invalid", dh)
+    let old = queue_uri("old.invalid", "$dh/?v=2-3&k=s")
+    let text = example_link("$first;$old", ratchet_fields("1-2"))
+    let query = text.split_once("#/?")?
+    let parsed = inspect_invitation("https://app.invalid:8443/invitation/#/?${query.after}")?
+    let .Https { host, port } = parsed.origin else { fail SmpError.UnsupportedLink }
+    assert host == "app.invalid" && port == .Some(8443)
+    assert parsed.advertised_end_to_end.low == 1 && parsed.advertised_end_to_end.high == 2
+    assert parsed.effective_end_to_end.low == 3 && parsed.effective_end_to_end.high == 3
+    assert parsed.common_versions()?.client == 1
+    assert parsed.queues[0].mode == .Unspecified && parsed.queues[1].mode == .Messaging
+    assert parsed.kem_key is .None && parsed.client_data is .None
+}
+
+test "SMP invitation rejects ambiguous destinations, credential fields, bad encodings and wrong key shapes" {
+    let dh = escape_field(fake_queue_key())
+    let keys = ratchet_fields("3")
+    let queue = queue_uri("test.invalid", "/?v=1-4&dh=$dh&q=m")
+    let normal = example_link(queue, keys)
+    for tail in ["&v=6-7", "&%76=7", "&smp=x", "&e2e=x", "&rk=x", "&data=%", "&data=%00", "&data=%ff", " ", "&"] {
+        assert (try inspect_invitation("$normal$tail")) is .Err(_)
+    }
+    let qs = normal.split_once("#/?")?
+    for route in ["simplex:/contact", "https://user@app.invalid/invitation", "http://app.invalid/invitation"] {
+        assert (try inspect_invitation("$route#/?${qs.after}")) is .Err(_)
+    }
+    for host in ["", "a.invalid,a.invalid", "u@host.invalid", "bad.invalid:0", "bad.invalid:65536", "a.invalid:80:80"] {
+        assert (try inspect_invitation(example_link(queue_uri(host, fake_queue_key()), keys))) is .Err(_)
+    }
+    for tail in ["&dh=$dh", "&%64h=$dh", "&q=c&k=s", "&q=x", "&srv=test.invalid", "&v=2"] {
+        let bad = queue_uri("test.invalid", "/?v=2-4&dh=$dh$tail")
+        assert (try inspect_invitation(example_link(bad, keys))) is .Err(_)
+    }
+    let password = queue.split_once("@")?
+    let credential = "${password.before}:fiction@${password.after}"
+    assert (try inspect_invitation(example_link(credential, keys))) is .Err(_)
+    for fields in ["$keys&kem_key=AA==", "$keys&kem_ct=AA==", "v=3&x3dh=$dh,$dh", "v=3&x3dh=A", "$keys&v=1"] {
+        assert (try inspect_invitation(example_link(queue, fields))) is .Err(_)
+    }
+}
+
+test "SMP invitation bounds nested lists and never substitutes a later compatible queue" {
+    let keys = ratchet_fields("3")
+    let dh = escape_field(fake_queue_key())
+    let wrong = queue_uri("first.invalid", "/?v=15-23&dh=$dh")
+    let good = queue_uri("second.invalid", "/?v=3&dh=$dh")
+    let parsed = inspect_invitation(example_link("$wrong;$good", keys))?
+    assert (try parsed.common_versions()) is .Err(.NoCommonVersion)
+    let many = good.clone()
+    for _ in 0..15 { many.push(";$good") }
+    assert inspect_invitation(example_link(many, keys))?.queues.len() == 16
+    many.push(";$good")
+    assert (try inspect_invitation(example_link(many, keys))) is .Err(.LimitExceeded)
+    let long = std.bytes.Bytes.new()
+    long.resize(MAX_INVITATION_BYTES + 1, 'x')
+    assert (try inspect_invitation(long.to_str()?)) is .Err(.LimitExceeded)
+}

@@ -1,0 +1,121 @@
+namespace vena_core
+
+priv fn reaction_count(emoji: str, mine: bool, total: u64) -> str {
+    "{\"reaction\":{\"type\":\"emoji\",\"emoji\":\"$emoji\"},\"userReacted\":$mine,\"totalReacted\":$total}"
+}
+
+priv fn with_counts(entry: str, counts: str) -> str {
+    entry.replace(r#""reactions":[]"#, "\"reactions\":[$counts]")
+}
+
+priv fn reaction_response(entry: str, emoji: str, add: bool, counts: str) -> str {
+    let prefix = "\"chatReaction\":{\"chatDir\":{\"type\":\"directSnd\"},\"sentAt\":\"1970-01-01T00:00:01Z\",\"reaction\":{\"type\":\"emoji\",\"emoji\":\"$emoji\"},\"chatItem\":"
+    let wrapper = with_counts(entry, counts).replace(r#""chatItem":"#, prefix)
+    "{\"result\":{\"type\":\"chatItemReaction\",\"user\":{\"userId\":7,\"activeUser\":true},\"added\":$add,\"reaction\":$wrapper}}}"
+}
+
+test "direct reaction supports the eight core scalars, escaped commands and independent peer counts" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let access = ReactionAccess { chat, enabled: true }
+    for emoji in ["👍", "👎", "😀", "😂", "😢", "❤", "🚀", "✅"] {
+        assert DirectReaction.parse(emoji)?.emoji() == emoji
+    }
+    for bad in ["", "❤\u{fe0f}", "👍👍", "🦋", "+"] {
+        assert (try DirectReaction.parse(bad)) is .Err(.Unsupported)
+    }
+    let add = engine.prepare_reaction(access, 8, .ThumbsUp, true)?
+    assert add.command(engine, access)? == r#"/_reaction @42 8 on {"type": "emoji", "emoji": "\ud83d\udc4d"}"#
+    let own = reaction_count("👍", true, 2)
+    let peer = reaction_count("😂", false, 1)
+    let response = reaction_response(old_entry(), "👍", true, "$own,$peer")
+    let .Applied { item, sent_at } = engine.apply_reaction(access, add, response)? else { fail LocalError.InvalidItem }
+    assert sent_at == 1000000 && item.last_reaction_at == .Some(sent_at) && item.reaction_revision == 1
+    assert item.reactions.len() == 2 && user_reacted(item.reactions, .ThumbsUp)
+    assert !user_reacted(item.reactions, .Laugh)
+    let reversed = reaction_response(old_entry(), "👍", true, "$peer,$own")
+    assert engine.apply_reaction(access, add, reversed)? == .Replay { item: item.clone(), sent_at }
+    assert (try engine.apply_reaction(access, add, reversed.replace("00:00:01Z", "00:00:02Z"))) is .Err(.InvalidItem)
+    assert (try add.command(engine, access)) is .Err(.InvalidItem)
+    assert (try engine.prepare_reaction(access, 8, .ThumbsUp, true)) is .Err(.InvalidRequest)
+    assert (try engine.prepare_reaction(access, 8, .Laugh, false)) is .Err(.InvalidRequest)
+    let remove = engine.prepare_reaction(access, 8, .ThumbsUp, false)?
+    assert remove.command(engine, access)? == r#"/_reaction @42 8 off {"type": "emoji", "emoji": "\ud83d\udc4d"}"#
+    let result = reaction_response(old_entry(), "👍", false, reaction_count("👍", false, 1))
+    let _ = engine.apply_reaction(access, remove, result)?
+    let after = engine.item(chat, 8)?
+    assert after.reaction_revision == 2
+    assert after.reactions == [DirectReactionCount { reaction: .ThumbsUp, user_reacted: false, total: 1 }]
+    assert (try engine.apply_reaction(access, add, response)) is .Err(.InvalidItem)
+    assert engine.pending(chat, .Outbox)?.is_empty()
+}
+
+test "direct reaction rechecks access, actor, contact, original item, result and count limits" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let before = engine.item(chat, 8)?
+    let access = ReactionAccess { chat, enabled: true }
+    let denied = ReactionAccess { chat, enabled: false }
+    let pending = engine.prepare_reaction(access, 8, .Heart, true)?
+    let own = reaction_count("❤", true, 1)
+    let good = reaction_response(old_entry(), "❤", true, own)
+    assert (try engine.prepare_reaction(denied, 8, .Heart, true)) is .Err(.Unauthorized)
+    assert (try pending.command(engine, denied)) is .Err(.Unauthorized)
+    assert (try engine.apply_reaction(denied, pending, good)) is .Err(.Unauthorized)
+    assert engine.apply_reaction(access, pending, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert engine.apply_reaction(access, pending, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    let extra = reaction_count("🚀", true, 1)
+    for bad in [
+        good.replace(r#""added":true"#, r#""added":false"#),
+        good.replace(r#""userId":7"#, r#""userId":8"#),
+        good.replace(r#""contactId":42"#, r#""contactId":43"#),
+        good.replace(r#""itemId":8"#, r#""itemId":9"#),
+        good.replace("directSnd", "directRcv"), good.replace("before", "after"),
+        good.replace("sentAt", "missing"), good.replace("sent-ref", "wrong"),
+        good.replace("❤", "😀"), good.replace("❤", "🦋"),
+        good.replace("chatItemReaction", "newChatItems"),
+        good.replace(r#""userReacted":true"#, r#""userReacted":false"#),
+        good.replace(own, "$own,$own"), good.replace(own, "$own,$extra"),
+        good.replace(own, reaction_count("❤", true, 0)),
+        good.replace(own, reaction_count("❤", true, 3)),
+        good.replace(own, reaction_count("❤", false, 2))
+    ] {
+        assert (try engine.apply_reaction(access, pending, bad)) is .Err(_)
+        assert engine.item(chat, 8)? == before
+    }
+    let edit = engine.prepare_edit(chat, 8, "after")?
+    let _ = engine.apply_edit(edit, edit_response("after"))?
+    assert (try engine.apply_reaction(access, pending, good)) is .Err(.InvalidItem)
+    let _ = engine.activate(7)?
+    assert (try engine.apply_reaction(access, pending, good)) is .Err(.StaleSession)
+}
+
+test "direct reaction keeps prior choices, enforces the per-user limit and allows received originals" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let access = ReactionAccess { chat, enabled: true }
+    assert engine.append(chat, received_source())?
+    let reply = engine.prepare_reply(chat, 7, "still current")?
+    let counts = ""
+    for emoji in ["😀", "❤", "🚀"] {
+        let add = engine.prepare_reaction(access, 7, DirectReaction.parse(emoji)?, true)?
+        let own = reaction_count(emoji, true, 1)
+        if !counts.is_empty() {
+            let losing = reaction_response(incoming_original(), emoji, true, own)
+            assert (try engine.apply_reaction(access, add, losing)) is .Err(.InvalidItem)
+            counts.push(",")
+        }
+        counts.push(own)
+        let good = reaction_response(incoming_original(), emoji, true, counts)
+        let _ = engine.apply_reaction(access, add, good)?
+    }
+    assert engine.item(chat, 7)?.unread && engine.item(chat, 7)?.reactions.len() == 3
+    assert (try engine.prepare_reaction(access, 7, .Check, true)) is .Err(.LimitExceeded)
+    assert reply.command(engine)?.contains("quotedItemId")
+    let add = engine.prepare_reaction(access, 8, .Heart, true)?
+    let heart = reaction_count("❤", true, 1)
+    let _ = engine.apply_reaction(access, add, reaction_response(old_entry(), "❤", true, heart))?
+    let edit = engine.prepare_edit(chat, 8, "after")?
+    let _ = engine.apply_edit(edit, with_counts(edit_response("after"), heart))?
+    assert engine.item(chat, 8)?.reaction_revision == 1 && engine.item(chat, 8)?.edit_revision == 1
+}

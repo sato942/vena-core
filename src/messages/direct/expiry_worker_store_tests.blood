@@ -1,0 +1,145 @@
+namespace vena_core
+
+priv fn expiry_store_setup(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let _ = e.append(chat, expiry_row(7, 0))?
+    let _ = e.append(chat, expiry_row(9, 1))?
+    let r = e.begin_receive(s)?
+    let offer = timed_file_event(e, r)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let _ = e.mark_read_at(chat, [8], -30000000)?
+    e.end_receive(r)?
+    s
+}
+
+@timeout(ms: 10000)
+test "expiry worker publishes from a task and resumes an overdue transfer only after a fresh terminal result" {
+    let scanned = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move scanned)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.with_prefix("vena-expiry-worker-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 797, key, .Create)?
+        let session = {
+            errdefer LocalStore.release(move first)
+            first.transaction { mut e => try expiry_store_setup(mut e) }?
+        }
+        let original = text_chat(session)
+        let lock = std.sync.Mutex.new(move first)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let done = scope {
+            let job = fork {
+                let worker = DirectExpiryWorker.new(session)
+                try worker.run_store(lock, stop.token(), scanned)
+            }
+            let woke = scanned.wait_timeout(5000000000)
+            let removed = lock.with { mut owner => (try owner.engine.item(original, 7)) is .Err(.UnknownItem) }
+            stop.cancel()
+            let joined = std.tasks.Task.join_ok(move job)
+            woke && removed && joined is .Ok(_)
+        }
+        let owner = std.sync.Mutex.into_inner(move lock)
+        let prior = DirectExpiryWorker.new(session)
+        {
+            errdefer LocalStore.release(move owner)
+            assert done && owner.engine.file_transfer(original, 8)?.phase == .Offered
+            let saved = std.sys.Fs.read(path)?
+            assert prior.step_store(mut owner, 0)? == .Waiting { next_deadline: .Some(1), blocked: [original] }
+            assert std.sys.Fs.read(path)? == saved
+        }
+        close_clean(move owner)?
+        let second = LocalStore.open(dir, 797, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(s)
+            assert (try prior.step_store(mut second, 1)) is .Err(.StaleSession)
+            assert (try second.engine.item(chat, 7)) is .Err(.UnknownItem)
+            let worker = DirectExpiryWorker.new(s)
+            assert worker.step_store(mut second, 1)? == .Expired { chat, item_ids: [9] }
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            let _ = second.transaction { mut e => try e.cancel_file(r, chat, 8) }?
+            assert worker.step_store(mut second, 1)? == .Waiting { next_deadline: .None, blocked: [chat] }
+            let result = transfer_frame("rcvFileCancelled", RECEIVE_META)
+            assert second.transaction { mut e => try e.observe_file(r, chat, 8, .CancelResult, result) }?
+            assert worker.step_store(mut second, 1)? == .Expired { chat, item_ids: [8] }
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 797, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(s)
+            let worker = DirectExpiryWorker.new(s)
+            assert worker.step_store(mut last, 1)? == .Waiting { next_deadline: .None, blocked: [] }
+            assert last.engine.file_jobs(chat)?.is_empty() && last.engine.next_direct_expiry(chat)? is .None
+            assert (try last.transaction { mut e => try e.append(chat, expiry_row(7, 0)) }) is .Err(.AlreadyExists)
+            let r = last.transaction { mut e => try e.begin_receive(s) }?
+            let offer = timed_file_event(last.engine, r)?
+            assert (try last.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }) is .Err(.AlreadyExists)
+            last.end_receive(r)?
+        }
+        close_clean(move last)?
+    }
+}
+
+test "expiry worker publication cuts leave the cursor unadvanced and recover one whole batch beside a blocked offer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 798, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move first)
+                    let s = first.transaction { mut e => try expiry_store_setup(mut e) }?
+                    let worker = DirectExpiryWorker.new(s)
+                    let expected = first.engine.clone()
+                    let reference = DirectExpiryWorker.new(s)
+                    assert reference.step(mut expected, 1)? == .Expired { chat: text_chat(s), item_ids: [7, 9] }
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try worker.step_store(mut first, 1)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old && worker.cursor == 0
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try worker.step_store(mut first, -1)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 798, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let chat = text_chat(s)
+                let worker = DirectExpiryWorker.new(s)
+                if opened.engine.state.chats == next {
+                    committed += 1
+                } else {
+                    assert opened.engine.state.chats == prior
+                    assert worker.step_store(mut opened, 1)? == .Expired { chat, item_ids: [7, 9] }
+                    assert opened.engine.state.chats == next
+                }
+                assert worker.step_store(mut opened, 1)? == .Waiting { next_deadline: .None, blocked: [chat] }
+                assert opened.engine.file_transfer(chat, 8)?.phase == .Offered
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

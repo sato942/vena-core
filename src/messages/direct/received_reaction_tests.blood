@@ -1,0 +1,117 @@
+namespace vena_core
+
+test "media reactions bind user and contact settings independently on local and incoming results" {
+    for user in [true, false] {
+        let e = LocalEngine.new()
+        let chat = sent_captions(mut e)?.source
+        let access = ReactionAccess { chat, enabled: true }
+        let r = e.begin_receive(chat.session)?
+        let mine = e.prepare_reaction(access, 12, .Heart, true)?
+        let theirs = e.review_received_reaction(r, chat, 12, 0)?
+        let allow_me = reaction_metadata("no", "always", true, false)
+        let allow_peer = reaction_metadata("always", "no", false, true)
+        let entry = original_direct_media(.Image)
+        let result = reaction_response(entry, "❤", true, reaction_count("❤", true, 1))
+        let event = peer_reaction(entry, "❤", true, reaction_count("❤", false, 1))
+        let local_denied = result.replace("{\"contactId\":42}", allow_peer)
+        let peer_denied = event.replace("{\"contactId\":42}", allow_me)
+        assert (try e.apply_reaction(access, mine, local_denied)) is .Err(.Unauthorized)
+        assert (try e.apply_received_reaction(theirs, 0, peer_denied)) is .Err(.Unauthorized)
+        let prefs = if user { move allow_me } else { move allow_peer }
+        record_initial(mut e, chat, direct_info_frame(prefs))?
+        if user {
+            assert (try mine.command(e, access)) is .Err(.StaleSession)
+            assert (try e.review_received_reaction(r, chat, 12, 0)) is .Err(.Unauthorized)
+            let local = e.prepare_reaction(access, 12, .Heart, true)?
+            assert e.apply_reaction(access, local, result.replace("{\"contactId\":42}", prefs))? is .Applied { .. }
+        } else {
+            assert (try e.prepare_reaction(access, 12, .Heart, true)) is .Err(.Unauthorized)
+            assert (try e.apply_received_reaction(theirs, 0, event)) is .Err(.StaleSession)
+            let peer = e.review_received_reaction(r, chat, 12, 0)?
+            assert e.apply_received_reaction(peer, 0, event.replace("{\"contactId\":42}", prefs))? is .Applied { .. }
+        }
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "media reactions protect local choices and prevent unrelated peer changes on ordered events" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(a, 8, .Check, true)?
+    let mine = reaction_count("✅", true, 1)
+    let first = reaction_count("❤", false, 1)
+    let two = reaction_count("✅", true, 2)
+    let extra = reaction_count("😂", false, 1)
+    let original = old_entry()
+    let reply = reaction_response(original, "✅", true, "$mine,$first")
+    let _ = e.apply_reaction(a, p, reply)?
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let before = e.state.clone()
+    let good = peer_reaction(original, "✅", true, "$two,$first")
+    for bad in [reply, MUTATION_COMMAND_ERROR, MUTATION_API_ERROR, good.replace("directRcv", "directSnd"),
+        good.replace("contactId\":42", "contactId\":43"), good.replace("userId\":7", "userId\":8"),
+        good.replace("before", "other"), good.replace("sent-ref", "invalid"), good.replace("itemId\":8", "itemId\":11"),
+        good.replace(two, mine), good.replace(",$first", ""), good.replace(first, extra), good.replace(first, "$first,$extra"),
+        good.replace(first, reaction_count("❤", true, 2)), good.replace("added\":true", "added\":false"),
+        good.replace("sentAt\":", "missing\":"), good.replace("✅", "🦋"), good.replace(two, reaction_count("✅", false, 1))] {
+        assert good != bad && (try e.apply_received_reaction(change, 0, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_received_reaction(change, 0, good)? is .Applied { .. }
+    assert (try e.apply_received_reaction(change, 0, good.replace("00:00:01Z", "00:00:02Z"))) is .Err(.InvalidItem)
+    let fresh = e.review_received_reaction(r, chat, 8, 0)?
+    assert (try e.apply_received_reaction(fresh, 0, good)) is .Err(.InvalidItem)
+    assert (try e.review_received_reaction(r, chat, 99, 0)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+    let new_owner = e.begin_receive(chat.session)?
+    assert (try e.apply_received_reaction(change, 0, good)) is .Err(.InvalidReceiver)
+    e.end_receive(new_owner)?
+    validate_state(e.state)?
+}
+
+test "media reactions preserve quoted unread invitations and require a clock once the first read starts expiry" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let a = ReactionAccess { chat, enabled: true }
+    let entry = quoted_offer("rcvInvitation")
+    let offer = entry.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+    let event = e.decode_event(r, item_batch(offer))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let prior = e.review_received_reaction(r, chat, 8, 0)?
+    let choice = reaction_count("❤", false, 1)
+    let peer = peer_reaction(offer, "❤", true, choice)
+    assert (try e.apply_received_reaction(prior, 0, peer.replace("source", "else"))) is .Err(.InvalidItem)
+    assert e.apply_received_reaction(prior, 0, peer)? is .Applied { .. }
+    assert e.next_direct_expiry(chat)? is .None && e.item(chat, 8)?.unread
+    let stale = e.prepare_reaction(a, 8, .Heart, true)?
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    assert (try stale.command(e, a)) is .Err(.InvalidItem)
+    let at: i64 = 30000000
+    let current = timed_entry(entry).replace("rcvNew", "rcvRead").replace("2026-01-01T00:00:30", "1970-01-01T00:00:30")
+    let ok = reaction_response(current, "❤", true, reaction_count("❤", true, 2))
+    let p = e.prepare_reaction_at(a, 8, .Heart, true, at - 1)?
+    let line = p.command_at(e, a, at - 1)?
+    let parsed = raw.prepare_reaction_at(e, a, line, at - 1)?
+    assert (try e.prepare_reaction(a, 8, .Heart, true)) is .Err(.InvalidRequest)
+    assert (try raw.prepare_reaction(e, a, line)) is .Err(.InvalidRequest)
+    assert (try raw.prepare_reaction_at(e, a, line, at)) is .Err(.Unauthorized)
+    assert (try parsed.command(e, a)) is .Err(.InvalidRequest)
+    assert (try p.command_at(e, a, at)) is .Err(.Unauthorized)
+    assert (try e.apply_reaction(a, parsed, ok.replace("00:00:01Z", "00:00:30Z"))) is .Err(.Unauthorized)
+    assert (try e.apply_reaction(a, parsed, ok.replace("rcvRead", "rcvNew"))) is .Err(.InvalidItem)
+    assert e.apply_reaction(a, parsed, ok)? is .Applied { .. }
+    let later = e.review_received_reaction(r, chat, 8, at - 1)?
+    let remove = peer_reaction(current, "❤", false, reaction_count("❤", true, 1))
+    assert (try e.review_received_reaction(r, chat, 8, at)) is .Err(.Unauthorized)
+    assert (try e.apply_received_reaction(later, at, remove)) is .Err(.Unauthorized)
+    assert e.apply_received_reaction(later, at - 1, remove)? is .Applied { .. }
+    assert e.next_direct_expiry(chat)? == .Some(at) && e.item(chat, 8)?.viewed
+    assert e.file_transfer(chat, 8)?.phase == .Offered
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

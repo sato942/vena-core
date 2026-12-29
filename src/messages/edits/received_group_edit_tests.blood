@@ -1,0 +1,191 @@
+namespace vena_core
+
+priv fn incoming_group_update(info: str, body: str) -> str {
+    group_change(edited_note(origin_member(ordinary_reply(info, linked_media(text_entry(7, body), 7)))))
+}
+
+priv fn received_group_setup(mut e: LocalEngine, info: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let batch = e.decode_event(r, support_batch(origin_text(info, false))) catch { _ => fail .InvalidItem }
+    let _ = e.record_group_messages(group, batch, FILE_LIMIT)?
+    (group, r)
+}
+
+priv fn received_group_mention(info: str, id: i64) -> str {
+    group_change(edited_note(origin_member(addressed_entry(info, 7, id))))
+}
+
+test "received group edit checks the reviewed original competing events and replay without granting send permissions" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let row = e.item(group, 7)?
+    assert !row.editable && row.group_edit_origin is .Some(_)
+    assert (try e.prepare_group_edit(group, 7, "not mine", [], GROUP_EDIT_TIME)) is .Err(.Unauthorized)
+    let before = e.state.clone()
+    let frame = received_group_mention(info, 18)
+    let event = e.decode_event(r, frame)?
+    let other = e.decode_event(r, received_group_mention(info, 19))?
+    let late = e.decode_event(r, incoming_group_update(info, "late"))?
+    assert event.items().is_empty() && event.targets() == [group.target]
+    assert (try e.record_group_edit(group, 8, event)) is .Err(.Unauthorized)
+    assert (try e.record_group_edit(own_thread(group.session), 7, event)) is .Err(.Unsupported)
+    assert before == e.state
+    let .Updated(changed) = e.record_group_edit(group, 7, event)? else { fail LocalError.InvalidItem }
+    assert !changed.editable && changed.unread && changed.text == "Hi @New!" && changed.edit_revision == 1
+    assert changed.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    let after = e.state.clone()
+    assert e.record_group_edit(group, 7, event)? == .Replay(changed.clone())
+    let again = e.decode_event(r, frame)?
+    assert e.record_group_edit(group, 7, again)? == .Replay(changed.clone())
+    assert (try e.record_group_edit(group, 7, other)) is .Err(.InvalidItem)
+    assert (try e.record_group_edit(group, 7, late)) is .Err(.StaleSession)
+    assert e.state == after
+    let clear = e.decode_event(r, incoming_group_update(info, "literal @New"))?
+    assert e.record_group_edit(group, 7, clear)? is .Updated(_)
+    assert e.item(group, 7)?.forward_mentions is .Some(ForwardMentions { retained: .None, .. })
+    assert (try e.record_group_edit(group, 7, event)) is .Err(.StaleSession)
+    let history = e.text_versions(group, 7)?
+    assert history.len() == 3 && history[2].text == "theirs" && history[1].text == changed.text
+    e.end_receive(r)?
+    assert (try e.record_group_edit(group, 7, clear)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "received group edit rejects conflicting authors identity fields stale mentions and changed read state" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let frame = incoming_group_update(info, "new")
+    let before = e.state.clone()
+    for bad in [frame.replace("demo-token-17", "different"), frame.replace("file-7", "file-8"),
+        frame.replace(roster_row(17), roster_row(18)), frame.replace("000123", "000124"),
+        frame.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        frame.replace("itemEdited\":true", "itemEdited\":false"), frame.replace("itemEdited\":true", "itemEdited\":true,\"itemLive\":true"),
+        frame.replace("hasLink\":false", "hasLink\":true"), frame.replace("userMention\":false", "userMention\":true"),
+        frame.replace("rcvNew", "rcvRead"), frame.replace("demo-creator", "wrong"),
+        received_group_mention(info, 18).replace("demo-token-18", "demo-token-19")] {
+        assert bad != frame
+        let bad_event = e.decode_event(r, bad)?
+        assert (try e.record_group_edit(group, 7, bad_event)) is .Err(_)
+        assert e.state == before
+    }
+    let event = e.decode_event(r, frame)?
+    assert e.mark_read(group, [7])? == 1
+    assert (try e.record_group_edit(group, 7, event)) is .Err(.StaleSession)
+    let read = e.decode_event(r, received_group_mention(info, 18).replace("rcvNew", "rcvRead"))?
+    let .Updated(row) = e.record_group_edit(group, 7, read)? else { fail LocalError.InvalidItem }
+    assert !row.unread && row.viewed
+    let stale = with_mentions(frame, mention_key("New", 18, "New"), "{\"text\":\"new\"}")
+    let bad = e.decode_event(r, stale.replace("rcvNew", "rcvRead"))?
+    assert (try e.record_group_edit(group, 7, bad)) is .Err(_)
+    assert e.item(group, 7)? == row
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received group edit requires a captured original and the sender role even when the receiver is an owner" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let info = support_actor("owner", profile)?
+    let group = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(group.session)?
+    let frame = incoming_group_update(info, "changed")
+    let unknown = e.decode_event(r, frame)?
+    let initial = e.decode_event(r, support_batch(origin_text(info, false)))?
+    let _ = e.record_group_messages(group, initial, FILE_LIMIT)?
+    assert (try e.record_group_edit(group, 7, unknown)) is .Err(.UnknownItem)
+    let link = e.decode_event(r, incoming_group_update(info, "simplex:/"))?
+    assert (try e.record_group_edit(group, 7, link)) is .Err(.Unauthorized)
+    let prior = e.decode_event(r, frame)?
+    let observer = roster_row(17).replace("\"member\"", "\"observer\"")
+    let _ = refresh_support(mut e, group.session, info, observer)?
+    assert (try e.record_group_edit(group, 7, prior)) is .Err(.StaleSession)
+    let rejected = e.decode_event(r, frame.replace(roster_row(17), observer))?
+    assert (try e.record_group_edit(group, 7, rejected)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, group.session, info, "")?
+    assert (try e.record_group_edit(group, 7, rejected)) is .Err(_)
+    assert (try e.text_versions(group, 7)) is .Err(_)
+    assert e.item(group, 7)?.text == "theirs"
+    e.end_receive(r)?
+    validate_state(e.state)?
+    let f = LocalEngine.new()
+    let imported = group_origin_setup(mut f, info)?
+    let owner = f.begin_receive(imported.session)?
+    let observation = f.decode_event(owner, frame)?
+    assert (try f.record_group_edit(imported, 7, observation)) is .Err(.Unavailable)
+    f.end_receive(owner)?
+}
+
+priv fn group_edit_offer(info: str, kind: MsgContentTag, caption: str) -> str {
+    let id = media_info_id(kind)
+    let file = source_media_entry(id, kind).replace("sndStored", "rcvInvitation")
+        .replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "").replace("caption", caption)
+    origin_member(ordinary_reply(info, file))
+}
+
+test "received group edit changes all four captions without granting file consent or changing the invitation" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let offer = group_edit_offer(info, kind, "start")
+        let first = e.decode_event(r, support_batch(offer))?
+        assert e.record_group_messages(group, first, FILE_LIMIT)?.offers.len() == 1
+        assert e.record_file_offer(first, 0, FILE_LIMIT)? is .Replay(_)
+        let row = e.item(group, id)?
+        let before = e.state.clone()
+        let job = e.file_transfer(group, id)?
+        let reply = group_change(edited_note(mention_offer(info, kind)))
+        for bad in [reply.replace("fileSize\":33", "fileSize\":34"), reply.replace("rcvInvitation", "rcvComplete"),
+            reply.replace("demo-token-17", "wrong"), reply.replace("file-$id", "changed"),
+            reply.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true")] {
+            let event = e.decode_event(r, bad)?
+            assert bad != reply && (try e.record_group_edit(group, id, event)) is .Err(_)
+            assert before == e.state
+        }
+        let update = e.decode_event(r, reply)?
+        let .Updated(changed) = e.record_group_edit(group, id, update)? else { fail LocalError.InvalidItem }
+        assert changed.unread && !changed.editable && !changed.viewed && changed.edit_revision == 1
+        assert changed.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+        assert e.record_group_edit(group, id, update)? is .Replay(_)
+        assert (try e.record_group_messages(group, first, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert e.text_versions(group, id)?[1].text == row.text
+        assert e.file_transfer(group, id)? == job && job.phase == .Offered
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received group edit captures the transfer at decode time and never changes a completed destination" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let original = mention_offer(info, .Voice)
+    let batch = e.decode_event(r, support_batch(original))?
+    let _ = e.record_group_messages(group, batch, FILE_LIMIT)?
+    let frame = group_change(edited_note(group_edit_offer(info, .Voice, "later")))
+    let prior = e.decode_event(r, frame)?
+    let slot = check_receipt(e, r, group, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+    assert (try e.record_group_edit(group, 14, prior)) is .Err(.StaleSession)
+    let after = frame.replace("rcvInvitation", "rcvComplete")
+    let early = e.decode_event(r, after)?
+    let complete = original.replace("rcvInvitation", "rcvComplete")
+    let result = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert e.observe_file(r, group, 14, .Event, result)?
+    assert (try e.record_group_edit(group, 14, early)) is .Err(.PendingWork)
+    let job = e.file_transfer(group, 14)?
+    let substituted = e.decode_event(r, after.replace("duration\":65", "duration\":64"))?
+    assert (try e.record_group_edit(group, 14, substituted)) is .Err(_)
+    let current = e.decode_event(r, after)?
+    assert e.record_group_edit(group, 14, current)? is .Updated(_)
+    assert e.file_transfer(group, 14)? == job && job.phase == .Completed
+    assert e.text_versions(group, 14)?[1].text == "voice message (01:05); @Old"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

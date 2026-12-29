@@ -1,0 +1,182 @@
+namespace vena_core
+
+test "raw member lists read only the reviewed public group for this lease" {
+    let e = LocalEngine.new()
+    let room = roster_room(client_fixture(mut e)?)
+    let client = e.start_dispatch(room.session)?
+    let raw = e.local_commands(client.receiver())?
+    let text = e.prepare_roster(room)?.command(e)?
+    assert (try raw.execute(mut e, text)) is .Err(.Unavailable)
+    observe_members(mut e, room, roster_row(17))?
+    let .Members(roster) = raw.execute(mut e, text)? else { fail LocalError.InvalidItem }
+    assert roster == e.saved_roster(room)?
+    for bad in ["#042", "#42 ", "#42(_support)", "#42(_support:17)", "@42", "#43", "#42\n/_groups 7"] {
+        assert (try raw.execute(mut e, "/_members $bad")) is .Err(_)
+    }
+    let input = delivery_input(client.receiver(), observation_cases()[16].1, 1)
+    let _ = deliver_sample(mut client, mut e, input)?
+    assert (try raw.execute(mut e, text)) is .Err(.StaleSession)
+    let _ = client.finish(mut e)?
+    assert (try raw.execute(mut e, text)) is .Err(.InvalidReceiver)
+}
+
+test "all 25 scoped raw history reads execute the same operation as the typed client" {
+    let engine = LocalEngine.new()
+    let session = client_fixture(mut engine)?
+    let handle = engine.begin_receive(session)?
+    let commands = engine.local_commands(handle)?
+    let refs = targets()
+    let directions: Vec<HistoryDirection> = [.DirectReceived, .GroupReceived(1), .LocalReceived, .GroupReceived(1), .GroupReceived(17)]
+    let pages: Vec<ChatPagination> = [
+        .Last(2), .Before { item_id: 3, count: 2 }, .After { item_id: 3, count: 2 },
+        .Around { item_id: 3, count: 1 }, .Initial(1)
+    ]
+    let exercised: u64 = 0
+    for i in 0..refs.len() {
+        let chat = LocalChat { session, target: refs[i] }
+        for id in 1i64..=5i64 { let _ = engine.append(chat, local_row(id, directions[i], id >= 3))? }
+        for page in pages {
+            let req = read_page(chat, page)
+            let wire = req.command()?
+            let parsed = HistoryRequest.from_command(session, wire)?
+            assert parsed.target == req.target && parsed.page == page && parsed.session == session
+            let expected = engine.history(req)?
+            let .Page(actual) = commands.execute(mut engine, wire)? else { fail LocalError.InvalidRequest }
+            assert actual.chat == chat && actual.items == expected.items
+            assert actual.stats == expected.stats && actual.nav_info == expected.nav_info
+            assert actual.attention == expected.attention
+            exercised += 1
+        }
+    }
+    assert exercised == 25
+    engine.end_receive(handle)?
+}
+
+test "raw search preserves literal command text and rejects malformed or lossy grammar" {
+    let s = test_session()
+    let search = "/_temp_folder /x  search=Ω"
+    let tags: Vec<MsgContentTag> = [.Text, .Link, .Image, .Video, .Voice, .File, .Report, .Chat]
+    for tag in tags {
+        let request = HistoryRequest { session: s, target: .Direct(std.i64.MAX), page: .Last(2), content: .Some(tag), search: .Some(search.clone()) }
+        let parsed = HistoryRequest.from_command(s, request.command()?)?
+        assert parsed.search == request.search && parsed.target == request.target && parsed.content == request.content
+    }
+    assert HistoryRequest.from_command(s, "/_get chat *0 count=0 search=")?.search == .Some("")
+    for invalid in ["@42 count=-1", "#42(_support:) count=0", "#42(_support:17)x count=1", "#42(_private) count=3",
+        "@01 count=1", "@-1 count=1", "@9223372036854775808 count=1", "@1 count=1001", "@1 before=3",
+        "@1 count=3 content=text", "@1 count=3 search=a ", "@1 count=1 search=a\u{0}b", "@1 count=1 count=2"] {
+        assert (try HistoryRequest.from_command(s, "/_get chat $invalid")) is .Err(_)
+    }
+}
+
+test "raw item and read marker commands use exact chat authorization and validate all IDs before mutation" {
+    let engine = LocalEngine.new()
+    let s = client_fixture(mut engine)?
+    let handle = engine.begin_receive(s)?
+    let commands = engine.local_commands(handle)?
+    let chat = LocalChat { session: s, target: .Direct(42) }
+    let _ = engine.append(chat, local_row(1, .DirectReceived, true))?
+    let _ = engine.append(chat, local_row(2, .DirectReceived, true))?
+    assert (try commands.execute(mut engine, "/_read chat items @42 1,99")) is .Err(.UnknownItem)
+    for bad in [",1", "1,", "1,,2", "1, 2", ""] {
+        assert (try commands.execute(mut engine, "/_read chat items @42 $bad")) is .Err(.InvalidRequest)
+    }
+    let .Item(item) = commands.execute(mut engine, "/_get item info @42 1")? else { fail LocalError.InvalidItem }
+    assert item.unread
+    assert (try commands.execute(mut engine, "/_get item info #42 1")) is .Err(.UnknownItem)
+    assert (try commands.execute(mut engine, "/_get item info @43 1")) is .Err(.Unauthorized)
+    assert commands.execute(mut engine, "/_read chat items @42 1,2")? is .Read(2)
+    assert !engine.item(chat, 1)?.unread
+    for text in ["/_temp_folder x", "/sql chat select", "/sql agent select", "/_network {}", "/_get tags", "/_connect 7", "/_remote ctrl", "/quit", "/_stop", "/_exec"] {
+        assert (try commands.execute(mut engine, text)) is .Err(.Unsupported)
+    }
+    engine.end_receive(handle)?
+    let _ = engine.begin_receive(s)?
+    assert (try commands.execute(mut engine, "/_get item info @42 1")) is .Err(.InvalidReceiver)
+}
+
+test "raw tag snapshots distinguish unobserved, empty and populated results with exact scope" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let lease = e.begin_receive(s)?
+    let commands = e.local_commands(lease)?
+    let empty = r#"{"result":{"type":"chatTags","user":{"userId":7,"activeUser":true},"userTags":[]}}"#
+    assert (try commands.execute(mut e, "/_get tags 7")) is .Err(.Unavailable)
+    commands.record_tags(e, lease, empty)?
+    let .Tags(none) = commands.execute(mut e, "/_get tags 7")? else { fail LocalError.InvalidItem }
+    assert none.is_empty()
+    let one = r#"{"chatTagId":7,"chatTagText":"alpha","chatTagEmoji":"!"}"#
+    commands.record_tags(e, lease, empty.replace("[]", "[$one]"))?
+    assert (try commands.record_tags(e, lease, empty.replace("[]", "[$one,$one]"))) is .Err(.InvalidItem)
+    assert (try commands.record_tags(e, lease, empty.replace("7", "8"))) is .Err(.InvalidItem)
+    assert (try commands.execute(mut e, "/_get tags 8")) is .Err(.Unauthorized)
+    let .Tags(tags) = commands.execute(mut e, "/_get tags 7")? else { fail LocalError.InvalidItem }
+    assert tags.len() == 1 && tags[0].id == 7 && tags[0].text == "alpha" && tags[0].emoji == .Some("!")
+    e.end_receive(lease)?
+}
+
+test "observed network options remain scoped to their source lease and cannot mutate the host" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let lease = e.begin_receive(s)?
+    let commands = e.local_commands(lease)?
+    let text = r#"{"result":{"type":"networkConfig","networkConfig":{
+        "socksMode":"always","hostMode":"onionViaSocks","requiredHostMode":true,
+        "sessionMode":"entity","smpProxyMode":"unknown","smpProxyFallback":"prohibit","smpWebPortServers":"preset",
+        "tcpConnectTimeout":{"backgroundTimeout":9,"interactiveTimeout":2},
+        "tcpTimeout":{"backgroundTimeout":10,"interactiveTimeout":3},"tcpTimeoutPerKb":1,"rcvConcurrency":4,
+        "tcpKeepAlive":{"keepIdle":5,"keepIntvl":4,"keepCnt":3},"smpPingInterval":30,"smpPingCount":3,"logTLSErrors":false
+    }}}"#
+    assert (try commands.execute(mut e, "/network")) is .Err(.Unavailable)
+    commands.record_network(e, lease, text)?
+    assert (try commands.record_network(e, lease, text.replace("entity", "unknown"))) is .Err(.Unsupported)
+    assert (try commands.record_network(e, lease, text.replace("true", "3"))) is .Err(.InvalidItem)
+    for alias in ["/net", "/network"] {
+        let .Network(settings) = commands.execute(mut e, alias)? else { fail LocalError.InvalidItem }
+        assert settings.get("smpProxyFallback")?.as_str() == .Some("prohibit")
+    }
+    e.end_receive(lease)?
+    let next = e.begin_receive(s)?
+    assert (try commands.record_network(e, next, text)) is .Err(.InvalidReceiver)
+    assert (try commands.execute(mut e, "/net")) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "raw markers roll back on a missing item and committed support reads survive actual reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 37, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut engine => try initialize_local(mut engine) }?
+            let lease = store.transaction { mut engine => try engine.begin_receive(s) }?
+            let commands = store.transaction { mut engine => try engine.local_commands(lease) }?
+            let bad = "/_read chat items #42(_support:17) 2,99"
+            let failed = try store.transaction { mut engine => try commands.execute(mut engine, bad) }
+            assert failed is .Err(.UnknownItem)
+            let good = "/_read chat items #42(_support:17) 3"
+            let changed = store.transaction { mut engine => try commands.execute(mut engine, good) }?
+            assert changed is .Read(1)
+            store.end_receive(lease)?
+            commands
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 37, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let active = opened.transaction { mut engine => try startup(mut engine) }?
+        let reader = opened.transaction { mut engine => try engine.begin_receive(active) }?
+        let fresh = opened.transaction { mut engine => try engine.local_commands(reader) }?
+        let query = "/_get chat #42(_support:17) count=3"
+        let stale = try opened.transaction { mut engine => try old.execute(mut engine, query) }
+        assert stale is .Err(.InvalidReceiver)
+        let observed = opened.transaction { mut engine => try fresh.execute(mut engine, query) }?
+        let .Page(page) = observed else { fail LocalError.InvalidItem }
+        assert page.items[1].unread && !page.items[2].unread && page.attention == .Some(0)
+        opened.end_receive(reader)?
+    }
+}

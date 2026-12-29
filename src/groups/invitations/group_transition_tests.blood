@@ -1,0 +1,197 @@
+namespace vena_core
+
+priv fn incoming_room(s: HistorySession) -> LocalChat { LocalChat { session: s, target: .Group(44) } }
+
+priv fn invitation_info(direct: bool, status: str) -> str {
+    let inviter = if direct { r#"{"type":"contact","byContactId":42}"# } else { r#"{"type":"unknown"}"# }
+    invite_info(44).replace("connected", status).replace("memberRole\":\"admin", "memberRole\":\"member")
+        .replace("\"memberCategory\":", "\"invitedByGroupMemberId\":81,\"invitedBy\":$inviter,\"memberCategory\":")
+        .replace("enableNtfs\":\"all", "enableNtfs\":\"mentions")
+}
+
+priv fn invitation_host(direct: bool, status: str) -> str {
+    let row = roster_row(81).replace("groupId\":42", "groupId\":44").replace("invitee", "host")
+        .replace("connected", status).replace("memberRole\":\"member", "memberRole\":\"owner")
+    if direct { row.replace("profileId\":83", "profileId\":5").replace("\"memberCategory\":", "\"memberContactId\":42,\"memberCategory\":") }
+    else { row }
+}
+
+priv fn incoming_invitation(direct: bool) -> str {
+    let head = "\"groupInfo\":${invitation_info(direct, "invited")},\"fromMemberRole\":\"owner\",\"memberRole\":\"member\""
+    if direct { connection_response("receivedGroupInvitation", "$head,\"contact\":${invite_person()}") }
+    else { connection_response("receivedGroupInvitationViaGroup", "$head,\"viaGroupInfo\":${invite_info(43)},\"viaMember\":${via_row()}") }
+}
+
+priv fn transition_frame(direct: bool, status: str) -> str {
+    let tag = if status == "left" { "leftMemberUser" } else { "userAcceptedGroupSent" }
+    connection_response(tag, "\"groupInfo\":${invitation_info(direct, status)}")
+}
+
+test "group lifecycle separates review, explicit registration, invitation, acceptance, active membership and leave" {
+    for direct in [true, false] {
+        let e = LocalEngine.with_owner(820)
+        let s = invite_setup(mut e)?
+        let room = incoming_room(s)
+        let r = e.begin_receive(s)?
+        let frame = incoming_invitation(direct)
+        let review = e.review_group_invitation(r, frame)?
+        assert review.chat() == room && review.host_role() == .Owner
+        let source = if direct { text_chat(s) } else { via_room(s) }
+        assert review.source() == source
+        assert (try e.chat_metadata(room)) is .Err(.Unauthorized)
+        assert (try e.register_invited_group(review, roster_room(s))) is .Err(.Unauthorized)
+        assert (try e.register_invited_group(review, LocalChat { session: s, target: .GroupSupport(44) })) is .Err(.Unauthorized)
+        assert e.register_invited_group(review, room)? == .Applied
+        assert (try e.register_invited_group(review, room)) is .Err(.AlreadyExists)
+        let repeat = e.review_group_invitation(r, frame)?
+        assert e.register_invited_group(repeat, room)? == .Unchanged
+        assert (try e.prepare_join(room, .All)) is .Err(.StaleSession)
+        let info = invitation_info(direct, "invited")
+        let host = invitation_host(direct, "invited")
+        for bad in ["", host.replace("owner", "member"), host.replace("groupMemberId\":81", "groupMemberId\":82"),
+            host.replace("\"host\"", "\"post\"")] {
+            assert (try invite_roster(mut e, room, info, bad)) is .Err(_)
+        }
+        invite_roster(mut e, room, info, host)?
+        for mode in [GroupNotifications.None, GroupNotifications.Mentions] {
+            assert (try e.prepare_join(room, mode)) is .Err(.Unsupported)
+        }
+        let accepted = transition_frame(direct, "accepted")
+        let error = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+        for failure in [error, NO_ACTIVE_USER] {
+            let aborted = e.prepare_join(room, .All)?
+            let outcome = e.record_group_transition(aborted, failure)?
+            if failure == NO_ACTIVE_USER { assert outcome is .ApiError(_) } else { assert outcome is .CommandError(_) }
+            assert (try aborted.command(e)) is .Err(.StaleSession)
+            assert (try e.prepare_join(room, .All)) is .Err(.StaleSession)
+            invite_roster(mut e, room, info, host)?
+        }
+        let join = e.prepare_join(room, .All)?
+        assert join.command(e)? == "/_join #44"
+        for bad in [accepted.replace("accepted", "connected"), accepted.replace("test", "new-identity"),
+            accepted.replace("groupId\":44", "groupId\":43"), accepted.replace("userId\":7", "userId\":8"),
+            accepted.replace("mentions", "none"), accepted.replace("memberRole\":\"member", "memberRole\":\"admin"),
+            accepted.replace("\"groupInfo\":", "\"hostContact\":{\"contactId\":42},\"groupInfo\":")] {
+            assert (try e.record_group_transition(join, bad)) is .Err(_)
+            assert join.command(e)? == "/_join #44"
+        }
+        assert e.record_group_transition(join, accepted)? == .Applied
+        assert e.record_group_transition(join, accepted)? == .Replay
+        assert (try join.command(e)) is .Err(.StaleSession)
+        assert (try invite_roster(mut e, room, info, host)) is .Err(.StaleSession)
+        invite_roster(mut e, room, invitation_info(direct, "accepted"), invitation_host(direct, "accepted"))?
+        assert (try e.prepare_join(room, .All)) is .Err(.Unauthorized)
+        assert (try roster_authority(e, room)) is .Err(.Unauthorized)
+        assert (try e.prepare_custom_data(room, .None)) is .Err(.Unauthorized)
+        assert (try e.review_group_invitation(r, frame)) is .Err(.AlreadyExists)
+        invite_roster(mut e, room, invitation_info(direct, "connected"), invitation_host(direct, "connected"))?
+        let _ = roster_authority(e, room)?
+        let .Some(data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+        assert data.invitation is .Some(.Group { notifications: .Some(.Mentions), .. })
+        let _ = e.append(room, local_row(1, .GroupReceived(81), true))?
+        let leave = e.prepare_leave(room)?
+        assert leave.command(e)? == "/_leave #44"
+        assert (try e.record_group_transition(leave, accepted)) is .Err(.InvalidItem)
+        let left = transition_frame(direct, "left")
+        assert e.record_group_transition(leave, left)? == .Applied
+        assert e.record_group_transition(leave, left)? == .Replay
+        assert e.item(room, 1)?.direction == .GroupReceived(81)
+        assert (try invite_roster(mut e, room, invitation_info(direct, "connected"), host)) is .Err(.StaleSession)
+        let support = LocalChat { session: s, target: .MemberSupport { group_id: 44, member_id: 81 } }
+        assert (try e.prepare_metadata(support)) is .Err(.Unauthorized)
+        e.end_receive(r)?
+    }
+}
+
+test "group lifecycle rejects conflicting sources, rechecks reissued roles and expires reviews with their lease" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let room = incoming_room(s)
+    let lease = e.begin_receive(s)?
+    let frame = incoming_invitation(true)
+    for bad in [frame.replace("userId\":7", "userId\":8"), frame.replace("byContactId\":42", "byContactId\":41"),
+        frame.replace("fromMemberRole\":\"owner", "fromMemberRole\":\"observer"), frame.replace("invited\"", "connected\""),
+        frame.replace("contactId\":42", "contactId\":41"), frame.replace("groupId\":44", "groupId\":43")] {
+        assert (try e.review_group_invitation(lease, bad)) is .Err(_)
+    }
+    let expired = e.review_group_invitation(lease, frame)?
+    e.end_receive(lease)?
+    let fresh = e.begin_receive(s)?
+    assert (try e.register_invited_group(expired, room)) is .Err(.InvalidReceiver)
+    let first = e.review_group_invitation(fresh, frame)?
+    assert e.register_invited_group(first, room)? == .Applied
+    assert (try e.review_group_invitation(fresh, incoming_invitation(false))) is .Err(.Unauthorized)
+    let wrong_inviter = incoming_invitation(false).replace("unknown", "user")
+    assert (try e.review_group_invitation(fresh, wrong_inviter)) is .Err(.Unauthorized)
+    let info = invitation_info(true, "invited")
+    let row = invitation_host(true, "invited")
+    invite_roster(mut e, room, info, row)?
+    let pending = e.prepare_join(room, .All)?
+    let updated = frame.replace("memberRole\":\"member", "memberRole\":\"observer")
+    let review = e.review_group_invitation(fresh, updated)?
+    assert e.register_invited_group(review, room)? == .Applied
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_join(room, .All)) is .Err(.StaleSession)
+    invite_roster(mut e, room, info.replace("memberRole\":\"member", "memberRole\":\"observer"), row)?
+    let join = e.prepare_join(room, .All)?
+    record_initial(mut e, text_chat(s), direct_info_frame(invite_person().replace("connId\":11", "connId\":12")))?
+    assert (try join.command(e)) is .Err(.StaleSession)
+    e.end_receive(fresh)?
+}
+
+test "group lifecycle leave rechecks pending work in related support scopes without reading them as public history" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = peer_setup(mut e, info, roster_row(17))?
+    let s = room.session
+    e.register(private_thread(s), .None)?
+    e.register(via_room(s), .None)?
+    let other = info.replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(via_room(s))?, owned_roster_frame(other))?
+    let pending = e.prepare_leave(room)?
+    let _ = e.enqueue(private_thread(s), PendingItem { side: .Inbox, logical_id: 3, body: [1] })?
+    assert (try e.prepare_leave(room)) is .Err(.PendingWork)
+    assert (try pending.command(e)) is .Err(.PendingWork)
+    assert (try e.record_group_transition(pending, transition_frame(true, "left"))) is .Err(.PendingWork)
+    assert e.prepare_leave(via_room(s))?.command(e)? == "/_leave #43"
+}
+
+test "group lifecycle dispatch reviews an unknown public group without granting it or reusing a superseded join" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let client = e.start_dispatch(s)?
+    let sub = client.subscribe(e, .None, 1)?
+    let room = incoming_room(s)
+    let frame = incoming_invitation(false)
+    let input = delivery_input(client.receiver(), frame, 1)
+    let received = deliver_sample(mut client, mut e, input)?
+    assert received.event.targets() == [ChatRef.Group(43)]
+    assert (try e.chat_metadata(room)) is .Err(.Unauthorized)
+    let .GroupInvitation(review) = received.event.effect() else { fail LocalError.InvalidItem }
+    assert e.register_invited_group(review, room)? == .Applied
+    e.set_available(room, false)?
+    assert (try client.next_delivery(e, sub)) is .Err(.Unavailable)
+    e.set_available(room, true)?
+    assert client.next_delivery(e, sub)? is .Some(_)
+    let info = invitation_info(false, "invited")
+    invite_roster(mut e, room, info, invitation_host(false, "invited"))?
+    let join = e.prepare_join(room, .All)?
+    let updated = info.replace("memberRole\":\"member", "memberRole\":\"observer")
+    let next = frame.replace(info, updated).replace("fromMemberRole\":\"owner\",\"memberRole\":\"member",
+        "fromMemberRole\":\"owner\",\"memberRole\":\"observer")
+    let replacement = delivery_input(client.receiver(), next, 2)
+    let decoded = e.decode_event(client.receiver(), next)?
+    assert (try client.dispatch(e, decoded, 2, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    let later = deliver_sample(mut client, mut e, replacement)?
+    assert (try join.command(e)) is .Err(.StaleSession)
+    let .GroupInvitation(again) = later.event.effect() else { fail LocalError.InvalidItem }
+    invite_roster(mut e, room, info, invitation_host(false, "invited"))?
+    assert (try e.prepare_join(room, .All)) is .Err(.Unauthorized)
+    assert (try e.register_invited_group(again, room)) is .Err(.StaleSession)
+    let reviewed = e.review_group_invitation(client.receiver(), next)?
+    assert e.register_invited_group(reviewed, room)? == .Applied
+    assert (try e.prepare_join(room, .All)) is .Err(.StaleSession)
+    invite_roster(mut e, room, updated, invitation_host(false, "invited"))?
+    assert e.prepare_join(room, .All)?.command(e)? == "/_join #44"
+    let _ = client.finish(mut e)?
+}

@@ -1,0 +1,92 @@
+namespace vena_core
+
+test "remote origin migrates schema seventeen, reopens reports and rejects damaged or mislabeled snapshots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-reports-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(738)
+        // Keep the advertised member count distinct from the reported group number.
+        let info = channel_info("observer")?.replace("9007199254740993", "300")
+        let group = public_setup(mut e, info)?
+        let receiver = e.begin_receive(group.session)?
+        let _ = e.record_public_posts(receiver, group, [7], support_batch(public_source(info)), FILE_LIMIT)?
+        e.end_receive(receiver)?
+        let post = e.item(group, 7)?
+        e.state.version = 17
+        publish_snapshot(path, 738, key.expose_bytes(), before_group_edits(std.json.encode(e.state)))?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 738, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let batch = profile_observation(reported_batch())
+        let reply = support_batch(as_note(reported_entry(text_entry(21, "story"), REPORTED_LINK)))
+        let first = LocalStore.open(dir, 738, key, .Migrate)?
+        let (old, prior) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            assert first.engine.state.version == LOCAL_SCHEMA && first.engine.item(roster_room(s), 7)? == post
+            let chat = text_chat(s)
+            let r = first.transaction { mut engine => try engine.begin_receive(s) }?
+            let event = first.engine.decode_event(r, batch)?
+            assert first.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [9, 10, 11, 8]
+            let a = first.engine.forward_access(forward_contact(first.engine, chat, "alias")?, note_folder(s), 1, true)?
+            let p = first.engine.prepare_forward(a, [9], .None, 0)?
+            assert first.apply_forward(a, p, 0, reply)? == .Accepted([21])
+            first.end_receive(r)?
+            (event, first.engine.state.chats.clone())
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 738, key, .Existing)?
+        let encoded = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            assert opened.engine.state.chats == prior
+            let chat = text_chat(s)
+            let r = opened.transaction { mut engine => try engine.begin_receive(s) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try opened.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let changed = opened.engine.decode_event(r, batch.replace("reported-member", "other"))?
+            assert (try opened.record_direct_messages(chat, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+            let event = opened.engine.decode_event(r, batch)?
+            let again = opened.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert again.replayed == [9, 10, 11, 8] && again.inserted.is_empty() && again.offers.is_empty()
+            assert opened.engine.file_transfer(chat, 8)?.phase == .Offered
+            let folder = note_folder(s)
+            let a = opened.engine.forward_access(forward_contact(opened.engine, chat, "alias")?, folder, 2, true)?
+            let p = opened.engine.prepare_forward(a, [9], .None, 0)?
+            assert opened.apply_forward(a, p, 0, reply)? == .Replay([21])
+            assert (try opened.engine.prepare_forward_info(folder, 21, roster_room(s), 0)) is .Err(.Unsupported)
+            assert saved == std.sys.Fs.read(path)?
+            opened.end_receive(r)?
+            std.json.encode(opened.engine.state)
+        }
+        close_clean(move opened)?
+        for secret in ["reported-link", PUBLIC_ID_B, "reported-member", "reported-shared", "9007199254740993",
+            "groupLink", "publicGroupId", "sharedMsgId", "memberId"] {
+            assert !encoded.contains(secret)
+        }
+        let forged = prior.clone()
+        for chat in mut forged {
+            for row in mut chat.rows {
+                if row.forwarded is .Some(.GroupLink(_)) { row.forward_anchor = .Some(file_digest("fabricated")) }
+            }
+        }
+        let member = std.json.encode(file_digest("reported-member"))
+        for bad in [before_group_edits(encoded).replace("\"version\":$LOCAL_SCHEMA", "\"version\":17"),
+            encoded.replace(file_digest("reported-link"), "raw"), encoded.replace(file_digest("reported-member"), ""),
+            encoded.replace(file_digest("9007199254740993"), "bad"),
+            encoded.replace("\"public_id\":", "\"groupId\":42,\"public_id\":"),
+            encoded.replace("\"member\":$member,", ""),
+            encoded.replace("\"chat_name\":\"Bulletin\"", "\"chat_name\":\"\""),
+            encoded.replace(std.json.encode(prior), std.json.encode(forged))] {
+            assert bad != encoded
+            publish_snapshot(path, 738, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 738, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

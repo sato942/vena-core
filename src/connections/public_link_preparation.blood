@@ -1,0 +1,121 @@
+namespace vena_core
+
+/// The supplied link's advertisements, in source order. Relay addresses
+/// and domain claims are sensitive inputs. No endpoint has been contacted.
+pub struct PublicLinkPreview {
+    pub kind: PublicGroupKind
+    pub direct: bool
+    pub relay_links: Vec<str>
+    pub public_member_count: Option<i64>
+    pub access: Option<PublicGroupAccess>
+}
+
+priv struct PublicLinkReview {
+    profile: GroupProfile
+    identity: str
+    link_digest: str
+    preview: PublicLinkPreview
+}
+
+pub fn PendingChatPreparation.public_preview(request: PendingChatPreparation, engine: LocalEngine)
+    -> Option<PublicLinkPreview> fails { LocalError } {
+    check_running(engine, request.session)?
+    check_user_read(engine, request.users)?
+    if request.public_link is .Some(review) { return .Some(review.preview.clone()) }
+    .None
+}
+
+priv fn review_public_link(link: ConnectionLink, details: std.json.DocNode,
+    data: std.json.DocNode, profile: std.json.DocNode, direct: bool) -> PublicLinkReview fails { LocalError } {
+    only_fields(data, ["groupProfile", "publicGroupData"])?
+    let .Some(info) = details.get("groupSLinkInfo_") else { fail .Unavailable }
+    only_fields(info, ["direct", "groupRelays", "publicGroupId"])?
+    if contact_flag(info, "direct")? != direct { fail .InvalidRequest }
+    let .Some(short) = link.short else { fail .InvalidItem }
+    let .Some(public) = profile.get("publicGroup") else { fail .InvalidItem }
+    check_group_profile_size(profile)?
+    let fields = public_profile_fields(public)?
+    if public_group_identity(info)? != fields.identity || contact_string(public, "groupLink")? != short {
+        fail .InvalidItem
+    }
+    // The pinned planner returns updateRequired or noRelays in these
+    // cases. An inconsistent "ok" must never bypass either outcome.
+    if !direct && fields.kind != .Channel { fail .Unsupported }
+    let .Some(relays) = info.get("groupRelays") else { fail .InvalidItem }
+    if !relays.is_array() || (!direct && relays.len() == 0) { fail .InvalidItem }
+    if relays.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let links: Vec<str> = []
+    let entries = relays.elems()
+    while entries.next(relays) is .Some(node) {
+        let .Some(token) = node.as_str() else { fail .InvalidItem }
+        check_link_token(token) catch { _ => fail .InvalidItem }
+        links.push(token.clone())
+    }
+    let count: Option<i64> = .None
+    if data.get("publicGroupData") is .Some(summary) {
+        only_fields(summary, ["publicMemberCount"])?
+        count = .Some(contact_id_field(summary, "publicMemberCount")?)
+    }
+    let preview = PublicLinkPreview {
+        kind: fields.kind, direct, relay_links: move links, public_member_count: count, access: fields.access
+    }
+    PublicLinkReview {
+        profile: channel_base_profile(profile)?, identity: fields.identity, link_digest: fields.link_digest, preview
+    }
+}
+
+// The store reconstructs access only if at least one field is set.
+priv fn prepared_access_matches(expected: Option<PublicGroupAccess>, actual: Option<PublicGroupAccess>) -> bool {
+    if expected == actual { return true }
+    if expected is .Some(access) && actual is .None {
+        return !access.has_page() && access.domain is .None && !access.domain_web_page && !access.allow_embedding
+    }
+    false
+}
+
+priv fn prepared_public_actor(user: UserIdentity, direct: bool, entity: std.json.DocNode) -> Option<i64> fails { LocalError } {
+    let .Some(member) = entity.get("membership") else { fail .InvalidItem }
+    let .Some(local) = member.get("memberProfile") else { fail .InvalidItem }
+    let .Some(inviter) = member.get("invitedBy") else { fail .InvalidItem }
+    let role = if direct { "member" } else { "observer" }
+    let _ = public_token(member, "memberId")?
+    let actor = contact_id_field(member, "groupMemberId")?
+    if contact_id_field(local, "profileId")? != user.profile_id ||
+        contact_id_field(member, "memberContactProfileId")? != user.profile_id ||
+        contact_id_field(member, "memberContactId")? != user.user_contact_id { fail .InvalidProfile }
+    if contact_string(member, "memberCategory")? != "user" || contact_string(member, "memberRole")? != role ||
+        contact_string(member, "memberStatus")? != "unknown" || contact_flag(member, "blockedByAdmin")? ||
+        inviter.len() != 1 || contact_string(inviter, "type")? != "unknown" ||
+        member.get("activeConn") is .Some(_) || member.get("relayLink") is .Some(_) { fail .InvalidItem }
+    let host = optional_contact_id(member, "invitedByGroupMemberId")?
+    if (host is .Some(_)) != direct || host == .Some(actor) { fail .InvalidItem }
+    host
+}
+
+priv fn check_public_welcome(item: HistoryItem, host: Option<i64>) fails { LocalError } {
+    if host is .Some(id) {
+        let .GroupReceived(member) = item.direction else { fail .InvalidItem }
+        if member != id || nested_label(item.record, ["chatDir", "groupMember", "memberCategory"])? != "host" ||
+            nested_label(item.record, ["chatDir", "groupMember", "memberStatus"])? != "accepted" ||
+            nested_label(item.record, ["chatDir", "groupMember", "memberRole"])? != "admin" {
+            fail .InvalidItem
+        }
+    } else if item.direction != .ChannelReceived { fail .InvalidItem }
+}
+
+priv fn check_prepared_public_link(user: UserIdentity, review: PublicLinkReview, entity: std.json.DocNode,
+    page: HistoryPage) fails { LocalError } {
+    let .Some(profile) = entity.get("groupProfile") else { fail .InvalidItem }
+    let .Some(public) = profile.get("publicGroup") else { fail .InvalidItem }
+    let expected = review.preview
+    if contact_flag(entity, "useRelays")? == expected.direct || entity.get("businessChat") is .Some(_) {
+        fail .InvalidItem
+    }
+    let actual = read_public_fields(entity, profile, public)?
+    if actual.identity != review.identity || actual.link_digest != review.link_digest || actual.kind != expected.kind ||
+        actual.own_relay_status is .Some(_) || actual.reported_domain_verified is .Some(_) ||
+        actual.public_member_count != expected.public_member_count || !prepared_access_matches(expected.access, actual.access) ||
+        !same_group_profile(review.profile, actual.profile)? { fail .InvalidItem }
+    let host = prepared_public_actor(user, expected.direct, entity)?
+    if !page.items.is_empty() { check_public_welcome(page.items[0], host)? }
+}

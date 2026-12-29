@@ -1,0 +1,76 @@
+namespace vena_core
+
+test "group link interruption recovers an entire creation or a confirmed retirement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let row = link_with_short()
+        let created = link_frame(info, row, true)
+        for retiring in [false, true] {
+            let answer = if retiring { link_missing(info, true) } else { link_frame(info, row, true) }
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 913, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let room = store.transaction { mut e => try link_setup(mut e, info) }?
+                        let create = store.engine.prepare_group_link(room, .Create(.Member))?
+                        if retiring {
+                            let _ = store.apply_group_link(create, created)?
+                            let delete = store.engine.prepare_group_link(room, .Delete)?
+                            let _ = store.apply_group_link(delete, link_deleted(info))?
+                        }
+                        let pending = if retiring { store.engine.prepare_group_link(room, .Inspect)? } else { create }
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try store.apply_group_link(pending, answer)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                assert (try store.apply_group_link(pending, answer)) is .Err(.CommitUncertain)
+                                uncertain += 1
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 913, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let room = roster_room(restored.transaction { mut e => try startup(mut e) }?)
+                    let state = restored.engine.group_link_state(room)?
+                    if state == .Unknown {
+                        assert !retiring
+                        continue
+                    }
+                    let i = locate_chat(restored.engine, room)?
+                    let .Some(roster) = restored.engine.state.chats[i].roster else { fail LocalError.InvalidStore }
+                    let .Some(review) = roster.links else { fail LocalError.InvalidStore }
+                    if state == .ConfirmDeletion {
+                        assert retiring && review.revision == 2 && review.current is .Some(_) && review.retired.is_empty()
+                        continue
+                    }
+                    assert state == .Refresh
+                    committed += 1
+                    if retiring {
+                        assert review.revision == 3 && review.current is .None && review.retired.len() == 1
+                        assert review.retired[0].identity.token == file_digest(GROUP_KEY_A)
+                        assert review.retired[0].short == .Some(file_digest("shortA"))
+                    } else {
+                        let .Some(saved) = review.current else { fail LocalError.InvalidStore }
+                        assert review.revision == 1 && review.retired.is_empty()
+                        assert saved.identity.full == file_digest("simplex:/exampleA") && saved.short == .Some(file_digest("shortA"))
+                    }
+                }
+            }
+            assert uncertain > 0 && committed > 0 && committed < 10
+        }
+    }
+}

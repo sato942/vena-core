@@ -1,0 +1,144 @@
+namespace vena_core
+
+test "invitation store preserves separate incoming and outgoing routes across review, admission, confirmation and departure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-invite-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 821, key, .Create)?
+        let row = sent_invitee(false)
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try invite_setup(mut e) }?
+            let via = GroupInvitee.Via { chat: via_room(s), member_id: 17 }
+            let send = store.engine.prepare_group_invitation(roster_room(s), via, .Member)?
+            let .Success(report) = store.record_group_invitation(send, sent_frame(false, row))? else { fail LocalError.InvalidItem }
+            let client = store.transaction { mut e => try e.start_dispatch(s) }?
+            let before = std.sys.Fs.read(path)?
+            let input = delivery_input(client.receiver(), incoming_invitation(true), 1)
+            let delivery = store.receive_event(mut client, input, { _, _ => .Continue })?
+            let .GroupInvitation(review) = delivery.event.effect() else { fail LocalError.InvalidItem }
+            assert std.sys.Fs.read(path)? == before
+            assert store.register_invited_group(review, incoming_room(s))? == .Applied
+            let _ = store.finish_dispatch(mut client)?
+            let projection = std.json.encode(store.engine.state)
+            assert !projection.contains("demo-token-") && !projection.contains("memberId\"")
+            report
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 821, key, .Existing)?
+        let pending = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let room = incoming_room(s)
+            let sent = roster_frame(invite_info(42), row)
+            assert (try second.confirm_member_result(old, sent)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_join(room, .All)) is .Err(.StaleSession)
+            assert second.record_roster(second.engine.prepare_roster(roster_room(s))?, sent)? == .Applied
+            let via = GroupInvitee.Via { chat: via_room(s), member_id: 17 }
+            let again = second.engine.prepare_group_invitation(roster_room(s), via, .Moderator)?
+            assert again.reissue() == .Some(51)
+            let read = second.engine.prepare_roster(room)?
+            let received = roster_frame(invitation_info(true, "invited"), invitation_host(true, "invited"))
+            assert second.record_roster(read, received)? == .Applied
+            second.engine.prepare_join(room, .All)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 821, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let room = incoming_room(s)
+            assert (try pending.command(third.engine)) is .Err(.StaleSession)
+            let join = third.engine.prepare_join(room, .All)?
+            let frame = transition_frame(true, "accepted")
+            let host = frame.replace("\"groupInfo\":", "\"hostContact\":${invite_person()},\"groupInfo\":")
+            assert third.record_group_transition(join, host)? == .Applied
+            let after = std.sys.Fs.read(path)?
+            assert third.record_group_transition(join, host)? == .Replay
+            assert std.sys.Fs.read(path)? == after
+        }
+        close_clean(move third)?
+        let fourth = LocalStore.open(dir, 821, key, .Existing)?
+        {
+            errdefer LocalStore.release(move fourth)
+            let s = fourth.transaction { mut e => try startup(mut e) }?
+            let room = incoming_room(s)
+            let .Some(data) = fourth.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+            assert data.subject is .Group(actor) && actor.status == "accepted"
+            let read = fourth.engine.prepare_roster(room)?
+            let list = roster_frame(invitation_info(true, "connected"), invitation_host(true, "connected"))
+            assert fourth.record_roster(read, list)? == .Applied
+            let leave = fourth.engine.prepare_leave(room)?
+            assert fourth.record_group_transition(leave, transition_frame(true, "left"))? == .Applied
+        }
+        close_clean(move fourth)?
+        let last = LocalStore.open(dir, 821, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let .Some(data) = last.engine.chat_metadata(incoming_room(s))? else { fail LocalError.InvalidItem }
+            assert data.subject is .Group(actor) && actor.status == "left"
+            assert (try last.engine.saved_roster(incoming_room(s))) is .Err(.StaleSession)
+        }
+        close_clean(move last)?
+    }
+}
+
+test "invitation store migrates schema 9 without guessing permissions and rejects damaged routes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-invite-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(822)
+        let s = client_fixture(mut e)?
+        let chat = roster_room(s)
+        observe_members(mut e, chat, roster_row(17))?
+        record_initial(mut e, text_chat(s), direct_info_frame(metadata_direct(30, "")))?
+        let earlier = e.state.clone()
+        earlier.version = 9
+        let legacy = before_invitations(std.json.encode(earlier))
+        assert !legacy.contains("\"invitation\"") && !legacy.contains("\"versions\"")
+        publish_snapshot(path, 822, key.expose_bytes(), legacy)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 822, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 822, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let fresh = store.transaction { mut local => try startup(mut local) }?
+            let room = roster_room(fresh)
+            assert store.engine.saved_member(room, 17)?.profile_id == 19
+            let who = GroupInvitee.Contact(text_chat(fresh))
+            assert (try store.engine.prepare_group_invitation(room, who, .Member)) is .Err(.Unavailable)
+            let read = store.engine.prepare_roster(room)?
+            assert store.record_roster(read, roster_frame(invite_info(42), roster_row(17)))? == .Applied
+            let contact = store.engine.prepare_metadata(text_chat(fresh))?
+            assert store.record_metadata(contact, direct_info_frame(invite_person()))? == .Applied
+            let send = store.engine.prepare_group_invitation(room, who, .Member)?
+            let _ = store.record_group_invitation(send, sent_frame(true, sent_invitee(true)))?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", r#""version":9"#),
+            current.replace(r#""contact_profile_id":22"#, r#""contact_profile_id":-1"#),
+            current.replace(r#""member_id":51"#, r#""member_id":3"#),
+            current.replace(r#""host":null"#, r#""other":null"#),
+            current.replace(r#""versions":[]"#, r#""versions":[{"member_id":17,"maximum":22}]"#),
+            current.replace(r#""invitation":"#, r#""other":"#)] {
+            assert bad != current
+            publish_snapshot(path, 822, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 822, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}

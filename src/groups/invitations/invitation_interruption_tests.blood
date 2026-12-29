@@ -1,0 +1,59 @@
+namespace vena_core
+
+test "invitation interruption saves a via-group association and revokes prior authority together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let row = sent_invitee(false)
+        let frame = sent_frame(false, row)
+        let uncertain: u64 = 0
+        let committed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 846, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try invite_setup(mut e) }?
+                    let room = roster_room(s)
+                    let via = GroupInvitee.Via { chat: via_room(s), member_id: 17 }
+                    let send = store.engine.prepare_group_invitation(room, via, .Member)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.record_group_invitation(send, frame)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.saved_roster(room)?.revision == 1
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.record_group_invitation(send, frame)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 846, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let active = restored.transaction { mut e => try startup(mut e) }?
+                let room = roster_room(active)
+                let via = GroupInvitee.Via { chat: via_room(active), member_id: 17 }
+                let index = locate_chat(restored.engine, room)?
+                let .Some(snapshot) = restored.engine.state.chats[index].roster else { fail LocalError.InvalidStore }
+                if snapshot.revision == 1 {
+                    assert snapshot.sent.is_empty() && restored.engine.saved_roster(room)?.members.is_empty()
+                } else {
+                    assert snapshot.revision == 2 && snapshot.sent.len() == 1
+                    assert (try restored.engine.prepare_group_invitation(room, via, .Member)) is .Err(.StaleSession)
+                    let read = restored.engine.prepare_roster(room)?
+                    assert restored.record_roster(read, roster_frame(invite_info(42), row))? == .Applied
+                    let pending = restored.engine.prepare_group_invitation(room, via, .Moderator)?
+                    assert pending.reissue() == .Some(51)
+                    committed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

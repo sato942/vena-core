@@ -1,0 +1,103 @@
+namespace vena_core
+
+test "inherited refresh rediscovers only unresolved contacts after reopen and never rewrites a replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-preference-refresh-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 795, key, .Create)?
+        let next = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(43, true, false))
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try inheritance_setup(mut e) }?
+            let _ = first.transaction { mut e => try change_permissions(mut e, s) }?
+            let reads = first.engine.inherited_contact_reads(s)?
+            assert reads.len() == 2
+            let reply = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(42, true, true))
+            assert first.record_preference_refresh(reads[1], reply)? == .Applied
+            let saved = std.sys.Fs.read(path)?
+            assert first.record_preference_refresh(reads[1], reply)? == .Replay
+            assert first.record_preference_refresh(reads[0], MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert std.sys.Fs.read(path)? == saved
+            reads[0].clone()
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 795, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            assert (try second.record_preference_refresh(old, next)) is .Err(.StaleSession)
+            let reads = second.engine.inherited_contact_reads(s)?
+            assert reads.len() == 1 && reads[0].command(second.engine)? == "/_info @43"
+            assert second.record_preference_refresh(reads[0], next)? == .Applied
+            assert second.engine.inherited_contact_reads(s)?.is_empty()
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 795, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            assert last.engine.inherited_contact_reads(s)?.is_empty()
+            assert last.engine.saved_contact(text_chat(s))?.timing is .Some(DirectTiming { for_user: false, .. })
+        }
+        close_clean(move last)?
+    }
+}
+
+test "inherited refresh publication cuts preserve the profile and recover either complete contact revision" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let reply = inherited_reply(CHANGED_PERMISSIONS, inherited_contact(42, true, true))
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 796, key, .Create)?
+                let (prior, next, profile) = {
+                    errdefer LocalStore.release(move first)
+                    let s = first.transaction { mut e => try inheritance_setup(mut e) }?
+                    let _ = first.transaction { mut e => try change_permissions(mut e, s) }?
+                    let read = first.engine.prepare_preference_refresh(text_chat(s))?
+                    let saved = profile_data(first.engine, s)?
+                    let expected = first.engine.clone()
+                    assert expected.record_preference_refresh(read, reply)? == .Applied
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.record_preference_refresh(read, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.record_preference_refresh(read, reply)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone(), saved)
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 796, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                assert profile_data(opened.engine, s)? == profile
+                let reads = opened.engine.inherited_contact_reads(s)?
+                if opened.engine.state.chats == next {
+                    committed += 1
+                    assert reads.len() == 1 && reads[0].chat().target == .Direct(43)
+                } else {
+                    assert opened.engine.state.chats == prior && reads.len() == 2
+                    assert opened.record_preference_refresh(reads[1], reply)? == .Applied
+                    assert opened.engine.state.chats == next
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

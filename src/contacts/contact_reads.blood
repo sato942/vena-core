@@ -1,0 +1,172 @@
+namespace vena_core
+
+@derive(Copy)
+pub enum ConnectionResult<T> {
+    Success { value: T }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ContactStatus { Active, Deleted, DeletedByUser, Rejected }
+
+@derive(Copy, Eq, std.Json)
+pub enum ContactConnectionStatus { New, Prepared, Joined, Requested, Accepted, SendReady, Ready, Deleted, Failed }
+
+/// A scoped read. A contact in a supplied list is not an authorization.
+@derive(Eq)
+pub struct ContactRecord {
+    pub chat: LocalChat
+    pub profile_id: i64
+    pub local_name: str
+    pub display_name: str
+    pub status: ContactStatus
+    pub chat_deleted: bool
+    pub updated_at: i64
+    pub connection_id: Option<i64>
+    pub connection_status: Option<ContactConnectionStatus>
+    pub request_id: Option<i64>
+    pub timing: Option<DirectTiming> = .None
+    pub local_alias: Option<str> = .None
+}
+
+pub struct ContactDetails {
+    pub contact: ContactRecord
+    pub connection_stats: Option<std.json.Value>
+    pub custom_profile: Option<std.json.Value>
+}
+
+priv fn contact_id_field(value: std.json.DocNode, key: str) -> i64 fails { LocalError } {
+    number(value, key) catch { _ => fail .InvalidItem }
+}
+
+priv fn optional_contact_id(value: std.json.DocNode, key: str) -> Option<i64> fails { LocalError } {
+    if value.get(key) is .None { return .None }
+    .Some(contact_id_field(value, key)?)
+}
+
+priv fn contact_string(value: std.json.DocNode, key: str) -> str fails { LocalError } {
+    let field = string_field(value, key) catch { _ => fail .InvalidItem }
+    if field.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    field
+}
+
+priv fn contact_flag(value: std.json.DocNode, key: str) -> bool fails { LocalError } {
+    let .Some(field) = value.get(key) else { fail .InvalidItem }
+    let .Some(flag) = field.as_bool() else { fail .InvalidItem }
+    flag
+}
+
+priv fn optional_record(value: std.json.DocNode, key: str) -> Option<std.json.Value> fails { LocalError } {
+    let .Some(field) = value.get(key) else { return .None }
+    if !field.is_object() { fail .InvalidItem }
+    .Some(field.to_value())
+}
+
+priv fn decode_contact_status(node: std.json.DocNode, key: str) -> ContactConnectionStatus fails { LocalError } {
+    let .Some(status) = node.get(key) else { fail .InvalidItem }
+    match contact_string(status, "type")? {
+        "new" => .New
+        "prepared" => .Prepared
+        "joined" => .Joined
+        "requested" => .Requested
+        "accepted" => .Accepted
+        "sndReady" => .SendReady
+        "ready" => .Ready
+        "deleted" => .Deleted
+        "failed" => .Failed
+        _ => fail .InvalidItem
+    }
+}
+
+priv fn contact_record(session: HistorySession, value: std.json.DocNode) -> ContactRecord fails { LocalError } {
+    let id = contact_id_field(value, "contactId")?
+    let .Some(profile) = value.get("profile") else { fail .InvalidItem }
+    let profile_id = contact_id_field(profile, "profileId")?
+    let status: ContactStatus = match contact_string(value, "contactStatus")? {
+        "active" => .Active
+        "deleted" => .Deleted
+        "deletedByUser" => .DeletedByUser
+        "rejected" => .Rejected
+        _ => fail .InvalidItem
+    }
+    let connection_id: Option<i64> = .None
+    let observed: Option<ContactConnectionStatus> = .None
+    if value.get("activeConn") is .Some(conn) {
+        if contact_string(conn, "connType")? != "contact" { fail .InvalidItem }
+        observed = .Some(decode_contact_status(conn, "connStatus")?)
+        connection_id = .Some(contact_id_field(conn, "connId")?)
+        if optional_contact_id(conn, "entityId")? is .Some(owner) {
+            if owner != id { fail .InvalidItem }
+        }
+    }
+    let request_id = optional_contact_id(value, "contactRequestId")?
+    if value.get("contactRequest") is .Some(request) {
+        let nested = contact_id_field(request, "contactRequestId")?
+        if request_id is .Some(old) { if old != nested { fail .InvalidItem } }
+        request_id = .Some(nested)
+    }
+    let local_alias: Option<str> = if profile.get("localAlias") is .Some(_) { .Some(contact_string(profile, "localAlias")?) } else { .None }
+    ContactRecord {
+        chat: LocalChat { session, target: .Direct(id) }, profile_id
+        local_name: contact_string(value, "localDisplayName")?
+        display_name: contact_string(profile, "displayName")?
+        status, chat_deleted: contact_flag(value, "chatDeleted")?
+        updated_at: text_micros(contact_string(value, "updatedAt")?)?
+        connection_id, connection_status: observed, request_id, timing: read_direct_timing(value)?, local_alias
+    }
+}
+
+pub fn LocalEngine.contacts_command(engine: LocalEngine, session: HistorySession) -> str fails { LocalError } {
+    check_running(engine, session)?
+    "/_contacts ${session.user_id}"
+}
+
+pub fn LocalEngine.decode_contacts(engine: LocalEngine, session: HistorySession, envelope: str) -> ConnectionResult<Vec<ContactRecord>> fails { LocalError } {
+    check_running(engine, session)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), session, "contactsList") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.get("contact") is .Some(_) { fail .InvalidItem }
+    let .Some(values) = result.get("contacts") else { fail .InvalidItem }
+    if !values.is_array() { fail .InvalidItem }
+    if values.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let seen: Map<i64, bool> = Map.new()
+    let contacts: Vec<ContactRecord> = []
+    let entries = values.elems()
+    while entries.next(values) is .Some(value) {
+        let contact = contact_record(session, value)?
+        let .Direct(id) = contact.chat.target else { fail .InvalidItem }
+        if seen.contains(id) { fail .InvalidItem }
+        seen.insert(id, true)
+        contacts.push(move contact)
+    }
+    .Success(contacts)
+}
+
+pub fn LocalEngine.contact_info_command(engine: LocalEngine, chat: LocalChat) -> str fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    "/_info ${chat.target.command_arg()}"
+}
+
+pub fn LocalEngine.decode_contact_info(engine: LocalEngine, chat: LocalChat, envelope: str) -> ConnectionResult<ContactDetails> fails { LocalError } {
+    let _ = engine.contact_info_command(chat)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), chat.session, "contactInfo") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.get("contacts") is .Some(_) { fail .InvalidItem }
+    let .Some(value) = result.get("contact") else { fail .InvalidItem }
+    let contact = contact_record(chat.session, value)?
+    if contact.chat != chat { fail .InvalidItem }
+    .Success(ContactDetails {
+        contact, connection_stats: optional_record(result, "connectionStats_")?
+        custom_profile: optional_record(result, "customUserProfile")?
+    })
+}

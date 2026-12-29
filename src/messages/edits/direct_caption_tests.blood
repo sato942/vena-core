@@ -1,0 +1,150 @@
+namespace vena_core
+
+priv fn direct_caption_entry(kind: MsgContentTag, text: str, edited: bool) -> str {
+    let id = media_info_id(kind)
+    let entry = source_media_entry(id, kind).replace("caption", text)
+        .replace(r#""hasLink":false"#, r#""hasLink":false,"editable":true"#)
+    if kind == .Voice && text.is_empty() { entry = entry.replace("voice message (01:05); ", "voice message (01:05)") }
+    if edited { edited_note(entry) } else { entry }
+}
+
+priv fn sent_captions(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let pair = forward_fixture(mut e)?
+    let a = file_access(pair.source)
+    let p = e.prepare_attachments(a, note_files(), FILE_LIMIT)?
+    let entries = ""
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        if !entries.is_empty() { entries.push(",") }
+        entries.push(direct_caption_entry(kind, "caption", false))
+    }
+    let _ = e.apply_attachments(a, p, item_batch(entries))?
+    pair
+}
+
+test "direct captions round trip four media kinds, unchanged results, cleared captions and retained stamps" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let jobs = e.file_jobs(chat)?
+    let inputs = note_files()
+    let i: u64 = 0
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let content = inputs[i].content
+        let id = media_info_id(kind)
+        let original = direct_caption_entry(kind, "caption", false)
+        let before = e.item(chat, id)?
+        let now = before.item_ts
+        let old = e.prepare_item_info(chat, id)?
+        let single = note_media_version(id, kind, "caption", "2026-01-01T00:00:00Z")
+            .replace("2026-01-01T00:00:00.000123Z", "1970-01-01T00:00:00.000123Z")
+        assert e.decode_item_info(old, info_response(original, single))? is .Versions(_)
+        let same = e.prepare_direct_caption(chat, id, "caption", content, now)?
+        assert e.apply_edit(same, edit_envelope("chatItemNotChanged", original))? == .Unchanged(before.clone())
+        let edit = e.prepare_direct_caption(chat, id, "next", content, now)?
+        let line = edit.command_at(e, now)?
+        assert line.starts_with("/_update item @42 $id json ") && !line.contains("fileSource") && !line.contains("demo.bin")
+        assert (try edit.command(e)) is .Err(.InvalidRequest)
+        let parsed = raw.prepare_edit(e, chat, line, now)?
+        assert parsed.command_at(e, now)? == line
+        let changed = direct_caption_entry(kind, "next", true)
+        let reply = edit_envelope("chatItemUpdated", changed)
+        assert e.apply_edit(edit, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.apply_edit(edit, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        let .Updated(row) = e.apply_edit(parsed, reply)? else { fail LocalError.InvalidItem }
+        assert e.apply_edit(edit, reply)? == .Replay(row.clone())
+        assert row.edit_revision == 1 && row.editable && row.shared_msg_id == before.shared_msg_id
+        assert (try old.command(e)) is .Err(.InvalidItem)
+        let info = e.prepare_item_info(chat, id)?
+        let frame = caption_info(changed, kind, "next").replace("Servers\":[]", "Servers\":[\"example.invalid\"]")
+        let display = displayed_captions(changed, kind, "next")
+        assert e.record_item_info(info, display)? is .Versions(_)
+        if kind == .Voice {
+            assert (try e.record_item_info(info, display.replace("01:05", "01:06"))) is .Err(_)
+        }
+        assert e.record_item_info(info, frame)? is .Versions(_)
+        let versions = e.text_versions(chat, id)?
+        assert versions.len() == 2 && versions[0].text == row.text && versions[1].text == before.text
+        assert versions[0].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert versions[1].stamp is .Some(VersionStamp { version_id: 16, .. })
+        let clear = e.prepare_direct_caption(chat, id, "", content, now)?
+        let cleared = edit_envelope("chatItemUpdated", direct_caption_entry(kind, "", true))
+        let .Updated(blank) = e.apply_edit(clear, cleared)? else { fail LocalError.InvalidItem }
+        if kind == .Voice { assert blank.text == "voice message (01:05)" }
+        else { assert blank.text.is_empty() }
+        assert e.text_versions(chat, id)?[1] == versions[0]
+        assert e.file_jobs(chat)? == jobs
+        i += 1
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct captions withhold unreviewed files, conflicting results, altered versions and expired raw requests" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let now = e.item(chat, 13)?.item_ts
+    let end = now + 86400000000
+    let content = AttachmentContent.Video { preview: PREVIEW, seconds: 20 }
+    let other = "data:image/jpg;base64,/9j/"
+    assert (try e.prepare_direct_caption(chat, 13, "new", .Voice(20), now)) is .Err(.InvalidItem)
+    assert (try e.prepare_direct_caption(chat, 13, "new", .Video { preview: other.clone(), seconds: 20 }, now)) is .Err(.InvalidItem)
+    assert (try e.prepare_direct_caption(chat, 13, "new", content, end)) is .Err(.Unauthorized)
+    let p = e.prepare_direct_caption(chat, 13, "new", content, now)?
+    let command = p.command_at(e, end - 1)?
+    assert (try p.command_at(e, end)) is .Err(.Unauthorized)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    for bad in [command.replace("@42", "@43"), command.replace("@42", "*42"), command.replace("20", "21"),
+        command.replace(PREVIEW, other), command.replace(" json ", " live=on json "), command.replace("mentions", "fileSource")] {
+        assert command != bad && (try raw.prepare_edit(e, chat, bad, now)) is .Err(_)
+    }
+    let raw_edit = raw.prepare_edit(e, chat, command, now)?
+    let entry = direct_caption_entry(.Video, "new", true)
+    let reply = edit_envelope("chatItemUpdated", entry)
+    let before = e.state.clone()
+    for bad in [reply.replace("new", "wrong"), reply.replace("itemEdited\":true", "itemEdited\":false"),
+        reply.replace("13,", "17,"), reply.replace("userId\":7", "userId\":8"), reply.replace("contactId\":42", "contactId\":43"),
+        reply.replace("chatItemUpdated", "chatItemNotChanged"), reply.replace("folder/", "different/"),
+        reply.replace("demo.bin", "other.bin"), reply.replace("file-13", "wrong"), reply.replace("fileId\":103", "fileId\":104"),
+        reply.replace("sndStored", "sndComplete"), reply.replace("editable\":true", "editable\":false"),
+        reply.replace("duration\":20", "duration\":19"), reply.replace(PREVIEW, other), timed_entry(reply)] {
+        assert reply != bad && (try e.apply_edit(p, bad)) is .Err(_)
+        assert before == e.state
+    }
+    e.end_receive(r)?
+    assert (try e.apply_edit(raw_edit, reply)) is .Err(.InvalidReceiver)
+    assert e.apply_edit(p, reply)? is .Updated(_)
+    let review = e.prepare_item_info(chat, 13)?
+    let frame = caption_info(entry, .Video, "new")
+    let prior = note_media_version(16, .Video, "caption", "2026-01-01T00:00:00Z")
+    let saved = e.state.clone()
+    for bad in [frame.replace(prior, prior.replace(PREVIEW, other)), frame.replace(prior, prior.replace("20,", "22,")),
+        frame.replace(prior, prior.replace("caption", "wrong")), frame.replace("Servers\":[]", "Servers\":[\"bad address\"]"),
+        frame.replace("VersionId\":16", "VersionId\":20"), frame.replace("itemVersions\":", "memberDeliveryStatuses\":[],\"itemVersions\":")] {
+        assert frame != bad && (try e.record_item_info(review, bad)) is .Err(_)
+        assert saved == e.state
+    }
+    let index = locate_chat(e, chat)?
+    let bad = e.state.clone()
+    bad.chats[index].edits.clear()
+    assert (try validate_state(bad)) is .Err(.InvalidStore)
+    let missing = e.state.clone()
+    missing.chats[index].files.clear()
+    assert (try validate_state(missing)) is .Err(.InvalidStore)
+    let unreviewed = LocalEngine.new()
+    let source = forward_media_fixture(mut unreviewed)?.source
+    assert (try unreviewed.prepare_direct_caption(source, 11, "new", .File, 0)) is .Err(.Unauthorized)
+    let stub = unreviewed.item(source, 11)?
+    stub.item_id = 111
+    assert unreviewed.append(source, stub)?
+    assert (try unreviewed.text_versions(source, 111)) is .Err(.Unsupported)
+    assert (try unreviewed.prepare_item_info(source, 111)) is .Err(.Unsupported)
+    let waiting = e.prepare_direct_caption(chat, 11, "new", .File, now)?
+    let reader = e.begin_receive(chat.session)?
+    assert e.cancel_file(reader, chat, 11)? == "/fcancel 101"
+    assert (try waiting.command_at(e, now)) is .Err(.PendingWork)
+    assert (try e.prepare_direct_caption(chat, 11, "new", .File, now)) is .Err(.PendingWork)
+    assert (try e.prepare_item_info(chat, 11)) is .Err(.PendingWork)
+    e.end_receive(reader)?
+}

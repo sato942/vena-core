@@ -1,0 +1,80 @@
+namespace vena_core
+
+priv fn version_entry(id: i64, body: str, sent: str) -> str {
+    "{\"chatItemVersionId\":$id,\"msgContent\":{\"type\":\"text\",\"text\":\"$body\"},\"itemVersionTs\":\"$sent\",\"createdAt\":\"1970-01-01T00:00:00.000123Z\"}"
+}
+
+priv fn info_response(entry: str, versions: str) -> str {
+    "{\"result\":{\"type\":\"chatItemInfo\",\"user\":{\"userId\":7,\"activeUser\":true},\"chatItem\":$entry,\"chatItemInfo\":{\"itemVersions\":[$versions],\"fileXftpServers\":[]}}}"
+}
+
+test "direct info validates the synthetic original and rejects stale item and session reads" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let info = engine.prepare_item_info(chat, 8)?
+    assert info.command(engine)? == "/_get item info @42 8"
+    let first = version_entry(8, "before", "2026-01-01T00:00:00Z")
+    let response = info_response(old_entry(), first)
+    let expected = DirectTextVersion { version_id: 8, text: "before", item_version_ts: 1767225600000000, created_at: 123 }
+    assert engine.decode_item_info(info, response)? == .Versions([expected])
+    assert engine.decode_item_info(info, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert engine.decode_item_info(info, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [
+        info_response(old_entry(), ""), info_response(old_entry(), "$first,$first"),
+        response.replace("000123Z", "000124Z"), response.replace("VersionId\":8", "VersionId\":7"),
+        response.replace("contactId\":42", "contactId\":43"), response.replace("itemId\":8", "itemId\":7"),
+        response.replace("userId\":7", "userId\":8"), response.replace("fileXftpServers", "missing"),
+        response.replace("itemVersions", "memberDeliveryStatuses")
+    ] {
+        assert (try engine.decode_item_info(info, bad)) is .Err(_)
+    }
+    let edit = engine.prepare_edit(chat, 8, "after")?
+    let _ = engine.apply_edit(edit, edit_response("after"))?
+    assert (try info.command(engine)) is .Err(.InvalidItem)
+    assert (try engine.decode_item_info(info, response)) is .Err(.InvalidItem)
+    let _ = engine.activate(7)?
+    assert (try engine.decode_item_info(info, response)) is .Err(.StaleSession)
+}
+
+test "direct version order follows decreasing IDs, verifies latest text and preserves local history" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let edit = engine.prepare_edit(chat, 8, "after")?
+    let _ = engine.apply_edit(edit, edit_response("after"))?
+    let info = engine.prepare_item_info(chat, 8)?
+    let entry = editable_entry(text_entry(8, "after"), true)
+    let original = version_entry(12, "before", "2026-01-01T00:00:00Z")
+    let latest = version_entry(17, "after", "2026-01-01T00:00:01Z")
+    let state = engine.state.clone()
+    let response = info_response(entry, "$latest,$original")
+    let .Versions(versions) = engine.decode_item_info(info, response)? else { fail LocalError.InvalidItem }
+    assert versions.len() == 2 && versions[0].text == "after" && versions[1].text == "before"
+    assert versions[0].version_id == 17 && versions[1].version_id == 12
+    for bad in [
+        "$original,$latest", "$latest,$latest", latest, "${latest.replace("after", "unexpected")},$original",
+        "$latest,${original.replace("00:00:00Z", "00:00:01Z")}", "$latest,${original.replace("text", "file")}"
+    ] {
+        assert (try engine.decode_item_info(info, info_response(entry, bad))) is .Err(_)
+    }
+    assert engine.state == state
+}
+
+test "time-aware edits expire after one day or at an earlier timer even with a saved editable flag" {
+    let engine = LocalEngine.new()
+    let chat = edit_fixture(mut engine)?
+    let day = engine.item(chat, 8)?.item_ts + 86400000000
+    let pending = engine.prepare_edit_at(chat, 8, "after", day - 1)?
+    assert pending.command_at(engine, day - 1)?.contains("/_update item @42 8")
+    assert (try pending.command(engine)) is .Err(.InvalidRequest)
+    assert (try pending.command_at(engine, day)) is .Err(.Unauthorized)
+    assert (try engine.prepare_edit_at(chat, 8, "after", day)) is .Err(.Unauthorized)
+    let send = engine.prepare_text(chat, ["temporary"])?
+    let _ = engine.apply_text(send, item_batch(timed_entry(editable_entry(text_entry(9, "temporary"), false))))?
+    let due: i64 = 1767225630000000
+    let timed = engine.prepare_edit_at(chat, 9, "next", due - 1)?
+    assert (try timed.command_at(engine, due)) is .Err(.Unauthorized)
+    assert (try engine.prepare_edit_at(chat, 9, "next", due)) is .Err(.Unauthorized)
+    let response = edit_envelope("chatItemUpdated", timed_entry(editable_entry(text_entry(9, "next"), true)))
+    let _ = engine.apply_edit(timed, response)?
+    assert engine.expire_direct(chat, due)? == [9]
+}

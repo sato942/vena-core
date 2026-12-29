@@ -1,0 +1,218 @@
+namespace vena_core
+
+/// Supply the lease that actually received the event. The native direct
+/// chat-info update needs an explicit pending member-contact attempt.
+pub struct EventInput {
+    pub source: Receiver
+    pub envelope: str
+    pub now_ms: u64
+    pub member_contact: Option<MemberContactAttempt> = .None
+}
+
+pub enum EventEffect {
+    Observed
+    RosterRefresh { chat: LocalChat }
+    GroupInvitation { review: GroupInvitationReview }
+    MemberInvitation { review: MemberInvitationReview }
+    ContactRequest { review: ContactRequestReview }
+    BusinessRequest { review: BusinessRequestReview }
+    BusinessLink { review: BusinessLinkReview }
+    Service { request: ServiceRequest }
+    ServiceSent { request_id: str }
+    MemberRefresh { attempt: MemberContactAttempt }
+    Transfer { chat: LocalChat, item_id: i64, changed: bool }
+}
+
+pub struct EventDelivery {
+    pub event: ClientEvent
+    pub report: DispatchReport
+}
+
+priv fn file_event_tag(tag: str) -> bool {
+    match tag {
+        "rcvFileDescrReady" | "rcvFileComplete" | "rcvFileStart" | "rcvFileAccepted" |
+        "rcvFileSndCancelled" | "rcvFileError" | "rcvFileWarning" | "rcvFileProgressXFTP" |
+        "sndFileCompleteXFTP" | "sndFileError" | "sndFileWarning" | "sndFileProgressXFTP" => true
+        _ => false
+    }
+}
+
+priv fn specialized_event(tag: str) -> bool {
+    file_event_tag(tag) || tag == "serviceRequest" || tag == "serviceReplySent" ||
+        tag == "receivedContactRequest" || tag == "chatInfoUpdated"
+}
+
+priv fn check_delivery(client: ClientDispatch, engine: LocalEngine, source: Receiver, now_ms: u64) fails { LocalError } {
+    check_dispatch(client, engine)?
+    if source != client.lease { fail .InvalidReceiver }
+    if client.paused { fail .PendingWork }
+    if now_ms < client.clock { fail .InvalidRequest }
+}
+
+priv fn prepare_delivery(client: ClientDispatch, engine: LocalEngine, input: EventInput)
+    -> ClientEvent fails { LocalError } {
+    check_delivery(client, engine, input.source, input.now_ms)?
+    let doc = direct_document(input.envelope)?
+    let root = doc.root()
+    let result = client_envelope(root) catch { _ => fail .InvalidItem }
+    if root.len() != 1 { fail .InvalidItem }
+    let tag = event_tag(engine, input.source, result) catch {
+        HistoryError.WrongUser => fail .InvalidProfile
+        HistoryError.UnexpectedResult => fail .Unsupported
+        _ => fail .InvalidItem
+    }
+    if (tag == "chatInfoUpdated") != (input.member_contact is .Some(_)) { fail .InvalidRequest }
+    check_capacity(client, tag, input.envelope.len())?
+    if tag == "newMemberContactReceivedInv" {
+        let .Some(node) = result.get("contact") else { fail .InvalidItem }
+        let contact = LocalChat { session: input.source.session, target: .Direct(contact_id_field(node, "contactId")?) }
+        if member_direct_index(engine, contact)? is .None {
+            let review = new_member_invitation(engine, input.source, result, contact)?
+            let group = review.group()
+            return ClientEvent {
+                owner: input.source, tag: tag.clone(), envelope: input.envelope.clone(), payload: result.to_value()
+                identity: bound_identity(engine, input.source), targets: [group.target], effect: .MemberInvitation(move review)
+            }
+        }
+    }
+    if tag == "receivedGroupInvitation" || tag == "receivedGroupInvitationViaGroup" {
+        let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+        if info.get("membership") is .Some(_) {
+            let review = engine.review_group_invitation(input.source, input.envelope)?
+            let scopes: Vec<ChatRef> = [review.source().target]
+            if review.prior is .Some(_) { scopes.push(review.chat().target) }
+            return ClientEvent {
+                owner: input.source, tag: tag.clone(), envelope: input.envelope.clone(), payload: result.to_value()
+                identity: bound_identity(engine, input.source), targets: move scopes, effect: .GroupInvitation(move review)
+            }
+        }
+    }
+    if !specialized_event(tag) {
+        return ordinary_event(engine, input.source, input.envelope, result, tag) catch {
+            HistoryError.WrongTarget => fail .Unauthorized
+            HistoryError.LimitExceeded => fail .LimitExceeded
+            HistoryError.UnexpectedResult => fail .Unsupported
+            _ => fail .InvalidItem
+        }
+    }
+    let event = ClientEvent {
+        owner: input.source, tag: tag.clone(), envelope: input.envelope.clone(), payload: result.to_value()
+        identity: bound_identity(engine, input.source)
+    }
+    if tag == "receivedContactRequest" && result.get("chat_") is .Some(preview) {
+        let .Some(info) = preview.get("chatInfo") else { fail .InvalidItem }
+        let target = decode_target(info, input.source.session.user_id) catch { _ => fail .InvalidItem }
+        let _ = add_event_scope(mut event, engine, target) catch { _ => fail .Unauthorized }
+        check_support_info(engine, LocalChat { session: input.source.session, target }, info)?
+    }
+    event
+}
+
+// Some progress and warning events have no item. The journal enforces
+// uniqueness within a profile and retires file IDs even after cleanup.
+priv fn event_job(engine: LocalEngine, event: ClientEvent) -> (LocalChat, i64) fails { LocalError } {
+    let doc = direct_document(event.envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let file_id = if result.get("fileTransferMeta") is .Some(meta) { file_number(meta, "fileId")? }
+        else if result.get("rcvFileTransfer") is .Some(transfer) { file_number(transfer, "fileId")? }
+        else {
+            let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+            let .Some(item) = entry.get("chatItem") else { fail .InvalidItem }
+            let .Some(file) = item.get("file") else { fail .InvalidItem }
+            file_number(file, "fileId")?
+        }
+    let session = event.owner.session
+    for saved in engine.state.chats {
+        if saved.user_id != session.user_id { continue }
+        for job in saved.files {
+            if job.file_id == file_id {
+                return (LocalChat { session, target: saved.target }, job.item_id)
+            }
+        }
+    }
+    fail .UnknownItem
+}
+
+priv fn engine_observation(mut engine: LocalEngine, event: ClientEvent) -> EventEffect fails { LocalError } {
+    if event.effect is .GroupInvitation(review) {
+        let updated = review.clone()
+        if review.prior is .Some(prior) && prior.reviewed != .Some(review.data.clone()) {
+            let i = metadata_index(engine, prior)?
+            invalidate_roster(mut engine.state.chats[i])?
+            // A later list alone must not approve a changed invitation.
+            let .Some(old) = engine.state.chats[i].roster else { fail .Unavailable }
+            if old.host is .Some(host) {
+                let stale = host.clone()
+                stale.approved_role = .None
+                let roster = old.clone()
+                roster.host = .Some(move stale)
+                engine.state.chats[i].roster = .Some(move roster)
+            }
+            updated.prior = .Some(engine.prepare_metadata(review.target)?)
+        }
+        return .GroupInvitation(move updated)
+    }
+    if roster_event(event.tag) {
+        if event.targets.is_empty() { fail .InvalidItem }
+        let chat = LocalChat { session: event.owner.session, target: event.targets[0] }
+        let i = locate_chat(engine, chat)?
+        invalidate_roster(mut engine.state.chats[i])?
+        if event.effect is .MemberInvitation(_) { return event.effect.clone() }
+        return .RosterRefresh(chat)
+    }
+    if event.tag == "receivedContactRequest" {
+        return .ContactRequest(engine.review_contact_request(event.owner, event.envelope)?)
+    }
+    if !file_event_tag(event.tag) { fail .Unsupported }
+    let (chat, item_id) = event_job(engine, event)?
+    let changed = engine.observe_file(event.owner, chat, item_id, .Event, event.envelope)?
+    .Transfer { chat, item_id, changed }
+}
+
+priv fn deliver_event(mut client: ClientDispatch, engine: LocalEngine, move event: ClientEvent, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
+    match event.tag {
+        "serviceRequest" => event.effect = .Service(client.service_request(engine, input.envelope)?)
+        "serviceReplySent" => event.effect = .ServiceSent(client.service_sent(engine, input.source, input.envelope)?)
+        "chatInfoUpdated" => {
+            let .Some(attempt) = input.member_contact else { fail .InvalidRequest }
+            let _ = client.member_contact_update(engine, attempt, input.envelope)?
+            event.targets = [.Group(attempt.group), .Direct(attempt.contact_id)]
+            event.effect = .MemberRefresh(attempt.clone())
+        }
+        _ => {
+            if event.effect is .Transfer { chat, .. } { event.targets.push(chat.target) }
+        }
+    }
+    if specialized_event(event.tag) { event.support_epochs = event_support_epochs(engine, event)? }
+    event.delivered = true
+    let report = run_dispatch(mut client, event, input.now_ms, visit)?
+    EventDelivery { event: move event, report }
+}
+
+/// Apply the scoped observation before any callback. Handler failures are
+/// reported after delivery and never roll back an accepted observation.
+pub fn ClientDispatch.receive(mut client: ClientDispatch, mut engine: LocalEngine, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
+    let event = prepare_delivery(client, engine, input)?
+    if file_event_tag(event.tag) || event.tag == "receivedContactRequest" || roster_event(event.tag) ||
+        event.effect is .GroupInvitation(_) {
+        event.effect = engine_observation(mut engine, event)?
+    }
+    deliver_event(mut client, engine, move event, input, visit)?
+}
+
+/// Do not expose a stored change, advance a waiter or enqueue a subscriber
+/// copy until publication has succeeded. Keep callbacks outside the lock's
+/// transaction body, including on a replay or an uncertain commit.
+pub fn LocalStore.receive_event(mut store: LocalStore, mut client: ClientDispatch, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let event = prepare_delivery(client, store.engine, input)?
+    if file_event_tag(event.tag) || event.tag == "receivedContactRequest" || roster_event(event.tag) ||
+        event.effect is .GroupInvitation(_) {
+        event.effect = store.transaction { mut engine => try engine_observation(mut engine, event) }?
+    }
+    deliver_event(mut client, store.engine, move event, input, visit)?
+}

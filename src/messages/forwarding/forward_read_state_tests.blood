@@ -1,0 +1,230 @@
+namespace vena_core
+
+test "forward info never relinks a caption to a new transfer with identical shared and item IDs" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, false)?
+    let r = e.begin_receive(pair.source.session)?
+    let chat = pair.source
+    let read = e.prepare_forward_info(pair.destination, 31, chat, 0)?
+    let source = source_media_entry(11, .File)
+    let copy = info_fallback(11, .File)
+    let frame = media_info_frame(copy, source, 31, .Text, "")
+    assert e.decode_forward_info(read, 0, frame)? is .Media { .. }
+    let old = e.item(chat, 11)?
+    let _ = e.cancel_file(r, chat, 11)?
+    assert (try read.command(e, 0)) is .Err(.StaleSession)
+    assert (try e.prepare_forward_info(pair.destination, 31, chat, 0)) is .Err(.PendingWork)
+    let cancelled = send_cancelled().replace("fileId\":91", "fileId\":101")
+    assert e.observe_file(r, chat, 11, .CancelResult, cancelled)?
+    let fresh = e.prepare_forward_info(pair.destination, 31, chat, 0)?
+    assert e.decode_forward_info(fresh, 0, frame.replace("sndStored", "sndCancelled"))? is .Media { .. }
+    e.delete_item(chat, 11)?
+    assert (try fresh.command(e, 0)) is .Err(.UnknownItem)
+    let access = file_access(chat)
+    let p = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    assert (try e.apply_attachments(access, p, item_batch(source))) is .Err(.AlreadyExists)
+    let new_entry = source.replace("fileId\":101", "fileId\":111")
+    assert e.apply_attachments(access, p, item_batch(new_entry))? is .Accepted(_)
+    assert e.item(chat, 11)? == old
+    assert (try e.prepare_forward_info(pair.destination, 31, chat, 0)) is .Err(.Unauthorized)
+    assert (try e.decode_forward_info(read, 0, frame.replace(source, new_entry))) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "forward info never accepts a progress or completion transition through a read" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, true)?
+    let chat = pair.destination
+    let r = e.begin_receive(chat.session)?
+    let copy = forwarded_media(11, .File)
+    let source = source_media_entry(11, .File)
+    let frame = media_info_frame(copy, source, 31, .File, "")
+    let previous = e.prepare_forward_info(chat, 31, pair.source, 0)?
+    let progress = send_progress(10, 33).replace("fileId\":91", "fileId\":201")
+    assert e.observe_file(r, chat, 31, .Event, progress)?
+    assert (try e.decode_forward_info(previous, 0, frame)) is .Err(.StaleSession)
+    let next = e.prepare_forward_info(chat, 31, pair.source, 0)?
+    let active = copy.replace(r#""sndStored""#, r#""sndTransfer","sndProgress":10,"sndTotal":33"#)
+    let changed = frame.replace(copy, active)
+    assert e.decode_forward_info(next, 0, changed)? is .Media { .. }
+    let complete = copy.replace("sndStored", "sndComplete")
+    let done = frame.replace(copy, complete)
+    let saved = e.state.clone()
+    for bad in [done.clone(), frame, changed.replace("sndProgress\":10", "sndProgress\":11"),
+        changed.replace("sndTotal\":33", "sndTotal\":99")] {
+        assert (try e.decode_forward_info(next, 0, bad)) is .Err(.InvalidItem)
+        assert e.state == saved
+    }
+    let meta = SEND_META.replace("fileId\":91", "fileId\":201")
+    let event = transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete")
+    assert e.observe_file(r, chat, 31, .Event, event)?
+    assert (try next.command(e, 0)) is .Err(.StaleSession)
+    let fresh = e.prepare_forward_info(chat, 31, pair.source, 0)?
+    assert e.decode_forward_info(fresh, 0, done)? is .Media { .. }
+    e.end_receive(r)?
+}
+
+test "forward info verifies a quoted incoming invitation without receiving opening or marking it read" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    let source = quoted_offer("rcvInvitation").replace("itemId\":8", "itemId\":61")
+    let event = e.decode_event(r, item_batch(source))?
+    let _ = e.record_direct_messages(pair.source, event, FILE_LIMIT)?
+    let original = unaccepted_source(61, 91)
+    let a = e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT, [original])?
+    let eligible = confirm_files(1, "61", r#""type":"filesNotAccepted","fileIds":[91]"#)
+    let p = approve_media(e, a, [61], eligible)?
+    let copy = forwarded_entry(71, "caption", 61, "rcv")
+    let _ = e.apply_forward(a, p, 0, item_batch(copy))?
+    let frame = media_info_frame(copy, source, 71, .Text, "")
+    let read = e.prepare_forward_info(pair.destination, 71, pair.source, 0)?
+    let state = e.state.clone()
+    assert e.decode_forward_info(read, 0, frame)? is .Media { original: LocalItem { unread: true, .. }, .. }
+    for bad in [frame.replace("source", "changed"), frame.replace("rcvInvitation", "rcvComplete"),
+        frame.replace("rcvNew", "rcvRead"), frame.replace("mixed-8", "other"), frame.replace("msgDir\":\"rcv", "msgDir\":\"snd")] {
+        assert bad != frame && (try e.decode_forward_info(read, 0, bad)) is .Err(_)
+    }
+    assert state == e.state && e.file_transfer(pair.source, 61)?.phase == .Offered
+    let _ = e.cancel_file(r, pair.source, 61)?
+    assert (try read.command(e, 0)) is .Err(.StaleSession)
+    assert (try e.prepare_forward_info(pair.destination, 71, pair.source, 0)) is .Err(.PendingWork)
+    e.end_receive(r)?
+}
+
+test "forward info requires observed receipt state for accepted active and completed originals" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    let chat = pair.source
+    let r = e.begin_receive(chat.session)?
+    let source = linked_media(inbound_media("rcvInvitation").replace("itemId\":8", "itemId\":61"), 61)
+    let event = e.decode_event(r, item_batch(source))?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let a = e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT, [unaccepted_source(61, 91)])?
+    let eligible = confirm_files(1, "61", r#""type":"filesNotAccepted","fileIds":[91]"#)
+    let p = approve_media(e, a, [61], eligible)?
+    let copy = forwarded_entry(71, "caption", 61, "rcv")
+    let _ = e.apply_forward(a, p, 0, item_batch(copy))?
+    let slot = check_receipt(e, r, chat, 61, .Approve)?
+    let _ = request_receipt(mut e, slot, "private/selected.bin", .None)?
+    assert (try e.prepare_forward_info(pair.destination, 71, chat, 0)) is .Err(.PendingWork)
+    let accepted = source.replace("rcvInvitation", "rcvAccepted")
+    assert e.observe_file(r, chat, 61, .ReceiveResult, transfer_frame("rcvFileAccepted", "\"chatItem\":$accepted"))?
+    let read = e.prepare_forward_info(pair.destination, 71, chat, 0)?
+    let frame = media_info_frame(copy, accepted, 71, .Text, "")
+    assert e.decode_forward_info(read, 0, frame)? is .Media { .. }
+    assert e.observe_file(r, chat, 61, .Event, receive_progress(10, 33))?
+    let active = frame.replace(r#""rcvAccepted""#, r#""rcvTransfer","rcvProgress":10,"rcvTotal":33"#)
+    assert (try e.decode_forward_info(read, 0, active)) is .Err(.StaleSession)
+    let again = e.prepare_forward_info(pair.destination, 71, chat, 0)?
+    assert e.decode_forward_info(again, 0, active)? is .Media { .. }
+    assert (try e.decode_forward_info(again, 0, active.replace("rcvProgress\":10", "rcvProgress\":9"))) is .Err(.InvalidItem)
+    let done = source.replace("rcvInvitation", "rcvComplete")
+        .replace(r#""fileStatus":"#, r#""fileSource":{"filePath":"private/selected.bin"},"fileStatus":"#)
+    assert e.observe_file(r, chat, 61, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$done"))?
+    let finished = e.prepare_forward_info(pair.destination, 71, chat, 0)?
+    let result = media_info_frame(copy, done, 71, .Text, "")
+    assert e.decode_forward_info(finished, 0, result)? is .Media { .. }
+    assert (try e.decode_forward_info(finished, 0, result.replace("selected.bin", "other.bin"))) is .Err(.Unauthorized)
+    assert e.item(chat, 61)?.unread && !std.json.encode(e.state).contains("selected.bin")
+    e.end_receive(r)?
+}
+
+test "forward info requires a matching warning or failure and refuses missing shared media identity" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, true)?
+    let chat = pair.source
+    let r = e.begin_receive(chat.session)?
+    let source = source_media_entry(11, .File)
+    let copy = forwarded_media(11, .File)
+    let meta = SEND_META.replace("fileId\":91", "fileId\":101")
+    let warning = source.replace(r#""sndStored""#, r#""sndWarning","sndFileError":{"type":"auth"}"#)
+    let event = transfer_frame("sndFileWarning", "$meta,\"errorMessage\":\"alert\",\"chatItem_\":$warning")
+    let frame = media_info_frame(copy, warning, 31, .File, "")
+    let first = e.prepare_forward_info(pair.destination, 31, chat, 0)?
+    assert (try e.decode_forward_info(first, 0, frame)) is .Err(.InvalidItem)
+    assert e.observe_file(r, chat, 11, .Event, event)?
+    let read = e.prepare_forward_info(pair.destination, 31, chat, 0)?
+    assert e.decode_forward_info(read, 0, frame)? is .Media { .. }
+    assert (try e.decode_forward_info(read, 0, frame.replace("auth", "other"))) is .Err(.InvalidItem)
+    let failure = event.replace("sndFileWarning", "sndFileError").replace("sndWarning", "sndError")
+    assert e.observe_file(r, chat, 11, .Event, failure)?
+    let fresh = e.prepare_forward_info(pair.destination, 31, chat, 0)?
+    assert e.decode_forward_info(fresh, 0, frame.replace("sndWarning", "sndError"))? is .Media { .. }
+    assert (try e.decode_forward_info(fresh, 0, frame)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    let other = LocalEngine.new()
+    let no_id = forward_media_fixture(mut other)?
+    let a = media_pair(other, no_id, [11], true)?
+    let pending = approve_media(other, a, [11], forward_plan(1, "11"))?
+    let _ = other.apply_forward(a, pending, 0, item_batch(copy))?
+    assert (try other.prepare_forward_info(no_id.destination, 31, no_id.source, 0)) is .Err(.Unauthorized)
+}
+
+test "forward info refuses an expired source or copy and a revised contact review" {
+    for timed_source in [true, false] {
+        let e = LocalEngine.new()
+        let pair = forward_fixture(mut e)?
+        let access = file_access(pair.source)
+        let inputs: Vec<AttachmentInput> = [media_input(.File)]
+        let source = source_media_entry(11, .File)
+        let copy = forwarded_media(11, .File)
+        let p = if timed_source { e.prepare_timed_attachments(access, inputs, FILE_LIMIT, 30)? }
+            else { e.prepare_attachments(access, inputs, FILE_LIMIT)? }
+        let first = if timed_source { timed_entry(source) } else { source }
+        let second = if timed_source { copy } else { timed_entry(copy) }
+        let _ = e.apply_attachments(access, p, item_batch(first))?
+        let a = media_pair(e, pair, [11], true)?
+        let ttl: Option<i64> = if timed_source { .None } else { .Some(30) }
+        let request = e.prepare_forward(a, [11], ttl, 0)?
+        let plan = forward_plan(1, "11")
+        let answer = e.decode_forward_plan(a, request, 0, plan)?
+        let ready = e.approve_file_forward(a, request, 0, plan, answer)?
+        let _ = e.apply_forward(a, ready, 0, item_batch(second))?
+        let frame = media_info_frame(second, first, 31, .File, "")
+        let due: i64 = 1767225630000000
+        let read = e.prepare_forward_info(pair.destination, 31, pair.source, due - 1)?
+        assert e.decode_forward_info(read, due - 1, frame)? is .Media { .. }
+        assert (try read.command(e, due)) is .Err(.Unauthorized)
+        assert (try e.decode_forward_info(read, due, frame)) is .Err(.Unauthorized)
+        assert (try e.prepare_forward_info(pair.destination, 31, pair.source, due)) is .Err(.Unauthorized)
+        record_initial(mut e, pair.source, direct_info_frame(metadata_direct(30, "")))?
+        assert (try read.command(e, due - 1)) is .Err(.StaleSession)
+    }
+}
+
+test "forward info reopens complete media and preview copies with a fresh read and no store write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for available in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-forward-info-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let store = LocalStore.open(dir, 942, key, .Create)?
+            let pending = {
+                errdefer LocalStore.release(move store)
+                let a = store.transaction { mut e => try info_media_fixture(mut e, available) }?
+                store.engine.prepare_forward_info(a.destination, 32, a.source, 0)?
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 942, key, .Existing)?
+            {
+                errdefer LocalStore.release(move opened)
+                let session = opened.transaction { mut e => try startup(mut e) }?
+                let a = fresh_forward_access(opened.engine, session)?
+                let copy = if available { forwarded_media(12, .Image) } else { image_fallback(32, 12) }
+                let servers = if available { "\"opaque.invalid\"" } else { "" }
+                let frame = media_info_frame(copy, source_media_entry(12, .Image), 32, .Image, servers)
+                let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+                assert (try opened.engine.decode_forward_info(pending, 0, frame)) is .Err(.StaleSession)
+                let read = opened.engine.prepare_forward_info(a.destination, 32, a.source, 0)?
+                assert opened.engine.decode_forward_info(read, 0, frame)? is .Media { .. }
+                let state = std.json.encode(opened.engine.state)
+                assert !state.contains("opaque.invalid") && !state.contains("folder/") && !state.contains(PREVIEW)
+                assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+            }
+            close_clean(move opened)?
+        }
+    }
+}

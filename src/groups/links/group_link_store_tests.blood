@@ -1,0 +1,131 @@
+namespace vena_core
+
+test "group link store retains digests, rechecks authority and carries a pending deletion across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-store-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let row = link_with_short()
+        let first = LocalStore.open(dir, 911, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try link_setup(mut e, info) }?
+            let create = first.engine.prepare_group_link(room, .Create(.Member))?
+            let _ = first.apply_group_link(create, link_frame(info, row, true))?
+            let bytes = std.sys.Fs.read(path)?
+            assert first.apply_group_link(create, link_frame(info, row, true))? is .Observed { change: .Replay, .. }
+            assert std.sys.Fs.read(path)? == bytes
+            let state = std.json.encode(first.engine.state)
+            for value in ["shortA", "simplex:/exampleA", GROUP_KEY_A] {
+                assert !state.contains(value) && state.contains(file_digest(value))
+            }
+            first.engine.prepare_group_link(room, .Delete)?
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 911, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let room = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert (try prior.command(second.engine)) is .Err(.StaleSession)
+            assert second.engine.group_link_state(room)? == .Refresh
+            assert (try second.engine.prepare_group_link(room, .Delete)) is .Err(.StaleSession)
+            let fetch = second.engine.prepare_group_link(room, .Inspect)?
+            let _ = second.apply_group_link(fetch, link_frame(info, row, false))?
+            let remove = second.engine.prepare_group_link(room, .Delete)?
+            assert second.apply_group_link(remove, link_deleted(info))? is .ConfirmDeletion(.Applied)
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 911, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let room = roster_room(third.transaction { mut e => try startup(mut e) }?)
+            assert third.engine.group_link_state(room)? == .ConfirmDeletion
+            let fetch = third.engine.prepare_group_link(room, .Inspect)?
+            assert third.apply_group_link(fetch, link_missing(info, false))? is .Missing { change: .Applied, .. }
+            assert third.engine.group_link_state(room)? == .Missing
+        }
+        close_clean(move third)?
+        let last = LocalStore.open(dir, 911, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let room = roster_room(last.transaction { mut e => try startup(mut e) }?)
+            assert last.engine.group_link_state(room)? == .Refresh
+            let fetch = last.engine.prepare_group_link(room, .Inspect)?
+            let saved = std.sys.Fs.read(path)?
+            let fresh = row.replace("exampleA", "exampleB").replace(GROUP_KEY_A, GROUP_KEY_B)
+            for bad in [row, fresh.clone()] {
+                assert (try last.apply_group_link(fetch, link_frame(info, bad, false))) is .Err(_)
+                assert std.sys.Fs.read(path)? == saved
+            }
+            let _ = last.apply_group_link(fetch, link_frame(info, fresh.replace("shortA", "shortB"), false))?
+            let change = last.engine.prepare_group_link(room, .SetRole(.Observer))?
+            assert last.mark_group_link_uncertain(change)? == .Applied
+            let recorded = std.sys.Fs.read(path)?
+            assert last.mark_group_link_uncertain(change)? == .Replay && recorded == std.sys.Fs.read(path)?
+            assert last.engine.group_link_state(room)? == .Refresh
+        }
+        close_clean(move last)?
+        let recovered = LocalStore.open(dir, 911, key, .Existing)?
+        {
+            errdefer LocalStore.release(move recovered)
+            let room = roster_room(recovered.transaction { mut e => try startup(mut e) }?)
+            assert (try recovered.engine.prepare_group_link(room, .Delete)) is .Err(.StaleSession)
+            let fetch = recovered.engine.prepare_group_link(room, .Inspect)?
+            let now = link_with_short().replace("exampleA", "exampleB").replace(GROUP_KEY_A, GROUP_KEY_B)
+                .replace("shortA", "shortB").replace("\"member\"", "\"observer\"")
+            let _ = recovered.apply_group_link(fetch, link_frame(info, now, false))?
+            assert recovered.engine.group_link_state(room)? is .Available { role: .Observer, .. }
+        }
+        close_clean(move recovered)?
+    }
+}
+
+test "group link store migrates schema 11 as unknown and rejects malformed or misplaced review data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(912)
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let _ = link_setup(mut e, info)?
+        e.state.version = 11
+        let legacy = before_group_links(std.json.encode(e.state))
+        assert !legacy.contains("\"links\"")
+        publish_snapshot(path, 912, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 912, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let store = LocalStore.open(dir, 912, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let room = roster_room(store.transaction { mut local => try startup(mut local) }?)
+            assert store.engine.group_link_state(room)? == .Unknown
+            assert store.engine.saved_roster(room)?.actor.role == .Owner
+            let fetch = store.engine.prepare_group_link(room, .Inspect)?
+            let _ = store.apply_group_link(fetch, link_frame(info, link_with_short(), false))?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        let digest = file_digest(GROUP_KEY_A)
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":11"),
+            current.replace("\"links\":", "\"links\":null,\"extra\":"), current.replace(digest, GROUP_KEY_A),
+            current.replace("\"actor_id\":3", "\"actor_id\":4"), current.replace("\"roster_epoch\":1", "\"roster_epoch\":2"),
+            current.replace("\"short_data\":true", "\"short_data\":false"), current.replace(digest, file_digest("shortA")),
+            current.replace("\"links\":{", "\"links\":{\"link\":\"forbidden\",")] {
+            assert current != bad
+            publish_snapshot(path, 912, key.expose_bytes(), bad)?
+            let original = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 912, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == original
+        }
+    }
+}

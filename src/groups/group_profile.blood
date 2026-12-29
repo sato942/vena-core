@@ -1,0 +1,137 @@
+namespace vena_core
+
+/// The base group profile. The serialized fields preserve order for
+/// command formatting. Comparisons of observations ignore object order.
+@derive(Eq, std.Json)
+pub struct GroupProfile {
+    priv fields: str
+}
+
+// Budget a compact x.grp.info with the pinned default chat range and no
+// message ID. Command escaping and whitespace do not consume this budget.
+priv const GROUP_INFO_LIMIT: u64 = 14694
+priv const GROUP_INFO_OVERHEAD: str = r#"{"v":"9-22","event":"x.grp.info","params":{"groupProfile":}}"#
+
+priv fn check_group_profile_size(profile: std.json.DocNode) fails { LocalError } {
+    if profile.to_value().encode().len() + GROUP_INFO_OVERHEAD.len() > GROUP_INFO_LIMIT { fail .LimitExceeded }
+}
+
+priv const GROUP_DEFAULTS: str = r#"{"timedMessages":{"enable":"off","ttl":86400},"directMessages":{"enable":"off"},"fullDelete":{"enable":"off"},"reactions":{"enable":"on"},"voice":{"enable":"on"},"files":{"enable":"on"},"simplexLinks":{"enable":"on"},"reports":{"enable":"on"},"history":{"enable":"off"},"support":{"enable":"on"},"sessions":{"enable":"off"},"comments":{"enable":"off"},"signMessages":{"enable":"off"},"commands":[]}"#
+
+priv fn group_preferences(prefs: std.json.DocNode) fails { LocalError } {
+    only_fields(prefs, ["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files",
+        "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages", "commands"])?
+    let fields = prefs.fields()
+    while fields.next(prefs) is .Some(entry) {
+        let key = entry.key_str()
+        let value = entry.value
+        if key == "commands" {
+            let _ = checked_menu(value, 1, 128)?
+            continue
+        }
+        let enabled = contact_string(value, "enable")?
+        if enabled != "on" && enabled != "off" { fail .InvalidItem }
+        match key {
+            "directMessages" | "voice" | "files" | "simplexLinks" | "sessions" => {
+                only_fields(value, ["enable", "role"])?
+                if value.get("role") is .Some(_) { let _ = GroupRole.observed(contact_string(value, "role")?)? }
+            }
+            "timedMessages" | "comments" => {
+                let param = if key == "comments" { "duration" } else { "ttl" }
+                only_fields(value, ["enable", param.clone()])?
+                if value.get(param) is .Some(_) && contact_id_field(value, param)? > 2147483647 { fail .LimitExceeded }
+            }
+            _ => only_fields(value, ["enable"])?
+        }
+    }
+}
+
+// Defaults apply to each omitted preference as a whole. In particular,
+// an explicitly supplied timedMessages without ttl does not inherit 86400.
+priv fn merged_group_settings(profile: std.json.DocNode) -> std.json.Value fails { LocalError } {
+    let defaults = direct_document(GROUP_DEFAULTS)?
+    let base = defaults.root()
+    let merged = std.json.object()
+    let fields = base.fields()
+    while fields.next(base) is .Some(entry) {
+        let key = entry.key_str()
+        if profile.get("groupPreferences") is .Some(prefs) && prefs.get(key) is .Some(field) {
+            merged.push(key, field.to_value())
+        } else { merged.push(key, entry.value.to_value()) }
+    }
+    merged.finish()
+}
+
+priv fn checked_group_fields(profile: std.json.DocNode) -> GroupProfile fails { LocalError } {
+    only_fields(profile, ["displayName", "fullName", "shortDescr", "description", "image",
+        "groupPreferences", "memberAdmission", "chatLayout"])?
+    let name = contact_string(profile, "displayName")?
+    if name.is_empty() { fail .InvalidItem }
+    let _ = contact_string(profile, "fullName")?
+    for field in ["shortDescr", "description"] {
+        if profile.get(field) is .Some(_) { let _ = contact_string(profile, field)? }
+    }
+    if profile.get("image") is .Some(_) {
+        let image = contact_string(profile, "image")?
+        if !profile_image_supported(image) { fail .Unsupported }
+        let _ = preview_digest(image, AttachmentLimits { max_bytes: 12500, max_preview_bytes: 12500 })?
+    }
+    if profile.get("memberAdmission") is .Some(admission) {
+        only_fields(admission, ["review"])?
+        if admission.get("review") is .Some(_) && contact_string(admission, "review")? != "all" { fail .Unsupported }
+    }
+    if profile.get("chatLayout") is .Some(_) {
+        let layout = contact_string(profile, "chatLayout")?
+        if layout != "classic" && layout != "terminal" { fail .Unsupported }
+    }
+    if profile.get("groupPreferences") is .Some(prefs) { group_preferences(prefs)? }
+    check_group_profile_size(profile)?
+    GroupProfile { fields: settings_json(profile)? }
+}
+
+pub fn GroupProfile.parse(json: str) -> GroupProfile fails { LocalError } {
+    if json.len() > 131072 { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    checked_group_fields(doc.root())?
+}
+
+pub fn GroupProfile.named(display_name: str, full_name: str) -> GroupProfile fails { LocalError } {
+    if display_name.len() > GROUP_INFO_LIMIT || full_name.len() > GROUP_INFO_LIMIT { fail .LimitExceeded }
+    let name = std.json.encode(display_name)
+    let title = std.json.encode(full_name)
+    GroupProfile.parse("{\"displayName\":$name,\"fullName\":$title}")?
+}
+
+pub fn GroupProfile.json(profile: GroupProfile) -> str { profile.fields.clone() }
+
+pub fn GroupProfile.effective_preferences(profile: GroupProfile) -> str fails { LocalError } {
+    let doc = direct_document(profile.fields)?
+    merged_group_settings(doc.root())?.encode()
+}
+
+priv fn same_group_profile(a: GroupProfile, b: GroupProfile) -> bool fails { LocalError } {
+    equal_settings(a.fields, b.fields)?
+}
+
+priv fn observed_group_profile(info: std.json.DocNode, profile: std.json.DocNode, relays: bool)
+    -> Option<GroupProfile> fails { LocalError } {
+    if relays || info.get("businessChat") is .Some(_) || profile.get("publicGroup") is .Some(_) ||
+        profile.get("fullName") is .None { return .None }
+    let .Some(settings) = info.get("fullGroupPreferences") else { return .None }
+    let checked = checked_group_fields(profile)?
+    if !same_fields(merged_group_settings(profile)?, settings.to_value()) { fail .InvalidItem }
+    .Some(move checked)
+}
+
+priv fn validate_saved_group_profile(data: ChatMetadata) fails { LocalError } {
+    let .Some(profile) = data.group_profile else { return }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let doc = direct_document(profile.fields)?
+    if actor.use_relays || checked_group_fields(doc.root())? != profile ||
+        contact_string(doc.root(), "displayName")? != data.display_name { fail .InvalidItem }
+    if data.invitation is .Some(.Group { direct_messages, .. }) {
+        let full = direct_document(profile.effective_preferences()?)?
+        let .Some(dm) = full.root().get("directMessages") else { fail .InvalidItem }
+        if group_minimum_role(dm)? != direct_messages { fail .InvalidItem }
+    }
+}

@@ -1,0 +1,187 @@
+namespace vena_core
+
+priv const GROUP_KEY_A: str = "AAAAAAAAAAAAAAAAAAAAAA=="
+priv const GROUP_KEY_B: str = "AQEBAQEBAQEBAQEBAQEBAQ=="
+priv const GROUP_LINK_A: str = r#"{"userContactLinkId":9007199254740993,"groupLinkId":"AAAAAAAAAAAAAAAAAAAAAA==","connLinkContact":{"connFullLink":"simplex:/exampleA"},"shortLinkDataSet":false,"shortLinkLargeDataSet":false,"acceptMemberRole":"member"}"#
+
+priv fn link_with_short() -> str {
+    GROUP_LINK_A.replace("\"simplex:/exampleA\"", "\"simplex:/exampleA\",\"connShortLink\":\"shortA\"")
+        .replace("false", "true")
+}
+
+priv fn link_frame(info: str, record: str, create: bool) -> str {
+    let tag = if create { "groupLinkCreated" } else { "groupLink" }
+    profile_frame(tag, SIMPLE_PROFILE, ",\"groupInfo\":$info,\"groupLink\":$record")
+}
+
+priv fn link_deleted(info: str) -> str {
+    profile_frame("groupLinkDeleted", SIMPLE_PROFILE, ",\"groupInfo\":$info")
+}
+
+priv fn link_missing(info: str, api: bool) -> str {
+    let error = "{\"type\":\"errorStore\",\"storeError\":{\"type\":\"groupLinkNotFound\",\"groupInfo\":$info}}"
+    if api { "{\"error\":$error}" } else { profile_frame("chatCmdError", SIMPLE_PROFILE, ",\"chatError\":$error") }
+}
+
+priv fn link_setup(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let s = profile_setup(mut e)?
+    own_group(mut e, s, info)?
+    roster_room(s)
+}
+
+test "group link creation, short data, role changes and replay use the exact registered group" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    assert e.group_link_state(room)? == .Unknown
+    assert (try e.prepare_group_link(room, .Delete)) is .Err(.Unavailable)
+    let create = e.prepare_group_link(room, .Create(.Member))?
+    assert create.command(e)? == "/_create link #42 member"
+    let frame = link_frame(info, GROUP_LINK_A, true)
+    let .Observed { change: change, link: link, replaced: replaced } = e.apply_group_link(create, frame)? else { fail LocalError.InvalidItem }
+    assert change == .Applied && !replaced && link.role == .Member
+    assert link.preferred() == "simplex:/exampleA" && link.contact_link_id == 9007199254740993
+    assert e.apply_group_link(create, frame)? is .Observed { change: .Replay, link: _, replaced: false }
+    assert (try create.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.AlreadyExists)
+    let fetch = e.prepare_group_link(room, .Inspect)?
+    assert fetch.command(e)? == "/_get link #42"
+    let empty = link_with_short().replace("shortA", "").replace("true", "false")
+    assert e.apply_group_link(fetch, link_frame(info, empty, false))? is .Observed { change: .Unchanged, link: _, replaced: false }
+    let attach = e.prepare_group_link(room, .SetShortLink)?
+    assert attach.command(e)? == "/_short link #42"
+    let short = link_with_short()
+    assert (try e.apply_group_link(attach, link_frame(info, GROUP_LINK_A, false))) is .Err(_)
+    let .Observed { change: .Applied, link: result, replaced: false } = e.apply_group_link(attach, link_frame(info, short, false))? else {
+        fail LocalError.InvalidItem
+    }
+    assert result.preferred() == "shortA" && result.large_data && result.short_data
+    let assign = e.prepare_group_link(room, .SetRole(.Observer))?
+    assert assign.command(e)? == "/_set link role #42 observer"
+    let observer = short.replace("\"member\"", "\"observer\"")
+    for bad in [short, observer.replace("exampleA", "exampleB"),
+        observer.replace("9007199254740993", "7"), observer.replace(GROUP_KEY_A, GROUP_KEY_B)] {
+        assert (try e.apply_group_link(assign, link_frame(info, bad, false))) is .Err(_)
+    }
+    assert e.apply_group_link(assign, link_frame(info, observer, false))? is .Observed { change: .Applied, link: _, replaced: false }
+    assert e.group_link_state(room)? == .Available { role: .Observer, short_data: true, large_data: true }
+    assert (try e.apply_group_link(fetch, link_frame(info, GROUP_LINK_A, false))) is .Err(.StaleSession)
+    assert (try e.apply_group_link(assign, NO_ACTIVE_USER)) is .Err(.StaleSession)
+    let repeat = e.prepare_group_link(room, .SetRole(.Observer))?
+    assert e.apply_group_link(repeat, link_frame(info, observer, false))? is .Observed { change: .Unchanged, link: _, replaced: false }
+}
+
+test "group link deletion requires a scoped lookup and prevents retired identity reuse" {
+    for api in [true, false] {
+        let e = LocalEngine.new()
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let room = link_setup(mut e, info)?
+        let fetch = e.prepare_group_link(room, .Inspect)?
+        let present = link_frame(info, GROUP_LINK_A, false)
+        let _ = e.apply_group_link(fetch, present)?
+        let remove = e.prepare_group_link(room, .Delete)?
+        assert remove.command(e)? == "/_delete link #42"
+        assert (try e.apply_group_link(remove, present)) is .Err(.InvalidItem)
+        assert e.apply_group_link(remove, link_deleted(info))? is .ConfirmDeletion(.Applied)
+        assert e.apply_group_link(remove, link_deleted(info))? is .ConfirmDeletion(.Replay)
+        assert e.group_link_state(room)? == .ConfirmDeletion
+        assert (try e.prepare_group_link(room, .Delete)) is .Err(.StaleSession)
+        assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.StaleSession)
+        let check = e.prepare_group_link(room, .Inspect)?
+        assert e.apply_group_link(check, NO_ACTIVE_USER)? is .Failed { source: .Api(.Chat), detail: .None }
+        assert e.group_link_state(room)? == .ConfirmDeletion
+        let missing = link_missing(info, api)
+        for bad in [missing.replace("\"groupId\":42", "\"groupId\":43"), missing.replace("demo-creator", "other"),
+            missing.replace("\"groupInfo\":", "\"other\":false,\"groupInfo\":"), missing.replace("groupLinkNotFound", "duplicateGroupLink")] {
+            assert (try e.apply_group_link(check, bad)) is .Err(_)
+        }
+        let .Missing { change: .Applied, source: source } = e.apply_group_link(check, missing)? else { fail LocalError.InvalidItem }
+        if api { assert source == .Api(.Store) } else { assert source == .Command(.Store) }
+        assert e.apply_group_link(check, missing)? is .Missing { change: .Replay, source: _ }
+        assert e.group_link_state(room)? == .Missing
+        let fresh = e.prepare_group_link(room, .Inspect)?
+        assert e.apply_group_link(fresh, missing)? is .Missing { change: .Unchanged, source: _ }
+        assert (try e.apply_group_link(fresh, present)) is .Err(_)
+        let create = e.prepare_group_link(room, .Create(.Member))?
+        let new = GROUP_LINK_A.replace(GROUP_KEY_A, GROUP_KEY_B).replace("exampleA", "exampleB")
+        assert e.apply_group_link(create, link_frame(info, new, true))? is .Observed { change: .Applied, link: _, replaced: false }
+        assert (try e.apply_group_link(remove, link_deleted(info))) is .Err(.StaleSession)
+    }
+}
+
+test "group link replacement checks both digests even if the database number is reused" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    let initial = e.prepare_group_link(room, .Inspect)?
+    let full = link_with_short()
+    let _ = e.apply_group_link(initial, link_frame(info, full, false))?
+    let fetch = e.prepare_group_link(room, .Inspect)?
+    let next = full.replace(GROUP_KEY_A, GROUP_KEY_B).replace("exampleA", "exampleB").replace("shortA", "shortB")
+    for bad in [next.replace(GROUP_KEY_B, GROUP_KEY_A), next.replace("exampleB", "exampleA"),
+        next.replace("shortB", "shortA"), full.replace("9007199254740993", "99")] {
+        assert (try e.apply_group_link(fetch, link_frame(info, bad, false))) is .Err(.Unauthorized)
+    }
+    assert e.apply_group_link(fetch, link_frame(info, next, false))? is .Observed { change: .Applied, link: _, replaced: true }
+    let again = e.prepare_group_link(room, .Inspect)?
+    assert (try e.apply_group_link(again, link_frame(info, full, false))) is .Err(_)
+    assert (try e.apply_group_link(again, link_frame(info, full.replace("9007199254740993", "2"), false))) is .Err(_)
+}
+
+test "group link lost replies require inspection and reject late confirmations" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    let create = e.prepare_group_link(room, .Create(.Member))?
+    let late = link_frame(info, GROUP_LINK_A, true)
+    assert e.mark_group_link_uncertain(create)? == .Applied
+    assert (try e.apply_group_link(create, late)) is .Err(.StaleSession)
+    assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.StaleSession)
+    let read = e.prepare_group_link(room, .Inspect)?
+    assert (try e.mark_group_link_uncertain(read)) is .Err(.InvalidRequest)
+    let present = link_frame(info, GROUP_LINK_A, false)
+    let _ = e.apply_group_link(read, present)?
+    for action in [GroupLinkAction.SetShortLink, .SetRole(.Observer), .Delete] {
+        let pending = e.prepare_group_link(room, action)?
+        let other = e.prepare_group_link(room, .Delete)?
+        assert e.mark_group_link_uncertain(pending)? == .Applied
+        assert (try other.command(e)) is .Err(.StaleSession)
+        assert (try e.apply_group_link(other, link_deleted(info))) is .Err(.StaleSession)
+        assert e.group_link_state(room)? == .Refresh
+        let inspect = e.prepare_group_link(room, .Inspect)?
+        let _ = e.apply_group_link(inspect, present)?
+        assert (try e.mark_group_link_uncertain(pending)) is .Err(.StaleSession)
+    }
+}
+
+test "group link malformed records, other users and failed mutations cannot supply authority" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    let create = e.prepare_group_link(room, .Create(.Observer))?
+    let record = link_with_short().replace("\"member\"", "\"observer\"")
+    let answer = link_frame(info, record, true)
+    for bad in [answer.replace("groupLinkCreated", "groupLink"), answer.replace("\"userId\":7", "\"userId\":8"),
+        answer.replace("\"memberContactId\":27", "\"memberContactId\":29"), answer.replace("demo-creator", "other"),
+        answer.replace("\"groupId\":42", "\"groupId\":43"), answer.replace("observer", "member"),
+        answer.replace("observer", "admin"), answer.replace(GROUP_KEY_A, "no-token"), answer.replace(GROUP_KEY_A, "AAAAAAAAAAAAAAAAAAAAAB=="),
+        answer.replace("simplex:/", "wrong:"), answer.replace("shortA", "invalid token"), answer.replace("shortA", ""),
+        answer.replace("\"shortLinkDataSet\":true", "\"shortLinkDataSet\":false"),
+        answer.replace("\"groupLink\":", "\"extra\":1,\"groupLink\":"), answer.replace("9007199254740993", "-1"),
+        answer.replace("9007199254740993", "9223372036854775808")] {
+        assert bad != answer && (try e.apply_group_link(create, bad)) is .Err(_)
+        assert e.group_link_state(room)? == .Unknown
+    }
+    let duplicate = link_missing(info, false).replace("groupLinkNotFound", "duplicateGroupLink")
+    assert e.apply_group_link(create, duplicate)? is .Failed { source: .Command(.Store), detail: .Some(.Duplicate) }
+    assert e.group_link_state(room)? == .Refresh
+    assert (try create.command(e)) is .Err(_)
+    let read = e.prepare_group_link(room, .Inspect)?
+    assert e.apply_group_link(read, link_frame(info, record, false))? is .Observed { change: .Applied, link: _, replaced: false }
+    let revoke = e.prepare_group_link(room, .Delete)?
+    assert e.apply_group_link(revoke, link_missing(info, true))? is .Failed { source: .Api(.Store), detail: .Some(.Missing) }
+    assert e.group_link_state(room)? == .Refresh
+    assert (try e.prepare_group_link(room, .Create(.Observer))) is .Err(.StaleSession)
+    let review = e.prepare_group_link(room, .Inspect)?
+    assert e.apply_group_link(review, MUTATION_COMMAND_ERROR)? is .Failed { source: .Command(.Store), detail: .None }
+}

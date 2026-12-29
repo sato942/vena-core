@@ -1,0 +1,141 @@
+namespace vena_core
+
+pub struct PendingGroupTransition {
+    priv read: MetadataRead
+    priv origin: Option<MetadataRead>
+    priv joining: bool
+}
+
+priv fn join_origin(engine: LocalEngine, session: HistorySession, host: InvitationHost)
+    -> MetadataRead fails { LocalError } {
+    match host.source {
+        .Contact { contact_id, profile_id } => {
+            let chat = LocalChat { session, target: .Direct(contact_id) }
+            let contact = engine.saved_contact(chat)?
+            if contact.profile_id != profile_id { fail .Unauthorized }
+            if contact.status != .Active || contact.chat_deleted || contact.connection_id is .None ||
+                contact.connection_status is .Some(.Deleted | .Failed) { fail .Unavailable }
+            engine.prepare_metadata(chat)?
+        }
+        .Via { group_id, member_id, .. } => {
+            let chat = LocalChat { session, target: .Group(group_id) }
+            let _ = roster_authority(engine, chat)?
+            let member = engine.saved_member(chat, member_id)?
+            if via_identity(group_id, member) != host.source || member_state(member.status) != .Current ||
+                member.blocked { fail .Unauthorized }
+            engine.prepare_metadata(chat)?
+        }
+    }
+}
+
+/// The numeric command in 7.1.3 selects MFAll. It cannot request mute or
+/// mentions. The existing stored notification setting is a separate field.
+pub fn LocalEngine.prepare_join(engine: LocalEngine, chat: LocalChat, notifications: GroupNotifications)
+    -> PendingGroupTransition fails { LocalError } {
+    if notifications != .All { fail .Unsupported }
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.status != "invited" || actor.blocked || actor.use_relays { fail .Unauthorized }
+    let .Some(host) = roster.host else { fail .Unavailable }
+    if host.approved_role != .Some(actor.role) { fail .Unauthorized }
+    check_invitation_host(host, data, engine.saved_member(chat, host.member_id)?)?
+    let origin = join_origin(engine, chat.session, host)?
+    PendingGroupTransition { read: engine.prepare_metadata(chat)?, origin: .Some(move origin), joining: true }
+}
+
+priv fn check_leave_work(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    let .Group(id) = chat.target else { fail .Unauthorized }
+    for stored in engine.state.chats {
+        if stored.user_id != chat.session.user_id { continue }
+        let related = match stored.target {
+            .Group(group) | .GroupSupport(group) => group == id
+            .MemberSupport { group_id, .. } => group_id == id
+            _ => false
+        }
+        if !related { continue }
+        if !stored.queue.is_empty() { fail .PendingWork }
+        for job in stored.files { if !terminal_file(job.phase) { fail .PendingWork } }
+    }
+}
+
+pub fn LocalEngine.prepare_leave(engine: LocalEngine, chat: LocalChat) -> PendingGroupTransition fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.role == .Relay && !actor.use_relays { fail .Unsupported }
+    if actor.use_relays { public_identity(data, .Some(group_writer(engine, chat.session)?))? }
+    if member_state(actor.status) != .Current { fail .Unauthorized }
+    check_leave_work(engine, chat)?
+    PendingGroupTransition { read: engine.prepare_metadata(chat)?, origin: .None, joining: false }
+}
+
+pub fn PendingGroupTransition.command(pending: PendingGroupTransition, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let target = pending.read.chat.target.command_arg()
+    if pending.origin is .Some(source) { let _ = source.command(engine)? }
+    if pending.joining { return "/_join $target" }
+    check_leave_work(engine, pending.read.chat)?
+    "/_leave $target"
+}
+
+/// Joining records the actor's acceptance only. A later list is required
+/// for active membership. Leaving preserves history and separate scopes.
+pub fn LocalEngine.record_group_transition(mut engine: LocalEngine, pending: PendingGroupTransition, envelope: str)
+    -> MetadataResult fails { LocalError } {
+    let read = pending.read
+    let i = metadata_index(engine, read)?
+    if pending.origin is .Some(origin) { let _ = origin.command(engine)? }
+    let current = engine.state.chats[i].metadata == read.reviewed
+    if current { let _ = pending.command(engine)? }
+    let doc = direct_document(envelope)?
+    let tag = if pending.joining { "userAcceptedGroupSent" } else { "leftMemberUser" }
+    let result = direct_result(doc.root(), read.chat.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, read.chat.session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    if read.chat.target != .Group(contact_id_field(info, "groupId")?) { fail .Unauthorized }
+    if result.get("hostContact") is .Some(host) {
+        let .Some(source) = pending.origin else { fail .InvalidItem }
+        if result.len() != 4 || !(source.chat.target is .Direct(_)) { fail .Unauthorized }
+        match_invite_contact(source, host)?
+    } else if result.len() != 3 { fail .InvalidItem }
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let after = group_metadata(info)?
+    if before.public_group is .Some(_) {
+        let identity = group_writer_result(engine, read.chat.session, result)?
+        public_identity(after, .Some(identity))?
+    }
+    reconcile_metadata(mut after, before)?
+    let .Group(actor) = before.subject else { fail .InvalidItem }
+    let expected = before.clone()
+    if actor.use_relays && actor.role == .Relay {
+        let .Some(public) = before.public_group else { fail .Unavailable }
+        let rejected = public.clone()
+        rejected.own_relay_status = .Some(.Rejected)
+        expected.public_group = .Some(move rejected)
+    }
+    let changed = actor.clone()
+    changed.status = if pending.joining { "accepted" } else { "left" }
+    expected.subject = .Group(move changed)
+    expected.updated_at = after.updated_at
+    if after != expected { fail .InvalidItem }
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+pub fn LocalStore.record_group_transition(mut store: LocalStore, pending: PendingGroupTransition, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.record_group_transition(pending, envelope) }?
+}

@@ -1,0 +1,135 @@
+namespace vena_core
+
+priv fn plain_notes(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let folder = note_folder(client_fixture(mut e)?)
+    let p = e.prepare_notes(folder, ["same", "different", "same"])?
+    let one = note_entry(11, "same")
+    let middle = note_entry(12, "different")
+    let last = note_entry(13, "same")
+    let _ = e.apply_text(p, item_batch("$one,$middle,$last"))?
+    folder
+}
+
+test "note forward matches repeated plain text only when a paired partial result is unambiguous" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let chat = text_chat(folder.session)
+    let a = e.note_forward_access(folder, chat, 1, true)?
+    let r = e.begin_receive(folder.session)?
+    let p = e.prepare_forward(a, [11, 12, 13], .None, 0)?
+    let one = text_entry(28, "same")
+    let last = text_entry(26, "same")
+    let short = item_batch("$one,$last")
+    let saved = e.state.clone()
+    assert e.decode_forward_plan(a, p, 0, forward_plan(3, "12,13"))? == .Partial { eligible: [12, 13], missing: [11] }
+    assert e.apply_forward(a, p, 0, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert e.reconcile_forward(r, a, p, 0, item_batch(one), [STORE_EVENT, AGENT_EVENT])? ==
+        .Ambiguous { returned: 1, errors: [.Store, .Agent] }
+    assert (try e.reconcile_forward(r, a, p, 0, short, [FILE_ERRORS])) is .Err(.InvalidItem)
+    assert saved == e.state
+    assert e.reconcile_forward(r, a, p, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [28, 26], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, a, p, 0, short, [STORE_EVENT])? is .Replay { .. }
+    assert ids(e.history(read_page(chat, .Last(3)))?) == [26, 28]
+    let full = item_batch("$one,${text_entry(27, "different")},$last")
+    assert (try e.apply_forward(a, p, 0, full)) is .Err(.AlreadyExists)
+    assert (try e.item(chat, 27)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+}
+
+test "note forward raw plan and send bind both chats the access revision and the current receiver" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let chat = text_chat(folder.session)
+    let r = e.begin_receive(folder.session)?
+    let raw = e.local_commands(r)?
+    let a = e.note_forward_access(folder, chat, 1, true)?
+    let plan = "/_forward plan *42 11,12"
+    let send = "/_forward @42 *42 11,12 ttl=30"
+    let review = raw.prepare_forward_plan(e, a, plan, 0)?
+    let p = raw.prepare_forward(e, a, send, 0)?
+    assert review.plan_command(e, a, 0)? == plan && p.command(e, a, 0)? == send
+    let back = direct_notes(e, chat)?
+    let record = e.prepare_text(chat, ["direct"])?
+    let _ = e.apply_text(record, item_batch(text_entry(4, "direct")))?
+    let direct = raw.prepare_forward(e, back, "/_forward *42 @42 4", 0)?
+    assert direct.command(e, back, 0)? == "/_forward *42 @42 4"
+    let saved = e.state.clone()
+    assert (try raw.prepare_forward(e, back, "/_forward *42 @42 4 ttl=30", 0)) is .Err(.Unsupported)
+    assert (try raw.prepare_forward_plan(e, a, "/_forward plan @42 11,12", 0)) is .Err(.Unauthorized)
+    assert (try raw.prepare_forward_plan(e, a, "/_forward plan *43 11,12", 0)) is .Err(.Unauthorized)
+    assert (try raw.prepare_delete(e, folder, "/_delete item *42 11 internalMark", 0)) is .Err(.Unsupported)
+    for bad in [send.replace("*42", "@42"), send.replace("@42", "*42"), send.replace("*42", "*43"),
+        send.replace("@42", "#42(_support)"), send.replace("11,12", "11,11"),
+        send.replace("30", "030"), "$send ", "$send\n/_forward @42 *42 13"] {
+        assert (try raw.prepare_forward(e, a, bad, 0)) is .Err(_)
+    }
+    let revoked = e.note_forward_access(folder, chat, 2, true)?
+    assert (try p.command(e, revoked, 0)) is .Err(.StaleSession)
+    assert (try e.note_forward_access(folder, chat, 3, false)) is .Err(.Unauthorized)
+    assert (try e.note_forward_access(chat, folder, 3, true)) is .Err(.Unsupported)
+    assert (try e.note_forward_access(folder, private_thread(folder.session), 3, true)) is .Err(.Unsupported)
+    let other = LocalChat { session: HistorySession { user_id: 8, generation: 1 }, target: .Direct(42) }
+    assert (try e.note_forward_access(folder, other, 1, true)) is .Err(.StaleSession)
+    let absent = LocalChat { session: folder.session, target: .Local(43) }
+    assert (try e.note_forward_access(folder, absent, 1, true)) is .Err(.Unauthorized)
+    assert (try e.forward_file_access(a, file_access(folder), FILE_LIMIT, [])) is .Err(.Unauthorized)
+    assert (try e.forward_file_access(back, file_access(chat), FILE_LIMIT, [])) is .Err(.Unauthorized)
+    assert e.state == saved
+    e.end_receive(r)?
+    let fresh = e.begin_receive(folder.session)?
+    let short = item_batch(timed_entry(text_entry(16, "same")))
+    assert (try review.plan_command(e, a, 0)) is .Err(.InvalidReceiver)
+    assert (try p.command(e, a, 0)) is .Err(.InvalidReceiver)
+    assert (try e.apply_forward(a, p, 0, short)) is .Err(.InvalidReceiver)
+    assert (try e.reconcile_forward(fresh, a, p, 0, short, [STORE_EVENT])) is .Err(.InvalidReceiver)
+    assert (try e.apply_forward(back, direct, 0, item_batch(saved_note(22, "direct", 4, "snd")))) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+}
+
+test "note forward folder copies require a new ID and preserve a previously attributed original" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    let folder = note_folder(pair.source.session)
+    store_two_notes(mut e, pair)?
+    let create = e.prepare_notes(folder, ["same"])?
+    let _ = e.apply_text(create, item_batch(note_entry(23, "same")))?
+    let own = e.note_forward_access(folder, folder, 1, true)?
+    let p = e.prepare_forward(own, [23], .None, 0)?
+    assert (try e.apply_forward(own, p, 0, item_batch(note_entry(23, "same")))) is .Err(.InvalidItem)
+    assert e.apply_forward(own, p, 0, item_batch(note_entry(31, "same")))? == .Accepted([31])
+    let other = LocalChat { session: folder.session, target: .Local(43) }
+    e.register(other, .None)?
+    let a = e.note_forward_access(folder, other, 3, true)?
+    let again = e.prepare_forward(a, [21, 31], .None, 0)?
+    assert again.command(e, a, 0)? == "/_forward *43 *42 21,31"
+    let one = saved_note(44, "before", 8, "snd")
+    let two = note_entry(45, "same")
+    let frame = item_batch("$one,$two")
+    assert (try e.apply_forward(a, again, 0, frame)) is .Err(.InvalidItem)
+    let correct = frame.replace("noteFolderId\":42", "noteFolderId\":43")
+    assert e.apply_forward(a, again, 0, correct)? == .Accepted([44, 45])
+    assert e.apply_forward(a, again, 0, correct)? == .Replay([44, 45])
+    assert e.item(other, 44)?.forward_anchor == e.item(folder, 21)?.forward_anchor
+    assert e.item(other, 45)?.forward_anchor is .None && e.item(other, 45)?.editable
+    e.set_available(folder, false)?
+    assert (try again.command(e, a, 0)) is .Err(.Unavailable)
+    assert (try e.apply_forward(a, again, 0, correct)) is .Err(.Unavailable)
+    assert e.item(other, 45)?.text == "same"
+}
+
+test "note forward accepts a received text note without disclosing a prior unknown source" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let chat = text_chat(folder.session)
+    let row = LocalItem { item_id: 55, direction: .LocalReceived, content: .Some(.Text), text: "in",
+        item_ts: 12, created_at: 13, forwarded: .Some(.Unknown) }
+    let _ = e.append(folder, row)?
+    let a = e.note_forward_access(folder, chat, 3, true)?
+    let p = e.prepare_forward(a, [55], .None, 0)?
+    let plain = text_entry(60, "in")
+    let forged = plain.replace("hasLink\":false", "hasLink\":false,\"itemForwarded\":{\"type\":\"unknown\"}")
+    assert (try e.apply_forward(a, p, 0, item_batch(forged))) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, item_batch(plain))? == .Accepted([60])
+    assert e.item(chat, 60)?.forwarded is .None
+}

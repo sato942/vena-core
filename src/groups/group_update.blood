@@ -1,0 +1,148 @@
+namespace vena_core
+
+pub struct PendingGroupProfile {
+    priv read: MetadataRead
+    priv profile: GroupProfile
+    priv public_edit: Option<PublicProfileEdit> = .None
+}
+
+priv fn group_profile_owner(engine: LocalEngine, chat: LocalChat, public: bool) -> MetadataRead fails { LocalError } {
+    let identity = group_writer(engine, chat.session)?
+    let _ = roster_authority(engine, chat)?
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.use_relays != public { fail .Unsupported }
+    if actor.role != .Owner { fail .Unauthorized }
+    if public {
+        if data.public_group is .None { fail .Unavailable }
+        public_identity(data, .Some(identity))?
+    } else if data.group_profile is .None { fail .Unavailable }
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .Unavailable }
+    if contact_profile_id != identity.profile_id { fail .InvalidProfile }
+    read
+}
+
+pub fn LocalEngine.prepare_group_profile(engine: LocalEngine, chat: LocalChat, profile: GroupProfile)
+    -> PendingGroupProfile fails { LocalError } {
+    let read = group_profile_owner(engine, chat, false)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let name = group_profile_name(profile)?
+    if name != data.display_name { group_display_name(name)? }
+    PendingGroupProfile { read: move read, profile: profile.clone() }
+}
+
+pub fn PendingGroupProfile.command(pending: PendingGroupProfile, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let _ = roster_authority(engine, pending.read.chat)?
+    let target = pending.read.chat.target.command_arg()
+    if pending.public_edit is .Some(edit) {
+        if profile_link_revision(engine, pending.read.chat)? != edit.link_revision { fail .StaleSession }
+        if edit.access_only { return "/_public group access $target ${edit.fields}" }
+        return "/_group_profile $target ${edit.fields}"
+    }
+    "/_group_profile $target ${pending.profile.fields}"
+}
+
+priv fn stable_group_fields(before: std.json.DocNode, after: std.json.DocNode, public: bool) fails { LocalError } {
+    // Account for an optional verification report in either direction.
+    // Every other field must still exist on both observations.
+    if !before.is_object() || !after.is_object() { fail .InvalidItem }
+    let old_report: u64 = if public && before.get("groupDomainVerified") is .Some(_) { 1 } else { 0 }
+    let new_report: u64 = if public && after.get("groupDomainVerified") is .Some(_) { 1 } else { 0 }
+    if before.len() - old_report != after.len() - new_report { fail .InvalidItem }
+    let fields = before.fields()
+    while fields.next(before) is .Some(field) {
+        let name = field.key_str()
+        if public && name == "groupDomainVerified" { continue }
+        let .Some(next) = after.get(name) else { fail .InvalidItem }
+        if name == "groupProfile" || name == "fullGroupPreferences" || name == "localDisplayName" ||
+            name == "updatedAt" { continue }
+        if !same_fields(field.value.to_value(), next.to_value()) { fail .InvalidItem }
+    }
+}
+
+priv fn checked_group_update(engine: LocalEngine, pending: PendingGroupProfile, result: std.json.DocNode)
+    -> ChatMetadata fails { LocalError } {
+    let read = pending.read
+    let .Some(before) = read.reviewed else { fail .Unavailable }
+    let identity = group_writer_result(engine, read.chat.session, result)?
+    let .Some(from) = result.get("fromGroup") else { fail .InvalidItem }
+    let .Some(to) = result.get("toGroup") else { fail .InvalidItem }
+    if result.len() != 5 || result.get("member_") is .Some(_) { fail .InvalidItem }
+    match_group_info(read, from)?
+    if read.chat.target != .Group(contact_id_field(to, "groupId")?) { fail .Unauthorized }
+    stable_group_fields(from, to, pending.public_edit is .Some(_))?
+    let after = group_metadata(to)?
+    reconcile_metadata(mut after, before)?
+    if pending.public_edit is .Some(edit) {
+        public_identity(after, .Some(identity))?
+        check_public_edit(edit, pending.profile, before, after, to)?
+    } else {
+        group_writer_info(identity, from, before)?
+        group_writer_info(identity, to, after)?
+        let .Some(observed) = after.group_profile else { fail .Unavailable }
+        if !same_group_profile(observed, pending.profile)? { fail .InvalidItem }
+    }
+    if before.display_name == after.display_name {
+        if before.local_name != after.local_name { fail .InvalidItem }
+    } else {
+        local_group_name(after.display_name, after.local_name)?
+        for chat in engine.state.chats {
+            if chat.user_id != read.chat.session.user_id || chat.target == read.chat.target { continue }
+            if chat.metadata is .Some(other) && other.local_name == after.local_name { fail .AlreadyExists }
+        }
+    }
+    after
+}
+
+/// The core writes the profile before notifying other members. An error
+/// therefore revokes the review without claiming the profile was restored.
+pub fn LocalEngine.apply_group_profile(mut engine: LocalEngine, pending: PendingGroupProfile, envelope: str)
+    -> ConnectionResult<GroupWriteReport> fails { LocalError } {
+    let read = pending.read
+    let i = metadata_index(engine, read)?
+    let saved = engine.state.chats[i]
+    let current = saved.metadata == read.reviewed
+    if current { let _ = pending.command(engine)? }
+    else if roster_revision(saved) != next_epoch(read.roster_epoch)? { fail .StaleSession }
+    let doc = direct_document(envelope)?
+    check_group_envelope(engine, read.chat.session, doc.root())?
+    let result = direct_result(doc.root(), read.chat.session, "groupUpdated") catch {
+        DirectFailure.Command(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if !current { fail .StaleSession }
+            invalidate_roster(mut engine.state.chats[i])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let signed = contact_flag(result, "msgSigned")?
+    let after = checked_group_update(engine, pending, result)?
+    let change = commit_metadata(mut engine.state.chats[i], read, move after)?
+    let .Some(metadata) = engine.state.chats[i].metadata else { fail .InvalidItem }
+    .Success(GroupWriteReport { chat: read.chat, metadata: metadata.clone(), change, signed: .Some(signed) })
+}
+
+pub fn LocalStore.apply_group_profile(mut store: LocalStore, pending: PendingGroupProfile, envelope: str)
+    -> ConnectionResult<GroupWriteReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_group_profile(pending, envelope) }?
+}
+
+/// Revoke a still-current review if a submitted change has no usable
+/// response. Obtain fresh metadata and members before another edit.
+pub fn LocalEngine.mark_group_profile_uncertain(mut engine: LocalEngine, pending: PendingGroupProfile)
+    fails { LocalError } {
+    let _ = pending.command(engine)?
+    let i = require_roster(engine, pending.read.chat)?
+    invalidate_roster(mut engine.state.chats[i])?
+}
+
+pub fn LocalStore.mark_group_profile_uncertain(mut store: LocalStore, pending: PendingGroupProfile)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_group_profile_uncertain(pending) }?
+}

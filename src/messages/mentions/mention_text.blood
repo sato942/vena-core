@@ -1,0 +1,136 @@
+namespace vena_core
+
+// Follow markdownText for the parts surrounding a renamed mention. Require
+// the supplied segments to reconstruct the stored caption before trusting
+// any of their mention offsets. Never substitute arbitrary @ substrings.
+priv fn mention_code_span(text: str) -> str {
+    let ticks = "`"
+    let run: u64 = 0
+    for c in text.chars() {
+        if c == 96 {
+            run += 1
+            if run >= ticks.len() { ticks.push("`") }
+        } else { run = 0 }
+    }
+    let pad = text.starts_with("`") || text.ends_with("`") ||
+        (text.starts_with(" ") && text.ends_with(" ") && !text.trim().is_empty())
+    if pad { "$ticks $text $ticks" } else { "${ticks}${text}$ticks" }
+}
+
+priv fn mention_segment(format: std.json.DocNode, tag: str, text: str) -> str fails { LocalError } {
+    match tag {
+        "bold" => if contact_flag(format, "singleStar")? { "*$text*" } else { "**$text**" }
+        "italic" => "_${text}_"
+        "strikeThrough" => "~$text~"
+        "snippet" => mention_code_span(text)
+        "secret" => "#$text#"
+        "small" => "!- $text!"
+        "colored" => {
+            let code = match contact_string(format, "color")? {
+                "red" => "1"
+                "green" => "2"
+                "blue" => "3"
+                "yellow" => "4"
+                "cyan" => "5"
+                "magenta" => "6"
+                "black" | "white" => return text.clone()
+                _ => fail .Unsupported
+            }
+            "!$code $text!"
+        }
+        "uri" | "hyperLink" | "simplexLink" | "simplexName" | "command" | "email" |
+            "phone" | "escape" | "markup" => text.clone()
+        _ => fail .Unsupported
+    }
+}
+
+priv fn fresh_mention_label(keys: Vec<MentionKey>, name: str) -> str fails { LocalError } {
+    if keys.len() >= MAX_MENTION_LABELS { fail .LimitExceeded }
+    let label = name.clone()
+    let suffix: u64 = 0
+    loop {
+        let taken = for key in keys {
+            if key.label == label { break true }
+        } else { false }
+        if !taken { return label }
+        suffix += 1
+        label = "${name}_$suffix"
+    }
+}
+
+priv fn mention_text(label: str, punctuation: regex.Matcher) -> str {
+    for c in label.chars() {
+        if std.text.is_whitespace(c) { return "@'$label'" }
+    }
+    if regex.is_match(punctuation, label) { "@'$label'" } else { "@$label" }
+}
+
+priv fn mention_punctuation() -> regex.Matcher fails { LocalError } {
+    regex.Matcher.compile(r"[\p{Pc}\p{Pd}\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]$",
+        regex.CompileOptions { ucp: true }) catch { _ => fail .Unavailable }
+}
+
+priv fn render_mentions(record: std.json.DocNode, caption: str, targets: Vec<MentionTarget>, renamed: bool)
+    -> (str, Vec<MentionKey>, Vec<u64>) fails { LocalError } {
+    let .Some(parts) = record.get("formattedText") else { fail .InvalidItem }
+    if !parts.is_array() || parts.len() == 0 { fail .InvalidItem }
+    if parts.len() > 4096 { fail .LimitExceeded }
+    let punctuation = mention_punctuation()?
+    let offsets: Vec<u64> = []
+    let seen: Vec<bool> = []
+    for _ in targets { seen.push(false) }
+    let keys: Vec<MentionKey> = []
+    let original = ""
+    let rewritten = ""
+    let punctuation_tail = false
+    let inside_word = false
+    let it = parts.elems()
+    while it.next(parts) is .Some(piece) {
+        only_fields(piece, ["text", "format"])?
+        let text = contact_string(piece, "text")?
+        if text.is_empty() { fail .InvalidItem }
+        // An unquoted name consumes its entire word except trailing
+        // punctuation. A forged segment cannot target a prefix of it.
+        if punctuation_tail {
+            for c in text.chars() {
+                if std.text.is_whitespace(c) {
+                    punctuation_tail = false
+                    break
+                }
+                if !regex.is_match(punctuation, std.text.from_scalar(c)) { fail .InvalidItem }
+            }
+        }
+        let rendered = text.clone()
+        let substituted = false
+        if piece.get("format") is .Some(format) {
+            let tag = contact_string(format, "type")?
+            if tag == "mention" {
+                only_fields(format, ["type", "memberName"])?
+                let label = contact_string(format, "memberName")?
+                check_mention_label(label)?
+                if inside_word { fail .InvalidItem }
+                if text != "@'$label'" && text != mention_text(label, punctuation) { fail .InvalidItem }
+                punctuation_tail = !text.starts_with("@'")
+                for i in 0..targets.len() {
+                    let target = targets[i]
+                    if target.key.label != label { continue }
+                    offsets.push(original.len())
+                    if renamed {
+                        let name = fresh_mention_label(keys, target.display)?
+                        rewritten.push(mention_text(name, punctuation))
+                        keys.push(MentionKey { label: move name, member: target.key.member.clone() })
+                        substituted = true
+                    } else if !seen[i] { keys.push(target.key.clone()) }
+                    seen[i] = true
+                    break
+                }
+            } else { rendered = mention_segment(format, tag, text)? }
+        }
+        inside_word = piece.get("format") is .None && !(rendered.ends_with(" ") || rendered.ends_with("\n"))
+        original.push(rendered)
+        if !substituted { rewritten.push(rendered) }
+        if original.len() > MAX_LOCAL_TEXT_BYTES || rewritten.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    }
+    if original != caption || seen.contains(false) { fail .InvalidItem }
+    (rewritten, keys, offsets)
+}

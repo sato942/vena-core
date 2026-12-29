@@ -1,0 +1,104 @@
+namespace vena_core
+
+/// Only unique matches are installed. Errors preserve event order and
+/// cannot identify the cause for any specific missing input.
+@derive(Eq)
+pub enum PartialAttachmentResult {
+    NoItems { missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Applied { files: Vec<AttachmentId>, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Replay { files: Vec<AttachmentId>, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Ambiguous { returned: u64, errors: Vec<HistoryErrorKind> }
+    Refused { errors: Vec<HistoryErrorKind> }
+}
+
+priv fn attachment_errors(event: str, count: u64, first: Option<std.json.DocNode>)
+    -> Vec<HistoryErrorKind> fails { LocalError } {
+    let doc = direct_document(event)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let errors: Vec<HistoryErrorKind> = []
+    append_chat_errors(doc.root(), count, first, mut errors)?
+    if errors.len() != count { fail .InvalidItem }
+    errors
+}
+
+@derive(Eq)
+pub enum PartialMessageResult {
+    NoItems { missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Applied { batch: SentBatch, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Replay { batch: SentBatch, missing_indexes: Vec<u64>, errors: Vec<HistoryErrorKind> }
+    Ambiguous { returned: u64, errors: Vec<HistoryErrorKind> }
+    Refused { errors: Vec<HistoryErrorKind> }
+}
+
+priv fn message_missing(pending: PendingMessages, rows: Vec<MessageRow>,
+    positions: Vec<u64>) -> Option<Vec<u64>> {
+    let next = pending.reviewed.len()
+    let n = rows.len()
+    while n > 0 {
+        n -= 1
+        while next > 0 && !matches_message(pending.reviewed[next - 1], rows[n]) { next -= 1 }
+        if next == 0 || next - 1 != positions[n] { return .None }
+        next -= 1
+    }
+    .Some(omitted_indexes(pending.reviewed.len(), positions))
+}
+
+/// Pair one caller-identified chatErrors event with this batch. The core
+/// throws the first error when all network sends fail. A lone refusal
+/// uses apply_messages. Failed note creation can return an empty list.
+pub fn LocalEngine.reconcile_messages(mut engine: LocalEngine, receiver: Receiver, access: AttachmentAccess,
+    pending: PendingMessages, response: str, event: str) -> PartialMessageResult fails { LocalError } {
+    let chat = access.chat
+    partial_lease(engine, receiver, chat)?
+    if pending.receiver is .Some(prior) && prior != receiver { fail .InvalidReceiver }
+    let i = check_messages(engine, access, pending)?
+    let doc = direct_document(response)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let total = pending.reviewed.len()
+    let result = direct_result(doc.root(), chat.session, "newChatItems") catch {
+        DirectFailure.Command(_) => {
+            if total < 2 || chat.target is .Local(_) { fail .InvalidRequest }
+            check_command_refusal(engine, chat.session, doc.root())?
+            let .Some(refusal) = doc.root().get("result") else { fail .InvalidItem }
+            let .Some(first) = refusal.get("chatError") else { fail .InvalidItem }
+            return .Refused(attachment_errors(event, total, .Some(first))?)
+        }
+        _ => fail .InvalidItem
+    }
+    let (rows, positions) = message_rows(engine, pending, result)?
+    if (rows.is_empty() && !(chat.target is .Local(_))) || rows.len() == total { fail .InvalidRequest }
+    let errors = attachment_errors(event, total - rows.len(), .None)?
+    let .Some(missing_indexes) = message_missing(pending, rows, positions) else {
+        return .Ambiguous { returned: rows.len(), errors }
+    }
+    if rows.is_empty() { return .NoItems { missing_indexes, errors } }
+    match commit_messages(mut engine, i, chat.session, move rows)? {
+        .Accepted(batch) => .Applied { batch, missing_indexes, errors }
+        .Replay(batch) => .Replay { batch, missing_indexes, errors }
+        _ => fail .InvalidItem
+    }
+}
+
+pub fn LocalStore.reconcile_messages(mut store: LocalStore, receiver: Receiver, access: AttachmentAccess,
+    pending: PendingMessages, response: str, event: str) -> PartialMessageResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.reconcile_messages(receiver, access, pending, response, event) }?
+}
+
+pub fn LocalEngine.reconcile_attachments(mut engine: LocalEngine, receiver: Receiver, access: AttachmentAccess,
+    pending: PendingAttachments, response: str, event: str) -> PartialAttachmentResult fails { LocalError } {
+    let result = engine.reconcile_messages(receiver, access, pending.batch, response, event)?
+    match move result {
+        .Applied { batch, missing_indexes, errors } => .Applied { files: move batch.files, missing_indexes, errors }
+        .Replay { batch, missing_indexes, errors } => .Replay { files: move batch.files, missing_indexes, errors }
+        .Ambiguous { returned, errors } => .Ambiguous { returned, errors }
+        .NoItems { missing_indexes, errors } => .NoItems { missing_indexes, errors }
+        .Refused(errors) => .Refused(errors)
+    }
+}
+
+pub fn LocalStore.reconcile_attachments(mut store: LocalStore, receiver: Receiver, access: AttachmentAccess,
+    pending: PendingAttachments, response: str, event: str) -> PartialAttachmentResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.reconcile_attachments(receiver, access, pending, response, event) }?
+}

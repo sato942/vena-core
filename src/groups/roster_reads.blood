@@ -1,0 +1,225 @@
+namespace vena_core
+
+pub struct RosterRead {
+    priv read: MetadataRead
+}
+
+priv fn roster_revision(stored: StoredChat) -> u64 {
+    if stored.roster is .Some(roster) { roster.revision } else { 0 }
+}
+
+priv fn roster_identity(state: LocalState, user_id: i64) -> Option<UserIdentity> {
+    if profile_index(state, user_id) is .Some(i) { return .Some(state.profiles[i].user.identity) }
+    .None
+}
+
+priv fn reviewed_roster_index(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let i = locate_chat(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if roster.metadata_revision == 0 || roster.metadata_revision != metadata_revision(engine.state.chats[i]) ||
+        roster.identity != roster_identity(engine.state, chat.session.user_id) { fail .StaleSession }
+    if engine.state.chats[i].metadata is .Some(data) && data.subject is .Group(actor) && actor.use_relays {
+        if data.public_group is .None { fail .Unavailable }
+        if roster.channel_generation != .Some(chat.session.generation) { fail .StaleSession }
+        if actor.blocked { fail .Unauthorized }
+        if data.public_group is .Some(public) && public.prepared { fail .Unavailable }
+    }
+    i
+}
+
+priv fn require_roster(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    let i = reviewed_roster_index(engine, chat)?
+    if engine.state.chats[i].metadata is .Some(data) && data.subject is .Group(actor) &&
+        actor.use_relays && !active_actor(actor.status) { fail .Unauthorized }
+    i
+}
+
+pub fn LocalEngine.saved_member(engine: LocalEngine, chat: LocalChat, member_id: i64)
+    -> MemberRecord fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    for row in roster.members {
+        if row.member_id != member_id { continue }
+        if !visible_participant(actor, row) { fail .UnknownItem }
+        let selected = row.clone()
+        if actor.use_relays && rank(actor.role) < rank(.Moderator) {
+            selected.contact_id = .None
+            selected.connection_id = .None
+            selected.connection_status = .None
+        }
+        return selected
+    }
+    fail .UnknownItem
+}
+
+pub fn LocalEngine.saved_roster(engine: LocalEngine, chat: LocalChat) -> GroupRoster fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(group) = data.subject else { fail .InvalidItem }
+    let actor = GroupParticipant { member_id: group.member_id, role: group.role, state: member_state(group.status) }
+    let members: Vec<GroupParticipant> = []
+    for row in roster.members { if visible_participant(group, row) { members.push(member_participant(row)) } }
+    GroupRoster { chat, revision: roster.revision, actor, members, channel: group.use_relays }
+}
+
+pub fn LocalEngine.prepare_roster(engine: LocalEngine, chat: LocalChat) -> RosterRead fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    RosterRead { read: engine.prepare_metadata(chat)? }
+}
+
+pub fn RosterRead.command(pending: RosterRead, engine: LocalEngine) -> str fails { LocalError } {
+    let i = metadata_index(engine, pending.read)?
+    let stored = engine.state.chats[i]
+    if stored.metadata != pending.read.reviewed || roster_revision(stored) != pending.read.roster_epoch { fail .StaleSession }
+    "/_members ${pending.read.chat.target.command_arg()}"
+}
+
+priv fn read_members(engine: LocalEngine, pending: RosterRead, envelope: str)
+    -> ConnectionResult<(ChatMetadata, StoredRoster, Option<SupportReview>, Option<PublicMentionReview>)> fails { LocalError } {
+    let chat = pending.read.chat
+    let .Group(id) = chat.target else { fail .Unauthorized }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), chat.session, "groupMembers") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, chat.session, result)?
+    let .Some(group) = result.get("group") else { fail .InvalidItem }
+    let .Some(info) = group.get("groupInfo") else { fail .InvalidItem }
+    let .Some(rows) = group.get("members") else { fail .InvalidItem }
+    if result.len() != 3 || group.len() != 2 || !rows.is_array() { fail .InvalidItem }
+    if contact_id_field(info, "groupId")? != id { fail .Unauthorized }
+    if rows.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let metadata = group_metadata(info)?
+    if pending.read.reviewed is .Some(before) {
+        reconcile_metadata(mut metadata, before)?
+        if metadata != before { metadata.revision = next_epoch(before.revision)? }
+    }
+    validate_metadata(chat.target, metadata)?
+    let revision = next_epoch(pending.read.roster_epoch)?
+    let identity = roster_identity(engine.state, chat.session.user_id)
+    public_identity(metadata, identity)?
+    let channel_generation: Option<u64> = if metadata.public_group is .Some(_) { .Some(chat.session.generation) } else { .None }
+    let support = review_support(chat, revision, identity, metadata, info)?
+    let .Group(viewer) = metadata.subject else { fail .InvalidItem }
+    let names: Vec<MentionProfile> = []
+    if support is .Some(_) || metadata.public_group is .Some(_) {
+        let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+        review_mention_profile(mut names, actor)?
+    }
+    let peers: Vec<SupportPeer> = []
+    let moderators: Vec<MemberVersion> = []
+    let members: Vec<MemberRecord> = []
+    let entries = rows.elems()
+    let versions: Vec<MemberVersion> = []
+    while entries.next(rows) is .Some(node) {
+        let member = member_record(id, node)?
+        let version = invitation_version(node, member)?
+        if version is .Some(active) { versions.push(active) }
+        if support is .Some(_) {
+            review_mention_profile(mut names, node)?
+            review_support_peer(mut peers, mut moderators, metadata, member, node, version)?
+        } else if metadata.public_group is .Some(_) && visible_participant(viewer, member) && !member.blocked &&
+            member_state(member.status) == .Current && member.role != .Relay {
+            review_mention_profile(mut names, node)?
+        }
+        members.push(move member)
+    }
+    let reviewed: Option<SupportReview> = .None
+    let public_names: Option<PublicMentionReview> = .None
+    match move support {
+        .None => {
+            if metadata.public_group is .Some(_) {
+                names.sort_by { a, b => a.member_id.cmp(b.member_id) }
+                public_names = .Some(PublicMentionReview { chat, revision, names: move names })
+            }
+        }
+        .Some(review) => {
+            review.peers = move peers
+            review.moderators = move moderators
+            review.mention_names = move names
+            sort_support(mut review)
+            reviewed = .Some(move review)
+        }
+    }
+    versions.sort_by { a, b =>
+        if a.member_id < b.member_id { .Less }
+        else if a.member_id > b.member_id { .Greater }
+        else { .Equal }
+    }
+    members.sort_by { a, b =>
+        if a.member_id < b.member_id { .Less }
+        else if a.member_id > b.member_id { .Greater }
+        else { .Equal }
+    }
+    let roster = StoredRoster {
+        user_id: chat.session.user_id, group_id: id, members: move members, versions: move versions
+        revision, identity, channel_generation
+        metadata_revision: metadata.revision
+    }
+    .Success((move metadata, move roster, move reviewed, move public_names))
+}
+
+priv fn commit_roster(mut stored: StoredChat, pending: RosterRead, move data: ChatMetadata, move roster: StoredRoster, same_review: bool)
+    -> MetadataResult fails { LocalError } {
+    let current = stored.metadata == pending.read.reviewed && roster_revision(stored) == pending.read.roster_epoch
+    if stored.roster is .Some(old) {
+        if !current {
+            if old.revision == roster.revision && old.metadata_revision == data.revision &&
+                stored.metadata == .Some(data) && old.members == roster.members && old.versions == roster.versions &&
+                old.identity == roster.identity && old.channel_generation == roster.channel_generation && same_review {
+                return .Replay
+            }
+            fail .StaleSession
+        }
+        if old.metadata_revision == data.revision && old.members == roster.members && old.versions == roster.versions &&
+            old.identity == roster.identity && old.channel_generation == roster.channel_generation && same_review {
+            return .Unchanged
+        }
+        reconcile_members(mut roster, old)?
+    } else if !current { fail .StaleSession }
+    validate_roster(stored.user_id, stored.target, .Some(data.clone()), roster)?
+    stored.metadata = .Some(move data)
+    stored.roster = .Some(move roster)
+    .Applied
+}
+
+/// Validate all rows before changing either the actor or the member list.
+pub fn LocalEngine.record_roster(mut engine: LocalEngine, pending: RosterRead, envelope: str)
+    -> MetadataResult fails { LocalError } {
+    record_reviewed_roster(mut engine, pending, envelope, .None)?
+}
+
+priv fn record_reviewed_roster(mut engine: LocalEngine, pending: RosterRead, envelope: str, report: Option<MemberReport>)
+    -> MetadataResult fails { LocalError } {
+    let i = metadata_index(engine, pending.read)?
+    let answer = read_members(engine, pending, envelope)?
+    if !(answer is .Success(_)) && (engine.state.chats[i].metadata != pending.read.reviewed ||
+        roster_revision(engine.state.chats[i]) != pending.read.roster_epoch) { fail .StaleSession }
+    match move answer {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Success(pair) => {
+            let (data, roster, review, names) = move pair
+            if report is .Some(expected) { check_member_confirmation(expected, data, roster)? }
+            let group = pending.read.chat
+            let same = same_support(engine, group, review) && same_public_names(engine, group, names)
+            let change = commit_roster(mut engine.state.chats[i], pending, move data, move roster, same)?
+            if change == .Applied {
+                install_support(mut engine, group, move review)
+                install_public_names(mut engine, group, move names)
+            }
+            change
+        }
+    }
+}
+
+pub fn LocalStore.record_roster(mut store: LocalStore, pending: RosterRead, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.record_roster(pending, envelope) }?
+}

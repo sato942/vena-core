@@ -1,0 +1,159 @@
+namespace vena_core
+
+priv fn mention_offer(info: str, kind: MsgContentTag) -> str {
+    let id = media_info_id(kind)
+    let file = source_media_entry(id, kind).replace("sndStored", "rcvInvitation")
+        .replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "").replace("caption", "@Old")
+    with_mentions(origin_member(ordinary_reply(info, file)), mention_key("Old", 18, "New"), mention_part("Old", "@Old"))
+}
+
+priv fn incoming_mention_batch(info: str) -> str {
+    let msg = mention_original(info, "New")
+    let media = mention_offer(info, .Voice)
+    support_batch("$msg,$media")
+}
+
+test "group mentions capture an incoming batch atomically and reject swapped members on replay and forwarding" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let chat = text_chat(group.session)
+    e.register(chat, .None)?
+    let r = e.begin_receive(group.session)?
+    let frame = incoming_mention_batch(info)
+    let event = e.decode_event(r, frame)?
+    let corrupted = frame.replace("fileName\":\"demo.bin", "fileName\":\"../demo.bin")
+    let bad = e.decode_event(r, corrupted)?
+    let before = e.state.clone()
+    assert (try e.record_group_messages(group, bad, FILE_LIMIT)) is .Err(_)
+    assert (try e.record_direct_messages(group, event, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.record_group_messages(private_thread(group.session), event, FILE_LIMIT)) is .Err(.Unsupported)
+    assert e.state == before
+    let saved = e.record_group_messages(group, event, FILE_LIMIT)?
+    assert saved.inserted == [7, 14] && saved.offers == [AttachmentId { item_id: 14, file_id: 104 }]
+    let prior = e.state.clone()
+    let again = e.record_group_messages(group, event, FILE_LIMIT)?
+    assert again.replayed == [7, 14] && again.offers.is_empty()
+    assert e.record_file_offer(event, 1, FILE_LIMIT)? is .Replay(_)
+    let swapped = frame.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19")
+    let wrong = e.decode_event(r, swapped)?
+    assert (try e.record_group_messages(group, wrong, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert (try e.group_forward_access(group, chat, 1, true, [7], swapped)) is .Err(.InvalidItem)
+    assert (try e.record_file_offer(wrong, 1, FILE_LIMIT)) is .Err(_)
+    assert prior == e.state
+    let base = e.group_forward_access(group, chat, 2, true, [7, 14], frame)?
+    let access = media_pair(e, base, [14], false)?
+    let plan = profile_observation(confirm_files(2, "7,14", r#""type":"filesNotAccepted","fileIds":[104]"#))
+    let p = approve_media(e, access, [7, 14], plan)?
+    let caption = group_origin(text_entry(34, "@New"), 14, false)
+    let reply = support_batch(caption)
+    assert e.apply_forward(access, p, 0, reply)? is .Incomplete { .. }
+    assert (try e.apply_forward(access, p, 0, reply.replace("@New", "voice message (01:05); @New"))) is .Err(_)
+    assert e.reconcile_forward(r, access, p, 0, reply, [STORE_EVENT])? ==
+        .Applied { item_ids: [34], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_forward(r, access, p, 0, reply, [STORE_EVENT])? is .Replay { .. }
+    let read = e.prepare_forward_info(chat, 34, group, 0)?
+    let detail = origin_read(caption, mention_offer(info, .Voice), 34, "@New")
+    assert e.decode_forward_info(read, 0, detail)? is .Media { .. }
+    assert e.file_transfer(group, 14)?.phase == .Offered && e.file_jobs(chat)?.is_empty()
+    assert e.mark_read(group, [7, 14])? == 2
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.offers.is_empty()
+    assert !e.item(group, 7)?.unread && !e.item(group, 14)?.unread
+    e.end_receive(r)?
+    assert (try e.record_group_messages(group, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "group mentions preserve an invitation on preview forwarding and reject an unreviewed offer" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let original = mention_offer(info, .Image)
+    let frame = support_batch(original)
+    let wrong = e.decode_event(r, frame.replace("displayName\":\"New\"", "displayName\":\"Wrong\""))?
+    assert (try e.record_file_offer(wrong, 0, FILE_LIMIT)) is .Err(.StaleSession)
+    let event = e.decode_event(r, frame)?
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+    let base = e.group_forward_access(group, group, 1, true, [12], frame)?
+    let a = media_pair(e, base, [12], false)?
+    let plan = profile_observation(confirm_files(1, "12", r#""type":"filesNotAccepted","fileIds":[102]"#))
+    let p = approve_media(e, a, [12], plan)?
+    let copy = group_origin(text_entry(32, "@New"), 12, false)
+        .replace(r#""type":"text""#, "\"type\":\"image\",\"image\":\"$PREVIEW\"")
+    let entry = ordinary_reply(info, with_mentions(copy, mention_key("New", 18, "New"), mention_part("New", "@New")))
+    let reply = support_batch(entry)
+    assert (try e.apply_forward(a, p, 0, reply.replace(PREVIEW, "data:image/jpg;base64,/9j/"))) is .Err(_)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([32])
+    assert e.item(group, 32)?.forward_media is .Some(.Preview(_))
+    assert e.file_jobs(group)?.len() == 1 && e.file_transfer(group, 12)?.phase == .Offered
+    let read = e.prepare_forward_info(group, 32, group, 0)?
+    let detail = profile_observation(media_info_frame(entry, original, 32, .Image, "").replace("caption", "@New"))
+    assert e.decode_forward_info(read, 0, detail)? is .Group { .. }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group mentions follow a completed voice offer through transfer review and full forwarding" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let chat = text_chat(group.session)
+    e.register(chat, .None)?
+    let r = e.begin_receive(group.session)?
+    let original = mention_offer(info, .Voice)
+    let event = e.decode_event(r, support_batch(original))?
+    let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+    let slot = check_receipt(e, r, group, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+    let complete = original.replace("rcvInvitation", "rcvComplete")
+    let frame = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    let swapped = frame.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19")
+    assert (try e.observe_file(r, group, 14, .Event, swapped)) is .Err(.InvalidItem)
+    assert e.file_transfer(group, 14)?.phase == .Requested
+    assert e.observe_file(r, group, 14, .Event, frame)?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.replayed == [14]
+    let base = e.group_forward_access(group, chat, 1, true, [14], support_batch(complete))?
+    let a = media_pair(e, base, [14], true)?
+    let p = approve_media(e, a, [14], profile_observation(forward_plan(1, "14")))?
+    let copy = group_origin(forward_media_entry(34, 204, .Voice).replace("caption", "@New"), 14, false)
+    let reply = support_batch(copy)
+    assert (try e.apply_forward(a, p, 0, reply.replace("65", "66"))) is .Err(_)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([34])
+    assert e.apply_forward(a, p, 0, reply)? == .Replay([34])
+    let read = e.prepare_forward_info(chat, 34, group, 0)?
+    let detail = profile_observation(media_info_frame(copy, complete, 34, .Voice, "").replace("caption", "@New"))
+    assert e.decode_forward_info(read, 0, detail)? is .Media { .. }
+    assert e.file_transfer(group, 14)?.phase == .Completed && e.file_transfer(chat, 34)?.file_id == 204
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group mentions cannot promote plain incoming or outgoing text to a live reference" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let body = "Hi @Old!"
+    let received = origin_member(ordinary_reply(info, linked_media(text_entry(7, body), 7)))
+    let sent = ordinary_reply(info, linked_media(text_entry(8, body), 8))
+    let event = e.decode_event(r, support_batch(received))?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.inserted == [7]
+    let p = e.prepare_group_text(group, ["Hi @Old!"])?
+    assert e.apply_text(p, support_batch(sent))? == .Accepted([8])
+    let key = mention_key("Old", 18, "New")
+    let parts = "{\"text\":\"Hi \"},${mention_part("Old", "@Old")},{\"text\":\"!\"}"
+    let inbound = support_batch(with_mentions(received, key, parts))
+    let outbound = support_batch(with_mentions(sent, key, parts))
+    assert (try e.group_forward_access(group, group, 1, true, [7], inbound)) is .Err(.InvalidItem)
+    assert (try e.group_forward_access(group, group, 1, true, [8], outbound)) is .Err(.InvalidItem)
+    let a = e.group_forward_access(group, group, 1, true, [7], support_batch(received))?
+    let pending = e.prepare_forward(a, [7], .None, 0)?
+    let copy = ordinary_reply(info, group_origin(text_entry(22, body), 7, false))
+    assert e.apply_forward(a, pending, 0, support_batch(copy))? == .Accepted([22])
+    let read = e.prepare_forward_info(group, 22, group, 0)?
+    assert e.decode_forward_info(read, 0, origin_read(copy, received, 22, body))? is .Group { .. }
+    assert (try e.decode_forward_info(read, 0, origin_read(copy, with_mentions(received, key, parts), 22, body))) is .Err(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

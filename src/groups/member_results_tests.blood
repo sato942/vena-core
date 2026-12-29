@@ -1,0 +1,132 @@
+namespace vena_core
+
+priv fn member_response(tag: str, rows: str, flags: str) -> str {
+    connection_response(tag, "\"groupInfo\":${roster_actor()},\"members\":[$rows],\"msgSigned\":false,$flags")
+}
+
+priv fn role_response(rows: str) -> str {
+    member_response("membersRoleUser", rows, r#""toRole":"moderator""#)
+}
+
+priv fn approval_response(row: str) -> str {
+    connection_response("memberAccepted", "\"groupInfo\":${roster_actor()},\"member\":$row")
+}
+
+test "member result reconciles unordered changes by identity and leaves absent targets unresolved" {
+    let e = LocalEngine.new()
+    let room = roster_room(client_fixture(mut e)?)
+    let a = roster_row(17)
+    let b = roster_row(18)
+    let c = roster_row(19)
+    let first = a.replace("\"member\"", "\"moderator\"")
+    let last = c.replace("\"member\"", "\"moderator\"")
+    observe_members(mut e, room, "$a,$b,$c")?
+    let old = e.saved_roster(room)?
+    let action = old.prepare(e, .Assign(.Moderator), [17, 18, 19])?
+    let response = role_response("$last,$first")
+    assert e.record_member_result(action, NO_ACTIVE_USER)? is .ApiError(_)
+    let error = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+    assert e.record_member_result(action, error)? is .CommandError(_)
+    for bad in [role_response("$first,$first"), role_response(a), role_response(first.replace("groupMemberId\":17", "groupMemberId\":22")),
+        response.replace("membersRoleUser", "userDeletedMembers"), response.replace("userId\":7", "userId\":8"),
+        response.replace("test", "replacement"), response.replace("demo-token-17", "new"),
+        response.replace("groupId\":42", "groupId\":43"), response.replace("profileId\":19", "profileId\":20"),
+        response.replace("toRole\":\"moderator\"", "toRole\":\"owner\""), response.replace("msgSigned\":false", "msgSigned\":1")] {
+        assert (try e.record_member_result(action, bad)) is .Err(_)
+        assert e.saved_roster(room)? == old
+    }
+    let .Success(report) = e.record_member_result(action, response)? else { fail LocalError.InvalidItem }
+    assert report.reported == [19, 17] && report.omitted == [18] && report.signed == .Some(false)
+    assert report.confirmation_command(e)? == "/_members #42"
+    assert (try action.command(e, old)) is .Err(.StaleSession)
+    assert (try e.record_member_result(action, response)) is .Err(.StaleSession)
+    let info = roster_actor()
+    assert (try e.confirm_member_result(report, roster_frame(info, "$a,$b,$last"))) is .Err(.StaleSession)
+    assert (try e.confirm_member_result(report, roster_frame(info, "$first,$b"))) is .Err(.StaleSession)
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    let result = roster_frame(info, "$first,$b,$last")
+    assert e.confirm_member_result(report, result)? == .Applied
+    assert e.confirm_member_result(report, result)? == .Replay
+    assert (try report.confirmation_command(e)) is .Err(.StaleSession)
+    assert e.saved_member(room, 17)?.role == .Moderator && e.saved_member(room, 18)?.role == .Member
+    let same = e.saved_roster(room)?.prepare(e, .Assign(.Moderator), [17])?
+    let .Success(no_rows) = e.record_member_result(same, role_response(""))? else { fail LocalError.InvalidItem }
+    assert no_rows.reported.is_empty() && no_rows.omitted == [17]
+    assert e.confirm_member_result(no_rows, result)? == .Applied
+}
+
+test "member result separates approval for review from admission and binds action to the current actor" {
+    let e = LocalEngine.new()
+    let room = roster_room(client_fixture(mut e)?)
+    let conn = r#""activeConn":{"connType":"member","connId":5,"entityId":17,"connStatus":{"type":"ready"}}"#
+    let row = roster_row(17).replace("\"groupMemberId\":17", "\"groupMemberId\":17,$conn")
+    let pending = row.replace("connected", "pending_approval")
+    let review = row.replace("connected", "pending_review")
+    observe_members(mut e, room, pending)?
+    let approve = e.saved_roster(room)?.prepare(e, .Approve(.Moderator), [17])?
+    assert (try e.record_member_result(approve, approval_response(row))) is .Err(.InvalidItem)
+    let .Success(first) = e.record_member_result(approve, approval_response(review))? else { fail LocalError.InvalidItem }
+    assert first.pending_review && first.signed is .None && first.reported == [17]
+    assert e.confirm_member_result(first, roster_frame(roster_actor(), review))? == .Applied
+    let second = e.saved_roster(room)?.prepare(e, .Approve(.Moderator), [17])?
+    let admitted = row.replace("memberRole\":\"member\"", "memberRole\":\"moderator\"").replace("connected", "announced")
+    let .Success(done) = e.record_member_result(second, approval_response(admitted))? else { fail LocalError.InvalidItem }
+    assert !done.pending_review
+    assert e.confirm_member_result(done, roster_frame(roster_actor(), admitted))? == .Applied
+    let current = e.saved_roster(room)?
+    assert current.members[0].state == .Current && current.members[0].role == .Moderator
+    let remove = current.prepare(e, .Remove(false), [17])?
+    let actor = roster_actor().replace("blockedByAdmin\":false", "blockedByAdmin\":true")
+    let change = e.prepare_roster(room)?
+    assert e.record_roster(change, roster_frame(actor, admitted))? == .Applied
+    assert (try remove.command(e, e.saved_roster(room)?)) is .Err(.StaleSession)
+    assert (try e.saved_roster(room)?.prepare(e, .Remove(true), [17])) is .Err(.Unauthorized)
+}
+
+test "member result stores a refresh requirement across restart without replaying a block or removing local messages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-result-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let row = roster_row(17)
+        let blocked = row.replace("blockedByAdmin\":false", "blockedByAdmin\":true")
+        let store = LocalStore.open(dir, 243, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let session = store.transaction { mut e => try client_fixture(mut e) }?
+            let room = roster_room(session)
+            let _ = store.transaction { mut e => try e.append(room, local_row(1, .GroupReceived(17), true)) }?
+            let read = store.engine.prepare_roster(room)?
+            assert store.record_roster(read, roster_frame(roster_actor(), row))? == .Applied
+            let action = store.engine.saved_roster(room)?.prepare(store.engine, .Block(true), [17])?
+            let response = member_response("membersBlockedForAllUser", blocked, r#""blocked":true"#)
+            assert (try store.record_member_result(action, response.replace("true", "false"))) is .Err(_)
+            let .Success(report) = store.record_member_result(action, response)? else { fail LocalError.InvalidItem }
+            report
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 243, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            let list = roster_frame(roster_actor(), blocked)
+            assert (try opened.confirm_member_result(old, list)) is .Err(.StaleSession)
+            assert (try opened.engine.saved_roster(room)) is .Err(.StaleSession)
+            let refresh = opened.engine.prepare_roster(room)?
+            assert opened.record_roster(refresh, list)? == .Applied
+            assert opened.engine.saved_member(room, 17)?.blocked
+            let remove = opened.engine.saved_roster(room)?.prepare(opened.engine, .Remove(true), [17])?
+            let response = member_response("userDeletedMembers", blocked.replace("connected", "removed"), r#""withMessages":true"#)
+            let .Success(done) = opened.record_member_result(remove, response)? else { fail LocalError.InvalidItem }
+            assert (try opened.confirm_member_result(done, list)) is .Err(.StaleSession)
+            assert opened.confirm_member_result(done, roster_frame(roster_actor(), ""))? == .Applied
+            assert (try opened.engine.saved_member(room, 17)) is .Err(.UnknownItem)
+            assert opened.engine.item(room, 1)?.direction == .GroupReceived(17)
+        }
+        close_clean(move opened)?
+    }
+}

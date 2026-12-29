@@ -1,0 +1,69 @@
+namespace vena_core
+
+test "metadata store keeps contact and group columns independent and rejects stale work after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-metadata-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 240, key, .Create)?
+        let a = metadata_direct(30, "")
+        let b = metadata_direct(60, "")
+        let group = metadata_group("")
+        let custom = r#","customData":{"count":9007199254740993}"#
+        let after = group_list(metadata_group(custom))
+        let (old, saved) = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let chat = text_chat(s)
+            let room = LocalChat { session: s, target: .Group(42) }
+            let read = store.engine.prepare_metadata(chat)?
+            let rooms = store.engine.prepare_metadata(room)?
+            assert store.record_metadata(read, direct_info_frame(a))? == .Applied
+            assert store.record_metadata(rooms, group_list(group))? == .Applied
+            let preferences = store.engine.prepare_contact_preferences(chat, TIMING_30.replace("30", "60"))?
+            let update = store.engine.prepare_custom_merge(room, "count", .Some("9007199254740993"))?
+            assert store.apply_metadata_change(preferences, changed_prefs(a, b))? == .Applied
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_metadata_change(update, USER_REMOVED_OK)? == .VerifyCustomData
+            assert (try store.confirm_custom_data(update, USER_REMOVED_OK, group_list(group))) is .Err(_)
+            assert std.sys.Fs.read(path)? == before
+            assert store.confirm_custom_data(update, USER_REMOVED_OK, after)? == .Applied
+            let latest = std.sys.Fs.read(path)?
+            assert store.confirm_custom_data(update, USER_REMOVED_OK, after)? == .Replay
+            assert std.sys.Fs.read(path)? == latest
+            (update, std.json.encode(store.engine.state))
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 240, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            assert (try reopened.confirm_custom_data(old, USER_REMOVED_OK, after)) is .Err(.StaleSession)
+            let chat = text_chat(s)
+            let room = LocalChat { session: s, target: .Group(42) }
+            let .Some(contact) = reopened.engine.chat_metadata(chat)? else { fail LocalError.InvalidStore }
+            assert contact.revision == 2 && contact.custom_data is .None
+            let .Some(timing) = reopened.engine.saved_contact(chat)?.timing else { fail LocalError.InvalidStore }
+            assert timing.ttl_seconds == .Some(60)
+            let .Some(data) = reopened.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+            assert data.revision == 2 && data.custom_data == .Some(r#"{"count": 9007199254740993}"#)
+            let clear = reopened.engine.prepare_custom_merge(room, "count", .None)?
+            assert reopened.confirm_custom_data(clear, USER_REMOVED_OK, group_list(group))? == .Applied
+        }
+        close_clean(move reopened)?
+        for invalid in [
+            saved.replace(r#""metadata":"#, r#""missing":"#),
+            saved.replace(r#""roster_version":4"#, r#""roster_version":-1"#),
+            saved.replace(r#""connection_id":11"#, r#""connection_id":-1"#),
+            saved.replace(r#""ttl_seconds":60"#, r#""ttl_seconds":0"#),
+            saved.replace(r#""member_fingerprint":"#, r#""unrecognized":"#)] {
+            assert invalid != saved
+            publish_snapshot(path, 240, key.expose_bytes(), invalid)?
+            assert cannot_open(dir, 240, key, .Existing)? == LocalError.InvalidStore
+        }
+    }
+}

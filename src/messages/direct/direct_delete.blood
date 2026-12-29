@@ -1,0 +1,312 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum DirectDeleteMode { Internal, InternalMark, Broadcast, History }
+
+pub struct PendingDelete {
+    priv chat: LocalChat
+    priv mode: DirectDeleteMode
+    priv reviewed: Vec<LocalItem>
+    priv files: Vec<Option<FileTransfer>>
+    priv users: UserRead
+    priv revision: u64
+    priv links: LinkDeletionBatch
+    priv raw_owner: Option<Receiver> = .None
+}
+
+@derive(Copy, Eq)
+pub enum DeletionEffect {
+    Removed { item_id: i64 }
+    Marked { item_id: i64, deleted_at: i64 }
+}
+
+@derive(Eq)
+pub enum DirectDeleteResult {
+    Applied { changes: Vec<DeletionEffect> }
+    Partial { changes: Vec<DeletionEffect>, missing: Vec<i64> }
+    Replay { changes: Vec<DeletionEffect>, missing: Vec<i64> }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn deletion_chat(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_) | .Local(_)) { fail .Unsupported }
+    if !engine.state.chats[i].queue.is_empty() { fail .PendingWork }
+    i
+}
+
+priv fn check_delete_mode(mode: DirectDeleteMode, row: LocalItem, now_us: i64) fails { LocalError } {
+    if row.direction is .LocalSent | .LocalReceived { return }
+    if mode == .History || (row.link_preview is .None &&
+        !(row.content is .Some(.Text) | .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice))) {
+        fail .Unsupported
+    }
+    if mode != .Internal && row.deleted_at is .Some(_) { fail .InvalidItem }
+    if mode != .Broadcast { return }
+    if row.direction != .DirectSent || row.shared_msg_id is .None { fail .Unauthorized }
+    if row.timer is .Some(timer) && timer.delete_at is .Some(at) && now_us >= at { fail .Unauthorized }
+    // The direct command permits a six-hour margin beyond the one-day UI flag.
+    let window: i64 = 108000000000
+    if now_us >= std.i64.MIN + window && row.item_ts <= now_us - window { fail .Unauthorized }
+}
+
+pub fn LocalEngine.prepare_delete(engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, mode: DirectDeleteMode, now_us: i64) -> PendingDelete fails { LocalError } {
+    // The core *removes* local items even for internalMark and history.
+    // Require a deliberate removal request to use another spelling.
+    if chat.target is .Local(_) && mode != .Internal { fail .Unsupported }
+    prepare_deletion(engine, chat, ids, mode, now_us)?
+}
+
+/// All four SDK mode tokens remove notes permanently. This explicit
+/// preparation never marks an item and never affects the source contact.
+pub fn LocalEngine.prepare_note_removal(engine: LocalEngine, folder: LocalChat, ids: Vec<i64>,
+    mode: DirectDeleteMode) -> PendingDelete fails { LocalError } {
+    if !(folder.target is .Local(_)) { fail .Unsupported }
+    prepare_deletion(engine, folder, ids, mode, 0)?
+}
+
+priv fn prepare_deletion(engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, mode: DirectDeleteMode,
+    now_us: i64) -> PendingDelete fails { LocalError } {
+    let i = deletion_chat(engine, chat)?
+    if ids.is_empty() { fail .InvalidRequest }
+    if ids.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let selected: Map<i64, u64> = Map.new()
+    for id in ids {
+        if id < 0 || selected.contains(id) { fail .InvalidRequest }
+        selected.insert(id, MAX_CHAT_ROWS)
+    }
+    let stored = engine.state.chats[i]
+    index_reviewed_rows(stored, mut selected)
+    let reviewed: Vec<LocalItem> = []
+    let files: Vec<Option<FileTransfer>> = []
+    let users = engine.prepare_user_read()?
+    let jobs: Map<i64, u64> = Map.new()
+    if chat.target is .Direct(_) && mode == .Broadcast {
+        let _ = full_delete_policy(engine, chat, true)?
+    }
+    for j in 0..stored.files.len() {
+        let id = stored.files[j].item_id
+        if selected.contains(id) { jobs.insert(id, j) }
+    }
+    let bytes: u64 = 0
+    for id in ids {
+        let j = selected.get(id) catch { _ => fail .UnknownItem }
+        if j == MAX_CHAT_ROWS { fail .UnknownItem }
+        let row = stored.rows[j]
+        check_delete_mode(mode, row, now_us)?
+        if chat.target is .Local(_) { check_note_body(chat, row)? }
+        let file = mutation_file(stored, jobs.lookup(id), row)?
+        if file is .Some(job) { bytes += std.json.encode(job).len() }
+        files.push(move file)
+        bytes += std.json.encode(row).len()
+        if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+        reviewed.push(row.clone())
+    }
+    if mode == .Broadcast { check_link_delete_ids(stored, reviewed, true)? }
+    let links = link_deletion_batch(stored, reviewed)
+    PendingDelete { chat, mode, reviewed, files, users, revision: metadata_revision(stored), links }
+}
+
+priv fn deletion_request(engine: LocalEngine, pending: PendingDelete) -> u64 fails { LocalError } {
+    let i = deletion_chat(engine, pending.chat)?
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    check_user_read(engine, pending.users)?
+    let stored = engine.state.chats[i]
+    if pending.revision != metadata_revision(stored) { fail .StaleSession }
+    check_deletion_files(stored, pending)?
+    check_link_delete_ids(stored, pending.reviewed, pending.mode == .Broadcast)?
+    i
+}
+
+priv fn index_reviewed_rows(stored: StoredChat, mut indexes: Map<i64, u64>) {
+    for j in 0..stored.rows.len() {
+        let id = stored.rows[j].item_id
+        if indexes.contains(id) { indexes.insert(id, j) }
+    }
+}
+
+priv fn deletion_indexes(stored: StoredChat, pending: PendingDelete) -> Map<i64, u64> {
+    let indexes: Map<i64, u64> = Map.new()
+    for row in pending.reviewed { indexes.insert(row.item_id, MAX_CHAT_ROWS) }
+    index_reviewed_rows(stored, mut indexes)
+    indexes
+}
+
+pub fn PendingDelete.command(pending: PendingDelete, engine: LocalEngine, now_us: i64) -> str fails { LocalError } {
+    let stored = engine.state.chats[deletion_request(engine, pending)?]
+    let indexes = deletion_indexes(stored, pending)
+    let arg = ""
+    for row in pending.reviewed {
+        let index = indexes.get(row.item_id) catch { _ => fail .UnknownItem }
+        if index == MAX_CHAT_ROWS { fail .UnknownItem }
+        if stored.rows[index] != row { fail .InvalidItem }
+        check_delete_mode(pending.mode, row, now_us)?
+        if !arg.is_empty() { arg.push(",") }
+        arg.push("${row.item_id}")
+    }
+    let mode = match pending.mode {
+        .Internal => "internal"
+        .InternalMark => "internalMark"
+        .Broadcast => "broadcast"
+        .History => "history"
+    }
+    "/_delete item ${pending.chat.target.command_arg()} $arg $mode"
+}
+
+priv fn marked_copy(row: LocalItem, at: i64) -> LocalItem {
+    let marked = row.clone()
+    marked.deleted_at = .Some(at)
+    marked.editable = false
+    marked
+}
+
+priv fn decode_deletions(engine: LocalEngine, pending: PendingDelete, result: std.json.DocNode, by_user: bool)
+    -> Vec<DeletionEffect> fails { LocalError } {
+    metadata_user(engine, pending.chat.session, result)?
+    if result.len() != 5 { fail .InvalidItem }
+    let full: Option<bool> = if pending.chat.target is .Direct(_) && pending.mode == .Broadcast {
+        full_delete_policy(engine, pending.chat, by_user)?
+    } else { .None }
+    let .Some(user) = result.get("byUser") else { fail .InvalidItem }
+    let .Some(timed) = result.get("timed") else { fail .InvalidItem }
+    if user.as_bool() != .Some(by_user) || timed.as_bool() != .Some(false) { fail .InvalidItem }
+    let .Some(list) = result.get("chatItemDeletions") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > pending.reviewed.len() { fail .InvalidItem }
+    let entries = list.elems()
+    let effects: Vec<DeletionEffect> = []
+    let links = pending.links.clone()
+    let next: u64 = 0
+    let marking: Option<bool> = .None
+    while entries.next(list) is .Some(entry) {
+        only_fields(entry, ["deletedChatItem", "toChatItem"])?
+        let .Some(old) = entry.get("deletedChatItem") else { fail .InvalidItem }
+        let .Some(item) = old.get("chatItem") else { fail .InvalidItem }
+        let .Some(meta) = item.get("meta") else { fail .InvalidItem }
+        let id = number(meta, "itemId") catch { _ => fail .InvalidItem }
+        while next < pending.reviewed.len() && pending.reviewed[next].item_id != id { next += 1 }
+        if next == pending.reviewed.len() { fail .InvalidItem }
+        let reviewed = pending.reviewed[next]
+        next += 1
+        if pending.chat.target is .Local(_) {
+            if !by_user || entry.len() != 1 || entry.get("toChatItem") is .Some(_) { fail .InvalidItem }
+            direct_info(old, pending.chat)?
+            check_stored_content(old, direct_record(old, pending.chat)?, reviewed, pending.files[next - 1])?
+            effects.push(.Removed(id))
+            continue
+        }
+        let file = pending.files[next - 1]
+        let replacement = entry.get("toChatItem")
+        let mark = replacement is .Some(_)
+        if full == .Some(mark) { fail .Unauthorized }
+        let broadcast = pending.mode == .Broadcast
+        let original = direct_deletion_entry(engine, old, pending.chat, reviewed, file, broadcast, by_user, mark, mut links)?
+        if marking is .Some(previous) { if previous != mark { fail .InvalidItem } }
+        marking = .Some(mark)
+        if replacement is .Some(value) {
+            if pending.mode == .Internal { fail .InvalidItem }
+            let .Some(record) = value.get("chatItem") else { fail .InvalidItem }
+            let .Some(fields) = record.get("meta") else { fail .InvalidItem }
+            let .Some(at) = deletion_time(fields.to_value())? else { fail .InvalidItem }
+            let after = direct_deletion_entry(engine, value, pending.chat, marked_copy(reviewed, at), file,
+                broadcast, by_user, true, mut links)?
+            if original != after { fail .InvalidItem }
+            // Only an incoming mark exposes the broker time used by the subscriber.
+            if !by_user && reviewed.link_preview is .Some(_) && at >= std.i64.MIN + 280800000000 &&
+                reviewed.item_ts <= at - 280800000000 { fail .Unauthorized }
+            effects.push(.Marked { item_id: id, deleted_at: at })
+        } else {
+            if pending.mode == .InternalMark { fail .InvalidItem }
+            effects.push(.Removed(id))
+        }
+    }
+    effects
+}
+
+// The core returns the successful subsequence and can report the other
+// errors separately. Validate the full response before changing any row.
+priv fn commit_deletions(mut stored: StoredChat, pending: PendingDelete, effects: Vec<DeletionEffect>) -> DirectDeleteResult fails { LocalError } {
+    let indexes = deletion_indexes(stored, pending)
+    let missing: Vec<i64> = []
+    for id in stored.retired_ids {
+        if indexes.contains(id) { indexes.insert(id, MAX_CHAT_ROWS + 1) }
+    }
+    let removed: Vec<i64> = []
+    let marked: Vec<(u64, i64)> = []
+    let replay: u64 = 0
+    let next: u64 = 0
+    for original in pending.reviewed {
+        let id = original.item_id
+        let index = indexes.get(id) catch { _ => fail .UnknownItem }
+        let present = index < MAX_CHAT_ROWS
+        let unchanged = present && stored.rows[index] == original
+        if next < effects.len() {
+            match effects[next] {
+                .Removed(wanted) => if wanted == id {
+                    if unchanged { removed.push(id) }
+                    else if index > MAX_CHAT_ROWS { replay += 1 }
+                    else { fail .InvalidItem }
+                    next += 1
+                    continue
+                }
+                .Marked { item_id, deleted_at } => if item_id == id {
+                    if unchanged { marked.push((index, deleted_at)) }
+                    else if present && stored.rows[index] == marked_copy(original, deleted_at) { replay += 1 }
+                    else { fail .InvalidItem }
+                    next += 1
+                    continue
+                }
+            }
+        }
+        if !unchanged { fail .InvalidItem }
+        missing.push(id)
+    }
+    if next != effects.len() { fail .InvalidItem }
+    if replay > 0 {
+        if replay != effects.len() { fail .InvalidItem }
+        return .Replay { changes: effects.clone(), missing }
+    }
+    if !marked.is_empty() && !removed.is_empty() { fail .InvalidItem }
+    if !removed.is_empty() { retire_rows(mut stored, removed, true)? }
+    let marked_ids: Map<i64, bool> = Map.new()
+    for (index, at) in marked {
+        marked_ids.insert(stored.rows[index].item_id, true)
+        stored.rows[index].deleted_at = .Some(at)
+        stored.rows[index].editable = false
+    }
+    if !marked.is_empty() {
+        forget_edits(mut stored, marked_ids)
+        for j in 0..stored.files.len() {
+            if marked_ids.contains(stored.files[j].item_id) {
+                stored.files[j] = marked_job(stored.files[j])
+            }
+        }
+    }
+    if !missing.is_empty() { return .Partial { changes: effects.clone(), missing } }
+    .Applied(effects.clone())
+}
+
+pub fn LocalEngine.apply_delete(mut engine: LocalEngine, pending: PendingDelete, envelope: str) -> DirectDeleteResult fails { LocalError } {
+    let i = deletion_request(engine, pending)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), pending.chat.session, "chatItemsDeleted") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, pending.chat.session, doc.root())?
+            let _ = commit_deletions(mut engine.state.chats[i], pending, [])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            let _ = commit_deletions(mut engine.state.chats[i], pending, [])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let effects = decode_deletions(engine, pending, result, true)?
+    commit_deletions(mut engine.state.chats[i], pending, effects)?
+}
+
+pub fn LocalStore.apply_delete(mut store: LocalStore, pending: PendingDelete, envelope: str) -> DirectDeleteResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_delete(pending, envelope) }?
+}

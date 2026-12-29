@@ -1,0 +1,240 @@
+namespace vena_core
+
+priv fn posting_info(role: str, fields: str) -> str fails { LocalError } {
+    let base = send_profile(fields)
+    let public = "{\"groupType\":\"channel\",\"groupLink\":\"demo-channel-link\",\"publicGroupId\":\"$PUBLIC_ID_A\",$CHANNEL_CLAIM}"
+    let profile = base.replace("\"fullName\":\"\"", "\"fullName\":\"\",\"publicGroup\":$public")
+    support_actor(role, base)?.replace(base, profile).replace("useRelays\":false", "useRelays\":true,\"rosterVersion\":22")
+}
+
+priv fn posted(entry: str, sender: PublicSender, signed: bool) -> str {
+    let report = if signed { r#","msgVerified":{"type":"signed","sigStatus":"verified"}"# } else { "" }
+    let visible = if sender == .Group { "true" } else { "false" }
+    entry.replace("\"showGroupAsSender\":false", "\"showGroupAsSender\":$visible$report")
+}
+
+priv fn posted_text(info: str, sender: PublicSender, signed: bool, id: i64, body: str) -> str {
+    posted(ordinary_reply(info, linked_media(text_entry(id, body), id)), sender, signed)
+}
+
+priv fn post_text(e: LocalEngine, chat: LocalChat, sender: PublicSender) -> PendingTextBatch fails { LocalError } {
+    e.prepare_public_text(chat, PublicSend { sender }, [DirectText { text: "one" }])?
+}
+
+test "public destination requires an explicit sender, owner for group identity and current membership for both kinds" {
+    for kind in ["channel", "group"] {
+        for role in ["relay", "observer", "author", "member", "moderator", "admin", "owner"] {
+            let e = LocalEngine.new()
+            let info = channel_info(role)?.replace("\"groupType\":\"channel\"", "\"groupType\":\"$kind\"")
+            let chat = peer_setup(mut e, info, "")?
+            let a = file_access(chat)
+            assert (try e.prepare_group_text(chat, ["one"])) is .Err(_)
+            assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)) is .Err(_)
+            for sender in [PublicSender.Member, .Group] {
+                let allowed = if sender == .Group { role == "owner" } else { role != "relay" && role != "observer" }
+                let post = PublicSend { sender }
+                assert ((try post_text(e, chat, sender)) is .Ok(_)) == allowed
+                assert ((try e.prepare_public_messages(a, post, mixed_inputs(), FILE_LIMIT)) is .Ok(_)) == allowed
+                assert ((try e.prepare_public_attachments(a, post, [media_input(.File)], FILE_LIMIT)) is .Ok(_)) == allowed
+                if allowed {
+                    let id: i64 = if sender == .Group { 2 } else { 1 }
+                    let p = post_text(e, chat, sender)?
+                    let reply = support_batch(posted_text(info, sender, false, id, "one"))
+                    assert e.apply_text(p, reply)? == .Accepted([id])
+                    let .Some(saved) = e.item(chat, id)?.public_post else { fail LocalError.InvalidItem }
+                    assert saved.as_group() == (sender == .Group) && (saved.kind == .Channel) == (kind == "channel")
+                }
+            }
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "public destination typed and raw text require the selected sender, exact profile and signature observation" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let post = PublicSend { sender: .Group, sign: true }
+    let p = e.prepare_public_text(chat, post, [DirectText { text: "one" }, DirectText { text: "two" }])?
+    let command = p.command(e)?
+    assert command == r#"/_send #42(as_group=on) sign=on json [{"msgContent": {"type": "text", "text": "one"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "two"}, "mentions": {}}]"#
+    let parsed = raw.prepare_public_text(e, chat, post, command)?
+    for bad in [command.replace("(as_group=on)", ""), command.replace("(as_group=on)", " as_group=on"),
+        command.replace("#42", "#42(_support)"), command.replace(" sign=on", ""), command.replace("#42", "#43"), "$command "] {
+        assert (try raw.prepare_public_text(e, chat, post, bad)) is .Err(_)
+    }
+    assert (try raw.prepare_public_text(e, chat, PublicSend { sender: .Member, sign: true }, command)) is .Err(_)
+    assert (try raw.prepare_group_text(e, chat, command)) is .Err(_)
+    let one = posted_text(info, .Group, true, 1, "one")
+    let two = posted_text(info, .Group, true, 2, "two")
+    let reply = support_batch("$one,$two")
+    let before = e.state.clone()
+    for bad in [posted_text(info, .Member, true, 2, "two"), posted_text(info, .Group, false, 2, "two"),
+        two.replace("verified", "signedNoKey"), two.replace("file-2", "file-1"),
+        two.replace(",\"itemSharedMsgId\":\"file-2\"", ""), two.replace("demo-creator", "other"),
+        two.replace(PUBLIC_ID_A, PUBLIC_ID_B), two.replace("demo-channel-link", "other"),
+        two.replace("rosterVersion\":22", "rosterVersion\":23"), two.replace("owner\"", "admin\""),
+        two.replace(ordinary_info(info), support_info(info, .None)), two.replace("groupSnd", "directSnd"),
+        two.replace("\"itemStatus\":", "\"forwardedByMember\":19,\"itemStatus\":")] {
+        assert bad != two && (try e.apply_text(p, support_batch("$one,$bad"))) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_text(p, support_batch(one))? is .Incomplete { .. }
+    assert e.state == before
+    assert e.apply_text(parsed, reply)? == .Accepted([1, 2])
+    assert e.apply_text(p, reply)? == .Replay([1, 2])
+    assert e.item(chat, 2)?.public_post is .Some(PublicPost { signature_report: .Some(.Verified), .. })
+    let collision = reply.replace("itemId\":1", "itemId\":11").replace("itemId\":2", "itemId\":12")
+    assert (try e.apply_text(p, collision)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    assert (try parsed.command(e)) is .Err(.InvalidReceiver)
+    let _ = refresh_support(mut e, chat.session, channel_info("admin")?, channel_rows())?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_text(p, reply)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "public destination respects voice, file, link, signing and timer preferences and rejects all other scopes" {
+    let e = LocalEngine.new()
+    let fields = r#""files":{"enable":"on","role":"admin"},"voice":{"enable":"on","role":"member"},"simplexLinks":{"enable":"off"},"signMessages":{"enable":"on"}"#
+    let info = posting_info("author", fields)?
+    let chat = public_setup(mut e, info)?
+    let a = file_access(chat)
+    let post = PublicSend { sender: .Member }
+    for other in [text_chat(chat.session), note_folder(chat.session), own_thread(chat.session), private_thread(chat.session)] {
+        assert (try post_text(e, other, .Member)) is .Err(_)
+        assert (try e.prepare_public_messages(file_access(other), post, mixed_inputs(), FILE_LIMIT)) is .Err(_)
+    }
+    let p = post_text(e, chat, .Member)?
+    assert p.command(e)? == r#"/_send #42 json [{"msgContent": {"type": "text", "text": "one"}, "mentions": {}}]"#
+    let sent = posted_text(info, .Member, true, 7, "one")
+    assert (try e.apply_text(p, support_batch(posted_text(info, .Member, false, 7, "one")))) is .Err(.InvalidItem)
+    assert (try e.apply_text(p, support_batch(sent.replace("hasLink\":false", "hasLink\":true")))) is .Err(.Unauthorized)
+    assert e.apply_text(p, support_batch(sent))? == .Accepted([7])
+    assert (try e.prepare_public_messages(a, post, [mixed_text("s i m p l e x :/")], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.prepare_public_attachments(a, post, [media_input(.Voice(65))], FILE_LIMIT)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, chat.session, posting_info("member", fields)?, channel_rows())?
+    let _ = e.prepare_public_attachments(a, post, [media_input(.Voice(65))], FILE_LIMIT)?
+    assert (try e.prepare_public_messages(a, post, mixed_inputs(), FILE_LIMIT)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, chat.session, posting_info("admin", fields)?, channel_rows())?
+    let _ = e.prepare_public_messages(a, post, mixed_inputs(), FILE_LIMIT)?
+    let timed = posting_info("owner", r#""timedMessages":{"enable":"on","ttl":30}"#)?
+    let _ = refresh_support(mut e, chat.session, timed, channel_rows())?
+    assert (try post_text(e, chat, .Group)) is .Err(.Unsupported)
+    let other = LocalEngine.new()
+    let ordinary = peer_setup(mut other, support_actor("owner", GROUP_SIMPLE)?, "")?
+    assert (try post_text(other, ordinary, .Group)) is .Err(_)
+}
+
+priv fn posted_mixed(info: str) -> str {
+    let frame = posted(ordinary_reply(info, mixed_reply()), .Group, true)
+    for id in [18i64, 8, 12, 13, 14, 15, 11] {
+        frame = frame.replace("\"itemId\":$id,", "\"itemId\":$id,\"itemSharedMsgId\":\"file-$id\",")
+    }
+    frame
+}
+
+test "public destination binds every mixed result, four media types and the independent raw file review" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let post = PublicSend { sender: .Group, sign: true }
+    let p = e.prepare_public_messages(a, post, mixed_inputs(), FILE_LIMIT)?
+    let cmd = p.command(e, a)?
+    assert cmd.starts_with("/_send #42(as_group=on) sign=on json [")
+    let files: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW)),
+        media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))]
+    let parsed = raw.prepare_public_messages(e, a, post, cmd, files, FILE_LIMIT)?
+    assert (try raw.prepare_public_messages(e, a, post, cmd, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    for bad in [cmd.replace("(as_group=on)", ""), cmd.replace(" sign=on", ""), cmd.replace("folder/", "wrong/"),
+        cmd.replace(" json ", " ttl=12 json "), cmd.replace("#42", "#42(_support)")] {
+        assert cmd != bad && (try raw.prepare_public_messages(e, a, post, bad, files, FILE_LIMIT)) is .Err(_)
+    }
+    let reply = posted_mixed(info)
+    let before = e.state.clone()
+    for bad in [reply.replace("file-18", "file-14"), reply.replace("duration\":20", "duration\":10"),
+        reply.replace("fileId\":93", "fileId\":91"), reply.replace("folder/", "other/"),
+        reply.replace("showGroupAsSender\":true", "showGroupAsSender\":false"), reply.replace("verified", "signedNoKey")] {
+        assert bad != reply && (try e.apply_messages(a, parsed, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_messages(a, parsed, reply)? == .Accepted(mixed_accepted())
+    assert e.apply_messages(a, p, reply)? == .Replay(mixed_accepted())
+    for id in mixed_accepted().item_ids {
+        let .Some(saved) = e.item(chat, id)?.public_post else { fail LocalError.InvalidItem }
+        assert saved.as_group() && saved.signature_report == .Some(.Verified)
+    }
+    assert e.file_jobs(chat)?.len() == 4
+    e.end_receive(r)?
+    assert (try parsed.command(e, a)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "public destination partial results cannot cross sender choices or invent a failed item" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let a = file_access(group)
+    let post = PublicSend { sender: .Member }
+    let p = e.prepare_public_messages(a, post, trio_messages(), FILE_LIMIT)?
+    let first = posted_text(info, .Member, false, 10, "caption")
+    let file = ordinary_reply(info, linked_media(media_entry(8, 91, "sndStored"), 8))
+    let reply = support_batch("$first,$file")
+    let changed = posted(file, .Group, false)
+    let before = e.state.clone()
+    assert e.apply_messages(a, p, reply)? == .Incomplete { requested: 3, returned: 2 }
+    assert (try e.reconcile_messages(r, a, p, reply.replace(file, changed), STORE_EVENT)) is .Err(_)
+    assert (try e.reconcile_messages(r, a, p, reply, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.state == before
+    let batch = SentBatch { item_ids: [10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.reconcile_messages(r, a, p, reply, STORE_EVENT)? == .Applied { batch, missing_indexes: [2], errors: [.Store] }
+    assert e.reconcile_messages(r, a, p, reply, STORE_EVENT)? is .Replay { .. }
+    let q = e.prepare_public_text(group, post, [DirectText { text: "one" }, DirectText { text: "two" }])?
+    let last = support_batch(posted_text(info, .Member, false, 2, "two"))
+    assert e.reconcile_text(r, q, last, STORE_EVENT)? == .Applied { item_ids: [2], missing_indexes: [0], errors: [.Store] }
+    let repeated = e.prepare_public_text(group, post, [DirectText { text: "two" }, DirectText { text: "two" }])?
+    assert e.reconcile_text(r, repeated, last, STORE_EVENT)? is .Ambiguous { .. }
+    validate_state(e.state)?
+}
+
+test "public destination explicit text and voice mentions require visible members, original names and matching completion" {
+    let e = LocalEngine.new()
+    let info = channel_info("author")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let a = file_access(group)
+    let post = PublicSend { sender: .Member }
+    for id in [16i64, 19, 20, 23] {
+        assert (try e.prepare_public_text(group, post, [addressed_text(id)])) is .Err(_)
+        assert (try e.prepare_public_attachments(a, post, [addressed_file(.Voice(65), id)], FILE_LIMIT)) is .Err(_)
+    }
+    let p = e.prepare_public_text(group, post, [addressed_text(17)])?
+    let first = addressed_entry(info, 8, 17).replace("\"displayName\":\"New\"", "\"displayName\":\"test\"")
+    assert e.apply_text(p, support_batch(first))? == .Accepted([8])
+    let file = addressed_file(.Voice(65), 17)
+    let send = e.prepare_public_attachments(a, post, [file.clone()], FILE_LIMIT)?
+    let cmd = send.command(e, a)?
+    let raw = e.local_commands(r)?.prepare_public_messages(e, a, post, cmd, [file], FILE_LIMIT)?
+    let voice = addressed_media_entry(info, 14, 104, .Voice, 17).replace("\"displayName\":\"New\"", "\"displayName\":\"test\"")
+    let reply = support_batch(voice)
+    assert (try e.apply_attachments(a, send, reply.replace("demo-token-17", "other"))) is .Err(_)
+    assert e.apply_attachments(a, send, reply)? == .Accepted([AttachmentId { item_id: 14, file_id: 104 }])
+    assert e.apply_messages(a, raw, reply)? is .Replay(_)
+    let complete = voice.replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("91", "104")
+    let event = profile_observation(transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, posted(event, .Group, false))) is .Err(_)
+    assert e.file_transfer(group, 14)?.phase == .Stored
+    assert e.observe_file(r, group, 14, .Event, event)?
+    assert e.apply_attachments(a, send, reply)? is .Replay(_)
+    assert e.file_transfer(group, 14)?.phase == .Completed
+    let _ = refresh_support(mut e, group.session, info, channel_rows().replace("\"test\"", "\"renamed\""))?
+    assert (try send.command(e, a)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}

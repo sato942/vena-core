@@ -1,8 +1,22 @@
-# Client and Bot behavior
+# Python Client and Bot compared with Vena
 
 [SDK map](README.md) · [Client signatures](signatures.md#client) · [Bot signatures](signatures.md#bot) · [ChatApi](helpers.md) · [Event catalogue](events.md)
 
 The behavior below follows the published [client](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/client.py), [bot](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/bot.py), [filter compiler](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/filters.py) and [utilities](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/util.py). All ordering is source-derived. A handler can run only while a receive loop is making progress.
+
+## What Vena runs locally
+
+| Responsibility | Current behavior |
+| --- | --- |
+| Startup | [LocalEngine](../../src/engine/local_engine.blood) creates numeric profiles, activates one and starts with explicit options. [SDK user operations](../independent.md#sdk-users) require a reviewed roster for local changes. The caller owns the store and the event source. Python signal handling, background polling and logging are outside the library. |
+| Profile synchronization | [`bot_action`](../../src/client/bot_profile.blood) returns `CreateAddress`, `UpdateAddress`, `UpdateProfile` or `Ready` from supplied address and profile data. It requires a new read after creation and can fail when the address is still missing. [`next_bot_setup`](../../src/profiles/profile_commands.blood) uses recorded state, including a created address awaiting a read. Confirmed changes persist locally. Nothing is published. |
+| Dispatch | [`receive`](../../src/client/client_receive.blood) routes [54 SDK tags](events.md#which-events-vena-can-consume) and three core tags under a single lease. [`decode_event`](../../src/client/client_events.blood) reads 41 ordinary tags. Separate `dispatch` accepts 25 tags, including reduced invitation notices. Full [group invitations](../../src/groups/invitations/incoming_invitation.blood) use `receive` for review. The other 16 require roster invalidation through the receive path. Only `newChatItems` enters the message and command chain. |
+| Filters and middleware | [Exact and expression filters](../../src/client/client_pattern_tests.blood) run before the optional predicate. [Content and data replacements](../../src/client/client_middleware.blood) stay local to the chain. An event handler sees the complete observation. |
+| Subscriptions | [Shared bounded delivery](../../src/client/client_subscriptions.blood) publishes after callbacks. A paused receiver or a full subscriber leaves the new input with its caller. [Shutdown](../../src/client/client_shutdown.blood) returns outstanding work and unread counts. |
+| Waits | [`ClientDispatch`](../../src/client/client_waits.blood) uses the engine's only lease. The caller supplies monotonic times. A candidate reports the ticket, eligible count and acceptance state. There is no automatic link or message correlation. |
+| Helpers | [Utilities](../../src/client/client_utilities.blood) retain the original chat for replies and reject local notes as reply targets. The [service tracker](../../src/client/client_services.blood) matches supplied requests, acceptances and sent events separately. |
+
+The [current guide](../independent.md#client-and-bot-behavior) gives limits, failure handling and test links. The remaining sections describe Python behavior for comparison.
 
 ## Public objects
 
@@ -73,7 +87,7 @@ Default error handlers cover `messageError` severity, `chatError` type and `chat
 | Matching | A single FIFO across all links. Only the head is popped per connection event, even if already done. Another link or an inbound connection can satisfy the wrong caller. | FIFO by numeric contact ID. Skip completed waiters. Any incoming direct message from that ID can win, including late and unsolicited messages. Group messages never qualify. |
 | Completion | Returns the contact. Removes an outstanding slot in cleanup. | Returns a Message. Removes its slot and the same empty queue, including on failure or cancellation. |
 
-Nonpositive timeout raises `ValueError` before initiating the operation. Missing prerequisites raise `RuntimeError`. The timeout wraps the wait after command submission, excluding setup and submission latency. Timeout or cancellation does not retract a send. These queues do not establish profile or request correlation. A Blood design must preserve exact scope and explicitly represent uncertainty.
+In Python, a nonpositive timeout raises `ValueError` before the operation. Missing prerequisites raise `RuntimeError`. The timeout covers the wait after submission and excludes setup and submission latency. A timeout or cancellation cannot retract a send. Vena binds tickets to a lease, starts the deadline at `accepted` and returns a candidate even when just one waiter is eligible.
 
 ## Filters
 

@@ -1,0 +1,197 @@
+namespace vena_core
+
+// Bind an observed original to the stable profile, membership and item. Roles,
+// names and the current roster revision are rechecked on each new request.
+priv fn group_edit_identity(identity: UserIdentity, target: ChatRef, data: ChatMetadata, row: LocalItem,
+    file: Option<FileTransfer>, author: Option<str>, first_link: Option<bool> = .None)
+    -> str fails { LocalError } {
+    let .Group(id) = target else { fail .Unauthorized }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let .Some(shared) = row.shared_msg_id else { fail .Unauthorized }
+    if actor.use_relays || data.public_group is .Some(_) { fail .Unsupported }
+    let scope = "vena/group-edit/${std.json.encode(identity)}/$id/${data.created_at}"
+    let sender = "${actor.member_id}/${actor.profile_id}/${actor.member_fingerprint}"
+    if row.direction is .GroupReceived(member) {
+        let .Some(token) = author else { fail .Unauthorized }
+        sender.push("/received/$member/$token")
+    } else if row.direction != .GroupSent || author is .Some(_) { fail .Unauthorized }
+    // Keep the existing recovered-text identity across conversions. With
+    // no original the media slot cannot assert its kind. The separate
+    // preview binding covers observed versions starting at revision one.
+    let media = if row.original_unseen && file is .None && row.caption_media is .None {
+        "text"
+    } else if first_link is .Some(link) {
+        if file is .Some(_) || row.caption_media is .Some(_) { fail .InvalidItem }
+        if link { "link" } else { "text" }
+    } else { edit_media_identity(row, file) }
+    file_digest("$scope/$sender/${row.item_id}/${row.item_ts}/${row.created_at}/$media/$shared")
+}
+
+priv fn edit_media_identity(row: LocalItem, file: Option<FileTransfer>) -> str {
+    let media = if row.link_preview is .Some(_) { "link" } else { "text" }
+    if file is .Some(job) {
+        // Bind the original file, excluding the mutable transfer state.
+        let original = job.clone()
+        original.phase = if receiving(row.direction) { .Offered } else { .Stored }
+        if receiving(row.direction) {
+            original.path_hash = .None
+            original.descriptor = .None
+        }
+        original.progress = .None
+        original.warning = false
+        original.cancel_pending = false
+        media = file_digest(std.json.encode(original))
+    } else if row.caption_media is .Some(observed) {
+        media = "caption/${file_digest(std.json.encode(observed))}"
+    }
+    media
+}
+
+priv fn saved_group_author(chat: StoredChat, row: LocalItem, mut authors: Map<i64, str>) -> Option<str> fails { LocalError } {
+    let author: Option<str> = .None
+    if row.direction is .GroupReceived(id) {
+        // Retirement preserves identity for recovery only.
+        if authors.len() == 0 {
+            let .Some(roster) = chat.roster else { fail .InvalidStore }
+            for peer in roster.members { authors.insert(peer.member_id, peer.fingerprint.clone()) }
+            for peer in roster.retired { authors.insert(peer.member_id, peer.fingerprint.clone()) }
+        }
+        let .Some(token) = authors.lookup(id) else { fail .InvalidStore }
+        author = .Some(token.clone())
+    }
+    author
+}
+
+priv fn check_saved_group_edit(state: LocalState, chat: StoredChat, row: LocalItem, file: Option<FileTransfer>, mut authors: Map<i64, str>)
+    fails { LocalError } {
+    let author = saved_group_author(chat, row, mut authors)?
+    let .Some(identity) = roster_identity(state, chat.user_id) else { fail .InvalidStore }
+    let .Some(data) = chat.metadata else { fail .InvalidStore }
+    let expected = group_edit_identity(identity, chat.target, data, row, file, author) catch { _ => fail .InvalidStore }
+    if row.group_edit_origin != .Some(expected) { fail .InvalidStore }
+}
+
+priv fn group_caption_item(row: LocalItem) -> bool {
+    row.group_edit_origin is .Some(_) &&
+        row.content is .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)
+}
+
+priv fn validate_group_edit(target: ChatRef, row: LocalItem) fails { LocalError } {
+    let .Some(origin) = row.group_edit_origin else {
+        if row.direction is .GroupSent | .GroupReceived(_) && (row.editable || row.edit_revision != 0) { fail .InvalidItem }
+        return
+    }
+    let sent = row.direction == .GroupSent
+    if !(target is .Group(_)) || (!sent && !(row.direction is .GroupReceived(_))) || row.editable != sent || !valid_digest(origin) ||
+        (!group_caption_item(row) && row.link_preview is .None && (row.content != .Some(.Text) || row.text.is_empty())) ||
+        row.shared_msg_id is .None || (sent && row.user_mention) ||
+        (row.user_mention && !(row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. }))) ||
+        row.forwarded is .Some(_) || row.public_post is .Some(_) || row.forward_media is .Some(_) ||
+        row.text.contains("@") != (row.forward_mentions is .Some(_)) {
+        fail .InvalidItem
+    }
+    let _ = version_count(row)?
+}
+
+// Called only for new sends, never imports or forwarded
+// copies. A missing flag or shared ID leaves the accepted row read-only.
+priv fn bind_group_edit(engine: LocalEngine, entry: ClientItem, mut row: LocalItem, group: Option<GroupSendPolicy>, file: Option<FileTransfer>)
+    fails { LocalError } {
+    let .Some(policy) = group else { return }
+    if policy.post is .Some(_) || row.shared_msg_id is .None { return }
+    let .Some(meta) = entry.item.record.get_view("meta") else { fail .InvalidItem }
+    let .Some(flag) = meta.get_view("editable") else { return }
+    if flag.as_bool() != .Some(true) { return }
+    let .Some(edited) = meta.get_view("itemEdited") else { return }
+    if edited.as_bool() != .Some(false) { fail .InvalidItem }
+    if meta.get_view("deletable") is .Some(value) && value.as_bool() != .Some(true) { fail .InvalidItem }
+    let .Some(data) = policy.review.reviewed else { fail .Unavailable }
+    row.group_edit_origin = .Some(group_edit_identity(group_writer(engine, entry.chat.session)?, entry.chat.target, data, row, file, .None)?)
+    row.editable = true
+    // Text and mixed batches validate after all origin fields are bound.
+}
+
+priv fn check_group_edit_origin(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> Option<FileTransfer> fails { LocalError } {
+    let file: Option<FileTransfer> = .None
+    if group_caption_item(row) && row.caption_media is .None {
+        let job = engine.file_transfer(chat, row.item_id)?
+        validate_transfer(job, row)?
+        file = .Some(move job)
+    }
+    match_group_edit_origin(engine, chat, row, file)?
+    file
+}
+
+priv fn match_group_edit_origin(engine: LocalEngine, chat: LocalChat, row: LocalItem, file: Option<FileTransfer>)
+    fails { LocalError } {
+    let .Some(origin) = row.group_edit_origin else { fail .Unauthorized }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let .Some(data) = stored.metadata else { fail .Unavailable }
+    let author: Option<str> = .None
+    if row.direction is .GroupReceived(id) {
+        let member = engine.saved_member(chat, id)?
+        if member.blocked || member_state(member.status) != .Current { fail .Unauthorized }
+        author = .Some(member.fingerprint.clone())
+    }
+    let first_link: Option<bool> = .None
+    if edited_group_preview(row) && !row.original_unseen {
+        let .Some(index) = edit_index(stored, row.item_id) else { fail .Unavailable }
+        let log = stored.edits[index]
+        if log.prior.is_empty() { fail .Unavailable }
+        first_link = .Some(log.prior[0].link_preview is .Some(_))
+    }
+    if origin != group_edit_identity(group_writer(engine, chat.session)?, chat.target, data, row, file, author, first_link)? {
+        fail .StaleSession
+    }
+    for other in stored.rows {
+        if other.item_id != row.item_id && other.direction == row.direction && other.shared_msg_id == row.shared_msg_id {
+            fail .AlreadyExists
+        }
+    }
+}
+
+/// Replace a non-live text or link with plain text. The caller supplies a trusted
+/// UTC clock in microseconds here and again when requesting the command.
+pub fn LocalEngine.prepare_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, text: str,
+    mentions: Vec<GroupMention>, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    group_body_edit(engine, chat, id, text, .None, mentions, now_us)?
+}
+
+/// Update only the caption of a reviewed ordinary group attachment.
+pub fn LocalEngine.prepare_group_caption(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
+    content: AttachmentContent, mentions: Vec<GroupMention>, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let policy = group_send_policy(engine, chat, .None)?
+    let row = engine.item(chat, id)?
+    if row.direction != .GroupSent || !row.editable { fail .Unauthorized }
+    let .Some(job) = check_group_edit_origin(engine, chat, row)? else { fail .Unsupported }
+    if job.cancel_pending { fail .PendingWork }
+    check_edit_time(row, now_us)?
+    let kind = job.kind
+    let edit = caption_edit(engine, chat, move row, .Some(move job), caption, content, mentions)?
+    check_group_content(policy, kind, caption, true)?
+    edit.binding = review_send_mentions(engine, chat, caption, edit.text, mentions)?
+    edit.group = .Some(move policy)
+    edit.requires_clock = true
+    edit
+}
+
+priv fn check_group_edit_result(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode,
+    entry: std.json.DocNode, row: LocalItem, file: Option<FileTransfer>, links: bool) fails { LocalError } {
+    let _ = group_writer_result(engine, chat.session, result)?
+    if result.len() != 3 || entry.len() != 2 { fail .InvalidItem }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    group_source_info(engine, chat, info)?
+    let _ = observed_group_author(engine, chat, row, record)?
+    check_formatted_connections(links, record)?
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if !contact_flag(meta, "editable")? { fail .Unauthorized }
+    if meta.get("deletable") is .Some(_) && !contact_flag(meta, "deletable")? { fail .InvalidItem }
+    let item = direct_record(entry, chat)?
+    if item.status != "sndNew" && item.status != "sndSent" && item.status != "sndRcvd" { fail .Unsupported }
+    check_stored_item(record, item, row, file)?
+    if reviewed_group_mentions(engine, chat, row, record, .Observe)? is .Some(plan) {
+        if plan.unresolved || row.forward_mentions is .None { fail .InvalidItem }
+    }
+}

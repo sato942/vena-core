@@ -1,0 +1,99 @@
+namespace vena_core
+
+priv fn routed_file(mut client: ClientDispatch, mut engine: LocalEngine, name: str, body: str, changed: bool)
+    fails { LocalError } {
+    let input = delivery_input(client.receiver(), body, 1)
+    let seen: u64 = 0
+    let registered = false
+    for binding in client.handlers {
+        if binding.handler.route is .Event(known) && known == name { registered = true }
+    }
+    if !registered {
+        client.register(Handler { id: 1, route: .Event(name.clone()) })?
+    }
+    let outcome = client.receive(mut engine, input) { event, call =>
+        if call is .Event(_) && event.tag() == name { seen += 1 }
+        .Failed
+    }?
+    assert seen == 1 && outcome.report.failures == 1
+    let .Transfer { chat, item_id, changed: applied } = outcome.event.effect() else { fail .InvalidItem }
+    assert applied == changed && chat == text_chat(input.source.session) && item_id == 8
+    assert outcome.event.targets() == [ChatRef.Direct(42)]
+}
+
+test "routed file send checks the complete journal entry, metadata-only alerts, progress and terminal replay" {
+    for success in [true, false] {
+        let e = LocalEngine.new()
+        let client = routed_fixture(mut e)?
+        let r = client.receiver()
+        let chat = text_chat(r.session)
+        let input = delivery_input(r, send_progress(1, 33), 1)
+        assert (try deliver_sample(mut client, mut e, input)) is .Err(.UnknownItem)
+        let _ = sample_send(mut e, chat)?
+        let waiting = client.wait_for(e, .Reply(42), 10)?
+        let follow = client.subscribe(e, .None, 1)?
+        routed_file(mut client, mut e, "sndFileProgressXFTP", send_progress(1, 33), true)?
+        let done = delivery_input(r, send_complete(), 2)
+        assert (try deliver_sample(mut client, mut e, done)) is .Err(.PendingWork)
+        assert e.file_transfer(chat, 8)?.phase == .Started
+        assert client.unsubscribe(follow)? == 1
+        let changed = send_complete().replace("contactId\":42", "contactId\":43")
+        assert (try deliver_sample(mut client, mut e, delivery_input(r, changed, 1))) is .Err(_)
+        let alert = "$SEND_META,\"errorMessage\":\"synthetic\""
+        routed_file(mut client, mut e, "sndFileWarning", transfer_frame("sndFileWarning", alert), true)?
+        assert e.file_transfer(chat, 8)?.warning
+        if success {
+            routed_file(mut client, mut e, "sndFileCompleteXFTP", send_complete(), true)?
+            routed_file(mut client, mut e, "sndFileCompleteXFTP", send_complete(), false)?
+            assert e.file_transfer(chat, 8)?.phase == .Completed
+        } else {
+            routed_file(mut client, mut e, "sndFileError", transfer_frame("sndFileError", alert), true)?
+            assert (try deliver_sample(mut client, mut e, done)) is .Err(.Unavailable)
+            assert e.file_transfer(chat, 8)?.phase == .Failed
+        }
+        assert client.cancel(waiting)?.ticket == waiting
+        let _ = client.finish(mut e)?
+    }
+}
+
+test "routed file receive preserves consent for descriptors, start, warnings, failure, sender cancellation and completion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-delivery-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for last in ["rcvFileError", "rcvFileSndCancelled", "rcvFileComplete"] {
+            let e = LocalEngine.new()
+            let client = routed_fixture(mut e)?
+            let r = client.receiver()
+            let chat = text_chat(r.session)
+            let offer = sample_offer(e, r)?
+            let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+            routed_file(mut client, mut e, "rcvFileDescrReady", descriptor_event(), true)?
+            let accepted = transfer_frame("rcvFileAccepted", "\"chatItem\":${inbound_media("rcvAccepted")}")
+            assert (try deliver_sample(mut client, mut e, delivery_input(r, accepted, 1))) is .Err(.InvalidRequest)
+            let destination = FileDestination { directory: dir.clone(), leaf: "event.bin" }
+            let _ = e.receive_into(r, chat, 8, .Approve, destination, .None)?
+            routed_file(mut client, mut e, "rcvFileAccepted", accepted, true)?
+            let start = inbound_media("rcvTransfer").replace(r#""rcvTransfer""#, r#""rcvTransfer","rcvProgress":0,"rcvTotal":33"#)
+            routed_file(mut client, mut e, "rcvFileStart", transfer_frame("rcvFileStart", "\"chatItem\":$start"), true)?
+            routed_file(mut client, mut e, "rcvFileProgressXFTP", receive_progress(10, 33), true)?
+            let alert = "$RECEIVE_META,\"agentError\":{\"type\":\"XFTP\"}"
+            routed_file(mut client, mut e, "rcvFileWarning", transfer_frame("rcvFileWarning", alert), true)?
+            let fields = match last {
+                "rcvFileError" => alert.clone()
+                "rcvFileSndCancelled" => "$RECEIVE_META,\"chatItem\":${inbound_media("rcvCancelled")}"
+                _ => "\"chatItem\":${inbound_media("rcvComplete")}"
+            }
+            routed_file(mut client, mut e, last, transfer_frame(last, fields), true)?
+            let saved = e.file_transfer(chat, 8)?
+            assert saved.warning && saved.descriptor is .Some(_)
+            match last {
+                "rcvFileError" => { assert saved.phase == .Failed }
+                "rcvFileSndCancelled" => { assert saved.phase == .SenderCancelled }
+                _ => { assert saved.phase == .Completed }
+            }
+            let _ = client.finish(mut e)?
+        }
+        assert !std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), dir, "event.bin"))?
+    }
+}

@@ -1,0 +1,146 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum WaitKind { Connection, Reply { contact_id: i64 } }
+
+@derive(Copy, Eq)
+pub struct WaitTicket {
+    priv owner: Receiver
+    priv serial: u64
+}
+
+@derive(Eq)
+priv struct Waiting {
+    ticket: WaitTicket
+    kind: WaitKind
+    timeout: u64
+    deadline: Option<u64> = .None
+}
+
+/// A matching event has no request ID. This is always an uncorrelated
+/// candidate, even when only one caller happened to be waiting.
+@derive(Copy, Eq)
+pub struct WaitCandidate {
+    pub ticket: WaitTicket
+    pub eligible: u64
+    pub accepted: bool
+}
+
+@derive(Copy, Eq)
+pub struct EndedWait {
+    pub ticket: WaitTicket
+    pub accepted: bool
+}
+
+pub struct ClientDispatch {
+    priv lease: Receiver
+    priv clock: u64 = 0
+    priv serial: u64 = 0
+    priv waits: Vec<Waiting> = []
+    priv services: Vec<ServiceSlot> = []
+    priv retired_connections: Vec<[u8; 32]> = []
+    priv member_contacts: Vec<MemberContactAttempt> = []
+    priv handlers: Vec<HandlerBinding> = []
+    priv middleware: Vec<u64> = []
+    priv subscribers: Vec<Subscriber> = []
+    priv buffer: Vec<BufferedEvent> = []
+    priv buffered_bytes: u64 = 0
+    priv paused: bool = false
+}
+
+/// The dispatch owner takes the engine's sole receive lease.
+pub fn LocalEngine.start_dispatch(mut engine: LocalEngine, session: HistorySession) -> ClientDispatch fails { LocalError } {
+    ClientDispatch { lease: engine.begin_receive(session)? }
+}
+
+pub fn ClientDispatch.receiver(client: ClientDispatch) -> Receiver { client.lease }
+
+priv fn check_dispatch(client: ClientDispatch, engine: LocalEngine) fails { LocalError } {
+    if engine.receiver != .Some(client.lease) { fail .InvalidReceiver }
+    check_running(engine, client.lease.session)?
+}
+
+pub fn ClientDispatch.pause(mut client: ClientDispatch, value: bool) {
+    client.paused = value
+}
+
+/// Register before submitting. The application supplies monotonic times in
+/// milliseconds and marks acceptance separately. Submission failure cancels.
+pub fn ClientDispatch.wait_for(mut client: ClientDispatch, engine: LocalEngine, kind: WaitKind, timeout_ms: u64) -> WaitTicket fails { LocalError } {
+    check_dispatch(client, engine)?
+    if timeout_ms == 0 { fail .InvalidRequest }
+    if client.waits.len() >= 256 { fail .LimitExceeded }
+    if kind is .Reply(id) {
+        let _ = locate_chat(engine, LocalChat { session: client.lease.session, target: .Direct(id) })?
+    }
+    client.serial = next_epoch(client.serial)?
+    let ticket = WaitTicket { owner: client.lease, serial: client.serial }
+    client.waits.push(Waiting { ticket, kind, timeout: timeout_ms })
+    ticket
+}
+
+pub fn ClientDispatch.accepted(mut client: ClientDispatch, engine: LocalEngine, ticket: WaitTicket, now_ms: u64) fails { LocalError } {
+    check_dispatch(client, engine)?
+    if now_ms < client.clock { fail .InvalidRequest }
+    for wait in mut client.waits {
+        if wait.ticket != ticket { continue }
+        if wait.deadline is .Some(_) { fail .AlreadyExists }
+        if wait.timeout > std.u64.MAX - now_ms { fail .LimitExceeded }
+        wait.deadline = .Some(now_ms + wait.timeout)
+        client.clock = now_ms
+        return
+    }
+    fail .UnknownItem
+}
+
+priv fn ended_wait(wait: Waiting) -> EndedWait {
+    EndedWait { ticket: wait.ticket, accepted: wait.deadline is .Some(_) }
+}
+
+pub fn ClientDispatch.cancel(mut client: ClientDispatch, ticket: WaitTicket) -> EndedWait fails { LocalError } {
+    for i in 0..client.waits.len() {
+        if client.waits[i].ticket == ticket {
+            let wait = client.waits.remove(i) catch { _ => fail .UnknownItem }
+            return ended_wait(wait)
+        }
+    }
+    fail .UnknownItem
+}
+
+pub fn ClientDispatch.expire(mut client: ClientDispatch, now_ms: u64) -> Vec<EndedWait> fails { LocalError } {
+    if now_ms < client.clock { fail .InvalidRequest }
+    client.clock = now_ms
+    let expired: Vec<EndedWait> = []
+    let pending: Vec<Waiting> = []
+    for wait in client.waits {
+        if wait.deadline is .Some(time) {
+            if time <= now_ms {
+                expired.push(ended_wait(wait))
+                continue
+            }
+        }
+        pending.push(wait.clone())
+    }
+    client.waits = pending
+    expired
+}
+
+priv fn claim_wait(mut client: ClientDispatch, kind: WaitKind) -> Option<WaitCandidate> fails { LocalError } {
+    let eligible: u64 = 0
+    let first: u64 = 0
+    for i in 0..client.waits.len() {
+        if client.waits[i].kind == kind {
+            if eligible == 0 { first = i }
+            eligible = eligible + 1
+        }
+    }
+    if eligible == 0 { return .None }
+    let wait = client.waits.remove(first) catch { _ => fail .UnknownItem }
+    .Some(WaitCandidate { ticket: wait.ticket, eligible, accepted: wait.deadline is .Some(_) })
+}
+
+/// Release during a pending stop as well. Cancellation does not undo sends.
+pub fn ClientDispatch.finish(mut client: ClientDispatch, mut engine: LocalEngine) -> Vec<EndedWait> fails { LocalError } {
+    let stopped = client.finish_report(mut engine)?
+    stopped.waits
+}

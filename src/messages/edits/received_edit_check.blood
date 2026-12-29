@@ -1,0 +1,107 @@
+namespace vena_core
+
+/// An optional paired read for an unordered direct update. It remains
+/// bound to the caller's original review and active receiver.
+pub struct PendingReceivedEditCheck {
+    priv change: ReceivedChange
+    priv candidate: LocalItem
+    priv contact: Option<EditContact>
+}
+
+@derive(Copy)
+priv struct EditContact {
+    profile: i64
+    connection: Option<i64>
+    created: Option<i64>
+    updated: i64
+}
+
+// A reduced contact names the registered chat. If the event also
+// identifies the profile or connection, the read must retain that evidence.
+priv fn edit_contact(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode, prior: Option<EditContact>)
+    -> Option<EditContact> fails { LocalError } {
+    let _ = supplied_direct_contact(engine, chat, entry)?
+    direct_contact_identity(engine, chat, entry, prior)?
+}
+
+// Call after supplied_direct_contact has checked the target and any
+// preferences. A fuller card must also identify the same connection.
+priv fn direct_contact_identity(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode, prior: Option<EditContact>)
+    -> Option<EditContact> fails { LocalError } {
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(contact) = info.get("contact") else { fail .InvalidItem }
+    if contact.len() == 1 {
+        if prior is .Some(_) { fail .InvalidItem }
+        return .None
+    }
+    let record = contact_record(chat.session, contact)?
+    if record.chat != chat || record.status != .Active || record.chat_deleted { fail .Unauthorized }
+    let created: Option<i64> = .None
+    if contact.get("createdAt") is .Some(_) { created = .Some(text_micros(contact_string(contact, "createdAt")?)?) }
+    if engine.chat_metadata(chat)? is .Some(data) {
+        let .Direct(saved) = data.subject else { fail .Unauthorized }
+        if record.profile_id != saved.profile_id || record.connection_id != saved.connection_id ||
+            created.unwrap_or(data.created_at) != data.created_at || record.updated_at < data.updated_at { fail .StaleSession }
+    }
+    if prior is .Some(old) {
+        if record.profile_id != old.profile || record.connection_id != old.connection ||
+            (old.created is .Some(_) && created != old.created) || record.updated_at < old.updated { fail .StaleSession }
+    }
+    .Some(EditContact { profile: record.profile_id, connection: record.connection_id, created, updated: record.updated_at })
+}
+
+priv fn reviewed_direct_edit(engine: LocalEngine, change: ReceivedChange, now_us: i64)
+    -> PendingItemInfo fails { LocalError } {
+    received_available(engine, change, now_us)?
+    if change.delete_only { fail .Unsupported }
+    let row = change.original
+    if row.forwarded is .Some(_) || row.direction != .DirectReceived { fail .Unauthorized }
+    let count = version_count(row)?
+    let read = PendingItemInfo { chat: change.chat, reviewed: row.clone(), file: change.file.clone() }
+    check_info_request(engine, read)?
+    // Migrated direct rows can lack a prefix. A regular item-info read
+    // must establish that prefix before an event can extend it.
+    if engine.text_versions(change.chat, row.item_id)?.len() != count { fail .Unavailable }
+    read
+}
+
+pub fn LocalEngine.prepare_received_edit_check(engine: LocalEngine, change: ReceivedChange, now_us: i64,
+    envelope: str) -> PendingReceivedEditCheck fails { LocalError } {
+    let read = reviewed_direct_edit(engine, change, now_us)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), read.chat.session, "chatItemUpdated") catch { _ => fail .InvalidItem }
+    if result.len() != 3 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let candidate = received_direct_row(engine, read.chat, read.reviewed, read.file, result, entry, true)?
+    let contact = edit_contact(engine, read.chat, entry, .None)?
+    validate_local_item(read.chat.target, candidate)?
+    PendingReceivedEditCheck { change: change.clone(), candidate, contact }
+}
+
+pub fn LocalCommands.prepare_received_edit_check(commands: LocalCommands, engine: LocalEngine,
+    change: ReceivedChange, now_us: i64, envelope: str, text: str) -> PendingReceivedEditCheck fails { LocalError } {
+    let body = raw_chat_body(commands, engine, change.chat, text, "/_get item info ", 128)?
+    if commands.owner != change.receiver { fail .InvalidReceiver }
+    if decimal_id(body)? != change.original.item_id { fail .Unauthorized }
+    let pending = engine.prepare_received_edit_check(change, now_us, envelope)?
+    if pending.command_at(engine, now_us)? != text { fail .InvalidRequest }
+    pending
+}
+
+pub fn PendingReceivedEditCheck.command_at(pending: PendingReceivedEditCheck, engine: LocalEngine,
+    now_us: i64) -> str fails { LocalError } {
+    let read = reviewed_direct_edit(engine, pending.change, now_us)?
+    read.command(engine)?
+}
+
+pub fn LocalEngine.record_received_edit_check(mut engine: LocalEngine, pending: PendingReceivedEditCheck,
+    now_us: i64, envelope: str) -> ConnectionResult<EditCheckResult> fails { LocalError } {
+    let read = reviewed_direct_edit(engine, pending.change, now_us)?
+    record_checked_edit(mut engine, read, pending.candidate, envelope, pending.contact)?
+}
+
+pub fn LocalStore.record_received_edit_check(mut store: LocalStore, pending: PendingReceivedEditCheck,
+    now_us: i64, envelope: str) -> ConnectionResult<EditCheckResult> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_received_edit_check(pending, now_us, envelope) }?
+}

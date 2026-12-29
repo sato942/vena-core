@@ -1,0 +1,164 @@
+namespace vena_core
+
+priv const SUPPORT_STATS: str = r#"{"chatTs":"1970-01-01T00:00:01Z","unread":2,"memberAttention":3,"mentions":1,"lastMsgFromMemberTs":"1970-01-01T00:00:00.000007Z"}"#
+priv const NO_SUPPORT: str = r#"{"displayName":"Room","fullName":"","groupPreferences":{"support":{"enable":"off"}}}"#
+
+priv fn support_actor(role: str, profile: str) -> str fails { LocalError } {
+    owned_group(profile, "Room", false)?.replace("\"memberRole\":\"owner\"", "\"memberRole\":\"$role\"")
+        .replace("\"creator\"", "\"connected\"")
+}
+
+priv fn with_summary(member: str) -> str {
+    member.replace("\"blockedByAdmin\":", "\"supportChat\":$SUPPORT_STATS,\"blockedByAdmin\":")
+}
+
+priv fn support_mod(id: i64, role: str, maximum: i64) -> str {
+    let range = "\"memberChatVRange\":{\"minVersion\":1,\"maxVersion\":$maximum}"
+    roster_row(id).replace("\"member\"", "\"$role\"").replace("\"groupId\":", "$range,\"groupId\":")
+}
+
+priv fn own_thread(session: HistorySession) -> LocalChat { LocalChat { session, target: .GroupSupport(42) } }
+
+priv fn support_setup(mut e: LocalEngine, info: str, rows: str) -> HistorySession fails { LocalError } {
+    let group = peer_setup(mut e, info, rows)?
+    let s = group.session
+    e.register(own_thread(s), .None)?
+    e.register(private_thread(s), .None)?
+    s
+}
+
+priv fn refresh_support(mut e: LocalEngine, s: HistorySession, info: str, rows: str) -> MetadataResult fails { LocalError } {
+    e.record_roster(e.prepare_roster(roster_room(s))?, peer_list(info, rows))?
+}
+
+test "support permissions distinguish six roles and two pending states without publishing member counters" {
+    let row = with_summary(roster_row(17))
+    let moderator = support_mod(21, "moderator", 15)
+    for role in ["observer", "author", "member", "moderator", "admin", "owner"] {
+        let e = LocalEngine.new()
+        let info = support_actor(role, GROUP_SIMPLE)?
+        let s = support_setup(mut e, info, "$row,$moderator")?
+        let own = own_thread(s)
+        let thread = private_thread(s)
+        assert e.support_recipients(own, .Message)? == [21]
+        assert e.support_summary(own)? is .None
+        assert !std.json.encode(e.state).contains("memberAttention")
+        if role == "observer" || role == "author" || role == "member" {
+            assert (try e.support_summary(thread)) is .Err(.Unauthorized)
+            assert (try e.history(read_page(thread, .Last(1)))) is .Err(.Unauthorized)
+            assert (try e.prepare_support_text(thread, ["reply"])) is .Err(.Unauthorized)
+            assert e.previews(s, 10)?.chats.len() == 2
+        } else {
+            let .Some(stats) = e.support_summary(thread)? else { fail LocalError.InvalidItem }
+            assert stats.member_attention == 3 && stats.mentions == 1 && stats.last_from_member == .Some(7)
+            assert stats.unread == 2 && stats.chat_ts == 1000000
+            assert e.support_recipients(thread, .Message)? == [17, 21]
+            assert e.previews(s, 10)?.chats.len() == 3
+        }
+        for status in ["pending_approval", "pending_review"] {
+            let pending = info.replace("connected", status)
+            let _ = refresh_support(mut e, s, pending, "$row,$moderator")?
+            assert e.support_recipients(own, .Message)? == [21]
+            assert (try e.support_recipients(thread, .Voice)) is .Err(.Unauthorized)
+        }
+    }
+}
+
+test "support recipients apply version bounds, connection precedence and pending approval isolation" {
+    let e = LocalEngine.new()
+    let actor = support_actor("admin", GROUP_SIMPLE)?
+    let a = support_mod(21, "moderator", 15)
+    let b = support_mod(22, "owner", 14)
+    let c = support_mod(23, "admin", 12)
+    let d = support_mod(24, "admin", 11)
+    let old = chat_peer(false).replace("\"memberRole\":\"member\"", "\"memberRole\":\"moderator\"")
+        .replace("\"groupId\":", "\"memberChatVRange\":{\"minVersion\":1,\"maxVersion\":25},\"groupId\":")
+    let rows = "$b,$c,$a,$d"
+    let s = support_setup(mut e, actor, "$rows,$old")?
+    let own = own_thread(s)
+    let thread = private_thread(s)
+    assert e.support_recipients(own, .Message)? == [21]
+    assert e.support_recipients(own, .Report)? == [21, 22, 23]
+    let modern = old.replace("maxVersion\":9", "maxVersion\":15")
+    let _ = refresh_support(mut e, s, actor, "$rows,$modern")?
+    assert e.support_recipients(own, .Message)? == [17, 21]
+    assert e.support_recipients(thread, .Message)? == [17, 21]
+    let p = e.prepare_support_text(own, ["hello"])?
+    assert refresh_support(mut e, s, actor, "$modern,$d,$c,$a,$b")? == .Unchanged
+    assert p.command(e)?.starts_with("/_send #42(_support) json ")
+    let row = roster_row(17)
+    for status in ["pending_approval", "pending_review", "introduced"] {
+        let target = row.replace("connected", status)
+        let _ = refresh_support(mut e, s, actor, "$rows,$target")?
+        if status == "pending_approval" { assert e.support_recipients(thread, .Report)? == [17] }
+        else { assert e.support_recipients(thread, .Report)? == [17, 21, 22, 23] }
+    }
+    let _ = refresh_support(mut e, s, actor, "$row,$d")?
+    assert (try e.prepare_support_text(own, ["no moderators"])) is .Err(.Unavailable)
+    assert e.support_recipients(thread, .Message)? == [17]
+    assert (try p.command(e)) is .Err(.StaleSession)
+}
+
+test "support disabled permits only previously observed threads and never infers existence from registered rows" {
+    let e = LocalEngine.new()
+    let actor = support_actor("owner", NO_SUPPORT)?
+    let row = roster_row(17)
+    let mod = support_mod(21, "admin", 15)
+    let s = support_setup(mut e, actor, "$row,$mod")?
+    let own = own_thread(s)
+    let thread = private_thread(s)
+    let _ = e.append(thread, local_row(4, .GroupReceived(17), true))?
+    assert e.item(thread, 4)?.unread
+    for chat in [own, thread] {
+        assert (try e.prepare_support_text(chat, ["blocked"])) is .Err(.Unauthorized)
+        assert (try e.prepare_attachments(file_access(chat), [media_input(.File)], FILE_LIMIT)) is .Err(.Unauthorized)
+        assert (try e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 1, body: [1] })) is .Err(.Unauthorized)
+    }
+    let next = with_summary(row)
+    let read = e.prepare_roster(roster_room(s))?
+    let frame = peer_list(actor, "$next,$mod")
+    for bad in [frame.replace("unread\":2", "unread\":-1"), frame.replace("memberAttention", "unknown"),
+        frame.replace("00:00:00.000007Z", "broken"), frame.replace(SUPPORT_STATS, "null")] {
+        assert (try e.record_roster(read, bad)) is .Err(_)
+    }
+    assert e.record_roster(read, frame)? == .Applied
+    assert e.record_roster(read, frame)? == .Replay
+    assert (try e.record_roster(read, peer_list(actor, "$row,$mod"))) is .Err(.StaleSession)
+    let pending = e.prepare_support_text(thread, ["only here"])?
+    assert (try e.prepare_support_text(own, ["no"])) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, s, with_summary(actor), "$row,$mod")?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_support_text(thread, ["no"])) is .Err(.Unauthorized)
+    assert e.support_recipients(own, .Message)? == [21]
+    assert e.history(read_page(roster_room(s), .Last(2)))?.items.is_empty()
+}
+
+test "support permissions reject unavailable groups, wrong profiles, stale membership and unapproved targets" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let row = roster_row(17)
+    let group = peer_setup(mut e, info, row)?
+    let s = group.session
+    let thread = private_thread(s)
+    assert (try e.support_summary(thread)) is .Err(.Unauthorized)
+    e.register(thread, .None)?
+    for id in [3i64, 18] {
+        let other = LocalChat { session: s, target: .MemberSupport { group_id: 42, member_id: id } }
+        e.register(other, .None)?
+        assert (try e.support_summary(other)) is .Err(.Unauthorized)
+    }
+    assert (try e.prepare_support_text(group, ["never public"])) is .Err(.Unauthorized)
+    e.set_available(group, false)?
+    assert (try e.support_summary(thread)) is .Err(.Unavailable)
+    e.set_available(group, true)?
+    for bad in [info.replace("memberContactId\":27", "memberContactId\":26"),
+        info.replace("memberContactProfileId\":37", "memberContactProfileId\":36"),
+        info.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), info.replace("connected", "accepted")] {
+        let _ = refresh_support(mut e, s, bad, row)?
+        assert (try e.support_summary(thread)) is .Err(_)
+    }
+    let _ = refresh_support(mut e, s, info, row.replace("blockedByAdmin\":false", "blockedByAdmin\":true"))?
+    assert (try e.prepare_support_text(thread, ["no"])) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, s, info, row.replace("connected", "left"))?
+    assert (try e.support_summary(thread)) is .Err(.Unauthorized)
+}

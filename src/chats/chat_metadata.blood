@@ -1,0 +1,167 @@
+namespace vena_core
+
+@derive(Eq, std.Json)
+pub struct DirectMetadata {
+    pub profile_id: i64
+    pub status: ContactStatus
+    pub chat_deleted: bool
+    pub connection_id: Option<i64>
+    pub connection_status: Option<ContactConnectionStatus>
+    pub request_id: Option<i64>
+    pub timing: Option<DirectTiming>
+    pub preferences: str
+    pub merged_preferences: str
+}
+
+@derive(Eq, std.Json)
+pub struct GroupMetadata {
+    pub member_id: i64
+    pub profile_id: i64
+    pub role: GroupRole
+    pub status: str
+    pub blocked: bool
+    pub use_relays: bool
+    pub roster_version: Option<i64>
+    priv member_fingerprint: str
+}
+
+@derive(Eq, std.Json)
+pub enum MetadataSubject {
+    Direct { contact: DirectMetadata }
+    Group { group: GroupMetadata }
+}
+
+/// A stored observation belongs to its exact surrounding chat. Session
+/// tokens are attached only when a current caller reads the projection.
+@derive(Eq, std.Json)
+pub struct ChatMetadata {
+    pub revision: u64
+    pub created_at: i64
+    pub updated_at: i64
+    pub local_name: str
+    pub display_name: str
+    pub local_alias: Option<str>
+    pub subject: MetadataSubject
+    pub custom_data: Option<str>
+    pub invitation: Option<InvitationPolicy> = .None
+    pub group_profile: Option<GroupProfile> = .None
+    pub public_group: Option<PublicGroupMetadata> = .None
+}
+
+priv fn known_membership(status: str) -> bool {
+    removed_member(status) || status == "unknown" || member_state(status) != .Inactive
+}
+
+priv fn validate_metadata(target: ChatRef, data: ChatMetadata) fails { LocalError } {
+    validate_invitation_policy(data)?
+    validate_saved_group_profile(data)?
+    validate_public_metadata(data)?
+    if data.revision == 0 || data.local_name.len() > MAX_LOCAL_TEXT_BYTES ||
+        data.display_name.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidItem }
+    if data.local_alias is .Some(name) && name.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if data.custom_data is .Some(json) {
+        let doc = direct_document(json)?
+        if custom_object(doc.root())? != json { fail .InvalidItem }
+    }
+    match data.subject {
+        .Direct(contact) => {
+            if !(target is .Direct(_)) || contact.profile_id < 0 { fail .InvalidItem }
+            if contact.connection_id is .Some(id) && id < 0 { fail .InvalidItem }
+            if contact.request_id is .Some(request) && request < 0 { fail .InvalidItem }
+            if (contact.connection_id is .Some(_)) != (contact.connection_status is .Some(_)) { fail .InvalidItem }
+            if contact.timing is .Some(timing) && timing.ttl_seconds is .Some(ttl) {
+                let _ = direct_deadline(DirectTimer { ttl_seconds: ttl }, 0)?
+            }
+            let doc = direct_document(contact.preferences)?
+            validate_preferences(doc.root(), false)?
+            if settings_json(doc.root())? != contact.preferences { fail .InvalidItem }
+            let merged = direct_document(contact.merged_preferences)?
+            checked_merged_fields(merged.root(), doc.root())?
+            if settings_json(merged.root())? != contact.merged_preferences ||
+                timing_fields(merged.root())? != contact.timing { fail .InvalidItem }
+        }
+        .Group(group) => {
+            if !(target is .Group(_)) || group.member_id < 0 || group.profile_id < 0 ||
+                data.local_alias is .None || !valid_digest(group.member_fingerprint) ||
+                !known_membership(group.status) { fail .InvalidItem }
+            if group.roster_version is .Some(version) && version < 0 { fail .InvalidItem }
+        }
+    }
+}
+
+priv fn direct_metadata(chat: LocalChat, node: std.json.DocNode) -> ChatMetadata fails { LocalError } {
+    let contact = contact_record(chat.session, node)?
+    if contact.chat != chat { fail .Unauthorized }
+    let .Some(prefs) = node.get("userPreferences") else { fail .InvalidItem }
+    validate_preferences(prefs, false)?
+    let .Some(merged) = node.get("mergedPreferences") else { fail .InvalidItem }
+    checked_merged_fields(merged, prefs)?
+    let subject = DirectMetadata {
+        profile_id: contact.profile_id, status: contact.status, chat_deleted: contact.chat_deleted
+        connection_id: contact.connection_id, connection_status: contact.connection_status
+        request_id: contact.request_id, timing: contact.timing, preferences: settings_json(prefs)?
+        merged_preferences: settings_json(merged)?
+    }
+    ChatMetadata {
+        revision: 1, subject: .Direct(subject), local_name: contact.local_name.clone()
+        invitation: direct_invitation_policy(node)?
+        display_name: contact.display_name.clone(), local_alias: contact.local_alias.clone()
+        created_at: text_micros(contact_string(node, "createdAt")?)?, updated_at: contact.updated_at
+        custom_data: custom_column(node)?
+    }
+}
+
+priv fn group_metadata(node: std.json.DocNode) -> ChatMetadata fails { LocalError } {
+    let .Some(profile) = node.get("groupProfile") else { fail .InvalidItem }
+    let .Some(member) = node.get("membership") else { fail .InvalidItem }
+    if contact_string(member, "memberCategory")? != "user" { fail .Unauthorized }
+    let .Some(local) = member.get("memberProfile") else { fail .InvalidItem }
+    if contact_id_field(node, "groupId")? != contact_id_field(member, "groupId")? { fail .Unauthorized }
+    let token = contact_string(member, "memberId")?
+    if token.is_empty() { fail .InvalidItem }
+    let group = GroupMetadata {
+        member_id: contact_id_field(member, "groupMemberId")?, member_fingerprint: file_digest(token)
+        profile_id: contact_id_field(local, "profileId")?, role: GroupRole.observed(contact_string(member, "memberRole")?)?
+        status: contact_string(member, "memberStatus")?, blocked: contact_flag(member, "blockedByAdmin")?
+        use_relays: contact_flag(node, "useRelays")?, roster_version: optional_contact_id(node, "rosterVersion")?
+    }
+    if !known_membership(group.status) { fail .Unsupported }
+    let group_profile = observed_group_profile(node, profile, group.use_relays)?
+    let public_group = public_metadata(node, profile, group)?
+    ChatMetadata {
+        revision: 1, invitation: group_invitation_policy(node, member)?, group_profile, public_group, subject: .Group(group)
+        local_name: contact_string(node, "localDisplayName")?, display_name: contact_string(profile, "displayName")?
+        local_alias: .Some(contact_string(node, "localAlias")?)
+        created_at: text_micros(contact_string(node, "createdAt")?)?, updated_at: text_micros(contact_string(node, "updatedAt")?)?
+        custom_data: custom_column(node)?
+    }
+}
+
+pub fn LocalEngine.chat_metadata(engine: LocalEngine, chat: LocalChat) -> Option<ChatMetadata> fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Group(_) | .Direct(_)) { fail .Unsupported }
+    engine.state.chats[i].metadata.clone()
+}
+
+priv fn as_contact(chat: LocalChat, data: ChatMetadata) -> ContactRecord fails { LocalError } {
+    let .Direct(contact) = data.subject else { fail .Unsupported }
+    ContactRecord {
+        chat, profile_id: contact.profile_id, local_name: data.local_name.clone(), display_name: data.display_name.clone()
+        status: contact.status, chat_deleted: contact.chat_deleted, updated_at: data.updated_at
+        connection_id: contact.connection_id, connection_status: contact.connection_status, request_id: contact.request_id
+        timing: contact.timing, local_alias: data.local_alias.clone()
+    }
+}
+
+pub fn LocalEngine.saved_contact(engine: LocalEngine, chat: LocalChat) -> ContactRecord fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    as_contact(chat, data)?
+}
+
+priv fn metadata_revision(stored: StoredChat) -> u64 {
+    if stored.metadata is .Some(data) { data.revision } else { 0 }
+}
+
+priv fn check_contact_observation(stored: StoredChat, contact: ContactRecord) fails { LocalError } {
+    if stored.metadata is .Some(data) && as_contact(contact.chat, data)? != contact { fail .StaleSession }
+}

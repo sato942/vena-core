@@ -1,0 +1,143 @@
+namespace vena_core
+
+priv fn linked_media(entry: str, id: i64) -> str {
+    entry.replace(r#""hasLink":false"#, "\"hasLink\":false,\"itemSharedMsgId\":\"file-$id\"")
+}
+
+priv fn source_media_entry(id: i64, kind: MsgContentTag) -> str {
+    linked_media(forward_media_entry(id, id + 90, kind), id)
+}
+
+priv fn info_media_fixture(mut e: LocalEngine, available: bool) -> ForwardAccess fails { LocalError } {
+    let pair = forward_fixture(mut e)?
+    let files: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW)),
+        media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))]
+    let access = file_access(pair.source)
+    let batch = e.prepare_attachments(access, files, FILE_LIMIT)?
+    let a = source_media_entry(11, .File)
+    let b = source_media_entry(12, .Image)
+    let c = source_media_entry(13, .Video)
+    let d = source_media_entry(14, .Voice)
+    let _ = e.apply_attachments(access, batch, item_batch("$a,$b,$c,$d"))?
+    let review = media_pair(e, pair, [11, 12, 13, 14], available)?
+    let ids = "11,12,13,14"
+    let plan = if available { forward_plan(4, ids) } else { missing_plan(4, ids, 4) }
+    let ready = approve_media(e, review, [11, 12, 13, 14], plan)?
+    let entries = ""
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        if !entries.is_empty() { entries.push(",") }
+        if available { entries.push(forwarded_media(id, kind)) }
+        else { entries.push(info_fallback(id, kind)) }
+    }
+    let _ = e.apply_forward(review, ready, 0, item_batch(entries))?
+    pair
+}
+
+priv fn media_info_id(kind: MsgContentTag) -> i64 {
+    match kind {
+        .File => 11
+        .Image => 12
+        .Video => 13
+        _ => 14
+    }
+}
+
+priv fn info_fallback(id: i64, kind: MsgContentTag) -> str {
+    if kind == .Image { return image_fallback(id + 20, id) }
+    let body = if kind == .Voice { "voice message (01:05); caption" } else { "caption" }
+    forwarded_entry(id + 20, body, id, "snd")
+}
+
+priv fn media_info_frame(copy: str, original: str, id: i64, kind: MsgContentTag, servers: str) -> str {
+    let body = if kind == .Text && id == 34 { "voice message (01:05); caption" } else { "caption" }
+    let text = version_entry(id, body, "2026-01-01T00:00:00Z")
+    let fields = match kind {
+        .File => "\"type\":\"file\""
+        .Image => "\"type\":\"image\",\"image\":\"$PREVIEW\""
+        .Video => "\"type\":\"video\",\"image\":\"$PREVIEW\",\"duration\":20"
+        .Voice => "\"type\":\"voice\",\"duration\":65"
+        _ => "\"type\":\"text\""
+    }
+    let version = text.replace(r#""type":"text""#, fields)
+    info_response(copy, version).replace(r#""fileXftpServers":[]"#, "\"fileXftpServers\":[$servers],\"forwardedFromChatItem\":$original")
+}
+
+test "forward info checks a direct file image video or voice copy independently of its original" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, true)?
+    let before = e.state.clone()
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let copy = forwarded_media(id, kind)
+        let original = source_media_entry(id, kind)
+        let p = e.prepare_forward_info(pair.destination, id + 20, pair.source, 0)?
+        assert p.command(e, 0)? == "/_get item info @43 ${id + 20}"
+        let frame = media_info_frame(copy, original, id + 20, kind, "\"one.invalid\",\"two.invalid\"")
+        let .Media { original: source, copy: row, server_count } = e.decode_forward_info(p, 0, frame)? else { fail LocalError.InvalidItem }
+        assert source == e.item(pair.source, id)? && row == e.item(pair.destination, id + 20)? && server_count == 2
+        assert e.decode_forward_info(p, 0, media_info_frame(copy, original, id + 20, kind, ""))? is .Media { server_count: 0, .. }
+        assert e.decode_forward_info(p, 0, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.decode_forward_info(p, 0, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert (try e.prepare_forward_info(pair.destination, id + 20, pair.destination, 0)) is .Err(.Unauthorized)
+        assert (try e.prepare_item_info(pair.destination, id + 20)) is .Err(.Unsupported)
+    }
+    assert before == e.state
+}
+
+test "forward info checks both scopes and refuses changed versions files paths servers and attribution" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, true)?
+    let copy = forwarded_media(13, .Video)
+    let original = source_media_entry(13, .Video)
+    let p = e.prepare_forward_info(pair.destination, 33, pair.source, 0)?
+    let f = media_info_frame(copy, original, 33, .Video, "\"opaque.invalid\"")
+    let saved = e.state.clone()
+    for bad in [f.replace("file-13", "other"), f.replace("chatItemId\":13", "chatItemId\":12"),
+        f.replace("userId\":7", "userId\":8"), f.replace("fileId\":103", "fileId\":203"),
+        f.replace("fileId\":203", "fileId\":103"), f.replace("forwardedFromChatItem", "absent"),
+        f.replace("sndStored", "sndComplete"), f.replace("opaque.invalid", "bad\\nserver"),
+        f.replace("\"opaque.invalid\"", "true"), f.replace("opaque.invalid", ""),
+        f.replace("VersionId\":33", "VersionId\":13"), f.replace("itemVersionTs", "missing"),
+        f.replace("itemVersions", "memberDeliveryStatuses"), f.replace("000123Z", "000124Z"),
+        f.replace(original, original.replace("contactId\":42", "contactId\":43")),
+        f.replace(copy, copy.replace("contactId\":43", "contactId\":42")),
+        f.replace(copy, copy.replace("folder/", "elsewhere/")), f.replace(original, original.replace("folder/", "elsewhere/")),
+        f.replace(copy, copy.replace("fileSize\":33", "fileSize\":30")),
+        f.replace(original, original.replace("fileProtocol", "missing")),
+        f.replace(copy, copy.replace(PREVIEW, "data:image/jpg;base64,/9j/")),
+        f.replace(original, original.replace("duration\":20", "duration\":21")),
+        media_info_frame(copy, original, 33, .Voice, "")] {
+        assert bad != f && (try e.decode_forward_info(p, 0, bad)) is .Err(_)
+        assert saved == e.state
+    }
+    assert e.decode_forward_info(p, 0, f)? is .Media { server_count: 1, .. }
+}
+
+test "forward info distinguishes captions and previews from an original transfer and follows a re-forward" {
+    let e = LocalEngine.new()
+    let pair = info_media_fixture(mut e, false)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let original = source_media_entry(id, kind)
+        let copy = info_fallback(id, kind)
+        let projected: MsgContentTag = if kind == .Image { .Image } else { .Text }
+        let p = e.prepare_forward_info(pair.destination, id + 20, pair.source, 0)?
+        let f = media_info_frame(copy, original, id + 20, projected, "")
+        let .Media { original: source, copy: row, server_count } = e.decode_forward_info(p, 0, f)? else { fail LocalError.InvalidItem }
+        assert source.content == .Some(kind) && row.content == .Some(projected) && server_count == 0
+        assert (try e.decode_forward_info(p, 0, media_info_frame(copy, original, id + 20, projected, "\"one.invalid\""))) is .Err(.InvalidItem)
+        assert (try e.decode_forward_info(p, 0, f.replace(copy, forwarded_media(id, kind)))) is .Err(_)
+    }
+    assert e.file_jobs(pair.destination)?.is_empty()
+    let again = e.forward_access(forward_contact(e, pair.destination, "other")?, pair.source, 3, true)?
+    let a = e.forward_file_access(again, file_access(again.destination), FILE_LIMIT, [])?
+    let pending = approve_media(e, a, [32], forward_plan(1, "32"))?
+    let nested = image_fallback(52, 12).replace("contactId\":43", "contactId\":42")
+    let _ = e.apply_forward(a, pending, 0, item_batch(nested))?
+    assert (try e.prepare_forward_info(pair.source, 52, pair.destination, 0)) is .Err(.Unauthorized)
+    let p = e.prepare_forward_info(pair.source, 52, pair.source, 0)?
+    let result = media_info_frame(nested, source_media_entry(12, .Image), 52, .Image, "")
+    assert e.decode_forward_info(p, 0, result)? is .Media { original: LocalItem { item_id: 12, .. }, .. }
+    assert (try e.decode_forward_info(p, 0, result.replace(PREVIEW, "data:image/jpg;base64,/9j/"))) is .Err(_)
+}

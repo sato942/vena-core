@@ -1,0 +1,62 @@
+namespace vena_core
+
+priv fn publish_forward_and_edit(mut e: LocalEngine, a: ForwardAccess) fails { LocalError } {
+    let p = e.prepare_forward(a, [8, 7], .None, 0)?
+    let _ = e.apply_forward(a, p, 0, item_batch("${first_forward()},${second_forward()}"))?
+    let edit = e.prepare_edit(a.source, 8, "after")?
+    let _ = e.apply_edit(edit, edit_response("after"))?
+}
+
+test "interrupted publication commits both forwarded rows, source edit and prior version or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 77, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let access = store.transaction { mut e => try forward_fixture(mut e) }?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.transaction { mut e => try publish_forward_and_edit(mut e, access) }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match result {
+                        .Err(.StoreFailure) => {
+                            assert store.engine.text_versions(access.source, 8)?.len() == 1
+                            assert (try store.engine.item(access.destination, 21)) is .Err(.UnknownItem)
+                        }
+                        .Err(.CommitUncertain) => {
+                            assert (try store.transaction { mut e => try publish_forward_and_edit(mut e, access) }) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 77, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                let session = reopened.transaction { mut e => try startup(mut e) }?
+                let access = fresh_forward_access(reopened.engine, session)?
+                let page = reopened.transaction { mut e => try e.history(read_page(access.destination, .Last(3))) }?
+                let versions = reopened.engine.text_versions(access.source, 8)?
+                if page.items.is_empty() {
+                    assert versions.len() == 1 && versions[0].text == "before"
+                    let _ = reopened.transaction { mut e => try publish_forward_and_edit(mut e, access) }?
+                } else {
+                    assert ids(page) == [21, 22] && versions.len() == 2
+                    assert versions[0].text == "after" && versions[1].text == "before"
+                }
+                let saved = reopened.engine.item(access.destination, 21)?
+                assert saved.text == "before" && saved.forwarded is .Some(_)
+                assert reopened.engine.item(access.destination, 22)?.text == "source"
+                assert reopened.engine.text_versions(access.source, 8)?.len() == 2
+            }
+        }
+        assert uncertain > 0
+    }
+}

@@ -1,0 +1,203 @@
+namespace vena_core
+
+priv fn fixture_route() -> ReceiptRoute {
+    let fingerprint = std.crypto.sha256("synthetic endpoint")
+    let endpoint = SmpEndpoint { host: "relay.invalid", port: 5223, alpn: .Smp1, fingerprint: fingerprint.to_vec() }
+    ReceiptRoute { endpoint, queue: [3, 4] }
+}
+
+priv fn fixture_link(session: HistorySession, channel: str) -> ReceiptSession {
+    let finished = std.crypto.sha256(channel)
+    ReceiptSession { chat: private_thread(session), route: fixture_route(), version: 23, finished: finished.to_vec() }
+}
+
+priv fn make_pending(mut engine: LocalEngine) -> ReceiptSession fails { LocalError } {
+    let current = engine.create_profile(7)?
+    let _ = engine.start(current, StartOptions {})?
+    let link = fixture_link(current, "first")
+    engine.register(link.chat, .Some(0))?
+    let _ = engine.append(link.chat, local_row(5, .GroupReceived(17), true))?
+    let receipt = Receipt { version: 1, route: fixture_route(), message_id: fake_message_id() }
+    let _ = queue_receipt(mut engine, link.chat, 5, receipt)?
+    link
+}
+
+priv fn response_for(attempt: AckAttempt, command: [u8]) -> BrokerTransmission fails { SmpError } {
+    parse_broker_item(sample_response(attempt.request.correlation, attempt.request.queue, command))?
+}
+
+test "SMP acknowledgment retries the same pending message after reopening on a new channel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-ack-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let signer = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move signer)
+        let store = LocalStore.open(dir, 31, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let link = store.transaction { mut e => try make_pending(mut e) }?
+            let nonce = std.sys.Random.bytes(24)?
+            store.transaction { mut e => try plan_ack(e, link, 5, nonce) }?
+        }
+        close_clean(move store)?
+        let previous = sign_recipient(old.request, old.link.finished, signer)?
+        let reopened = LocalStore.open(dir, 31, key, .Existing)?
+        let expected = {
+            errdefer LocalStore.release(move reopened)
+            let current = reopened.transaction { mut e => try startup(mut e) }?
+            let link = fixture_link(current, "second")
+            let fresh = std.sys.Random.bytes(24)?
+            let retry = reopened.transaction { mut e => try plan_ack(e, link, 5, fresh) }?
+            assert retry.work == old.work && retry.request.command == old.request.command
+            assert retry.request.correlation != old.request.correlation
+            assert retry.link.chat.session != old.link.chat.session
+            assert sign_recipient(retry.request, link.finished, signer)? != previous
+            let late = response_for(old, "OK")?
+            let stale = try reopened.transaction { mut e => try settle_ack(mut e, old.link, old, late, .None) }
+            assert stale is .Err(.StaleSession)
+            let unrelated = try reopened.transaction { mut e => try settle_ack(mut e, link, retry, late, .None) }
+            assert unrelated is .Err(.InvalidResponse)
+            let rejected = response_for(retry, "ERR AUTH")?
+            let error = try reopened.transaction { mut e => try settle_ack(mut e, link, retry, rejected, .None) }
+            assert error is .Err(.InvalidResponse)
+            let same = reopened.transaction { mut e => try pending_receipt(e, link.chat, 5) }?
+            assert same == old.work
+            let next_id = fake_message_id()
+            next_id[3] = 8
+            let cmd = std.bytes.Bytes.new()
+            cmd.push_str("MSG ")
+            cmd.push_byte(24)
+            cmd.push_bytes(next_id)
+            cmd.push_byte(13)
+            cmd.push_byte(14)
+            let next = response_for(retry, cmd.view_of())?
+            let drained = reopened.transaction { mut e => try settle_ack(mut e, link, retry, next, .Some(6)) }?
+            assert !drained
+            let replay = try reopened.transaction { mut e => try settle_ack(mut e, link, retry, next, .Some(7)) }
+            assert replay is .Err(.UnknownItem)
+            next_id
+        }
+        close_clean(move reopened)?
+        let check = LocalStore.open(dir, 31, key, .Existing)?
+        defer LocalStore.release(move check)
+        let active = check.transaction { mut e => try startup(mut e) }?
+        let chat = private_thread(active)
+        let outgoing = check.transaction { mut e => try e.pending(chat, .Outbox) }?
+        let incoming = check.transaction { mut e => try e.pending(chat, .Inbox) }?
+        assert outgoing.is_empty() && incoming.len() == 1
+        let receipt = read_receipt(incoming[0])?
+        assert receipt.route == fixture_route() && receipt.message_id == expected
+        assert incoming[0] == receipt_work(receipt, 6, [13, 14])?
+    }
+}
+
+test "SMP receipt handling never interprets or retires application work based on its bytes" {
+    let engine = LocalEngine.new()
+    let link = make_pending(mut engine)?
+    let real = pending_receipt(engine, link.chat, 5)?
+    assert (try engine.enqueue(link.chat, real)) is .Err(.Unauthorized)
+    assert (try engine.acknowledge(link.chat, .Outbox, 5)) is .Err(.Unauthorized)
+    let duplicate = read_receipt(real)?
+    let _ = engine.append(link.chat, local_row(6, .GroupReceived(17), true))?
+    assert (try queue_receipt(mut engine, link.chat, 6, duplicate)) is .Err(.AlreadyExists)
+    let copy = PendingItem { logical_id: 6, side: .Outbox, body: real.body.clone() }
+    assert engine.enqueue(link.chat, copy)?
+    assert (try plan_ack(engine, link, 6, fake_message_id())) is .Err(.UnknownItem)
+    assert (try read_receipt(copy)) is .Err(.InvalidItem)
+    let other = fake_message_id()
+    other[0] = 11
+    let msg = RecipientReply.Message { message_id: other, encrypted: [1] }
+    let payload = PendingItem { logical_id: 7, side: .Inbox, body: [77, 83, 71, 49] }
+    assert engine.enqueue(link.chat, payload)?
+    assert stage_incoming(mut engine, link, msg, .Some(8))? == .Incoming
+    assert engine.acknowledge(link.chat, .Outbox, 6)?
+    assert pending_receipt(engine, link.chat, 5)? == real
+}
+
+test "SMP refuses endpoint substitution and preserves a receipt until a matching completion" {
+    let engine = LocalEngine.new()
+    let link = make_pending(mut engine)?
+    let nonce = fake_message_id()
+    let sent = plan_ack(engine, link, 5, nonce)?
+    let okay = response_for(sent, "OK")?
+    let changed = link.clone()
+    changed.route.endpoint.host = "other.invalid"
+    assert (try plan_ack(engine, changed, 5, nonce)) is .Err(.InvalidRoute)
+    changed = link.clone()
+    changed.route.endpoint.port = 42
+    assert (try plan_ack(engine, changed, 5, nonce)) is .Err(.InvalidRoute)
+    changed = link.clone()
+    changed.route.endpoint.alpn = .Http11
+    assert (try plan_ack(engine, changed, 5, nonce)) is .Err(.InvalidRoute)
+    changed = link.clone()
+    changed.route.endpoint.fingerprint[2] = changed.route.endpoint.fingerprint[2] ^ 1
+    assert (try plan_ack(engine, changed, 5, nonce)) is .Err(.InvalidRoute)
+    changed = link.clone()
+    changed.route.queue = [4]
+    assert (try plan_ack(engine, changed, 5, nonce)) is .Err(.InvalidRoute)
+    changed = link.clone()
+    changed.finished[1] = changed.finished[1] ^ 1
+    assert (try settle_ack(mut engine, changed, sent, okay, .None)) is .Err(.InvalidRoute)
+    assert (try settle_ack(mut engine, link, sent, okay, .Some(7))) is .Err(.InvalidResponse)
+    assert engine.pending(link.chat, .Outbox)?.len() == 1
+    assert settle_ack(mut engine, link, sent, okay, .None)?
+    assert engine.pending(link.chat, .Outbox)?.is_empty()
+    assert engine.pending(link.chat, .Inbox)?.is_empty()
+}
+
+test "SMP a message racing ACK and subscription has one pending identity in either order" {
+    for first in [true, false] {
+        let engine = LocalEngine.new()
+        let link = make_pending(mut engine)?
+        let attempt = plan_ack(engine, link, 5, fake_message_id())?
+        let next = fake_message_id()
+        next[0] = 11
+        let msg = BrokerTransmission {
+            correlation: attempt.request.correlation.clone(), queue: attempt.request.queue.clone()
+            reply: .Message { message_id: next.clone(), encrypted: [1, 2] }
+        }
+        if first {
+            assert stage_incoming(mut engine, link, msg.reply, .Some(6))? == .Incoming
+            let altered = msg.clone()
+            altered.reply = .Message { message_id: next.clone(), encrypted: [1, 3] }
+            assert (try settle_ack(mut engine, link, attempt, altered, .Some(7))) is .Err(.InvalidResponse)
+            assert pending_receipt(engine, link.chat, 5)? == attempt.work
+        }
+        assert !settle_ack(mut engine, link, attempt, msg, .Some(7))?
+        assert stage_incoming(mut engine, link, msg.reply, .Some(6))? == .Duplicate
+        assert engine.pending(link.chat, .Outbox)?.is_empty()
+        let items = engine.pending(link.chat, .Inbox)?
+        assert items.len() == 1
+        let expected = if first { 6i64 } else { 7i64 }
+        assert items[0].logical_id == expected
+        assert read_receipt(items[0])?.message_id == next
+    }
+}
+
+test "SMP a full queue can retain the next message without losing the previous receipt on conflict" {
+    let engine = LocalEngine.new()
+    let link = make_pending(mut engine)?
+    let sent = plan_ack(engine, link, 5, fake_message_id())?
+    for i in 6i64..261i64 {
+        assert engine.enqueue(link.chat, PendingItem { side: .Inbox, logical_id: i, body: [1] })?
+    }
+    let next = fake_message_id()
+    next[0] = 11
+    let msg = BrokerTransmission {
+        correlation: sent.request.correlation.clone(), queue: sent.request.queue.clone()
+        reply: .Message { message_id: next.clone(), encrypted: [1, 2] }
+    }
+    assert (try settle_ack(mut engine, link, sent, msg, .Some(6))) is .Err(.AlreadyExists)
+    assert pending_receipt(engine, link.chat, 5)? == sent.work
+    assert engine.pending(link.chat, .Inbox)?.len() == 255
+    assert !settle_ack(mut engine, link, sent, msg, .Some(261))?
+    assert engine.pending(link.chat, .Outbox)?.is_empty()
+    let items = engine.pending(link.chat, .Inbox)?
+    assert items.len() == 256
+    assert items[0].logical_id == 6 && items[255].logical_id == 261
+    assert read_receipt(items[255])?.message_id == next
+}

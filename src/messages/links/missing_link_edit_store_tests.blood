@@ -1,0 +1,124 @@
+namespace vena_core
+
+test "missing link edit reopens with projected history and refuses a stale receiver and renumbered retirement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missing-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 880, key, .Create)?
+        let entry = edited_note(timed_link(8)).replace(SAMPLE_VIDEO, REACTION_OPAQUE)
+        let event = missing_link_event(entry)
+        let a = display_version(10)
+        let b = display_version(11)
+        let reply = missing_link_detail(entry, "$b,$a")
+        let (prior, versions, saved) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let read = store.engine.prepare_missing_direct_edit(r, chat, 0, event)?
+            let before = std.sys.Fs.read(path)?
+            assert (try store.record_missing_direct_edit(read, 0, reply.replace("0993", "0992"))) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == before
+            assert store.record_missing_direct_edit(read, 0, reply)? is .Success(.Inserted(_))
+            let _ = store.transaction { mut e => try e.mark_read_at(chat, [8], 100) }?
+            store.end_receive(r)?
+            (read, store.engine.text_versions(chat, 8)?, std.json.encode(store.engine.state))
+        }
+        close_clean(move store)?
+        assert !saved.contains(PREVIEW) && !saved.contains(SAMPLE_URI) && !saved.contains("opaque")
+        assert versions[0].link_preview is .Some(_) && versions[1].display_only
+        let opened = LocalStore.open(dir, 880, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try opened.record_missing_direct_edit(prior, 110, reply)) is .Err(.InvalidReceiver)
+            let read = opened.engine.prepare_missing_direct_edit(r, chat, 110, event)?
+            assert opened.record_missing_direct_edit(read, 30000099, reply)? is .Success(.Replay(_))
+            assert opened.engine.text_versions(chat, 8)? == versions
+            assert opened.engine.next_direct_expiry(chat)? == .Some(30000100)
+            assert (try opened.record_missing_direct_edit(read, 30000100, reply)) is .Err(.Unauthorized)
+            assert std.sys.Fs.read(path)? == before
+            assert opened.expire_direct(chat, 30000100)? == [8]
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let again = LocalStore.open(dir, 880, key, .Existing)?
+        {
+            errdefer LocalStore.release(move again)
+            let chat = text_chat(again.transaction { mut e => try startup(mut e) }?)
+            let r = again.transaction { mut e => try e.begin_receive(chat.session) }?
+            let after = again.engine.state.chats[0]
+            assert after.edits.is_empty() && after.rows.is_empty() && after.retired_ids == [8]
+            assert after.retired_direct == [RetiredDirect.Shared(file_digest("fake-8"))]
+            assert (try again.engine.prepare_missing_direct_edit(r, chat, 30000101, renumber_missing(event))) is .Err(.AlreadyExists)
+            again.end_receive(r)?
+        }
+        close_clean(move again)?
+        for bad in [saved.replace(r#","display_only":true"#, ""), saved.replace("display_only\":true", "display_only\":1"),
+            before_caption_media(saved).replace("version\":$LOCAL_SCHEMA", "version\":24").replace(r#","display_only":true"#, ""),
+            saved.replace("original_unseen\":true", "original_unseen\":false")] {
+            assert bad != saved
+            publish_snapshot(path, 880, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 880, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "missing link edit migration preserves schema 24 known previews across a text only item info refresh" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-displays-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(881)
+        let chat = reaction_link_setup(mut e)?
+        let edit = e.prepare_link_edit(chat, 8, "look", changed_preview("Second"), 0)?
+        let entry = changed_link(true, "Second")
+        let _ = e.apply_edit(edit, edit_envelope("chatItemUpdated", entry))?
+        let expected = e.text_versions(chat, 8)?
+        let old = e.state.clone()
+        old.version = 24
+        let mixed = before_caption_media(std.json.encode(old))
+        let legacy = mixed.replace(r#","display_only":false"#, "")
+        assert mixed != legacy
+        publish_snapshot(path, 881, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 881, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 881, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 881, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let migrated = LocalStore.open(dir, 881, key, .Migrate)?
+        let versions = {
+            errdefer LocalStore.release(move migrated)
+            let target = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.state.version == LOCAL_SCHEMA && migrated.engine.text_versions(target, 8)? == expected
+            let read = migrated.engine.prepare_item_info(target, 8)?
+            let a = display_version(12)
+            let b = display_version(14)
+            let reply = info_response(entry, "$b,$a")
+            let .Versions(wire) = migrated.record_item_info(read, reply)? else { fail LocalError.InvalidItem }
+            assert wire[0].link_preview is .None && wire[1].link_preview is .None
+            let body = migrated.engine.text_versions(target, 8)?
+            assert body[0].link_preview == expected[0].link_preview && body[1].link_preview == expected[1].link_preview
+            assert !body[1].display_only && body[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+            let bad = migrated.engine.state.clone()
+            bad.chats[0].edits[0].prior[0].display_only = true
+            assert (try validate_state(bad)) is .Err(.InvalidStore)
+            body
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 881, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let target = text_chat(opened.transaction { mut engine => try startup(mut engine) }?)
+        assert opened.engine.text_versions(target, 8)? == versions
+    }
+}

@@ -1,0 +1,325 @@
+namespace vena_core
+
+priv fn sample_direct_link(kind: Option<LinkPreviewContent> = .Some(.Video(.Some(19))), image: str = PREVIEW) -> DirectLink {
+    DirectLink {
+        text: "look"
+        preview: LinkPreviewInput {
+            uri: SAMPLE_URI, title: "Title", description: "Summary", image: image.clone(), content: kind.clone()
+        }
+    }
+}
+
+priv fn sent_link_entry(id: i64, kind: str = SAMPLE_VIDEO, image: str = PREVIEW) -> str {
+    link_entry(id, kind, image).replace("directRcv", "directSnd").replace("rcvMsgContent", "sndMsgContent")
+        .replace("rcvNew", "sndNew").replace(r#""hasLink":true"#, r#""hasLink":true,"editable":true"#)
+}
+
+priv fn direct_link_batch(e: LocalEngine, a: AttachmentAccess) -> PendingMessages fails { LocalError } {
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(7)
+    e.prepare_messages(a, [mixed_text("look"), .Link(input), .Attachment(media_input(.File))], FILE_LIMIT, .None)?
+}
+
+priv fn direct_link_result(partial: bool) -> str {
+    let text = text_entry(11, "look")
+    let link = quoted_file_entry(sent_link_entry(10), SOURCE_QUOTE)
+    let file = media_entry(8, 91, "sndStored")
+    if partial { return item_batch("$link,$file") }
+    item_batch("$text,$link,$file")
+}
+
+test "outgoing direct link command escapes the preview and preserves a raw lease and one quote" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(7)
+    input.text = "é😀"
+    input.preview.title = "a\"b\n"
+    input.preview.description = "Ω\u{7f}"
+    let p = e.prepare_messages(a, [.Link(input.clone())], FILE_LIMIT, .Some(15))?
+    input.preview.uri = "changed"
+    let cmd = p.command(e, a)?
+    assert cmd == r#"/_send @42 ttl=15 json [{"msgContent": {"type": "link", "text": "\u00e9\ud83d\ude00", "preview": {"uri": "https://example.invalid/preview", "title": "a\"b\n", "description": "\u03a9\u007f", "image": "data:image/png;base64,iVBORw0KGgo=", "content": {"type": "video", "duration": 19}}}, "mentions": {}, "quotedItemId": 7}]"#
+    let parsed = raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)?
+    assert parsed.command(e, a)? == cmd && e.pending(chat, .Outbox)?.is_empty()
+    for bad in [cmd.replace("ttl=15", "ttl=015"), cmd.replace("@42", "@43"), cmd.replace("uri\": ", "uri\":"),
+        cmd.replace("image\":", "image2\":"), cmd.replace("video", "page"), cmd.replace("video", "future"),
+        cmd.replace("mentions\": {}", "mentions\": {\"x\": 1}"), cmd.replace("quotedItemId", "other"),
+        cmd.replace(SAMPLE_URI, "bad token"), cmd.replace(PREVIEW, "data:image/png;base64,YQ==")] {
+        assert bad != cmd && (try raw.prepare_messages(e, a, bad, [], FILE_LIMIT)) is .Err(_)
+    }
+    assert (try raw.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)) is .Err(_)
+    assert (try e.prepare_messages(a, [.Link(input.clone()), .Link(input)], FILE_LIMIT, .None)) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+    assert (try parsed.command(e, a)) is .Err(.InvalidReceiver)
+    assert p.command(e, a)? == cmd
+    e.delete_item(chat, 7)?
+    assert (try p.command(e, a)) is .Err(.UnknownItem)
+}
+
+test "outgoing direct link supports page image video absent and zero duration independently of file size" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let limits = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() }
+    let kinds: Vec<Option<LinkPreviewContent>> = [.None, .Some(.Page), .Some(.Image), .Some(.Video(.None)),
+        .Some(.Video(.Some(0))), .Some(.Video(.Some(19)))]
+    let records = ["", r#"{"type":"page"}"#, r#"{"type":"image"}"#, r#"{"type":"video"}"#,
+        r#"{"type":"video","duration":0}"#, SAMPLE_VIDEO]
+    let inputs: Vec<MessageInput> = []
+    let entries = ""
+    for i in 0..kinds.len() {
+        if i > 0 { entries.push(",") }
+        let image = if i < 2 { "" } else { PREVIEW }
+        inputs.push(.Link(sample_direct_link(kinds[i], image)))
+        entries.push(sent_link_entry(i.to_i64() + 1, records[i], image))
+    }
+    let p = e.prepare_messages(a, inputs, limits, .None)?
+    let raw = e.local_commands(r)?.prepare_messages(e, a, p.command(e, a)?, [], limits)?
+    let reply = item_batch(entries)
+    assert e.apply_messages(a, raw, reply)? == .Accepted(SentBatch { item_ids: [1, 2, 3, 4, 5, 6], files: [] })
+    assert e.apply_messages(a, p, reply)? is .Replay(_)
+    let filter = read_page(chat, .Last(10))
+    filter.content = .Some(.Link)
+    let page = e.history(filter)?
+    assert page.items.len() == 6 && page.stats.unread_count == 0
+    for i in 0..kinds.len() {
+        let row = page.items[i]
+        let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+        assert preview.matches_uri(SAMPLE_URI) && preview.has_image() == (i >= 2) && preview.content == kinds[i]
+        assert row.content == .Some(.Link) && row.direction == .DirectSent && row.editable && row.viewed
+        assert !requires_file_job(row) && row.has_link && row.text == "look"
+    }
+    assert e.file_jobs(chat)?.is_empty() && (try e.prepare_edit(chat, 6, "change")) is .Err(.Unsupported)
+    assert e.prepare_reply(chat, 6, "text")?.command(e)?.contains(r#""quotedItemId": 6"#)
+    validate_state(e.state)?
+}
+
+test "outgoing direct link bounds input and rejects unknown fingerprints or other chat kinds" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let exact = sample_direct_link()
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_messages(a, [.Link(exact.clone())], small, .None)) is .Err(.LimitExceeded)
+    for target in targets() {
+        if target == chat.target { continue }
+        let other = file_access(LocalChat { session: chat.session, target })
+        assert (try e.prepare_messages(other, [.Link(exact.clone())], FILE_LIMIT, .None)) is .Err(_)
+    }
+    let opaque = LinkPreviewContent.Unknown { tag: "example", fingerprint: file_digest("demo") }
+    for kind in [opaque, .Video(.Some(-1)), .Video(.Some(2147483648))] {
+        assert (try e.prepare_messages(a, [.Link(sample_direct_link(.Some(kind.clone())))], FILE_LIMIT, .None)) is .Err(_)
+    }
+    for uri in ["", "space here", std.text.repeat("x", MAX_LOCAL_TEXT_BYTES + 1)] {
+        let bad = exact.clone()
+        bad.preview.uri = uri.clone()
+        assert (try e.prepare_messages(a, [.Link(bad)], FILE_LIMIT, .None)) is .Err(_)
+    }
+    let large = exact.clone()
+    large.preview.title = std.text.repeat("x", MAX_LOCAL_TEXT_BYTES + 1)
+    assert (try e.prepare_messages(a, [.Link(large)], FILE_LIMIT, .None)) is .Err(.LimitExceeded)
+    let invalid = sample_direct_link(.None, "data:text/plain;base64,YQ==")
+    assert (try e.prepare_messages(a, [.Link(invalid)], FILE_LIMIT, .None)) is .Err(.Unsupported)
+    assert e.file_jobs(chat)?.is_empty()
+}
+
+test "outgoing direct link mixed typed and raw results compare the whole preview before saving a file" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = direct_link_batch(e, a)?
+    let cmd = p.command(e, a)?
+    let raw = e.local_commands(r)?
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    let parsed = raw.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)?
+    let response = direct_link_result(false)
+    let entry = sent_link_entry(10)
+    let prior = e.state.clone()
+    for bad in [response.replace(SAMPLE_URI, "https://example.invalid/changed"), response.replace("Title", "Other"),
+        response.replace("Summary", ""), response.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        response.replace(SAMPLE_VIDEO, r#"{"type":"video"}"#), response.replace("duration\":19", "duration\":18"),
+        response.replace(SAMPLE_VIDEO, r#"{"type":"future"}"#), response.replace("hasLink\":true", "hasLink\":false"),
+        response.replace("source", "changed"), response.replace("original", "different"),
+        response.replace("editable\":true", "editable\":true,\"showGroupAsSender\":true"),
+        response.replace(quoted_file_entry(entry, SOURCE_QUOTE), entry),
+        response.replace(quoted_file_entry(entry, SOURCE_QUOTE), quoted_file_entry(text_entry(10, "look"), SOURCE_QUOTE)),
+        response.replace(text_entry(11, "look"), sent_link_entry(11)), response.replace("itemId\":10", "itemId\":11"),
+        response.replace("editable\":true", "editable\":true,\"itemLive\":true"), response.replace("folder/", "elsewhere/")] {
+        assert bad != response && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert e.state == prior
+    }
+    let batch = SentBatch { item_ids: [11, 10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.apply_messages(a, parsed, response)? == .Accepted(batch.clone())
+    assert e.resolve_direct_quote(chat, 10)? == .Some(7)
+    assert e.observe_file(r, chat, 8, .Event, send_progress(4, 33))?
+    let saved = e.state.clone()
+    let again = response.replace(SAMPLE_VIDEO, r#"{"duration":19,"type":"video"}"#)
+    assert e.apply_messages(a, p, again)? == .Replay(batch) && e.state == saved
+    e.delete_item(chat, 7)?
+    assert (try e.apply_messages(a, p, response)) is .Err(.UnknownItem)
+    assert e.resolve_direct_quote(chat, 10)? is .None && e.item(chat, 10)?.quote is .Some(_)
+    validate_state(e.state)?
+}
+
+test "outgoing direct link partial matches compare previews in both directions and reject ambiguous duplicates" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let first = sample_direct_link()
+    let other = first.clone()
+    other.preview.uri = "https://example.invalid/other"
+    let actual = sent_link_entry(10)
+    let reply = item_batch(actual)
+    let both = e.prepare_messages(a, [.Link(first.clone()), .Link(first.clone())], FILE_LIMIT, .None)?
+    let prior = e.state.clone()
+    assert e.reconcile_messages(r, a, both, reply, STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    let inputs: Vec<MessageInput> = [mixed_text("look"), .Link(first.clone()), .Link(other.clone())]
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    assert e.apply_messages(a, p, reply)? == .Incomplete { requested: 3, returned: 1 }
+    assert (try e.reconcile_messages(r, a, p, reply, STORE_EVENT)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, p, reply.replace("Title", "Changed"), FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.state == prior
+    let batch = SentBatch { item_ids: [10], files: [] }
+    assert e.reconcile_messages(r, a, p, reply, FILE_ERRORS)? ==
+        .Applied { batch: batch.clone(), missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.reconcile_messages(r, a, p, reply, FILE_ERRORS)? ==
+        .Replay { batch, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    let second = e.prepare_messages(a, [.Link(other.clone()), .Link(first)], FILE_LIMIT, .None)?
+    assert e.reconcile_messages(r, a, second, reply, STORE_EVENT)? is .Replay { .. }
+    let conflict = e.prepare_messages(a, [.Link(other)], FILE_LIMIT, .None)?
+    let changed = reply.replace(SAMPLE_URI, "https://example.invalid/other")
+    assert (try e.apply_messages(a, conflict, changed)) is .Err(.AlreadyExists)
+    assert (try e.apply_messages(a, conflict, changed.replace("itemId\":10", "itemId\":11"))) is .Err(.AlreadyExists)
+    assert e.history(read_page(chat, .Last(5)))?.items.len() == 1 && e.file_jobs(chat)?.is_empty()
+}
+
+priv fn timed_sent_link(id: i64) -> str {
+    sent_link_entry(id).replace(r#""hasLink":true"#,
+        r#""hasLink":true,"itemTimed":{"ttl":30,"deleteAt":"2026-01-01T00:00:30Z"}"#)
+}
+
+test "outgoing direct link binds contact identity default clock and overrides across expiry" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let a = file_access(chat)
+    let p = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+    assert !p.command(e, a)?.contains("ttl=")
+    let custom = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(15))?
+    assert custom.command(e, a)?.starts_with("/_send @42 ttl=15 json ")
+    let response = missing_card(item_batch(timed_sent_link(10)))
+    let prior = e.state.clone()
+    for bad in [response.replace("agentUserId\":17", "agentUserId\":18"),
+        response.replace("connId\":11", "connId\":12"), response.replace("chatDeleted\":false", "chatDeleted\":true"),
+        response.replace("profileId\":5", "profileId\":6"), response.replace("ttl\":30", "ttl\":15"),
+        response.replace(r#","deleteAt":"2026-01-01T00:00:30Z""#, ""), missing_card(item_batch(sent_link_entry(10)))] {
+        assert bad != response && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert prior == e.state
+    }
+    let replaced = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut replaced, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try p.command(replaced, a)) is .Err(.StaleSession)
+    assert (try replaced.apply_messages(a, p, response)) is .Err(.StaleSession)
+    assert (try e.apply_messages(a, custom, response)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, p, response)? is .Accepted(_)
+    let replacement = timed_sent_link(11).replace("ttl\":30", "ttl\":15").replace("00:00:30Z", "00:00:15Z")
+    assert e.apply_messages(a, custom, missing_card(item_batch(replacement)))? is .Accepted(_)
+    assert e.next_direct_expiry(chat)? == .Some(1767225615000000)
+    assert e.expire_direct(chat, 1767225615000000)? == [11]
+    assert e.apply_messages(a, p, response)? is .Replay(_)
+    assert e.expire_direct(chat, 1767225630000000)? == [10]
+    assert (try e.apply_messages(a, p, response)) is .Err(.AlreadyExists)
+    let changed = response.replace("itemId\":10", "itemId\":12")
+    assert (try e.apply_messages(a, p, changed)) is .Err(.AlreadyExists)
+    assert e.history(read_page(chat, .Last(5)))?.items.is_empty()
+}
+
+test "outgoing direct link checks every supplied contact and shared identity even for a partial file result" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = direct_link_batch(e, a)?
+    let link = missing_card(quoted_file_entry(sent_link_entry(10), SOURCE_QUOTE))
+    let file = missing_card(media_entry(8, 91, "sndStored")).replace("connId\":11", "connId\":12")
+    let prior = e.state.clone()
+    assert (try e.reconcile_messages(r, a, p, item_batch("$link,$file"), STORE_EVENT)) is .Err(.StaleSession)
+    let conflicting = direct_link_result(false).replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"fake-10\"")
+    assert (try e.apply_messages(a, p, conflicting)) is .Err(.InvalidItem)
+    assert (try e.apply_messages(a, p, direct_link_result(false).replace("fake-10", "original"))) is .Err(.AlreadyExists)
+    let unpaired = direct_link_result(true).replace("editable\":true", "editable\":true,\"forwardedByMember\":{}")
+    assert (try e.apply_messages(a, p, unpaired)) is .Err(.InvalidItem)
+    assert prior == e.state
+    let only = media_entry(8, 91, "sndStored")
+    assert e.reconcile_messages(r, a, p, item_batch(only), FILE_ERRORS)? is .Applied { .. }
+    assert e.file_jobs(chat)?.len() == 1 && (try e.item(chat, 10)) is .Err(.UnknownItem)
+}
+
+test "outgoing direct link reduces media and link sources to text and rechecks the source preview" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let empty = media_input(.Video { preview: PREVIEW, seconds: 20 })
+    empty.text = ""
+    let p = e.prepare_attachments(a, [empty], FILE_LIMIT)?
+    let video = forward_media_entry(11, 101, .Video).replace("caption", "")
+        .replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"demo\"")
+    let _ = e.apply_attachments(a, p, item_batch(video))?
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(11)
+    let first = e.prepare_messages(a, [.Link(input.clone())], FILE_LIMIT, .None)?
+    let reference = sent_quote(11, r#"{"type":"text","text":"demo.bin"}"#)
+        .replace("itemId\":11", "itemId\":11,\"sharedMsgId\":\"demo\"")
+    let response = item_batch(quoted_file_entry(sent_link_entry(12), reference))
+    assert (try e.apply_messages(a, first, response.replace("demo.bin", ""))) is .Err(_)
+    assert e.apply_messages(a, first, response)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 12)? == .Some(11)
+    input.quoted_item_id = .Some(12)
+    let second = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+    let reduced = sent_quote(12, r#"{"type":"text","text":"look"}"#)
+        .replace("itemId\":12", "itemId\":12,\"sharedMsgId\":\"fake-12\"")
+    let next = item_batch(quoted_file_entry(sent_link_entry(13), reduced))
+    let bad = next.replace(r#""text":"look"}"#, r#""text":"look","preview":{}}"#)
+    assert bad != next && (try e.apply_messages(a, second, bad)) is .Err(_)
+    let replaced = e.clone()
+    replaced.delete_item(chat, 12)?
+    let other = sample_direct_link()
+    other.preview.title = "changed"
+    other.quoted_item_id = .Some(11)
+    let changed = replaced.prepare_messages(a, [.Link(other)], FILE_LIMIT, .None)?
+    assert replaced.apply_messages(a, changed, response.replace("Title", "changed"))? is .Accepted(_)
+    assert (try second.command(replaced, a)) is .Err(.InvalidItem)
+    assert (try replaced.apply_messages(a, second, next)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, second, next)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 13)? == .Some(12) && e.file_jobs(chat)?.len() == 1
+    validate_state(e.state)?
+}
+
+test "outgoing direct link with an inline image grants no file permission and accepts empty display text" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let info = reaction_metadata("always", "no", false, true).replace("reactions", "files")
+    record_initial(mut e, chat, direct_info_frame(info))?
+    let input = sample_direct_link(.Some(.Image))
+    input.text = ""
+    input.preview.title = ""
+    input.preview.description = ""
+    let attachment = media_input(.Image(PREVIEW))
+    assert (try e.prepare_messages(a, [.Link(input.clone()), .Attachment(attachment)], FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    let p = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+    let result = timed_sent_link(10).replace(SAMPLE_VIDEO, r#"{"type":"image"}"#)
+        .replace("look", "").replace("Title", "").replace("Summary", "")
+    let extra = result.replace(r#""mentions":{}"#, r#""file":{},"mentions":{}"#)
+    assert extra != result && (try e.apply_messages(a, p, item_batch(extra))) is .Err(_)
+    assert e.apply_messages(a, p, item_batch(result))? is .Accepted(_)
+    assert e.item(chat, 10)?.text.is_empty() && e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}

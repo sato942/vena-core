@@ -1,0 +1,136 @@
+namespace vena_core
+
+test "channel store migrates schema 13 without guessing a public identity and enforces a fresh review after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-channel-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(920)
+        let info = channel_info("owner")?
+        let rows = channel_rows()
+        let group = peer_setup(mut e, info, rows)?
+        let _ = e.append(group, local_row(1, .ChannelReceived, true))?
+        let i = locate_chat(e, group)?
+        let .Some(meta) = e.chat_metadata(group)? else { fail LocalError.InvalidStore }
+        let .Some(roster) = e.state.chats[i].roster else { fail LocalError.InvalidStore }
+        let reduced = meta.clone()
+        reduced.public_group = .None
+        let old = roster.clone()
+        old.channel_generation = .None
+        e.state.chats[i].metadata = .Some(move reduced)
+        e.state.chats[i].roster = .Some(move old)
+        e.state.version = 13
+        let legacy = before_channels(std.json.encode(e.state))
+        assert !legacy.contains("public_group") && !legacy.contains("channel_generation")
+        publish_snapshot(path, 920, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 920, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let store = LocalStore.open(dir, 920, key, .Migrate)?
+        let expired = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut local => try startup(mut local) }?
+            let room = roster_room(s)
+            assert store.engine.item(room, 1)?.unread
+            assert (try store.engine.saved_member(room, 17)) is .Err(.Unavailable)
+            assert (try store.engine.prepare_public_group_query(room, .Relays)) is .Err(.Unavailable)
+            assert store.record_roster(store.engine.prepare_roster(room)?, peer_list(info, rows))? == .Applied
+            assert store.engine.public_group_view(room)?.editor
+            store.engine.prepare_public_group_query(room, .Relays)?
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 920, key, .Existing)?
+        let (current, generation) = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut local => try startup(mut local) }?
+            let room = roster_room(s)
+            assert (try expired.command(opened.engine)) is .Err(.StaleSession)
+            assert (try opened.engine.public_group_view(room)) is .Err(.StaleSession)
+            assert (try opened.engine.saved_member(room, 16)) is .Err(.StaleSession)
+            let .Some(data) = opened.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+            assert data.public_group == meta.public_group
+            let read = opened.engine.prepare_roster(room)?
+            let swapped = info.replace(PUBLIC_ID_A, PUBLIC_ID_B)
+            assert (try opened.record_roster(read, peer_list(swapped, rows))) is .Err(.Unauthorized)
+            let lower = channel_info("observer")?
+            assert opened.record_roster(read, peer_list(lower, rows))? == .Applied
+            assert !opened.engine.public_group_view(room)?.editor
+            assert (try opened.engine.saved_member(room, 16)) is .Err(.UnknownItem)
+            assert opened.engine.item(room, 1)?.direction == .ChannelReceived
+            (std.json.encode(opened.engine.state), s.generation)
+        }
+        close_clean(move opened)?
+        assert !current.contains("demo-channel-link") && !current.contains("sample-proof") && !current.contains(PUBLIC_ID_A)
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":13"), current.replace("channel_generation", "bad"),
+            current.replace("public_group", "bad"), current.replace("actor_contact\":27", "actor_contact\":28"),
+            current.replace("current_members\":8", "current_members\":-1"), current.replace(file_digest(PUBLIC_ID_A), "corrupt"),
+            current.replace("channel_generation\":$generation", "channel_generation\":9999"),
+            current.replace("use_relays\":true", "use_relays\":false")] {
+            assert bad != current
+            publish_snapshot(path, 920, key.expose_bytes(), bad)?
+            let raw = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 920, key, .Migrate)? == LocalError.InvalidStore
+            assert raw == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "channel interruption preserves the prior or following role and link together without restoring access" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let original = channel_info("owner")?
+        let changed = channel_info("observer")?.replace("demo-channel-link", "new-link").replace("rosterVersion\":22", "rosterVersion\":23")
+        let rows = channel_rows()
+        let updated = peer_list(changed, rows)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 921, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let room = store.transaction { mut e => try peer_setup(mut e, original, rows) }?
+                    let pending = store.engine.prepare_roster(room)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.record_roster(pending, updated)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.public_group_view(room)?.editor
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.record_roster(pending, updated)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 921, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let s = restored.transaction { mut e => try startup(mut e) }?
+                let room = roster_room(s)
+                assert (try restored.engine.saved_roster(room)) is .Err(.StaleSession)
+                let .Some(data) = restored.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+                let .Group(actor) = data.subject else { fail LocalError.InvalidStore }
+                let .Some(public) = data.public_group else { fail LocalError.InvalidStore }
+                if actor.role == .Owner {
+                    assert actor.roster_version == .Some(22) && public.link_digest == file_digest("demo-channel-link")
+                } else {
+                    assert actor.role == .Observer && actor.roster_version == .Some(23) && public.link_digest == file_digest("new-link")
+                    committed += 1
+                }
+                let _ = restored.record_roster(restored.engine.prepare_roster(room)?, updated)?
+                assert (try restored.engine.saved_member(room, 16)) is .Err(.UnknownItem)
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

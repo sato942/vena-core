@@ -1,0 +1,283 @@
+namespace vena_core
+
+priv fn text_chat(session: HistorySession) -> LocalChat {
+    LocalChat { session, target: .Direct(42) }
+}
+
+priv fn text_entry(id: i64, body: str) -> str {
+    let json = std.json.encode(body)
+    let record = SENDING.replace("DIRECTION", r#"{"type":"directSnd"}"#)
+        .replace(r#""itemId":71"#, "\"itemId\":$id")
+        .replace(r#""test""#, json)
+        .replace(r#""itemTs":"#, r#""createdAt":"1970-01-01T01:00:00.000123+01:00","hasLink":false,"itemEdited":false,"userMention":false,"itemTs":"#)
+    item_entry(DIRECT, record)
+}
+
+test "direct text batch matches the pinned text helper including ASCII escapes and key order" {
+    let engine = LocalEngine.with_owner(17)
+    let chat = text_chat(client_fixture(mut engine)?)
+    let texts: Vec<str> = ["éΩ😀\u{7f}", "\"\\/\n\t\r\u{8}\u{c}\u{0} "]
+    let pending = engine.prepare_text(chat, texts)?
+    texts[0] = "changed"
+    let expected = r#"/_send @42 json [{"msgContent": {"type": "text", "text": "\u00e9\u03a9\ud83d\ude00\u007f"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "\"\\/\n\t\r\b\f\u0000 "}, "mentions": {}}]"#
+    assert pending.command(engine)? == expected
+    assert engine.history(read_page(chat, .Last(1)))?.items.is_empty()
+    assert engine.pending(chat, .Outbox)?.is_empty()
+    let a = text_entry(12, "éΩ😀\u{7f}")
+    let b = text_entry(11, texts[1])
+    let response = item_batch("$a,$b")
+    assert engine.apply_text(pending, response)? == .Accepted([12, 11])
+    assert engine.apply_text(pending, response)? == .Replay([12, 11])
+    let page = engine.history(read_page(chat, .Last(3)))?
+    assert ids(page) == [11, 12] && page.stats.unread_count == 0
+    assert page.items[0].text == texts[1] && page.items[1].text == "éΩ😀\u{7f}"
+    assert page.items[0].direction == .DirectSent && page.items[0].viewed
+    assert page.items[0].content == .Some(.Text) && !page.items[0].has_link
+    assert page.items[0].created_at == 123 && page.items[0].item_ts == 1767225600000000
+    assert engine.pending(chat, .Outbox)?.is_empty()
+}
+
+test "direct text batch validates limits, registration, availability and generation" {
+    let engine = LocalEngine.new()
+    let session = client_fixture(mut engine)?
+    let chat = text_chat(session)
+    assert (try engine.prepare_text(chat, [])) is .Err(.InvalidRequest)
+    assert (try engine.prepare_text(chat, ["one", ""])) is .Err(.InvalidRequest)
+    let many: Vec<str> = []
+    for _ in 0..MAX_TEXT_BATCH_SIZE { many.push("x") }
+    let _ = engine.prepare_text(chat, many)?
+    many.push("x")
+    assert (try engine.prepare_text(chat, many)) is .Err(.LimitExceeded)
+    let large = ""
+    for _ in 0..65536 { large.push("\u{1}") }
+    let _ = engine.prepare_text(chat, [large.clone()])?
+    assert (try engine.prepare_text(chat, [large.clone(), large.clone(), large.clone()])) is .Err(.LimitExceeded)
+    large.push("x")
+    assert (try engine.prepare_text(chat, [large.clone()])) is .Err(.LimitExceeded)
+    let unknown = LocalChat { session, target: .Direct(43) }
+    assert (try engine.prepare_text(unknown, ["x"])) is .Err(.Unauthorized)
+    for target in targets() {
+        if target == chat.target { continue }
+        assert (try engine.prepare_text(LocalChat { session, target }, ["x"])) is .Err(.Unsupported)
+    }
+    let batch = engine.prepare_text(chat, ["one"])?
+    engine.set_available(chat, false)?
+    assert (try batch.command(engine)) is .Err(.Unavailable)
+    assert (try engine.apply_text(batch, "{}")) is .Err(.Unavailable)
+    engine.set_available(chat, true)?
+    let _ = engine.activate(7)?
+    assert (try batch.command(engine)) is .Err(.StaleSession)
+    assert (try engine.apply_text(batch, "{}")) is .Err(.StaleSession)
+}
+
+test "direct text batch separates command and API errors, incomplete results and invalid envelopes" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let batch = engine.prepare_text(chat, ["one", "two"])?
+    let api = r#"{"error":{"type":"errorAgent","agentError":{"type":"other"}}}"#
+    let command = r#"{"result":{"type":"chatCmdError","chatError":{"type":"errorStore","storeError":{"type":"other"}}}}"#
+    assert engine.apply_text(batch, api)? == .ApiError(.Agent)
+    assert engine.apply_text(batch, command)? == .CommandError(.Store)
+    assert engine.apply_text(batch, item_batch(""))? == .Incomplete { requested: 2, returned: 0 }
+    let a = text_entry(1, "one")
+    let b = text_entry(2, "two")
+    assert engine.apply_text(batch, item_batch(b))? == .Incomplete { requested: 2, returned: 1 }
+    let valid = item_batch("$a,$b")
+    for bad in [
+        "{}", r#"{"result":{"type":"chatCmdError"}}"#, item_batch("$a,$b,$b"),
+        item_batch(text_entry(1, "other")), item_batch(b.replace("createdAt", "missing")),
+        command.replace(r#""chatError":"#, r#""chatItems":[],"chatError":"#),
+        valid.replace(r#""chatItems":"#, r#""chatError":{},"chatItems":"#),
+        valid.replace(r#""chatItems":"#, r#""chatItem":{},"chatItems":"#),
+        valid.replace("newChatItems", "contactConnected"),
+        valid.replace(r#""userId":7"#, r#""userId":8"#),
+        valid.replace(r#""activeUser":true"#, r#""activeUser":false"#),
+        valid.replace(r#""result":"#, r#""remoteHostId":1,"result":"#),
+        valid.replace(r#""result":"#, r#""error":{"type":"other"},"result":"#),
+        valid.replace(r#""itemId":2"#, r#""itemId":2,"item\u0049d":2"#)
+    ] {
+        assert (try engine.apply_text(batch, bad)) is .Err(.InvalidItem)
+    }
+    assert engine.history(read_page(chat, .Last(2)))?.items.is_empty()
+}
+
+test "direct text batch rejects a bad second item and unsupported effects without inserting the first" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let batch = engine.prepare_text(chat, ["one", "two"])?
+    let a = text_entry(1, "one")
+    let b = text_entry(2, "two")
+    for bad in [
+        text_entry(1, "two"), text_entry(2, "unrelated"), received_entry("two"),
+        b.replace("directSnd", "directRcv"), b.replace(DIRECT, GROUP),
+        b.replace(r#""contactId":42"#, r#""contactId":43"#),
+        b.replace(r#""itemText":"two""#, r#""itemText":"other""#),
+        b.replace(r#""text":"two""#, r#""text":"other""#),
+        b.replace(r#""type":"text""#, r#""type":"image""#),
+        b.replace("1970-01-01", "1970-02-30"), b.replace("2026-01-01", "bad"),
+        b.replace("createdAt", "missing"), b.replace("hasLink", "missing")
+    ] {
+        assert (try engine.apply_text(batch, item_batch("$a,$bad"))) is .Err(.InvalidItem)
+    }
+    for bad in [
+        b.replace("sndNew", "sndRcvd"), b.replace("sndNew", "sndErrorAuth"),
+        b.replace(r#""itemEdited":false"#, r#""itemEdited":true"#),
+        b.replace(r#""itemEdited":false"#, r#""itemTimed":{}"#),
+        b.replace(r#""itemEdited":false"#, r#""itemDeleted":{}"#),
+        b.replace(r#""mentions":{}"#, r#""mentions":{"a":1}"#),
+        b.replace(r#""mentions":{}"#, r#""mentions":{},"file":{}"#),
+        b.replace(r#""mentions":{}"#, r#""mentions":{},"quotedItem":{}"#)
+    ] {
+        assert (try engine.apply_text(batch, item_batch("$a,$bad"))) is .Err(.Unsupported)
+    }
+    assert (try engine.apply_text(batch, item_batch("$b,$a"))) is .Err(.InvalidItem)
+    assert engine.history(read_page(chat, .Last(2)))?.items.is_empty()
+}
+
+test "direct text batch keeps request order, time precision and existing history on collision" {
+    let engine = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut engine)?)
+    let a = text_entry(9007199254740993, "one")
+    let b = text_entry(2, "two").replace("1970-01-01T01:00:00.000123+01:00", "1969-12-31T23:59:59.999999999Z").replace(r#""hasLink":false"#, r#""hasLink":true"#)
+    let single = engine.prepare_text(chat, ["two"])?
+    assert engine.apply_text(single, item_batch(b))? == .Accepted([2])
+    let before = engine.item(chat, 2)?
+    assert before.created_at == -1 && before.has_link
+    let batch = engine.prepare_text(chat, ["one", "two"])?
+    assert (try engine.apply_text(batch, item_batch("$a,$b"))) is .Err(.AlreadyExists)
+    let conflict = text_entry(2, "two")
+    assert (try engine.apply_text(batch, item_batch("$a,$conflict"))) is .Err(.AlreadyExists)
+    assert engine.item(chat, 2)? == before
+    assert ids(engine.history(read_page(chat, .Last(3)))?) == [2]
+    let c = text_entry(3, "two")
+    assert engine.apply_text(batch, item_batch("$a,$c"))? == .Accepted([9007199254740993, 3])
+    assert ids(engine.history(read_page(chat, .Last(3)))?) == [2, 3, 9007199254740993]
+}
+
+test "direct text batch commits once and survives reopen with no partial write or replay rewrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-text-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let first = text_entry(5, "one")
+        let last = text_entry(7, "two")
+        let envelope = item_batch("$first,$last")
+        let store = LocalStore.open(dir, 71, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let session = store.transaction { mut e => try client_fixture(mut e) }?
+            let chat = text_chat(session)
+            let pending = store.transaction { mut e => try e.prepare_text(chat, ["one", "two"]) }?
+            let before = std.sys.Fs.read(path)?
+            let bad = last.replace("two", "another")
+            assert (try store.apply_text(pending, item_batch("$first,$bad"))) is .Err(.InvalidItem)
+            assert store.apply_text(pending, item_batch(first))? is .Incomplete { .. }
+            let empty = store.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+            assert empty.items.is_empty()
+            assert std.sys.Fs.read(path)? == before
+            assert store.apply_text(pending, envelope)? == .Accepted([5, 7])
+            let committed = std.sys.Fs.read(path)?
+            assert committed != before
+            assert store.apply_text(pending, envelope)? == .Replay([5, 7])
+            assert std.sys.Fs.read(path)? == committed
+            pending
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 71, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let session = reopened.transaction { mut e => try startup(mut e) }?
+        let chat = text_chat(session)
+        let before = std.sys.Fs.read(path)?
+        assert (try reopened.apply_text(old, envelope)) is .Err(.StaleSession)
+        let fresh = reopened.transaction { mut e => try e.prepare_text(chat, ["one", "two"]) }?
+        assert reopened.apply_text(fresh, envelope)? == .Replay([5, 7])
+        let saved = reopened.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+        assert ids(saved) == [5, 7]
+        assert saved.items[0].text == "one" && saved.items[1].text == "two"
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "direct text batch rejects a different store owner with identical user, generation, chat and item IDs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let first = std.r#test.TempDir.with_prefix("vena-text-left-")?
+        defer std.r#test.TempDir.close_quiet(move first)
+        let second = std.r#test.TempDir.with_prefix("vena-text-right-")?
+        defer std.r#test.TempDir.close_quiet(move second)
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let a = LocalStore.open(first.path(), 21, key, .Create)?
+        defer LocalStore.release(move a)
+        let b = LocalStore.open(second.path(), 22, key, .Create)?
+        defer LocalStore.release(move b)
+        let left = a.transaction { mut e => try client_fixture(mut e) }?
+        let right = b.transaction { mut e => try client_fixture(mut e) }?
+        assert left.user_id == right.user_id && left.generation == right.generation
+        let alice = a.transaction { mut e => try e.prepare_text(text_chat(left), ["first"]) }?
+        let bob = b.transaction { mut e => try e.prepare_text(text_chat(right), ["second"]) }?
+        let one = item_batch(text_entry(10, "first"))
+        let two = item_batch(text_entry(10, "second"))
+        assert (try b.apply_text(alice, one)) is .Err(.StaleSession)
+        assert (try a.apply_text(bob, two)) is .Err(.StaleSession)
+        assert a.apply_text(alice, one)? == .Accepted([10])
+        assert b.apply_text(bob, two)? == .Accepted([10])
+        let local_a = a.transaction { mut e => try e.item(text_chat(left), 10) }?
+        let local_b = b.transaction { mut e => try e.item(text_chat(right), 10) }?
+        assert local_a.text == "first" && local_b.text == "second"
+    }
+}
+
+test "direct text batch recovers all or none across interrupted publication" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let entries = item_batch("${text_entry(7, "same")},${text_entry(8, "same")}")
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 77, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+                    let pending = store.transaction { mut e => try e.prepare_text(chat, ["same", "same"]) }?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let interrupted = try store.apply_text(pending, entries)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match interrupted {
+                        .Err(.StoreFailure) => {
+                            let page = store.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+                            assert page.items.is_empty()
+                        }
+                        .Err(.CommitUncertain) => {
+                            assert (try store.apply_text(pending, entries)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 77, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                let page = opened.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+                assert page.items.is_empty() || ids(page) == [7, 8]
+                let retry = opened.transaction { mut e => try e.prepare_text(chat, ["same", "same"]) }?
+                let outcome = opened.apply_text(retry, entries)?
+                if page.items.is_empty() { assert outcome == .Accepted([7, 8]) }
+                else { assert outcome == .Replay([7, 8]) }
+                let final_page = opened.transaction { mut e => try e.history(read_page(chat, .Last(3))) }?
+                assert ids(final_page) == [7, 8]
+            }
+        }
+        assert uncertain > 0
+    }
+}

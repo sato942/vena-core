@@ -1,0 +1,69 @@
+namespace vena_core
+
+/// A proposed first direct contact. Only the existing group is an
+/// authorized event scope. The receiver must still be live at approval.
+@derive(Eq)
+pub struct MemberInvitationReview {
+    priv owner: Receiver
+    priv source: LocalChat
+    priv proposed: LocalChat
+    priv member: MemberRecord
+    priv binding: MemberChatBinding
+    priv started: bool
+    priv roster_epoch: u64
+}
+
+pub fn MemberInvitationReview.group(review: MemberInvitationReview) -> LocalChat { review.source }
+pub fn MemberInvitationReview.contact(review: MemberInvitationReview) -> LocalChat { review.proposed }
+pub fn MemberInvitationReview.member_id(review: MemberInvitationReview) -> i64 { review.member.member_id }
+pub fn MemberInvitationReview.started(review: MemberInvitationReview) -> bool { review.started }
+
+priv fn new_member_invitation(engine: LocalEngine, owner: Receiver, result: std.json.DocNode, contact: LocalChat)
+    -> MemberInvitationReview fails { LocalError } {
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let .Some(node) = result.get("contact") else { fail .InvalidItem }
+    let .Some(peer) = result.get("member") else { fail .InvalidItem }
+    let group_id = contact_id_field(info, "groupId")?
+    let source = LocalChat { session: owner.session, target: .Group(group_id) }
+    let identity = group_writer_result(engine, owner.session, result)?
+    if result.len() != 5 || contact.target == .Direct(identity.user_contact_id) { fail .Unauthorized }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    if contact_id_field(actor, "memberContactId")? != identity.user_contact_id { fail .InvalidProfile }
+    let read = engine.prepare_metadata(source)?
+    match_group_info(read, info)?
+    let row = member_record(group_id, peer)?
+    let .Some(id) = row.contact_id else { fail .Unauthorized }
+    if contact.target != .Direct(id) || contact_id_field(peer, "memberContactProfileId")? != row.profile_id {
+        fail .Unauthorized
+    }
+    let prior = member_chat_authority(engine, source, row.member_id, false)?
+    if prior.contact_id is .Some(other) && other != id { fail .Unauthorized }
+    prior.contact_id = .Some(id)
+    if prior != row { fail .StaleSession }
+    let i = require_roster(engine, source)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if member_chat_entry(roster, row.member_id) is .Some(_) { fail .PendingWork }
+    let request = PendingMemberContact { group: read, member: row.clone(), direct: .Some(contact),
+        registered: false, before: .None, entry: .None, operation: .Inspect, text: "" }
+    let (_, entry) = member_chat_observation(request, node, contact)?
+    if !(entry.phase is .Received | .Started) { fail .InvalidItem }
+    member_chat_scope(engine.state, entry)?
+    let .Some(binding) = entry.direct else { fail .InvalidItem }
+    MemberInvitationReview { owner, source, proposed: contact, member: move row, binding: binding.clone(),
+        started: entry.phase == .Started, roster_epoch: roster.revision }
+}
+
+/// Approval initiates a fresh contact lookup. It neither registers the
+/// proposed direct chat nor starts a connection.
+pub fn LocalEngine.inspect_member_invitation(engine: LocalEngine, review: MemberInvitationReview, approved: LocalChat)
+    -> PendingMemberContact fails { LocalError } {
+    local_scope(engine, review.owner)?
+    if approved != review.proposed { fail .Unauthorized }
+    let request = member_plan(engine, review.source, review.member.member_id, .Inspect(approved), false)?
+    let row = request.member
+    if request.registered || request.entry is .Some(_) || request.group.roster_epoch <= review.roster_epoch ||
+        !same_member_identity(review.member, row) || row.connection_id != review.member.connection_id ||
+        row.updated_at < review.member.updated_at { fail .StaleSession }
+    request.origin = .Some(review.clone())
+    request
+}

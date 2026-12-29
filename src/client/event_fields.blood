@@ -1,0 +1,160 @@
+namespace vena_core
+
+// Keep command results out of the receive path. These are the top-level
+// fields on the pinned event channel, including three core-only signals.
+// Each route checks its required fields before a handler can see the event.
+priv fn event_fields(tag: str) -> Vec<str> fails { HistoryError } {
+    match tag {
+        "contactConnected" => ["contact", "userCustomProfile"]
+        "contactUpdated" => ["fromContact", "toContact"]
+        "contactDeletedByContact" | "contactSndReady" | "acceptingContactRequest" | "contactConnecting" => ["contact"]
+        "receivedContactRequest" => ["contactRequest", "chat_"]
+        "newMemberContactReceivedInv" => ["contact", "groupInfo", "member"]
+        "newChatItems" | "chatItemsStatusesUpdated" => ["chatItems"]
+        "chatItemReaction" => ["added", "reaction"]
+        "chatItemsDeleted" => ["chatItemDeletions", "byUser", "timed"]
+        "chatItemUpdated" => ["chatItem"]
+        "groupChatItemsDeleted" => ["groupInfo", "chatItemIDs", "byUser", "member_"]
+        "receivedGroupInvitation" => ["groupInfo", "contact", "fromMemberRole", "memberRole"]
+        "receivedGroupInvitationViaGroup" => ["groupInfo", "viaGroupInfo", "viaMember", "fromMemberRole", "memberRole"]
+        "userJoinedGroup" | "groupLinkConnecting" => ["groupInfo", "hostMember"]
+        "groupUpdated" => ["fromGroup", "toGroup", "member_", "msgSigned"]
+        "joinedGroupMember" => ["groupInfo", "member"]
+        "memberRole" => ["groupInfo", "byMember", "member", "fromRole", "toRole", "msgSigned"]
+        "deletedMember" => ["groupInfo", "byMember", "deletedMember", "withMessages", "msgSigned"]
+        "leftMember" | "groupDeleted" => ["groupInfo", "member", "msgSigned"]
+        "deletedMemberUser" => ["groupInfo", "member", "withMessages", "msgSigned"]
+        "connectedToGroupMember" => ["groupInfo", "member", "memberContact"]
+        "memberAcceptedByOther" => ["groupInfo", "acceptingMember", "member"]
+        "memberBlockedForAll" => ["groupInfo", "byMember", "member", "blocked", "msgSigned"]
+        "groupMemberUpdated" => ["groupInfo", "fromMember", "toMember"]
+        "groupLinkDataUpdated" => ["groupInfo", "groupLink", "groupRelays", "relaysChanged"]
+        "groupRelayUpdated" => ["groupInfo", "member", "groupRelay"]
+        "rcvFileDescrReady" => ["chatItem", "rcvFileTransfer", "rcvFileDescr"]
+        "rcvFileComplete" | "rcvFileAccepted" | "rcvFileStart" => ["chatItem"]
+        "rcvFileSndCancelled" => ["chatItem", "rcvFileTransfer"]
+        "rcvFileError" | "rcvFileWarning" => ["chatItem_", "rcvFileTransfer", "agentError"]
+        "sndFileError" | "sndFileWarning" => ["chatItem_", "fileTransferMeta", "errorMessage"]
+        "sndFileCompleteXFTP" => ["chatItem", "fileTransferMeta"]
+        "acceptingBusinessRequest" => ["groupInfo"]
+        "businessLinkConnecting" => ["groupInfo", "hostMember", "fromContact"]
+        "joinedGroupMemberConnecting" => ["groupInfo", "hostMember", "member"]
+        "hostConnected" | "hostDisconnected" => ["protocol", "transportHost"]
+        "subscriptionStatus" => ["server", "subscriptionStatus", "connections"]
+        "serviceRequest" => ["requestId", "signerKey", "requestData"]
+        "serviceReplySent" => ["connectionId"]
+        "remoteCtrlSessionCode" => ["remoteCtrl_", "sessionCode"]
+        "remoteCtrlStopped" => ["rcsState", "rcStopReason"]
+        "messageError" => ["severity", "errorMessage"]
+        "chatError" => ["chatError"]
+        "chatErrors" => ["chatErrors"]
+        "chatInfoUpdated" => ["chatInfo"]
+        "rcvFileProgressXFTP" => ["chatItem_", "rcvFileTransfer", "receivedSize", "totalSize"]
+        "sndFileProgressXFTP" => ["chatItem_", "fileTransferMeta", "sentSize", "totalSize"]
+        _ => fail .UnexpectedResult
+    }
+}
+
+pub fn ClientEvent.has_user(event: ClientEvent) -> bool { event_has_user(event.tag) }
+
+priv fn event_has_user(tag: str) -> bool {
+    match tag {
+        "hostConnected" | "hostDisconnected" | "subscriptionStatus" | "serviceReplySent" |
+        "remoteCtrlSessionCode" | "remoteCtrlStopped" | "chatError" | "chatErrors" => false
+        _ => true
+    }
+}
+
+priv fn event_tag(engine: LocalEngine, handle: Receiver, result: std.json.DocNode) -> str fails { HistoryError } {
+    let tag = discriminator(result)?
+    let keys = event_fields(tag)?
+    keys.push("type")
+    if event_has_user(tag) {
+        check_client_user(result, handle.session)?
+        metadata_user(engine, handle.session, result) catch { _ => fail .WrongUser }
+        keys.push("user")
+    }
+    only_fields(result, keys) catch { _ => fail .Malformed }
+    tag
+}
+
+priv fn event_list(result: std.json.DocNode, key: str) -> std.json.DocNode from { result } fails { HistoryError } {
+    let items = required(result, key)?
+    if !items.is_array() { fail .Malformed }
+    if items.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    items
+}
+
+priv fn event_flag(result: std.json.DocNode, key: str) fails { HistoryError } {
+    if required(result, key)?.as_bool() is .None { fail .Malformed }
+}
+
+priv fn event_text(result: std.json.DocNode, key: str) fails { HistoryError } {
+    if string_field(result, key)?.is_empty() { fail .Malformed }
+}
+
+priv fn event_error(item: std.json.DocNode) fails { HistoryError } {
+    if error_kind(item)? == .Other { fail .UnexpectedResult }
+}
+
+priv fn session_state_event(node: std.json.DocNode) fails { HistoryError } {
+    match discriminator(node)? {
+        "starting" | "searching" | "connecting" => {}
+        "pendingConfirmation" | "connected" => event_text(node, "sessionCode")?
+        _ => fail .UnexpectedResult
+    }
+}
+
+// Transport and remote-controller notices are inert observations. They
+// cannot authorize a pairing, select a user or create a conversation.
+priv fn system_event(tag: str, result: std.json.DocNode) fails { HistoryError } {
+    match tag {
+        "hostConnected" | "hostDisconnected" => {
+            event_text(result, "protocol")?
+            event_text(result, "transportHost")?
+        }
+        "subscriptionStatus" => {
+            event_text(result, "server")?
+            let status = required(result, "subscriptionStatus")?
+            match discriminator(status)? {
+                "active" | "pending" | "noSub" => {}
+                "removed" => { let _ = string_field(status, "subError")? }
+                _ => fail .UnexpectedResult
+            }
+            let connections = event_list(result, "connections")?
+            let list = connections.elems()
+            while list.next(connections) is .Some(id) {
+                let .Some(value) = id.as_str() else { fail .Malformed }
+                if value.is_empty() { fail .Malformed }
+            }
+        }
+        "remoteCtrlSessionCode" => {
+            event_text(result, "sessionCode")?
+            if result.get("remoteCtrl_") is .Some(info) {
+                let _ = number(info, "remoteCtrlId")?
+                let _ = string_field(info, "ctrlDeviceName")?
+                if info.get("sessionState") is .Some(state) { session_state_event(state)? }
+            }
+        }
+        "remoteCtrlStopped" => {
+            session_state_event(required(result, "rcsState")?)?
+            let reason = required(result, "rcStopReason")?
+            match discriminator(reason)? {
+                "disconnected" => {}
+                "discoveryFailed" | "connectionFailed" | "setupFailed" => event_error(required(reason, "chatError")?)?
+                _ => fail .UnexpectedResult
+            }
+        }
+        "messageError" => {
+            event_text(result, "severity")?
+            let _ = string_field(result, "errorMessage")?
+        }
+        "chatError" => event_error(required(result, "chatError")?)?
+        "chatErrors" => {
+            let list = event_list(result, "chatErrors")?
+            let entries = list.elems()
+            while entries.next(list) is .Some(error) { event_error(error)? }
+        }
+        _ => fail .UnexpectedResult
+    }
+}

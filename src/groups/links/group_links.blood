@@ -1,0 +1,122 @@
+namespace vena_core
+
+/// A response may contain private invitation material. Only the caller
+/// gets these strings. The persistent review uses digests instead.
+@derive(Eq)
+pub struct GroupLink {
+    pub contact_link_id: i64
+    pub group_link_id: str
+    pub link: ConnectionLink
+    pub short_data: bool
+    pub large_data: bool
+    pub role: GroupRole
+}
+
+pub fn GroupLink.preferred(link: GroupLink) -> str { link.link.preferred() }
+
+@derive(Copy, Eq)
+pub enum GroupLinkAction {
+    Inspect
+    Create { role: GroupRole }
+    SetRole { role: GroupRole }
+    Delete
+    SetShortLink
+}
+
+@derive(Copy, Eq)
+pub enum GroupLinkState {
+    Unknown
+    Missing
+    Available { role: GroupRole, short_data: bool, large_data: bool }
+    Refresh
+    ConfirmDeletion
+}
+
+pub struct PendingGroupLink {
+    priv read: MetadataRead
+    priv action: GroupLinkAction
+    priv prior: Option<StoredGroupLinks>
+}
+
+priv fn group_link_index(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let identity = group_writer(engine, chat.session)?
+    let _ = roster_authority(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.use_relays {
+        // Relay accounts can hold separate links. This path manages only
+        // the owner's link advertised by the reviewed channel profile.
+        let .Some(public) = data.public_group else { fail .Unavailable }
+        if public.kind != .Channel { fail .Unsupported }
+        if actor.role != .Owner { fail .Unauthorized }
+        public_identity(data, .Some(identity))?
+    } else {
+        if actor.role == .Relay { fail .Unsupported }
+        if data.group_profile is .None { fail .Unavailable }
+    }
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .Unavailable }
+    if contact_profile_id != identity.profile_id { fail .InvalidProfile }
+    i
+}
+
+priv fn reviewed_link_state(roster: StoredRoster, generation: u64) -> GroupLinkState {
+    let .Some(review) = roster.links else { return .Unknown }
+    if review.phase == .ConfirmDeletion { return .ConfirmDeletion }
+    if review.phase == .Refresh || review.generation != generation || review.roster_epoch != roster.revision {
+        return .Refresh
+    }
+    let .Some(current) = review.current else { return .Missing }
+    .Available { role: current.role, short_data: current.short_data, large_data: current.large_data }
+}
+
+pub fn LocalEngine.group_link_state(engine: LocalEngine, chat: LocalChat) -> GroupLinkState fails { LocalError } {
+    let i = group_link_index(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    reviewed_link_state(roster, chat.session.generation)
+}
+
+priv fn initial_link_role(role: GroupRole) -> str fails { LocalError } {
+    let value = role.argument()?
+    if rank(role) > rank(.Member) { fail .Unauthorized }
+    value
+}
+
+pub fn LocalEngine.prepare_group_link(engine: LocalEngine, chat: LocalChat, action: GroupLinkAction)
+    -> PendingGroupLink fails { LocalError } {
+    let i = group_link_index(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let state = reviewed_link_state(roster, chat.session.generation)
+    // The ordinary create-link command creates a direct invitation.
+    if actor.use_relays && action is .Create(_) { fail .Unsupported }
+    if action is .Create(role) | .SetRole(role) {
+        if rank(actor.role) < rank(.Admin) { fail .Unauthorized }
+        let _ = initial_link_role(role)?
+    }
+    if action != .Inspect {
+        if state is .ConfirmDeletion | .Refresh { fail .StaleSession }
+        if action is .Create(_) {
+            if state is .Available { .. } { fail .AlreadyExists }
+            if roster.links is .Some(old) && old.retired.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+        } else if !(state is .Available { .. }) { fail .Unavailable }
+    }
+    PendingGroupLink { read: move read, action, prior: roster.links.clone() }
+}
+
+pub fn PendingGroupLink.command(pending: PendingGroupLink, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let i = group_link_index(engine, pending.read.chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if roster.links != pending.prior { fail .StaleSession }
+    let target = pending.read.chat.target.command_arg()
+    match pending.action {
+        .Create(role) => "/_create link $target ${initial_link_role(role)?}"
+        .SetRole(role) => "/_set link role $target ${initial_link_role(role)?}"
+        .Delete => "/_delete link $target"
+        .Inspect => "/_get link $target"
+        .SetShortLink => "/_short link $target"
+    }
+}

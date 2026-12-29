@@ -1,0 +1,165 @@
+namespace vena_core
+
+/// The two ID lists preserve event order within each subset. Offers
+/// contains only newly recorded invitations, never approval or receipt.
+@derive(Eq)
+pub struct IncomingMessageResult {
+    pub inserted: Vec<i64>
+    pub replayed: Vec<i64>
+    pub offers: Vec<AttachmentId>
+}
+
+priv fn same_incoming_row(old: LocalItem, row: LocalItem) -> bool {
+    if old.direction != row.direction || old.content != row.content || old.forward_mentions != row.forward_mentions ||
+        old.item_ts != row.item_ts || old.created_at != row.created_at || old.text != row.text ||
+        old.has_link != row.has_link || old.shared_msg_id != row.shared_msg_id || old.user_mention != row.user_mention ||
+        old.forwarded != row.forwarded || old.forward_media != row.forward_media || old.received_quote != row.received_quote ||
+        old.link_preview != row.link_preview || old.group_preview_origin != row.group_preview_origin {
+        return false
+    }
+    // A replay cannot reverse a local read or replace an active clock.
+    if row.unread != (old.unread || old.viewed) { return false }
+    if row.timer is .Some(timer) {
+        let .Some(current) = old.timer else { return false }
+        if timer.ttl_seconds != current.ttl_seconds { return false }
+        return timer.delete_at == current.delete_at || (old.viewed && timer.delete_at is .None)
+    }
+    old.timer is .None
+}
+
+priv fn incoming_message(entry: ClientItem, limits: Option<AttachmentLimits>, previews: Map<i64, ReceivedLinkPreview>)
+    -> MessageRow fails { LocalError } {
+    if entry.item.record.get_view("file") is .Some(_) {
+        let .Some(allowed) = limits else { fail .Unsupported }
+        let (row, job) = project_attachment(entry, false, false, allowed, .None)?
+        return MessageRow { row, job: .Some(move job) }
+    }
+    let row = project_direct_content(entry, .None, .None, .Receive, .None, previews.lookup(entry.item.item_id))?
+    validate_local_item(entry.chat.target, row)?
+    if row.unread && row.timer is .Some(timer) && timer.delete_at is .Some(_) { fail .InvalidItem }
+    MessageRow { row, job: .None }
+}
+
+priv fn record_incoming_batch(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: Option<AttachmentLimits>) -> IncomingMessageResult fails { LocalError } {
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    record_message_event(mut engine, chat, event, limits)?
+}
+
+priv fn incoming_shared_key(row: LocalItem, shared: str) -> str {
+    if row.direction is .GroupReceived(member) { return "$member/$shared" }
+    if row.direction == .GroupSent { return "sent/$shared" }
+    if row.direction == .ChannelReceived { return "channel/$shared" }
+    shared.clone()
+}
+
+priv fn record_message_event(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: Option<AttachmentLimits>) -> IncomingMessageResult fails { LocalError } {
+    check_event_access(engine, event)?
+    if event.owner.session != chat.session { fail .InvalidReceiver }
+    let i = locate_chat(engine, chat)?
+    if event.tag != "newChatItems" { fail .Unsupported }
+    if event.items.is_empty() { fail .InvalidRequest }
+    if event.items.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    if chat.target is .Group(_) {
+        let .Some(allowed) = limits else { fail .Unsupported }
+        let group = incoming_group_rows(engine, chat, event, allowed)?
+        return install_observations(mut engine, chat, i, move group)?
+    }
+    let rows: Vec<MessageRow> = []
+    let previews = direct_link_previews(engine, chat, event, limits)?
+    // Always ingest the supplied records. A middleware view belongs only
+    // to dispatch and cannot replace an item in durable history.
+    for entry in event.items {
+        if entry.chat != chat { fail .Unauthorized }
+        let message = incoming_message(entry, limits, previews)?
+        rows.push(move message)
+    }
+    install_observations(mut engine, chat, i, move rows)?
+}
+
+priv fn install_observations(mut engine: LocalEngine, chat: LocalChat, i: u64, move rows: Vec<MessageRow>)
+    -> IncomingMessageResult fails { LocalError } {
+    let indexes: Map<i64, u64> = Map.new()
+    let shared: Map<str, i64> = Map.new()
+    let files: Map<i64, bool> = Map.new()
+    for j in 0..rows.len() {
+        let message = rows[j]
+        let row = message.row
+        if indexes.contains(row.item_id) { fail .InvalidItem }
+        if row.shared_msg_id is .Some(id) {
+            let key = incoming_shared_key(row, id)
+            if shared.contains(key) { fail .InvalidItem }
+            shared.insert(move key, row.item_id)
+        }
+        if message.job is .Some(job) {
+            if files.contains(job.file_id) { fail .InvalidItem }
+            files.insert(job.file_id, true)
+        }
+        indexes.insert(row.item_id, j)
+    }
+    let stored = engine.state.chats[i]
+    let seen: Map<i64, bool> = Map.new()
+    let bindings: Map<i64, PublicPost> = Map.new()
+    for old in stored.rows {
+        if shared.len() != 0 && old.direction is .DirectReceived | .GroupReceived(_) | .ChannelReceived | .GroupSent && old.shared_msg_id is .Some(id) &&
+            shared.lookup(incoming_shared_key(old, id)) is .Some(item_id) {
+            if item_id != old.item_id { fail .AlreadyExists }
+        }
+        if indexes.lookup(old.item_id) is .Some(index) {
+            let incoming = rows[index]
+            if incoming.row.public_post is .Some(post) {
+                let bound = old.clone()
+                if bound.public_post is .None {
+                    bound.public_post = .Some(post.clone())
+                    bindings.insert(old.item_id, post.clone())
+                }
+                if bound != incoming.row && (bound.public_post != incoming.row.public_post ||
+                    !receiving(old.direction) || !same_incoming_row(bound, incoming.row)) { fail .AlreadyExists }
+            } else if old.public_post is .Some(_) || !same_incoming_row(old, incoming.row) { fail .AlreadyExists }
+            if incoming.job is .Some(job) {
+                let j = transfer_index(stored, old.item_id) catch { _ => fail .AlreadyExists }
+                if !same_file_origin(stored.files[j], job) { fail .AlreadyExists }
+            }
+            seen.insert(old.item_id, true)
+        }
+    }
+    let result = IncomingMessageResult { inserted: [], replayed: [], offers: [] }
+    let fresh: Vec<LocalItem> = []
+    let jobs: Vec<FileTransfer> = []
+    for message in move rows {
+        let id = message.row.item_id
+        if seen.contains(id) {
+            result.replayed.push(id)
+        } else {
+            result.inserted.push(id)
+            if message.job is .Some(job) {
+                if receiving(message.row.direction) { result.offers.push(AttachmentId { item_id: id, file_id: job.file_id }) }
+                jobs.push(job.clone())
+            }
+            fresh.push(move message.row)
+        }
+    }
+    if !jobs.is_empty() {
+        let _ = insert_file_batch(mut engine, i, chat.session, move fresh, move jobs)?
+    } else if !fresh.is_empty() {
+        let _ = insert_rows(mut engine.state.chats[i], move fresh)?
+    }
+    // A legacy row gains evidence only after all fresh rows and jobs commit.
+    if bindings.len() != 0 {
+        for row in mut engine.state.chats[i].rows {
+            if bindings.lookup(row.item_id) is .Some(post) { row.public_post = .Some(post.clone()) }
+        }
+    }
+    result
+}
+
+pub fn LocalEngine.record_direct_messages(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult fails { LocalError } {
+    record_incoming_batch(mut engine, chat, event, .Some(limits))?
+}
+
+pub fn LocalStore.record_direct_messages(mut store: LocalStore, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_direct_messages(chat, event, limits) }?
+}

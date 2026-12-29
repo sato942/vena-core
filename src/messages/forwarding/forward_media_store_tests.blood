@@ -1,0 +1,154 @@
+namespace vena_core
+
+priv fn mixed_media_review(e: LocalEngine, pair: ForwardAccess) -> (ForwardAccess, PendingForward) fails { LocalError } {
+    let inputs: Vec<ForwardFileInput> = [forward_file_input(11, .Original("folder/demo.bin")), forward_file_input(12, .Unavailable)]
+    let a = e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT, inputs)?
+    let pending = approve_media(e, a, [11, 12, 8], missing_plan(3, "11,12,8", 1))?
+    (a, pending)
+}
+
+priv fn mixed_media_frame(partial: bool) -> str {
+    let one = forwarded_media(11, .File)
+    let two = image_fallback(32, 12)
+    if partial { return item_batch("$one,$two") }
+    item_batch("$one,$two,${first_forward()}")
+}
+
+priv fn check_mixed_media(e: LocalEngine, pair: ForwardAccess, partial: bool) fails { LocalError } {
+    assert e.file_jobs(pair.source)?.len() == 4
+    assert e.file_jobs(pair.destination)?.len() == 1
+    assert e.file_transfer(pair.destination, 31)?.file_id == 201
+    assert e.item(pair.destination, 31)?.forward_media == .Some(.File(201))
+    assert e.item(pair.destination, 32)?.forward_media == .Some(.Preview(file_digest(PREVIEW)))
+    if partial { assert (try e.item(pair.destination, 21)) is .Err(.UnknownItem) }
+    else { assert e.item(pair.destination, 21)?.text == "before" }
+}
+
+test "forward files migrate schema fourteen and reopen the mixed result without paths or raw previews" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-forward-media-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(937)
+        let _ = forward_media_fixture(mut e)?
+        e.state.version = 14
+        let legacy = before_forward_media(std.json.encode(e.state))
+        assert !legacy.contains("forward_media")
+        publish_snapshot(path, 937, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 937, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        let frame = mixed_media_frame(false)
+        let store = LocalStore.open(dir, 937, key, .Migrate)?
+        let (old, request) = {
+            errdefer LocalStore.release(move store)
+            let session = store.transaction { mut engine => try startup(mut engine) }?
+            let pair = fresh_forward_access(store.engine, session)?
+            let (a, p) = mixed_media_review(store.engine, pair)?
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_forward(a, p, 0, mixed_media_frame(true))? == .Incomplete { requested: 3, returned: 2 }
+            assert (try store.apply_forward(a, p, 0, frame.replace("chatItemId\":11", "chatItemId\":7"))) is .Err(.InvalidItem)
+            assert before == std.sys.Fs.read(path)?
+            assert store.apply_forward(a, p, 0, frame)? == .Accepted([31, 32, 21])
+            check_mixed_media(store.engine, pair, false)?
+            (a, p)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 937, key, .Existing)?
+        let (encoded, missing, malformed) = {
+            errdefer LocalStore.release(move opened)
+            let session = opened.transaction { mut engine => try startup(mut engine) }?
+            let pair = fresh_forward_access(opened.engine, session)?
+            check_mixed_media(opened.engine, pair, false)?
+            let (a, p) = mixed_media_review(opened.engine, pair)?
+            let saved = std.sys.Fs.read(path)?
+            assert (try opened.apply_forward(old, request, 0, frame)) is .Err(.StaleSession)
+            assert opened.apply_forward(a, p, 0, frame)? == .Replay([31, 32, 21])
+            assert saved == std.sys.Fs.read(path)?
+            let current = std.json.encode(opened.engine.state)
+            assert !current.contains("folder/") && !current.contains(PREVIEW)
+            let i = locate_chat(opened.engine, pair.destination)?
+            let orphan = opened.engine.state.clone()
+            orphan.chats[i].files.clear()
+            let invalid = opened.engine.state.clone()
+            for row in mut invalid.chats[i].rows {
+                if row.item_id == 32 { row.forward_media = .Some(.Preview("bad")) }
+            }
+            (current, std.json.encode(orphan), std.json.encode(invalid))
+        }
+        close_clean(move opened)?
+        for bad in [before_forward_media(encoded), missing, malformed, encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":14")] {
+            assert bad != encoded
+            publish_snapshot(path, 937, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 937, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "forward files interrupted complete and reconciled partial results recover rows and journal together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for mode in 0..4 {
+            let links = mode >= 2
+            let partial = mode % 2 == 1
+            let published: u64 = 0
+            let uncertain: u64 = 0
+            let frame = if links { mixed_link_frame(partial) } else { mixed_media_frame(partial) }
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 937, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let pair = if links { store.transaction { mut e => try mixed_link_sources(mut e) }? }
+                            else { store.transaction { mut e => try forward_media_fixture(mut e) }? }
+                        let (a, p) = if links { reviewed_link_files(store.engine, pair)? }
+                            else { mixed_media_review(store.engine, pair)? }
+                        let r = store.transaction { mut e => try e.begin_receive(pair.source.session) }?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let fault = if partial {
+                            let .Err(err) = try store.reconcile_forward(r, a, p, 0, frame, [STORE_EVENT]) else { fail LocalError.InvalidStore }
+                            err
+                        } else {
+                            let .Err(err) = try store.apply_forward(a, p, 0, frame) else { fail LocalError.InvalidStore }
+                            err
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.file_jobs(pair.destination)?.is_empty()
+                        let id: i64 = if links { 25 } else { 32 }
+                        assert (try store.engine.item(pair.destination, id)) is .Err(.UnknownItem)
+                        if fault == LocalError.CommitUncertain {
+                            uncertain += 1
+                            assert (try store.apply_forward(a, p, 0, frame)) is .Err(.CommitUncertain)
+                        } else { assert fault == LocalError.StoreFailure }
+                        store.end_receive(r)?
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 937, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let session = restored.transaction { mut e => try startup(mut e) }?
+                    let pair = fresh_forward_access(restored.engine, session)?
+                    let page = restored.transaction { mut e => try e.history(read_page(pair.destination, .Last(4))) }?
+                    assert restored.engine.file_jobs(pair.source)?.len() == 4
+                    if page.items.is_empty() {
+                        assert restored.engine.file_jobs(pair.destination)?.is_empty()
+                    } else {
+                        published += 1
+                        let n: u64 = if partial { 2 } else { 3 }
+                        assert page.items.len() == n
+                        if links { check_saved_link_copy(restored.engine, pair, partial)? }
+                        else { check_mixed_media(restored.engine, pair, partial)? }
+                    }
+                }
+            }
+            assert uncertain > 0 && published > 0 && published < 10
+        }
+    }
+}

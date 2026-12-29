@@ -1,0 +1,144 @@
+namespace vena_core
+
+priv fn peer_reaction(entry: str, emoji: str, add: bool, counts: str) -> str {
+    reaction_response(entry, emoji, add, counts).replace(r#""chatReaction":{"chatDir":{"type":"directSnd"}"#,
+        r#""chatReaction":{"chatDir":{"type":"directRcv"}"#)
+}
+
+test "media reactions use canonical local commands and preserve both directions for all four kinds" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let access = ReactionAccess { chat, enabled: true }
+    let own = reaction_count("🚀", true, 1)
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let sent = media_info_id(kind)
+        let incoming = linked_media(incoming_media_entry(sent + 10, sent + 100, kind), sent + 10)
+        let event = e.decode_event(r, item_batch(incoming))?
+        let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+        let entries = [original_direct_media(kind), incoming]
+        for offset in 0..entries.len() {
+            let id = if offset == 0 { sent } else { sent + 10 }
+            let source = entries[offset]
+            let jobs = e.file_jobs(chat)?
+            let original = e.item(chat, id)?
+            let pending = e.prepare_reaction(access, id, .Rocket, true)?
+            let line = pending.command(e, access)?
+            let token = r#"{"type": "emoji", "emoji": "\ud83d\ude80"}"#
+            assert line == "/_reaction @42 $id on $token"
+            let parsed = raw.prepare_reaction(e, access, line)?
+            let frame = reaction_response(source, "🚀", true, own)
+            let .Applied { item, sent_at } = e.apply_reaction(access, parsed, frame)? else { fail LocalError.InvalidItem }
+            assert item.reaction_revision == 1 && sent_at == 1000000
+            assert item.text == original.text && item.unread == original.unread && item.editable == original.editable
+            assert e.apply_reaction(access, pending, frame)? == .Replay { item: item.clone(), sent_at }
+            let change = e.review_received_reaction(r, chat, id, 0)?
+            let peer = peer_reaction(source, "🚀", true, reaction_count("🚀", true, 2))
+            let _ = e.decode_event(r, peer)?
+            assert e.item(chat, id)? == item
+            assert e.apply_received_reaction(change, 0, peer)? is .Applied { .. }
+            assert e.apply_received_reaction(change, 0, peer)? is .Replay { .. }
+            let remove = e.prepare_reaction(access, id, .Rocket, false)?
+            let off = reaction_response(source, "🚀", false, reaction_count("🚀", false, 1))
+            assert e.apply_reaction(access, remove, off)? is .Applied { .. }
+            let undo = e.review_received_reaction(r, chat, id, 0)?
+            assert e.apply_received_reaction(undo, 0, peer_reaction(source, "🚀", false, ""))? is .Applied { .. }
+            let expected = original.clone()
+            expected.reaction_revision = 4
+            expected.last_reaction_at = .Some(1000000)
+            assert e.item(chat, id)? == expected && e.file_jobs(chat)? == jobs
+            assert (try e.apply_received_reaction(change, 0, peer)) is .Err(.InvalidItem)
+        }
+        assert e.record_direct_messages(chat, event, FILE_LIMIT)?.offers.is_empty()
+        assert e.item(chat, sent + 10)?.reaction_revision == 4
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "media reactions reject mismatched files, changed bodies, expired raw leases and stale transfers" {
+    let e = LocalEngine.new()
+    let chat = sent_captions(mut e)?.source
+    let access = ReactionAccess { chat, enabled: true }
+    let r = e.begin_receive(chat.session)?
+    let typed = e.prepare_reaction(access, 13, .Smile, true)?
+    let line = typed.command(e, access)?
+    let raw = e.local_commands(r)?.prepare_reaction(e, access, line)?
+    let entry = original_direct_media(.Video)
+    let frame = reaction_response(entry, "😀", true, reaction_count("😀", true, 1))
+    let before = e.state.clone()
+    assert e.apply_reaction(access, typed, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_reaction(access, typed, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [frame.replace("fileId\":103", "fileId\":102"), frame.replace("folder/", "else/"),
+        frame.replace("demo.bin", "else.bin"), frame.replace("caption", "new"), frame.replace("file-13", "file-11"),
+        frame.replace(PREVIEW, "data:image/jpg;base64,/9j/"), frame.replace("duration\":20", "duration\":21"),
+        frame.replace("XFTP", "SMP"), frame.replace("sndStored", "sndComplete"), frame.replace("fileSize\":33", "fileSize\":34"),
+        frame.replace("fileName\":", "fileExpires\":42,\"fileName\":"), frame.replace("file\":", "missing\":"),
+        frame.replace("\"result\":", "\"remoteHostId\":1,\"result\":"), frame.replace("added\":true", "added\":true,\"other\":0"),
+        frame.replace("chatDir\":", "groupMemberId\":7,\"chatDir\":"), frame.replace("chatReaction\":", "other\":1,\"chatReaction\":")] {
+        assert bad != frame && (try e.apply_reaction(access, raw, bad)) is .Err(_)
+        assert e.state == before
+    }
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try raw.command(e, access)) is .Err(.InvalidReceiver)
+    assert (try e.apply_reaction(access, raw, frame)) is .Err(.InvalidReceiver)
+    assert typed.command(e, access)? == line
+    let edit = e.prepare_direct_caption(chat, 13, "after", .Video { preview: PREVIEW, seconds: 20 }, 0)?
+    let _ = e.apply_edit(edit, edit_envelope("chatItemUpdated", direct_caption_entry(.Video, "after", true)))?
+    assert (try e.apply_reaction(access, typed, frame)) is .Err(.InvalidItem)
+    let p = e.prepare_reaction(access, 11, .Smile, true)?
+    let peer = e.review_received_reaction(fresh, chat, 11, 0)?
+    assert e.observe_file(fresh, chat, 11, .Event, send_progress(9, 33).replace("fileId\":91", "fileId\":101"))?
+    assert (try p.command(e, access)) is .Err(.StaleSession)
+    assert (try e.apply_reaction(access, p, frame)) is .Err(.StaleSession)
+    assert (try e.apply_received_reaction(peer, 0, frame)) is .Err(.StaleSession)
+    let running = original_direct_media(.File).replace(r#""sndStored""#, r#""sndTransfer","sndProgress":9,"sndTotal":33"#)
+    let ok = reaction_response(running, "😀", true, reaction_count("😀", true, 1))
+    let current = e.prepare_reaction(access, 11, .Smile, true)?
+    assert (try e.apply_reaction(access, current, ok.replace("sndProgress\":9", "sndProgress\":10"))) is .Err(.InvalidItem)
+    assert e.apply_reaction(access, current, ok)? is .Applied { .. }
+    let _ = e.cancel_file(fresh, chat, 11)?
+    assert (try e.prepare_reaction(access, 11, .Smile, false)) is .Err(.PendingWork)
+    assert (try e.review_received_reaction(fresh, chat, 11, 0)) is .Err(.PendingWork)
+    e.end_receive(fresh)?
+    validate_state(e.state)?
+}
+
+test "media reactions use a copy's own shared identity and never write the original" {
+    for full in [true, false] {
+        let e = LocalEngine.new()
+        let pair = sent_captions(mut e)?
+        let chat = pair.destination
+        let a = ReactionAccess { chat, enabled: true }
+        let other = ReactionAccess { chat: pair.source, enabled: true }
+        let before = e.item(pair.source, 12)?
+        let original = e.file_transfer(pair.source, 12)?
+        let files = media_pair(e, pair, [12], full)?
+        let plan = if full { forward_plan(1, "12") } else { missing_plan(1, "12", 1) }
+        let p = approve_media(e, files, [12], plan)?
+        let entry = if full { forwarded_media(12, .Image) } else { info_fallback(12, .Image) }
+        let copy = linked_media(entry, 32)
+        let _ = e.apply_forward(files, p, 0, item_batch(copy))?
+        let jobs = e.file_jobs(chat)?
+        let local = e.prepare_reaction(a, 32, .Check, true)?
+        let frame = reaction_response(copy, "✅", true, reaction_count("✅", true, 1))
+        assert (try e.apply_reaction(other, local, frame)) is .Err(.Unauthorized)
+        for bad in [frame.replace("file-32", "file-12"), frame.replace("alias", "other"),
+            frame.replace(PREVIEW, "data:image/jpg;base64,/9j/"), frame.replace("chatItemId\":12", "chatItemId\":13")] {
+            assert bad != frame && (try e.apply_reaction(a, local, bad)) is .Err(_)
+        }
+        assert e.apply_reaction(a, local, frame)? is .Applied { .. }
+        assert e.file_jobs(chat)? == jobs && e.item(pair.source, 12)? == before && e.file_transfer(pair.source, 12)? == original
+        let r = e.begin_receive(chat.session)?
+        let review = e.review_received_reaction(r, chat, 32, 0)?
+        let mark = e.prepare_delete(chat, [32], .InternalMark, 0)?
+        assert e.apply_delete(mark, deletion_response(media_mark(copy)))? is .Applied(_)
+        assert (try e.review_received_reaction(r, chat, 32, 0)) is .Err(.InvalidItem)
+        assert (try e.prepare_reaction(a, 32, .Check, false)) is .Err(.InvalidItem)
+        assert (try e.apply_received_reaction(review, 0, peer_reaction(copy, "✅", true, reaction_count("✅", true, 2)))) is .Err(_)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

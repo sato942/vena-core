@@ -1,0 +1,177 @@
+namespace vena_core
+
+test "missing group link migrates recovered plain history without inventing a preview or revision zero" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-unseen-link-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let initial = LocalEngine.with_owner(943)
+        let (chat, r) = missing_group_setup(mut initial, info)?
+        let event = initial.decode_event(r, incoming_group_update(info, "first"))?
+        let pending = initial.prepare_missing_group_edit(chat, 7, event)?
+        assert initial.record_missing_group_edit(pending, missing_group_reply(info))? is .Success(.Inserted(_))
+        let first = initial.text_versions(chat, 7)?[0]
+        let old = initial.state.clone()
+        old.version = 27
+        let legacy = before_group_preview_origin(std.json.encode(old))
+        assert !legacy.contains("group_preview_origin")
+        publish_snapshot(path, 943, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 943, key, .Existing)? == LocalError.MigrationRequired
+        assert saved == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 943, key, .Migrate)?
+        let changed = {
+            errdefer LocalStore.release(move migrated)
+            let s = migrated.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = migrated.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert migrated.engine.state.version == LOCAL_SCHEMA && migrated.engine.item(group, 7)? == initial.item(chat, 7)?
+            assert migrated.engine.text_versions(group, 7)?[0] == first && first.link_preview is .None
+            let receiver = migrated.transaction { mut e => try e.begin_receive(s) }?
+            let change = migrated.engine.decode_event(receiver, group_change(converted_preview(info, "first")))?
+            assert migrated.record_group_edit(group, 7, change)? is .Updated(_)
+            migrated.end_receive(receiver)?
+            migrated.engine.item(group, 7)?
+        }
+        close_clean(move migrated)?
+        let reopened = LocalStore.open(dir, 943, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let s = reopened.transaction { mut e => try startup(mut e) }?
+        let group = roster_room(s)
+        let _ = reopened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+        assert reopened.engine.item(group, 7)? == changed && !changed.has_link && changed.original_unseen
+        let versions = reopened.engine.text_versions(group, 7)?
+        assert versions.len() == 2 && versions[0].link_preview is .Some(_) && versions[1] == first && first.revision == 1
+    }
+}
+
+test "missing group link reopens one stamped mention and preserves a local read across a fresh replay and later edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-unseen-room-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let base = revised_preview(info, "Seen", GROUP_UNKNOWN_PREVIEW, "@Local")
+            .replace("userMention\":false", "userMention\":true")
+        let entry = with_mentions(base, mention_key("Local", 3, "Local"), mention_part("Local", "@Local"))
+        let frame = group_change(entry)
+        let detail = recovered_group_detail(entry, displayed_version(12, "@Local"))
+        let first = LocalStore.open(dir, 941, key, .Create)?
+        let (stale, initial, history) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let pending = first.engine.prepare_missing_group_edit(chat, 10, event)?
+            let before = std.sys.Fs.read(path)?
+            assert (try first.record_missing_group_edit(pending, detail.replace("1.2500", "1.25"))) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == before
+            assert first.record_missing_group_edit(pending, detail)? is .Success(.Inserted(_))
+            assert first.engine.history(read_page(chat, .Initial(10)))?.stats.unread_mentions == 1
+            assert first.transaction { mut e => try e.mark_read(chat, [10]) }? == 1
+            first.end_receive(r)?
+            (pending, first.engine.item(chat, 10)?, first.engine.text_versions(chat, 10)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 941, key, .Existing)?
+        let edited = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.record_missing_group_edit(stale, detail)) is .Err(.InvalidReceiver)
+            let early = second.engine.decode_event(r, frame)?
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.engine.prepare_missing_group_edit(chat, 10, early)) is .Err(.Unavailable)
+            let event = second.engine.decode_event(r, frame)?
+            let read = second.engine.prepare_missing_group_edit(chat, 10, event)?
+            let before = std.sys.Fs.read(path)?
+            assert second.record_missing_group_edit(read, detail)? is .Success(.Replay(_))
+            assert second.engine.item(chat, 10)? == initial && initial.user_mention && initial.viewed && !initial.unread
+            assert second.engine.history(read_page(chat, .Initial(10)))?.stats.unread_mentions == 0
+            assert second.engine.text_versions(chat, 10)? == history && std.sys.Fs.read(path)? == before
+            let change = second.engine.decode_event(r, frame.replace("rcvNew", "rcvRead").replace("Seen", "Later"))?
+            assert second.record_group_edit(chat, 10, change)? is .Updated(_)
+            assert (try second.record_missing_group_edit(read, detail)) is .Err(.AlreadyExists)
+            second.end_receive(r)?
+            second.engine.item(chat, 10)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 941, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let _ = last.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert last.engine.item(chat, 10)? == edited && edited.link_preview != initial.link_preview
+            assert edited.original_unseen && edited.user_mention && edited.viewed && edited.edit_revision == 2
+            let versions = last.engine.text_versions(chat, 10)?
+            assert versions.len() == 2 && versions[1] == history[0] && versions[0].stamp is .None
+            let _ = last.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            assert (try last.engine.text_versions(chat, 10)) is .Err(_)
+        }
+        close_clean(move last)?
+        let retired = LocalStore.open(dir, 941, key, .Existing)?
+        close_clean(move retired)?
+    }
+}
+
+test "missing group link rejects a substituted first stamp changed projection or sender without rewriting the saved file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-unseen-link-proof-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let e = LocalEngine.with_owner(942)
+        let (chat, r) = missing_group_setup(mut e, info)?
+        let entry = revised_preview(info, "Latest", GROUP_UNKNOWN_PREVIEW)
+        let event = e.decode_event(r, group_change(entry))?
+        let read = e.prepare_missing_group_edit(chat, 10, event)?
+        let detail = preview_sequence(entry, link_version(14, "Previous"))
+        let _ = e.record_missing_group_edit(read, detail)?
+        let i = locate_chat(e, chat)?
+        let saved = std.json.encode(e.state)
+        let row = e.item(chat, 10)?
+        let .Some(binding) = row.group_preview_origin else { fail LocalError.InvalidItem }
+        let log = e.state.chats[i].edits[0].clone()
+        let changed = log.clone()
+        changed.prior[0].display_only = false
+        let forged = log.clone()
+        let .Some(stamp) = log.prior[0].stamp else { fail LocalError.InvalidItem }
+        forged.prior[0].stamp = .Some(VersionStamp {
+            version_id: 11, item_version_ts: stamp.item_version_ts, created_at: stamp.created_at
+        })
+        let missing = log.clone()
+        missing.prior[0].stamp = .None
+        let other = row.clone()
+        other.direction = .GroupReceived(18)
+        let record = std.json.encode(log)
+        for bad in [saved.replace(record, std.json.encode(forged)), saved.replace(record, std.json.encode(changed)),
+            saved.replace(record, std.json.encode(missing)), saved.replace(record, ""), saved.replace("Latest", "Wrong"),
+            saved.replace("Previous", "Other"), saved.replace(binding, file_digest("different")),
+            saved.replace("fake-10", "other"), saved.replace(std.json.encode(row), std.json.encode(other)),
+            saved.replace("original_unseen\":true", "original_unseen\":false"),
+            saved.replace("has_link\":true", "has_link\":false")] {
+            assert bad != saved
+            publish_snapshot(path, 942, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 942, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+        publish_snapshot(path, 942, key.expose_bytes(), saved)?
+        let restored = LocalStore.open(dir, 942, key, .Existing)?
+        defer LocalStore.release(move restored)
+        let s = restored.transaction { mut engine => try startup(mut engine) }?
+        let _ = restored.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+        assert restored.engine.text_versions(roster_room(s), 10)? == e.text_versions(chat, 10)?
+    }
+}

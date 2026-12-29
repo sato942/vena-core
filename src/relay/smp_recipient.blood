@@ -1,0 +1,171 @@
+namespace vena_core
+
+// Plaintext SMP transmissions are intermediate data inside the transport.
+// Nothing here opens a socket or accepts an unauthenticated reply as delivery.
+priv const SMP_PAYLOAD_LIMIT: u64 = SMP_BLOCK_BYTES - 18
+
+@derive(Eq)
+priv enum RecipientCommand {
+    Subscribe
+    Get
+    Ack { message_id: Vec<u8> }
+    Suspend
+    Delete
+}
+
+priv struct RecipientRequest {
+    version: u16
+    correlation: Vec<u8>
+    queue: Vec<u8>
+    command: RecipientCommand
+}
+
+priv fn validate_recipient(req: RecipientRequest) fails { SmpError } {
+    if req.version < SMP_RELAY_MIN || req.version > SMP_RELAY_MAX { fail .NoCommonVersion }
+    if req.correlation.len() != 24 { fail .InvalidBinding }
+    if req.queue.is_empty() || req.queue.len() > 255 { fail .InvalidQueue }
+    if req.command is .Ack(id) {
+        if id.len() < 24 || id.len() > 255 { fail .InvalidMessage }
+    }
+}
+
+/// The signed bytes start with the encoded session ID. The transmitted
+/// bytes omit it. These are regular client signatures without service auth.
+priv fn sign_recipient(req: RecipientRequest, finished: [u8], seed: std.crypto.Secret<[u8; 32]>) -> Vec<u8> fails { SmpError } {
+    validate_recipient(req)?
+    if finished.len != 32 { fail .InvalidBinding }
+    let signed = std.bytes.Bytes.new()
+    signed.push_byte(32)
+    signed.push_bytes(finished)
+    signed.push_byte(24)
+    signed.push_bytes(req.correlation)
+    signed.push_byte(req.queue.len().to_u8())
+    signed.push_bytes(req.queue)
+    match req.command {
+        .Subscribe => signed.push_str("SUB")
+        .Get => signed.push_str("GET")
+        .Ack(id) => {
+            signed.push_str("ACK ")
+            signed.push_byte(id.len().to_u8())
+            signed.push_bytes(id)
+        }
+        .Suspend => signed.push_str("OFF")
+        .Delete => signed.push_str("DEL")
+    }
+    signed_transmission(req.version, signed, seed)
+}
+
+priv fn signed_transmission(version: u16, signed: std.bytes.Bytes, seed: std.crypto.Secret<[u8; 32]>) -> Vec<u8> {
+    let signature = seed.ed25519_sign_bytes(signed.view_of())
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(64)
+    wire.push_bytes(signature)
+    if version >= 16 { wire.push_byte('0') }
+    wire.push_bytes(signed.view_range(33, signed.len()))
+    wire.into_vec()
+}
+
+/// One batch for the encrypted block path. Reserve two length bytes and
+/// sixteen bytes for the authentication tag before accepting a transmission.
+priv fn recipient_batch(transmissions: Vec<Vec<u8>>) -> Vec<u8> fails { SmpError } {
+    if transmissions.is_empty() { fail .Malformed }
+    if transmissions.len() > 255 { fail .LimitExceeded }
+    let block = std.bytes.Bytes.new()
+    block.push_byte(transmissions.len().to_u8())
+    for item in transmissions {
+        if item.is_empty() { fail .Malformed }
+        if item.len() > SMP_PAYLOAD_LIMIT - 3 || block.len() + 2 + item.len() > SMP_PAYLOAD_LIMIT { fail .LimitExceeded }
+        block.push_u16_be(item.len().to_u16())
+        block.push_bytes(item)
+    }
+    block.into_vec()
+}
+
+@derive(Eq)
+priv enum RecipientReply {
+    Ok
+    Message { message_id: Vec<u8>, encrypted: Vec<u8> }
+    Error
+    End
+    Deleted
+}
+
+priv struct BrokerTransmission {
+    correlation: Vec<u8>
+    queue: Vec<u8>
+    reply: RecipientReply
+}
+
+priv fn smp_short(mut reader: std.bytes.Reader) -> Vec<u8> fails { SmpError } {
+    let .Some(n) = reader.u8() else { fail .Malformed }
+    let .Some(s) = reader.take(n.to_u64()) else { fail .Malformed }
+    s.to_vec()
+}
+
+priv struct BrokerEnvelope {
+    correlation: Vec<u8>
+    queue: Vec<u8>
+    command: Vec<u8>
+}
+
+priv fn broker_envelope(bytes: [u8]) -> BrokerEnvelope fails { SmpError } {
+    if bytes.len > SMP_PAYLOAD_LIMIT - 3 { fail .LimitExceeded }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(auth_size) = reader.u8() else { fail .Malformed }
+    if auth_size != 0 { fail .UnexpectedAuth }
+    let correlation = smp_short(mut reader)?
+    let queue = smp_short(mut reader)?
+    let remaining = reader.remaining()
+    let .Some(command) = reader.take(remaining) else { fail .Malformed }
+    BrokerEnvelope { correlation, queue, command: command.to_vec() }
+}
+
+priv fn parse_broker_item(bytes: [u8]) -> BrokerTransmission fails { SmpError } {
+    let BrokerEnvelope { correlation, queue, command: data } = broker_envelope(bytes)?
+    let command = data.view_of()
+    let reply = if std.crypto.ct_eq(command, "OK") { RecipientReply.Ok }
+    else if std.crypto.ct_eq(command, "END") { RecipientReply.End }
+    else if std.crypto.ct_eq(command, "DELD") { RecipientReply.Deleted }
+    else if command.len > 4 && std.crypto.ct_eq(command[0..4], "ERR ") {
+        RecipientReply.Error
+    } else if command.len > 4 && std.crypto.ct_eq(command[0..4], "MSG ") {
+        let body = std.bytes.Reader.new(command[4..command.len])
+        let message_id = smp_short(mut body)?
+        if message_id.len() < 24 || body.remaining() == 0 { fail .InvalidMessage }
+        let n = body.remaining()
+        let .Some(data) = body.take(n) else { fail .Malformed }
+        RecipientReply.Message { message_id, encrypted: data.to_vec() }
+    } else { fail .UnsupportedReply }
+    if queue.is_empty() && reply != .Error { fail .InvalidQueue }
+    BrokerTransmission { correlation, queue, reply }
+}
+
+/// Reject a malformed batch as a unit before any consumer can see a prefix.
+priv fn parse_recipient_batch(payload: [u8]) -> Vec<BrokerTransmission> fails { SmpError } {
+    if payload.len > SMP_PAYLOAD_LIMIT { fail .LimitExceeded }
+    let cursor = std.bytes.Reader.new(payload)
+    let .Some(count) = cursor.u8() else { fail .Malformed }
+    if count == 0 { fail .Malformed }
+    let items: Vec<BrokerTransmission> = []
+    for _ in 0..count.to_u64() {
+        let bytes = smp_large(mut cursor)?
+        items.push(parse_broker_item(bytes)?)
+    }
+    if !cursor.is_empty() { fail .Malformed }
+    items
+}
+
+/// A matching ACK response can carry the next encrypted message. Its caller
+/// must durably retain that message before retiring the previous receipt.
+priv fn recipient_response(req: RecipientRequest, incoming: BrokerTransmission) -> RecipientReply fails { SmpError } {
+    validate_recipient(req)?
+    if req.correlation != incoming.correlation || req.queue != incoming.queue { fail .UnrelatedReply }
+    match incoming.reply {
+        .Ok | .Error => incoming.reply.clone()
+        .Message { .. } => match req.command {
+            .Subscribe | .Get | .Ack(_) => incoming.reply.clone()
+            .Suspend | .Delete => fail .UnsupportedReply
+        }
+        .End | .Deleted => fail .UnrelatedReply
+    }
+}

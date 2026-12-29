@@ -1,0 +1,85 @@
+namespace vena_core
+
+/// The basic profile accepted by this projection. Omission asks the
+/// controller to supply the profile, including the new display name.
+@derive(Eq)
+pub struct NewUserProfile {
+    pub display_name: str
+    pub full_name: str
+}
+
+pub struct PendingUserCreation {
+    priv directory: UserDirectory
+    priv profile: Option<NewUserProfile>
+}
+
+priv fn creation_ready(engine: LocalEngine, read: UserRead) fails { LocalError } {
+    check_user_read(engine, read)?
+    if engine.running is .Some(_) { fail .AlreadyRunning }
+    if read.registered.len() >= 32 { fail .LimitExceeded }
+    let _ = next_epoch(read.generation)?
+}
+
+pub fn LocalEngine.prepare_user_creation(engine: LocalEngine, directory: UserDirectory, profile: Option<NewUserProfile>)
+    -> PendingUserCreation fails { LocalError } {
+    creation_ready(engine, directory.read)?
+    if profile is .Some(value) {
+        if value.display_name.is_empty() { fail .InvalidRequest }
+        if value.display_name.len() > 4096 || value.full_name.len() > 4096 { fail .LimitExceeded }
+        for entry in directory.entries {
+            if entry is .Visible { user, .. } && user.display_name == value.display_name { fail .AlreadyExists }
+        }
+    }
+    PendingUserCreation { directory: directory.clone(), profile: profile.clone() }
+}
+
+/// Match the Python helper defaults and insertion order. No random profile
+/// generation, preset contacts, note folders or servers are created here.
+pub fn PendingUserCreation.command(pending: PendingUserCreation, engine: LocalEngine) -> str fails { LocalError } {
+    creation_ready(engine, pending.directory.read)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"/_create user {"pastTimestamp": false, "userChatRelay": false, "clientService": false"#)
+    if pending.profile is .Some(profile) {
+        let options = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+        out.push_str(r#", "profile": {"displayName": "#)
+        std.json.push_str_with(mut out, profile.display_name, options)
+        out.push_str(r#", "fullName": "#)
+        std.json.push_str_with(mut out, profile.full_name, options)
+        out.push_str("}")
+    }
+    out.push_str("}")
+    out.to_str() catch { _ => fail .InvalidRequest }
+}
+
+pub fn LocalEngine.apply_user_creation(mut engine: LocalEngine, pending: PendingUserCreation, envelope: str)
+    -> ActivationResult fails { LocalError } {
+    creation_ready(engine, pending.directory.read)?
+    match active_user_response(pending.directory.read, .None, false, envelope)? {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Absent => fail .InvalidProfile
+        .Active(user) => {
+            if user.hidden || user.chat_relay || user.client_service || user.display_name.is_empty() ||
+                user.active_order != next_active_order(pending.directory) ||
+                user.display_name != user.local_display_name || !user.local_alias.is_empty() { fail .InvalidProfile }
+            if pending.profile is .Some(profile) {
+                if profile.display_name != user.display_name || profile.full_name != user.full_name { fail .InvalidProfile }
+            }
+            for old in pending.directory.identities {
+                if identity_collision(old, user.identity) { fail .InvalidProfile }
+            }
+            for entry in pending.directory.entries {
+                if entry is .Visible { user: old, .. } && old.display_name == user.display_name { fail .AlreadyExists }
+            }
+            let fresh = next_observation(engine.state, user, envelope)?
+            let session = engine.create_profile(user.identity.user_id)?
+            save_observation(mut engine.state, move fresh)
+            .Activated { session, user }
+        }
+    }
+}
+
+pub fn LocalStore.apply_user_creation(mut store: LocalStore, pending: PendingUserCreation, envelope: str)
+    -> ActivationResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_user_creation(pending, envelope) }?
+}

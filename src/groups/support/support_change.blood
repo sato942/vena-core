@@ -1,0 +1,175 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum SupportAction { MarkRead, Delete }
+
+pub struct PendingSupportChange {
+    priv read: MetadataRead
+    priv chat: LocalChat
+    priv action: SupportAction
+    priv history: str
+}
+
+@derive(Eq)
+pub struct SupportChange {
+    pub chat: LocalChat
+    pub action: SupportAction
+    pub changed_rows: u64
+    pub summary: Option<SupportSummary>
+    pub members_require_attention: i64
+}
+
+// A whole-thread reply has no item IDs. Preserve local arrivals, edits
+// and file progress by rejecting the response after any observed change.
+priv fn support_history_key(stored: StoredChat, action: SupportAction) -> str fails { LocalError } {
+    if stored.rows.len() > MAX_HISTORY_COUNT || stored.files.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    if action == .Delete && !stored.queue.is_empty() { fail .PendingWork }
+    let bytes: u64 = 0
+    let keys: Vec<str> = []
+    for row in stored.rows {
+        let text = std.json.encode(row)
+        bytes += text.len()
+        if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+        keys.push(file_digest(text))
+    }
+    keys.push(std.json.encode(stored.attention))
+    for file in stored.files {
+        if action == .Delete && !terminal_file(file.phase) { fail .PendingWork }
+        let text = std.json.encode(file)
+        bytes += text.len()
+        if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+        keys.push(file_digest(text))
+    }
+    if action == .Delete && stored.retired_files.len() + stored.files.len() > MAX_CHAT_ROWS { fail .LimitExceeded }
+    file_digest(std.json.encode(keys))
+}
+
+pub fn LocalEngine.prepare_support_change(engine: LocalEngine, chat: LocalChat, action: SupportAction)
+    -> PendingSupportChange fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let .Some(index) = support_index(engine, chat)? else { fail .Unavailable }
+    let group = engine.support[index].group
+    let _ = support_group_index(engine, group)?
+    if action == .Delete {
+        let .MemberSupport { member_id, .. } = chat.target else { fail .Unauthorized }
+        if member_state(engine.saved_member(group, member_id)?.status) != .Current { fail .Unauthorized }
+    }
+    if engine.support_summary(chat)? is .None { fail .Unavailable }
+    PendingSupportChange {
+        read: engine.prepare_metadata(group)?, chat, action, history: support_history_key(engine.state.chats[i], action)?
+    }
+}
+
+pub fn PendingSupportChange.command(pending: PendingSupportChange, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let i = locate_chat(engine, pending.chat)?
+    if support_history_key(engine.state.chats[i], pending.action)? != pending.history { fail .StaleSession }
+    if pending.action == .MarkRead { return "/_read chat ${pending.chat.target.command_arg()}" }
+    let .MemberSupport { group_id, member_id } = pending.chat.target else { fail .Unauthorized }
+    "/_delete member chat #$group_id $member_id"
+}
+
+pub fn LocalCommands.prepare_support_change(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    action: SupportAction, text: str) -> PendingSupportChange fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    if commands.owner.session != chat.session { fail .StaleSession }
+    if text.len() > 128 { fail .LimitExceeded }
+    let pending = engine.prepare_support_change(chat, action)?
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+priv fn checked_support_change(engine: LocalEngine, pending: PendingSupportChange, result: std.json.DocNode)
+    -> SupportChange fails { LocalError } {
+    let chat = pending.chat
+    let group = pending.read.chat
+    let review = engine.support[support_group_index(engine, group)?]
+    let .Some(attention) = review.attention else { fail .Unavailable }
+    let .Some(prior) = engine.support_summary(chat)? else { fail .Unavailable }
+    let .Some(member) = result.get("member") else { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    if result.len() != 4 { fail .InvalidItem }
+    let summary: Option<SupportSummary> = .None
+    if pending.action == .MarkRead {
+        summary = .Some(SupportSummary {
+            chat_ts: prior.chat_ts, unread: 0, member_attention: 0, mentions: 0, last_from_member: prior.last_from_member
+        })
+    }
+    if support_summary_field(member)? != summary { fail .InvalidItem }
+    let expected = attention
+    let own = review.own
+    if chat.target is .MemberSupport { group_id, member_id } {
+        let saved = engine.saved_member(group, member_id)?
+        let observed = member_record(group_id, member)?
+        if observed.updated_at < saved.updated_at { fail .StaleSession }
+        observed.updated_at = saved.updated_at
+        if observed != saved { fail .StaleSession }
+        // A pending member still requires attention after reading.
+        if member_state(saved.status) == .Current && (prior.member_attention > 0 || prior.mentions > 0) && expected > 0 {
+            expected -= 1
+        }
+    } else {
+        if pending.action != .MarkRead || !same_fields(member.to_value(), actor.to_value()) { fail .Unauthorized }
+        own = summary
+    }
+    support_result_group(engine, pending.read, result, own, .Some(expected))?
+    SupportChange { chat, action: pending.action, changed_rows: 0, summary, members_require_attention: expected }
+}
+
+/// A lost reply cannot confirm a deletion or a read. Revoke only the
+/// original membership review, even if more local messages have arrived.
+pub fn LocalEngine.mark_support_change_uncertain(mut engine: LocalEngine, pending: PendingSupportChange)
+    fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let i = require_roster(engine, pending.read.chat)?
+    invalidate_roster(mut engine.state.chats[i])?
+}
+
+pub fn LocalEngine.apply_support_change(mut engine: LocalEngine, pending: PendingSupportChange, envelope: str)
+    -> ConnectionResult<SupportChange> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let i = locate_chat(engine, pending.chat)?
+    let j = require_roster(engine, pending.read.chat)?
+    let _ = next_epoch(roster_revision(engine.state.chats[j]))?
+    let doc = direct_document(envelope)?
+    check_group_envelope(engine, pending.chat.session, doc.root())?
+    let tag = if pending.action == .MarkRead { "memberSupportChatRead" } else { "memberSupportChatDeleted" }
+    let result = direct_result(doc.root(), pending.chat.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            invalidate_roster(mut engine.state.chats[j])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            invalidate_roster(mut engine.state.chats[j])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let report = checked_support_change(engine, pending, result)?
+    if pending.action == .Delete {
+        report.changed_rows = engine.state.chats[i].rows.len()
+        engine.clear_history(pending.chat)?
+    } else {
+        for row in mut engine.state.chats[i].rows {
+            if row.unread {
+                row.unread = false
+                row.viewed = true
+                report.changed_rows += 1
+            }
+        }
+        if engine.state.chats[i].attention is .Some(_) { engine.state.chats[i].attention = .Some(0) }
+    }
+    invalidate_roster(mut engine.state.chats[j])?
+    .Success(report)
+}
+
+pub fn LocalStore.apply_support_change(mut store: LocalStore, pending: PendingSupportChange, envelope: str)
+    -> ConnectionResult<SupportChange> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_support_change(pending, envelope) }?
+}
+
+pub fn LocalStore.mark_support_change_uncertain(mut store: LocalStore, pending: PendingSupportChange)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_support_change_uncertain(pending) }?
+}

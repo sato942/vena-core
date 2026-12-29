@@ -1,0 +1,113 @@
+namespace vena_core
+
+/// Opaque context for the decision. Identical choice lists can describe
+/// different contacts, snapshots, permissions, paths or expiry policies.
+@derive(Eq)
+pub struct ForwardPlanBinding {
+    priv access: ForwardAccess
+    priv rows: Vec<str>
+    priv ttl: Option<i64>
+    priv history: Option<ForwardHistory>
+}
+
+// The core reports only the first problem by constructor order. Preserve
+// all observations on individual rows, including lower priority problems.
+priv fn expected_confirmation(items: Vec<ForwardChoice>) -> Option<ForwardConfirmation> {
+    let invitations: Vec<i64> = []
+    let progress: u64 = 0
+    let failed: u64 = 0
+    let missing: u64 = 0
+    for choice in items {
+        match choice.problem {
+            .None => {}
+            .Some(.NotAccepted) => { if choice.file_id is .Some(id) { invitations.push(id) } }
+            .Some(.InProgress) => { progress += 1 }
+            .Some(.Failed) => { failed += 1 }
+            .Some(.Missing) => { missing += 1 }
+        }
+    }
+    if !invitations.is_empty() { return .Some(.FilesNotAccepted(move invitations)) }
+    if progress > 0 { return .Some(.FilesInProgress(progress)) }
+    if failed > 0 { return .Some(.FilesFailed(failed)) }
+    if missing > 0 { return .Some(.FilesMissing(missing)) }
+    .None
+}
+
+priv fn reported_confirmation(node: std.json.DocNode) -> ForwardConfirmation fails { LocalError } {
+    if node.len() != 2 { fail .InvalidItem }
+    let tag = contact_string(node, "type")?
+    if tag == "filesNotAccepted" {
+        let .Some(list) = node.get("fileIds") else { fail .InvalidItem }
+        if !list.is_array() || list.len() == 0 || list.len() > MAX_TEXT_BATCH_SIZE { fail .InvalidItem }
+        let ids: Vec<i64> = []
+        let entries = list.elems()
+        while entries.next(list) is .Some(value) {
+            let .Some(id) = value.as_i64() else { fail .InvalidItem }
+            if id < 0 || ids.contains(id) { fail .InvalidItem }
+            ids.push(id)
+        }
+        return .FilesNotAccepted(move ids)
+    }
+    let .Some(value) = node.get("filesCount") else { fail .InvalidItem }
+    let .Some(count) = value.as_u64() else { fail .InvalidItem }
+    if count == 0 || count > MAX_TEXT_BATCH_SIZE { fail .InvalidItem }
+    match tag {
+        "filesInProgress" => .FilesInProgress(count)
+        "filesFailed" => .FilesFailed(count)
+        "filesMissing" => .FilesMissing(count)
+        _ => fail .Unsupported
+    }
+}
+
+priv fn file_forward_plan(pending: PendingForward, eligible: Vec<i64>, node: Option<std.json.DocNode>)
+    -> DirectForwardPlan fails { LocalError } {
+    let items: Vec<ForwardChoice> = []
+    let rows: Vec<str> = []
+    for row in pending.reviewed {
+        rows.push(file_digest(std.json.encode(row)))
+        let choice = forward_file_choice(pending.access, row)?
+        if eligible.contains(row.item_id) {
+            if choice.disposition == .Skip { fail .InvalidItem }
+        } else if choice.disposition != .Skip {
+            // A source omitted before content planning does not contribute
+            // to the controller's confirmation. Never send it implicitly.
+            choice.disposition = .Skip
+            choice.problem = .None
+        }
+        items.push(choice)
+    }
+    let confirmation: Option<ForwardConfirmation> = .None
+    if node is .Some(field) { confirmation = .Some(reported_confirmation(field)?) }
+    if confirmation != expected_confirmation(items) { fail .InvalidItem }
+    let binding = ForwardPlanBinding { access: pending.access.clone(), rows, ttl: pending.ttl, history: pending.history }
+    .Files { items: move items, confirmation, binding }
+}
+
+/// Explicit approval binds the whole displayed plan to its supplied
+/// response. A changed subset or warning requires another decision.
+pub fn LocalEngine.approve_file_forward(engine: LocalEngine, access: ForwardAccess, pending: PendingForward,
+    now_us: i64, envelope: str, approved: DirectForwardPlan) -> PendingForward fails { LocalError } {
+    let .Files { items, .. } = approved else { fail .InvalidRequest }
+    if engine.decode_forward_plan(access, pending, now_us, envelope)? != approved { fail .StaleSession }
+    let reviewed: Vec<LocalItem> = []
+    let ids = ""
+    for i in 0..items.len() {
+        if items[i].disposition == .Skip { continue }
+        if !ids.is_empty() { ids.push(",") }
+        ids.push("${items[i].item_id}")
+        reviewed.push(pending.reviewed[i].clone())
+    }
+    if reviewed.is_empty() { fail .Unavailable }
+    PendingForward { access: access.clone(), reviewed, ttl: pending.ttl, ids, approved: true,
+        raw_owner: pending.raw_owner, history: pending.history }
+}
+
+pub fn LocalCommands.approve_file_forward(commands: LocalCommands, engine: LocalEngine, access: ForwardAccess,
+    pending: PendingForward, now_us: i64, envelope: str, approved: DirectForwardPlan, text: str)
+    -> PendingForward fails { LocalError } {
+    let _ = raw_chat_body(commands, engine, access.destination, text, "/_forward ", 24576)?
+    let request = engine.approve_file_forward(access, pending, now_us, envelope, approved)?
+    request.raw_owner = .Some(commands.owner)
+    if request.command(engine, access, now_us)? != text { fail .InvalidRequest }
+    request
+}

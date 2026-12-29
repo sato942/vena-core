@@ -1,0 +1,73 @@
+namespace vena_core
+
+test "group profile interruption publishes a whole creation or a whole update with the roster refresh" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let before_info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let after_info = owned_group(GROUP_RICH, "مجموعة ٢", false)?
+        let next = GroupProfile.parse(GROUP_RICH)?
+        let created = group_created_frame(after_info)
+        let changed = group_update_frame(before_info, after_info, true)
+        for update in [false, true] {
+            let uncertain: u64 = 0
+            let committed: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 874, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let s = store.transaction { mut e => try profile_setup(mut e) }?
+                        if update { store.transaction { mut e => try own_group(mut e, s, before_info) }? }
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = if update {
+                            let pending = store.engine.prepare_group_profile(roster_room(s), next)?
+                            try store.apply_group_profile(pending, changed)
+                        } else {
+                            let pending = store.engine.prepare_group_creation(s, next, false)?
+                            try store.apply_group_creation(pending, created)
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                assert (try store.transaction { mut e => try e.start(s, StartOptions {}) }) is .Err(.CommitUncertain)
+                                uncertain += 1
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        if update { assert store.engine.saved_roster(roster_room(s))?.revision == 1 }
+                        else { assert (try store.engine.chat_metadata(roster_room(s))) is .Err(.Unauthorized) }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 874, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let session = restored.transaction { mut e => try startup(mut e) }?
+                    let room = roster_room(session)
+                    if restored.engine.state.chats.is_empty() {
+                        assert !update
+                        continue
+                    }
+                    let .Some(data) = restored.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+                    if update && data.revision == 1 {
+                        assert data.group_profile == .Some(GroupProfile.parse(GROUP_SIMPLE)?)
+                        assert restored.engine.saved_roster(room)?.revision == 1
+                        assert data.invitation is .Some(.Group { direct_messages: .None, .. })
+                    } else {
+                        committed += 1
+                        assert data.revision == (if update { 2 } else { 1 })
+                        assert data.group_profile == .Some(next.clone())
+                        assert data.invitation is .Some(.Group { direct_messages: .Some(.Author), .. })
+                        assert (try restored.engine.saved_roster(room)) is .Err(_)
+                        assert restored.record_roster(restored.engine.prepare_roster(room)?, owned_roster_frame(after_info))? == .Applied
+                    }
+                }
+            }
+            assert uncertain > 0 && committed > 0 && committed < 10
+        }
+    }
+}

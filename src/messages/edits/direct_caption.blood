@@ -1,0 +1,84 @@
+namespace vena_core
+
+// The job identifies an original direct attachment. Copies and their
+// reduced previews have separate attribution and original-read rules.
+priv fn direct_caption_item(row: LocalItem) -> bool {
+    (row.direction is .DirectSent | .DirectReceived) && row.forwarded is .None && row.forward_media is .None &&
+        row.content is .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)
+}
+
+priv fn caption_job(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> FileTransfer fails { LocalError } {
+    if !(chat.target is .Direct(_)) || !direct_caption_item(row) { fail .Unsupported }
+    let job = engine.file_transfer(chat, row.item_id) catch { _ => fail .Unsupported }
+    validate_transfer(job, row)?
+    if job.cancel_pending || job.phase == .Requested { fail .PendingWork }
+    job
+}
+
+priv fn caption_transfer(engine: LocalEngine, chat: LocalChat, row: LocalItem)
+    -> Option<FileTransfer> fails { LocalError } {
+    let file: Option<FileTransfer> = .None
+    if row.caption_media is .None { file = .Some(caption_job(engine, chat, row)?) }
+    else if find_transfer(engine.state.chats[locate_chat(engine, chat)?], row.item_id) is .Some(_) { fail .InvalidItem }
+    review_caption_origin(engine, chat, row, file)?
+    file
+}
+
+priv fn check_caption_review(engine: LocalEngine, chat: LocalChat, row: LocalItem, file: Option<FileTransfer>,
+    revision: Option<u64>) fails { LocalError } {
+    let index = locate_chat(engine, chat)?
+    if revision != .Some(metadata_revision(engine.state.chats[index])) ||
+        file != caption_transfer(engine, chat, row)? { fail .StaleSession }
+}
+
+/// Replace only the caption on a sent direct attachment. Supply the
+/// existing preview and duration, never a file source or a new transfer.
+/// Use command_at to recheck the edit and expiry deadlines at submission.
+pub fn LocalEngine.prepare_direct_caption(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
+    content: AttachmentContent, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    let row = engine.item(chat, id)?
+    if !(chat.target is .Direct(_)) || !direct_caption_item(row) { fail .Unsupported }
+    if row.direction != .DirectSent || !row.editable || row.shared_msg_id is .None || row.deleted_at is .Some(_) { fail .Unauthorized }
+    check_edit_time(row, now_us)?
+    let index = locate_chat(engine, chat)?
+    check_direct_media(engine, chat, index, row.content == .Some(.Voice))?
+    let job = caption_job(engine, chat, row)?
+    let pending = caption_edit(engine, chat, move row, .Some(move job), caption, content, [])?
+    pending.requires_clock = true
+    pending.contact_revision = .Some(metadata_revision(engine.state.chats[index]))
+    pending
+}
+
+/// Capture the exact received item and any transfer for one ordered
+/// update. No download, read marker, timer activation or deletion follows.
+pub fn LocalEngine.review_received_caption(engine: LocalEngine, receiver: Receiver, chat: LocalChat, id: i64,
+    now_us: i64) -> ReceivedChange fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    let row = engine.item(chat, id)?
+    if !direct_caption_item(row) { fail .Unsupported }
+    if row.direction != .DirectReceived || row.shared_msg_id is .None || row.deleted_at is .Some(_) { fail .Unauthorized }
+    let index = locate_chat(engine, chat)?
+    let file = caption_transfer(engine, chat, row)?
+    let change = ReceivedChange {
+        receiver, chat, original: move row, file: move file, users: engine.prepare_user_read()?
+        contact_revision: metadata_revision(engine.state.chats[index])
+    }
+    received_available(engine, change, now_us)?
+    change
+}
+
+priv fn supplied_caption(entry: std.json.DocNode, record: HistoryItem, move expected: LocalItem,
+    file: Option<FileTransfer>, update_link: bool) -> LocalItem fails { LocalError } {
+    let .Some(meta) = record.record.get_view("meta") else { fail .InvalidItem }
+    if expected.direction == .DirectSent || meta.get_view("editable") is .Some(_) {
+        let .Some(flag) = meta.get_view("editable") else { fail .InvalidItem }
+        if flag.as_bool() != .Some(expected.editable) { fail .InvalidItem }
+    }
+    if update_link {
+        let .Some(link) = meta.get_view("hasLink") else { fail .InvalidItem }
+        let .Some(value) = link.as_bool() else { fail .InvalidItem }
+        expected.has_link = value
+    }
+    check_stored_content(entry, record, expected, file)?
+    expected
+}

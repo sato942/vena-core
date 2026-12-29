@@ -1,0 +1,208 @@
+namespace vena_core
+
+/// A supplied list entry never registers a chat or confers permissions.
+@derive(Eq)
+pub struct GroupObservation {
+    pub chat: LocalChat
+    pub metadata: ChatMetadata
+}
+
+pub fn LocalEngine.groups_command(engine: LocalEngine, session: HistorySession, contact_id: Option<i64>, search: Option<str>)
+    -> str fails { LocalError } {
+    check_running(engine, session)?
+    let out = "/_groups ${session.user_id}"
+    if contact_id is .Some(id) {
+        if id < 0 { fail .InvalidRequest }
+        let _ = locate_chat(engine, LocalChat { session, target: .Direct(id) })?
+        out.push(" @$id")
+    }
+    if search is .Some(value) {
+        if value.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        if value.is_empty() || value.trim() != value || value.starts_with("@") { fail .InvalidRequest }
+        for ch in value.chars() { if ch < 32 || ch == 127 { fail .InvalidRequest } }
+        out.push(" $value")
+    }
+    out
+}
+
+priv fn metadata_user(engine: LocalEngine, session: HistorySession, result: std.json.DocNode) fails { LocalError } {
+    if engine.profile_snapshot(session)? is .Some(bound) {
+        let .Some(user) = result.get("user") else { fail .InvalidProfile }
+        if user_record(user)?.identity != bound.user.identity { fail .InvalidProfile }
+    }
+}
+
+pub fn LocalEngine.decode_groups(engine: LocalEngine, session: HistorySession, envelope: str)
+    -> ConnectionResult<Vec<GroupObservation>> fails { LocalError } {
+    check_running(engine, session)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), session, "groupsList") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, session, result)?
+    let .Some(groups) = result.get("groups") else { fail .InvalidItem }
+    if result.len() != 3 || !groups.is_array() { fail .InvalidItem }
+    if groups.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let seen: Map<i64, bool> = Map.new()
+    let entries = groups.elems()
+    let rows: Vec<GroupObservation> = []
+    while entries.next(groups) is .Some(group) {
+        let id = contact_id_field(group, "groupId")?
+        if seen.contains(id) { fail .InvalidItem }
+        seen.insert(id, true)
+        let chat = LocalChat { session, target: .Group(id) }
+        let metadata = group_metadata(group)?
+        validate_metadata(chat.target, metadata)?
+        public_identity(metadata, roster_identity(engine.state, session.user_id))?
+        rows.push(GroupObservation { chat, metadata: move metadata })
+    }
+    .Success(rows)
+}
+
+@derive(Eq)
+pub struct MetadataRead {
+    priv chat: LocalChat
+    priv roster_epoch: u64
+    priv reviewed: Option<ChatMetadata>
+    priv users: UserRead
+}
+
+@derive(Copy, Eq)
+pub enum MetadataResult {
+    Applied
+    Unchanged
+    Replay
+    VerifyCustomData
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+pub fn LocalEngine.prepare_metadata(engine: LocalEngine, chat: LocalChat) -> MetadataRead fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    MetadataRead { chat, reviewed: engine.chat_metadata(chat)?, users: engine.prepare_user_read()?,
+        roster_epoch: roster_revision(engine.state.chats[i]) }
+}
+
+priv fn metadata_index(engine: LocalEngine, read: MetadataRead) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, read.chat)?
+    check_user_read(engine, read.users)?
+    i
+}
+
+pub fn MetadataRead.command(read: MetadataRead, engine: LocalEngine) -> str fails { LocalError } {
+    let i = metadata_index(engine, read)?
+    if engine.state.chats[i].metadata != read.reviewed || roster_revision(engine.state.chats[i]) != read.roster_epoch {
+        fail .StaleSession
+    }
+    match read.chat.target {
+        .Direct(_) => engine.contact_info_command(read.chat)?
+        .Group(_) => engine.groups_command(read.chat.session, .None, .None)?
+        _ => fail .Unsupported
+    }
+}
+
+priv fn read_metadata_result(engine: LocalEngine, read: MetadataRead, envelope: str)
+    -> ConnectionResult<ChatMetadata> fails { LocalError } {
+    let chat = read.chat
+    if chat.target is .Group(_) {
+        match engine.decode_groups(chat.session, envelope)? {
+            .CommandError(kind) => return .CommandError(kind)
+            .ApiError(kind) => return .ApiError(kind)
+            .Success(groups) => {
+                for group in groups {
+                    if group.chat == chat { return .Success(group.metadata.clone()) }
+                }
+                fail .Unavailable
+            }
+        }
+    }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), chat.session, "contactInfo") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, chat.session, result)?
+    only_fields(result, ["type", "user", "contact", "connectionStats_", "customUserProfile"])?
+    let .Some(node) = result.get("contact") else { fail .InvalidItem }
+    .Success(direct_metadata(chat, node)?)
+}
+
+priv fn reconcile_metadata(mut after: ChatMetadata, before: ChatMetadata) fails { LocalError } {
+    if after.created_at != before.created_at || after.updated_at < before.updated_at { fail .StaleSession }
+    match before.subject {
+        .Direct(old) => {
+            let .Direct(current) = after.subject else { fail .Unauthorized }
+            if current.profile_id != old.profile_id { fail .Unauthorized }
+            let data = current.clone()
+            if equal_settings(old.preferences, current.preferences)? { data.preferences = old.preferences.clone() }
+            if equal_settings(old.merged_preferences, current.merged_preferences)? {
+                data.merged_preferences = old.merged_preferences.clone()
+            }
+            after.subject = .Direct(data)
+        }
+        .Group(old) => {
+            let .Group(current) = after.subject else { fail .Unauthorized }
+            if old.use_relays != current.use_relays { fail .Unauthorized }
+            if before.public_group is .Some(known) {
+                let .Some(observed) = after.public_group else { fail .Unavailable }
+                if !known.same_entity(observed) || known.actor_contact != observed.actor_contact { fail .Unauthorized }
+                if !known.prepared && observed.prepared { fail .StaleSession }
+                if same_group_profile(known.profile, observed.profile)? {
+                    let canonical = observed.clone()
+                    canonical.profile = known.profile.clone()
+                    after.public_group = .Some(move canonical)
+                }
+            }
+            if before.group_profile is .Some(prior) {
+                let .Some(observed) = after.group_profile else { fail .Unavailable }
+                if same_group_profile(prior, observed)? { after.group_profile = before.group_profile.clone() }
+            }
+            if old.member_id != current.member_id || old.profile_id != current.profile_id ||
+                old.member_fingerprint != current.member_fingerprint { fail .Unauthorized }
+            if removed_member(old.status) && !removed_member(current.status) { fail .StaleSession }
+            if member_state(old.status) == .Current && current.status == "invited" { fail .StaleSession }
+            if old.roster_version is .Some(version) && current.roster_version.unwrap_or(-1) < version { fail .StaleSession }
+        }
+    }
+    if equal_custom(after.custom_data, before.custom_data)? { after.custom_data = before.custom_data.clone() }
+    after.revision = before.revision
+}
+
+priv fn commit_metadata(mut stored: StoredChat, read: MetadataRead, move after: ChatMetadata) -> MetadataResult fails { LocalError } {
+    if stored.metadata == read.reviewed && roster_revision(stored) != read.roster_epoch { fail .StaleSession }
+    if read.reviewed is .Some(old) {
+        reconcile_metadata(mut after, old)?
+        if after == old {
+            if stored.metadata != read.reviewed { fail .StaleSession }
+            return .Unchanged
+        }
+        after.revision = next_epoch(old.revision)?
+    }
+    if stored.metadata != read.reviewed {
+        if stored.metadata is .Some(current) && current == after { return .Replay }
+        fail .StaleSession
+    }
+    validate_metadata(stored.target, after)?
+    if stored.roster is .Some(_) { invalidate_roster(mut stored)? }
+    stored.metadata = .Some(move after)
+    .Applied
+}
+
+pub fn LocalEngine.record_metadata(mut engine: LocalEngine, read: MetadataRead, envelope: str) -> MetadataResult fails { LocalError } {
+    let i = metadata_index(engine, read)?
+    let outcome = read_metadata_result(engine, read, envelope)?
+    if engine.state.chats[i].metadata != read.reviewed && !(outcome is .Success(_)) { fail .StaleSession }
+    match move outcome {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Success(data) => commit_metadata(mut engine.state.chats[i], read, move data)?
+    }
+}
+
+pub fn LocalStore.record_metadata(mut store: LocalStore, read: MetadataRead, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_metadata(read, envelope) }?
+}

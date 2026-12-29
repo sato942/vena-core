@@ -1,0 +1,258 @@
+namespace vena_core
+
+@derive(Eq)
+pub struct ParsedCommand {
+    pub keyword: str
+    pub arguments: str
+}
+
+/// Trim the outside of a command but keep whitespace within its arguments.
+pub fn parse_command(text: str) -> Option<ParsedCommand> {
+    let clean = std.text.trim(text)
+    if !clean.starts_with("/") { return .None }
+    let keyword = ""
+    let arguments = ""
+    let first = true
+    let rest = false
+    for c in clean.chars() {
+        if first {
+            first = false
+            continue
+        }
+        if std.text.is_whitespace(c) { rest = true }
+        if rest { std.text.push_char(mut arguments, c) }
+        else { std.text.push_char(mut keyword, c) }
+    }
+    if keyword.is_empty() { return .None }
+    .Some(ParsedCommand { keyword, arguments: std.text.trim(arguments) })
+}
+
+@derive(Copy, Eq)
+pub enum ClientChatKind { Direct, Group, Local }
+
+@derive(Eq)
+pub struct MessageFilter {
+    pub content_types: Option<Vec<str>> = .None
+    pub text: Option<str> = .None
+    pub text_pattern: Option<str> = .None
+    pub chat_types: Option<Vec<ClientChatKind>> = .None
+    pub group_ids: Option<Vec<i64>> = .None
+    pub contact_ids: Option<Vec<i64>> = .None
+    pub exact: Option<ChatRef> = .None
+    pub predicate: bool = false
+}
+
+pub enum HandlerRoute {
+    Event { tag: str }
+    Command { keywords: Vec<str> }
+    Message
+}
+
+pub struct Handler {
+    pub id: u64
+    pub route: HandlerRoute
+    pub filter: MessageFilter = MessageFilter {}
+}
+
+priv struct HandlerBinding {
+    handler: Handler
+    pattern: Option<regex.Matcher>
+}
+
+pub enum DispatchCall {
+    Candidate { wait: WaitCandidate, index: Option<u64> }
+    Event { id: u64 }
+    Predicate { id: u64, index: u64 }
+    Enter { id: u64, index: u64 }
+    Invoke { id: u64, index: u64, command: Option<ParsedCommand> }
+    Leave { id: u64, index: u64 }
+}
+
+@derive(Eq)
+pub enum HandlerResult {
+    Continue
+    Skip
+    Failed
+    Forward { content: Option<str>, data: Option<str> }
+}
+
+pub struct DispatchReport {
+    pub expired: Vec<EndedWait>
+    pub failures: u64 = 0
+    pub claimed: u64 = 0
+    pub invoked: u64 = 0
+    pub suppressed: u64 = 0
+}
+
+pub fn ClientEvent.item(event: ClientEvent, index: u64) -> ClientItem fails { LocalError } {
+    if index >= event.items.len() { fail .UnknownItem }
+    let item = event.items[index].clone()
+    if event.overlay is .Some(view) && view.index == index && view.content is .Some(content) {
+        item.message_type = .Some(content.kind.clone())
+        item.message_text = .Some(content.text.clone())
+    }
+    item
+}
+
+priv fn checked_pattern(filter: MessageFilter) -> Option<regex.Matcher> fails { LocalError } {
+    let .Some(pattern) = filter.text_pattern else { return .None }
+    if filter.text is .Some(_) { fail .InvalidRequest }
+    if pattern.len() > 4096 { fail .LimitExceeded }
+    let compiled = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true }) catch { _ => fail .InvalidRequest }
+    .Some(move compiled)
+}
+
+priv fn check_filter(filter: MessageFilter) fails { LocalError } {
+    if filter.content_types is .Some(names) {
+        if names.len() > 32 { fail .LimitExceeded }
+        for name in names { if name.len() > 256 { fail .LimitExceeded } }
+    }
+    if filter.text is .Some(text) { if text.len() > 65536 { fail .LimitExceeded } }
+    if filter.chat_types is .Some(types) { if types.len() > 3 { fail .LimitExceeded } }
+    if filter.group_ids is .Some(ids) { if ids.len() > 256 { fail .LimitExceeded } }
+    if filter.contact_ids is .Some(ids) { if ids.len() > 256 { fail .LimitExceeded } }
+}
+
+pub fn ClientDispatch.register(mut client: ClientDispatch, handler: Handler) fails { LocalError } {
+    if client.handlers.len() >= 128 { fail .LimitExceeded }
+    check_filter(handler.filter)?
+    match handler.route {
+        .Event(tag) => {
+            // Event handlers receive the whole batch. Only item routes use filters.
+            let empty = MessageFilter {}
+            if tag.is_empty() || tag.len() > 256 || handler.filter != empty { fail .InvalidRequest }
+        }
+        .Command(names) => {
+            if names.is_empty() || names.len() > 32 { fail .InvalidRequest }
+            for name in names {
+                if name.is_empty() || name.len() > 256 { fail .InvalidRequest }
+                for c in name.chars() { if std.text.is_whitespace(c) { fail .InvalidRequest } }
+            }
+        }
+        .Message => {}
+    }
+    let pattern = checked_pattern(handler.filter)?
+    client.handlers.push(HandlerBinding { handler: handler.clone(), pattern: move pattern })
+}
+
+pub fn ClientDispatch.use_middleware(mut client: ClientDispatch, id: u64) fails { LocalError } {
+    if client.middleware.len() >= 32 { fail .LimitExceeded }
+    client.middleware.push(id)
+}
+
+pub fn MessageFilter.matches(filter: MessageFilter, item: ClientItem) -> bool {
+    if (try check_filter(filter)) is .Err(_) { return false }
+    let .Ok(pattern) = try checked_pattern(filter) else { return false }
+    matches_filter(filter, pattern, item)
+}
+
+priv fn matches_filter(filter: MessageFilter, pattern: Option<regex.Matcher>, item: ClientItem) -> bool {
+    let .Some(content) = item.message_type else { return false }
+    if filter.content_types is .Some(types) { if !types.contains(content) { return false } }
+    if filter.text is .Some(_) && filter.text != item.message_text { return false }
+    if pattern is .Some(matcher) && !regex.is_match(matcher, item.message_text ?? "") { return false }
+    let target = item.chat.target
+    let kind = match target {
+        .Direct(_) => ClientChatKind.Direct
+        .Local(_) => ClientChatKind.Local
+        _ => ClientChatKind.Group
+    }
+    if filter.chat_types is .Some(types) { if !types.contains(kind) { return false } }
+    if filter.group_ids is .Some(ids) {
+        match target {
+            .Group(id) | .GroupSupport(id) | .MemberSupport { group_id: id, .. } => if !ids.contains(id) { return false }
+            _ => return false
+        }
+    }
+    if filter.contact_ids is .Some(ids) {
+        let .Direct(id) = target else { return false }
+        if !ids.contains(id) { return false }
+    }
+    if filter.exact is .Some(expected) { if target != expected { return false } }
+    true
+}
+
+priv fn eligible_handler(handler: Handler, command: Option<ParsedCommand>, commands: bool) -> bool {
+    match handler.route {
+        .Command(names) => {
+            let .Some(parsed) = command else { return false }
+            commands && names.contains(parsed.keyword)
+        }
+        .Message => !commands
+        .Event(_) => false
+    }
+}
+
+/// Synchronous dispatch. The callback receives the complete event and an
+/// index for item calls. Failures are counted without retaining payloads.
+pub fn ClientDispatch.dispatch(mut client: ClientDispatch, engine: LocalEngine, event: ClientEvent, now_ms: u64, visit: (ClientEvent, DispatchCall) -> HandlerResult) -> DispatchReport fails { LocalError } {
+    check_delivery(client, engine, event.owner, now_ms)?
+    if event.delivered || specialized_event(event.tag) || event.overlay is .Some(_) { fail .InvalidRequest }
+    check_event_access(engine, event)?
+    if roster_event(event.tag) { fail .InvalidRequest }
+    if event.tag == "receivedGroupInvitation" || event.tag == "receivedGroupInvitationViaGroup" {
+        let doc = direct_document(event.envelope)?
+        let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+        if result.get("groupInfo") is .Some(info) && info.get("membership") is .Some(_) { fail .InvalidRequest }
+    }
+    check_capacity(client, event.tag, event.envelope.len())?
+    run_dispatch(mut client, event, now_ms, visit)?
+}
+
+priv fn run_dispatch(mut client: ClientDispatch, event: ClientEvent, now_ms: u64,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> DispatchReport fails { LocalError } {
+    let report = DispatchReport { expired: client.expire(now_ms)? }
+    let pipeline = MessagePipeline {}
+    if event.connected is .Some(_) {
+        if claim_wait(mut client, .Connection)? is .Some(wait) {
+            report.claimed = report.claimed + 1
+            if failed_visit(visit(event, .Candidate { wait, index: .None })) { report.failures += 1 }
+        }
+    }
+    for binding in client.handlers {
+        let handler = binding.handler
+        if handler.route is .Event(tag) {
+            if tag == event.tag && failed_visit(visit(event, .Event(handler.id))) { report.failures += 1 }
+        }
+    }
+    for index in 0..event.items.len() {
+        let item = event.items[index]
+        if item.message_type is .None { continue }
+        if !(item.item.direction is .DirectReceived | .GroupReceived(_) | .LocalReceived | .ChannelReceived) { continue }
+        if item.chat.target is .Direct(id) {
+            if claim_wait(mut client, .Reply(id))? is .Some(wait) {
+                report.claimed = report.claimed + 1
+                if failed_visit(visit(event, .Candidate { wait, index: .Some(index) })) { report.failures += 1 }
+                continue
+            }
+        }
+        let command = parse_command(item.message_text ?? "")
+        let selected: Option<u64> = .None
+        for commands in [true, false] {
+            if commands && command is .None { continue }
+            for binding in client.handlers {
+                let handler = binding.handler
+                if !eligible_handler(handler, command, commands) || !matches_filter(handler.filter, binding.pattern, item) { continue }
+                if handler.filter.predicate {
+                    match visit(event, .Predicate { id: handler.id, index }) {
+                        .Skip => continue
+                        .Failed | .Forward { .. } => {
+                            report.failures = report.failures + 1
+                            enqueue_delivery(mut client, event)
+                            return report
+                        }
+                        .Continue => {}
+                    }
+                }
+                selected = .Some(handler.id)
+                if !commands { command = .None }
+                break
+            }
+            if selected is .Some(_) { break }
+        }
+        let .Some(id) = selected else { continue }
+        invoke_message(mut pipeline, mut report, client.middleware, event, index, id, command, visit)
+    }
+    enqueue_delivery(mut client, event)
+    report
+}

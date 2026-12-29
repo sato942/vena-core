@@ -1,0 +1,166 @@
+namespace vena_core
+
+/// Recipient selection only. No message or relay traffic is generated.
+@derive(Copy, Eq)
+pub enum SupportContent { Message, Voice, Report }
+
+priv fn support_route(review: SupportReview, target: ChatRef, kind: SupportContent) -> Vec<i64> fails { LocalError } {
+    let recipients: Vec<i64> = []
+    let approval = false
+    let existing = review.own
+    if target is .MemberSupport { member_id, .. } {
+        let peer = support_peer(review, member_id)?
+        existing = peer.summary
+        approval = peer.pending_approval
+        recipients.push(member_id)
+    }
+    if !review.enabled && existing is .None { fail .Unauthorized }
+    if kind == .Voice && !(approval && rank(review.actor) >= rank(.Admin)) {
+        let .Some(minimum) = review.voice else { fail .Unauthorized }
+        if rank(review.actor) < rank(minimum) { fail .Unauthorized }
+    }
+    // Pending approval differs from pending review. The latter still
+    // includes moderators. A moderator who is the target appears once.
+    if !approval {
+        let minimum: i64 = if kind == .Report { 12 } else { 15 }
+        for moderator in review.moderators {
+            if moderator.maximum < minimum { continue }
+            if target is .MemberSupport { member_id, .. } && member_id == moderator.member_id { continue }
+            recipients.push(moderator.member_id)
+        }
+    }
+    if recipients.is_empty() { fail .Unavailable }
+    recipients
+}
+
+pub fn LocalEngine.support_recipients(engine: LocalEngine, chat: LocalChat, kind: SupportContent)
+    -> Vec<i64> fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    let .Some(i) = support_index(engine, chat)? else { fail .Unavailable }
+    support_route(engine.support[i], chat.target, kind)?
+}
+
+/// Parse only the canonical output of prepare_support_text. Never derive
+/// the authorized thread from an untrusted command string.
+pub fn LocalCommands.prepare_support_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str) -> PendingTextBatch fails { LocalError } {
+    if !is_support(chat.target) { fail .Unauthorized }
+    let inputs = raw_group_text(commands, engine, chat, text, .None)?
+    let messages: Vec<str> = []
+    for input in move inputs {
+        if !input.mentions.is_empty() { fail .Unsupported }
+        messages.push(move input.text)
+    }
+    let batch = engine.prepare_support_text(chat, messages)?
+    if batch.command(engine)? != text { fail .InvalidRequest }
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}
+
+priv fn raw_group_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str, post: Option<PublicSend>) -> Vec<DirectText> fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    if commands.owner.session != chat.session { fail .StaleSession }
+    if text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    let arg = send_argument(chat, post)?
+    let prefix = "/_send $arg json "
+    let payload = text.strip_prefix(prefix) catch { _ => fail .InvalidRequest }
+    let doc = direct_document(payload)?
+    let list = doc.root()
+    if !list.is_array() { fail .InvalidRequest }
+    if list.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let it = list.elems()
+    let messages: Vec<DirectText> = []
+    while it.next(list) is .Some(entry) {
+        let .Some(message) = entry.get("msgContent") else { fail .InvalidRequest }
+        if contact_string(message, "type")? != "text" { fail .Unsupported }
+        messages.push(DirectText { text: contact_string(message, "text")?, mentions: raw_mentions(entry)? })
+    }
+    messages
+}
+
+// An externally approved standalone attachment may have no group evidence.
+// If the public group becomes known, prepare again under the new authority.
+priv fn support_send_review(engine: LocalEngine, chat: LocalChat, kind: SupportContent)
+    -> Option<MetadataRead> fails { LocalError } {
+    if !is_support(chat.target) { return .None }
+    let .Some(i) = support_index(engine, chat)? else { return .None }
+    let _ = support_route(engine.support[i], chat.target, kind)?
+    .Some(engine.prepare_metadata(engine.support[i].group)?)
+}
+
+priv fn check_support_send(engine: LocalEngine, chat: LocalChat, review: Option<MetadataRead>) fails { LocalError } {
+    if !is_support(chat.target) { return }
+    if review is .Some(read) {
+        let _ = read.command(engine)?
+        let .Some(i) = support_index(engine, chat)? else { fail .StaleSession }
+        if engine.support[i].group != read.chat { fail .StaleSession }
+    } else if support_index(engine, chat)? is .Some(_) { fail .StaleSession }
+}
+
+priv fn check_group_writer_observation(identity: UserIdentity, before: ChatMetadata, info: std.json.DocNode) fails { LocalError } {
+    let .Some(node) = info.get("groupInfo") else { fail .InvalidItem }
+    let now = group_metadata(node)?
+    group_writer_info(identity, node, now)?
+    reconcile_metadata(mut now, before)?
+    if now.subject != before.subject || now.group_profile != before.group_profile || now.invitation != before.invitation {
+        fail .StaleSession
+    }
+}
+
+// decode_target has already established the exact group and thread IDs.
+// Bind full supplied observations to the reviewed actor and target, too.
+priv fn check_support_info(engine: LocalEngine, chat: LocalChat, info: std.json.DocNode) fails { LocalError } {
+    if !is_support(chat.target) { return }
+    let .Some(i) = support_index(engine, chat)? else { return }
+    let group = engine.support[i].group
+    let .Group(id) = group.target else { fail .Unauthorized }
+    let .Some(before) = engine.chat_metadata(group)? else { fail .Unavailable }
+    check_group_writer_observation(group_writer(engine, chat.session)?, before, info)?
+    if chat.target is .MemberSupport { member_id, .. } {
+        let .Some(scope) = info.get("groupChatScope") else { fail .InvalidItem }
+        let .Some(member) = scope.get("groupMember_") else { fail .InvalidItem }
+        let saved = engine.saved_member(group, member_id)?
+        let current = member_record(id, member)?
+        if !same_member_identity(saved, current) || current.blocked || saved.role != current.role ||
+            saved.status != current.status || current.updated_at < saved.updated_at { fail .StaleSession }
+        let _ = support_summary_field(member)?
+    }
+}
+
+pub struct PendingSupportHistory {
+    priv request: HistoryRequest
+    priv group: MetadataRead
+}
+
+pub fn LocalEngine.prepare_support_history(engine: LocalEngine, request: HistoryRequest)
+    -> PendingSupportHistory fails { LocalError } {
+    validate_history_request(request) catch { _ => fail .InvalidRequest }
+    if request.content is .Some(_) { fail .Unsupported }
+    let chat = LocalChat { session: request.session, target: request.target }
+    let _ = locate_chat(engine, chat)?
+    let .Some(i) = support_index(engine, chat)? else { fail .Unavailable }
+    PendingSupportHistory { request: request.clone(), group: engine.prepare_metadata(engine.support[i].group)? }
+}
+
+pub fn PendingSupportHistory.command(pending: PendingSupportHistory, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.group.command(engine)?
+    let req = pending.request
+    let _ = locate_chat(engine, LocalChat { session: req.session, target: req.target })?
+    req.command() catch { _ => fail .InvalidRequest }
+}
+
+pub fn PendingSupportHistory.decode(pending: PendingSupportHistory, engine: LocalEngine, envelope: str)
+    -> HistoryResponse fails { HistoryError } {
+    let _ = pending.command(engine) catch { _ => fail .StaleSession }
+    let doc = client_document(envelope)?
+    let req = pending.request
+    let response = history_result(req, doc.root())?
+    if response is .Page(_) {
+        let result = required(doc.root(), "result")?
+        metadata_user(engine, req.session, result) catch { _ => fail .WrongUser }
+        let info = required(required(result, "chat")?, "chatInfo")?
+        check_support_info(engine, LocalChat { session: req.session, target: req.target }, info) catch { _ => fail .WrongTarget }
+    }
+    response
+}

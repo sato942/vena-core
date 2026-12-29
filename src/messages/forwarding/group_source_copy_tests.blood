@@ -1,0 +1,143 @@
+namespace vena_core
+
+test "group source across two groups binds both reviews and raw item reads to the active receiver" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let source = group_origin_setup(mut e, info)?
+    let s = source.session
+    let destination = LocalChat { session: s, target: .Group(43) }
+    e.register(destination, .None)?
+    let other = info.replace("groupId\":42", "groupId\":43").replace("demo-creator", "other-actor").replace("Room", "Archive")
+    let row = roster_row(18).replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(destination)?, peer_list(other, row))?
+    let a = e.group_forward_access(source, destination, 1, true, [8], origin_batch(info))?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    assert p.command(e, a, 0)? == "/_forward #43 #42 8"
+    let copy = ordinary_reply(other, group_origin_text(21, true))
+    let reply = support_batch(copy)
+    assert (try e.apply_forward(a, p, 0, reply.replace(ordinary_info(other), ordinary_info(info)))) is .Err(_)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([21])
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let input = "/_get item info #43 21"
+    let forward = raw.prepare_forward_info(e, destination, source, input, 0)?
+    let original = raw.prepare_group_item_info(e, source, "/_get item info #42 8")?
+    let frame = origin_read(copy, origin_text(info, true), 21, "mine")
+    assert e.decode_forward_info(forward, 0, frame)? is .Group { .. }
+    assert e.decode_group_item_info(original, group_send_info(info))? is .Success(_)
+    assert (try raw.prepare_forward_info(e, destination, destination, input, 0)) is .Err(.Unauthorized)
+    for bad in [input.replace("#43", "#42"), "$input ", input.replace("#43", "#43(_support)"),
+        input.replace("21", "021"), input.replace("#43", "@43")] {
+        assert (try raw.prepare_forward_info(e, destination, source, bad, 0)) is .Err(_)
+    }
+    assert (try raw.prepare_group_item_info(e, source, input)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert (try original.command(e)) is .Err(.InvalidReceiver)
+    assert (try forward.command(e, 0)) is .Err(.InvalidReceiver)
+    assert (try e.decode_group_item_info(original, group_send_info(info))) is .Err(.InvalidReceiver)
+    assert (try e.decode_forward_info(forward, 0, frame)) is .Err(.InvalidReceiver)
+    let fresh = e.prepare_forward_info(destination, 21, source, 0)?
+    let demoted = other.replace("memberRole\":\"member", "memberRole\":\"observer")
+    let _ = e.record_roster(e.prepare_roster(destination)?, peer_list(demoted, row))?
+    assert (try e.apply_forward(a, p, 0, reply)) is .Err(.StaleSession)
+    assert (try e.decode_forward_info(fresh, 0, frame)) is .Err(.StaleSession)
+    assert (try e.group_forward_access(source, destination, 1, true, [8], origin_batch(info))) is .Err(.Unauthorized)
+    e.end_receive(next)?
+}
+
+test "group source notes keep the first origin across reforwarding, missing rows and reused IDs" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let folder = note_folder(group.session)
+    let chat = text_chat(group.session)
+    let a = e.group_forward_access(group, folder, 1, true, [7, 8], origin_batch(info))?
+    let p = e.prepare_forward(a, [7, 8], .None, 0)?
+    assert p.command(e, a, 0)? == "/_forward *42 #42 7,8"
+    let note = as_note(group_origin_text(21, true))
+    let other = as_note(group_origin_text(22, false))
+    let r = e.begin_receive(group.session)?
+    let reply = support_batch(note)
+    assert (try e.reconcile_forward(r, a, p, 0, reply, [FILE_ERRORS])) is .Err(.InvalidItem)
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? ==
+        .Applied { item_ids: [21], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? is .Replay { .. }
+    assert (try e.apply_forward(a, p, 0, support_batch("$other,$note"))) is .Err(.AlreadyExists)
+    assert (try e.prepare_item_info(folder, 21)) is .Err(.Unsupported)
+    let b = e.note_forward_access(folder, chat, 4, true)?
+    let send = e.prepare_forward(b, [21], .None, 0)?
+    let copy = group_origin_text(31, true)
+    assert (try e.apply_forward(b, send, 0, support_batch(text_entry(31, "mine")))) is .Err(.InvalidItem)
+    assert e.apply_forward(b, send, 0, support_batch(copy))? == .Accepted([31])
+    let saved = e.item(chat, 31)?
+    assert saved.forward_anchor is .Some(_) && saved.forward_anchor == e.item(folder, 21)?.forward_anchor
+    assert saved.forwarded == e.item(folder, 21)?.forwarded
+    let read = e.prepare_forward_info(chat, 31, group, 0)?
+    let frame = origin_read(copy, origin_text(info, true), 31, "mine")
+    assert e.decode_forward_info(read, 0, frame)? is .Details { .. }
+    let original = e.item(group, 8)?
+    e.delete_item(group, 8)?
+    assert (try read.command(e, 0)) is .Err(.UnknownItem)
+    assert (try e.prepare_forward_info(chat, 31, group, 0)) is .Err(.UnknownItem)
+    original.shared_msg_id = .Some("replaced")
+    assert e.append(group, original)?
+    assert (try e.prepare_forward_info(chat, 31, group, 0)) is .Err(.Unauthorized)
+    assert (try p.command(e, a, 0)) is .Err(.StaleSession)
+    assert e.item(chat, 31)? == saved
+    e.end_receive(r)?
+}
+
+test "group source same group copies require new IDs and independent original lookup with member results" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let a = e.group_forward_access(group, group, 1, true, [7], origin_batch(info))?
+    let p = e.prepare_forward(a, [7], .None, 0)?
+    assert p.command(e, a, 0)? == "/_forward #42 #42 7"
+    let copy = ordinary_reply(info, group_origin_text(22, false))
+    let reply = support_batch(copy)
+    assert (try e.apply_forward(a, p, 0, reply.replace("itemId\":22", "itemId\":7"))) is .Err(.InvalidItem)
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([22])
+    assert (try e.prepare_group_item_info(group, 22)) is .Err(.Unsupported)
+    let read = e.prepare_forward_info(group, 22, group, 0)?
+    let frame = origin_read(copy, origin_text(info, false), 22, "theirs")
+    let received = member_status(17, r#""type":"rcvd","msgRcptStatus":"ok""#)
+    let result = delivery_frame(frame, received)
+    let .Group { original, copy: details } = e.decode_forward_info(read, 0, result)? else { fail LocalError.InvalidItem }
+    assert original == e.item(group, 7)? && details.item == e.item(group, 22)?
+    assert details.members.len() == 1 && details.members[0].status == .Received
+    assert (try e.decode_forward_info(read, 0, delivery_frame(frame, "$received,$received"))) is .Err(.InvalidItem)
+    let _ = refresh_support(mut e, group.session, info, "${roster_row(17)},${roster_row(18)}")?
+    assert (try e.decode_forward_info(read, 0, result)) is .Err(.StaleSession)
+}
+
+test "group source preserves earlier contact attribution and refuses to invent a shared identity" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let group = group_forward_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let folder = note_folder(group.session)
+    let a = group_pair(e, group)?
+    let p = e.prepare_forward(a, [7], .None, 0)?
+    let reply = group_copies(info, second_forward())
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([22])
+    let b = e.group_forward_access(group, folder, 1, true, [22], reply)?
+    let next = e.prepare_forward(b, [22], .None, 0)?
+    let invented = as_note(group_origin(text_entry(32, "source"), 22, true))
+    assert (try e.apply_forward(b, next, 0, support_batch(invented))) is .Err(.InvalidItem)
+    assert e.apply_forward(b, next, 0, support_batch(saved_note(32, "source", 7, "rcv")))? == .Accepted([32])
+    assert e.item(folder, 32)?.forward_anchor == e.item(group, 22)?.forward_anchor
+    let _ = e.prepare_forward_info(folder, 32, chat, 0)?
+    let plain = e.prepare_group_text(group, ["mine"])?
+    let input = ordinary_reply(info, item_batch(text_entry(8, "mine")))
+    let _ = e.apply_text(plain, input)?
+    let base = e.group_forward_access(group, chat, 2, true, [8], input)?
+    let pending = e.prepare_forward(base, [8], .None, 0)?
+    let with_id = support_batch(group_origin_text(41, true))
+    assert (try e.apply_forward(base, pending, 0, with_id)) is .Err(.InvalidItem)
+    let without_id = with_id.replace(r#","sharedMsgId_":"file-8""#, "")
+    assert e.apply_forward(base, pending, 0, without_id)? == .Accepted([41])
+    assert e.item(chat, 41)?.forward_anchor is .None
+    assert (try e.prepare_forward_info(chat, 41, group, 0)) is .Err(.Unauthorized)
+}

@@ -1,0 +1,138 @@
+namespace vena_core
+
+// The contact profile supplies the peer side of each merged permission.
+// Only compare fields represented in the stored projection. The event
+// cannot add or drop an entire feature from a partial observation.
+priv fn check_peer_settings(node: std.json.DocNode, merged: std.json.DocNode) fails { LocalError } {
+    let .Some(profile) = node.get("profile") else { fail .InvalidItem }
+    if profile.get("preferences") is .Some(prefs) {
+        validate_preferences(prefs, false)?
+        let supplied = prefs.fields()
+        while supplied.next(prefs) is .Some(field) {
+            if merged.get(field.key_str()) is .None { fail .InvalidItem }
+        }
+    }
+    let defaults = direct_document(user_defaults(profile)?)?
+    let entries = merged.fields()
+    while entries.next(merged) is .Some(field) {
+        let key = field.key_str()
+        let .Some(expected) = defaults.root().get(key) else { fail .InvalidItem }
+        let actual = if key == "commands" { field.value } else {
+            let .Some(peer) = field.value.get("contactPreference") else { fail .InvalidItem }
+            peer
+        }
+        if !same_fields(expected.to_value(), actual.to_value()) { fail .InvalidItem }
+    }
+}
+
+priv fn same_preference_entry(a: std.json.DocNode, b: std.json.DocNode, key: str) -> bool {
+    let .Some(first) = a.get(key) else { return b.get(key) is .None }
+    let .Some(second) = b.get(key) else { return false }
+    same_fields(first.to_value(), second.to_value())
+}
+
+// The pinned subscriber can mirror the peer's TTL into an override.
+// It preserves the local allow choice, even when the duration changes.
+priv fn check_contact_ttl(engine: LocalEngine, chat: LocalChat, before: std.json.DocNode, after: std.json.DocNode,
+    old: std.json.DocNode, next: std.json.DocNode) fails { LocalError } {
+    let key = "timedMessages"
+    let .Some(prior) = old.get("userPreference") else { fail .InvalidItem }
+    let .Some(current) = next.get("userPreference") else { fail .InvalidItem }
+    let .Some(first) = prior.get("preference") else { fail .InvalidItem }
+    let .Some(last) = current.get("preference") else { fail .InvalidItem }
+    let .Some(peer) = next.get("contactPreference") else { fail .InvalidItem }
+    let ttl = optional_contact_id(peer, "ttl")?
+    let allow = contact_string(first, "allow")?
+    if contact_string(last, "allow")? != allow { fail .Unauthorized }
+    if before.get(key) is .Some(_) {
+        if after.get(key) is .None || optional_contact_id(last, "ttl")? != ttl { fail .InvalidItem }
+        return
+    }
+    if after.get(key) is .None {
+        if !same_fields(prior.to_value(), current.to_value()) { fail .Unauthorized }
+        if ttl is .None { return }
+    }
+    // Creating an override requires the actual user default. A reduced
+    // profile with no local evidence cannot authorize a new setting.
+    let .Some(snapshot) = engine.profile_snapshot(chat.session)? else { fail .Unavailable }
+    let prefs = direct_document(snapshot.effective_preferences()?)?
+    let .Some(setting) = prefs.root().get(key) else { fail .InvalidProfile }
+    if contact_string(setting, "allow")? != allow { fail .StaleSession }
+    let override = ttl is .Some(_) && ttl != optional_contact_id(setting, "ttl")?
+    if override != (after.get(key) is .Some(_)) { fail .InvalidItem }
+    if override && optional_contact_id(last, "ttl")? != ttl { fail .InvalidItem }
+}
+
+priv fn check_contact_settings(engine: LocalEngine, chat: LocalChat, old: DirectMetadata, next: DirectMetadata,
+    from: std.json.DocNode, to: std.json.DocNode) fails { LocalError } {
+    let before = direct_document(old.preferences)?
+    let after = direct_document(next.preferences)?
+    let prior = direct_document(old.merged_preferences)?
+    let current = direct_document(next.merged_preferences)?
+    check_peer_settings(from, prior.root())?
+    check_peer_settings(to, current.root())?
+    if prior.root().len() != current.root().len() { fail .Unavailable }
+    for key in ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions", "commands"] {
+        if key != "timedMessages" && !same_preference_entry(before.root(), after.root(), key) { fail .Unauthorized }
+        let .Some(previous) = prior.root().get(key) else { continue }
+        let .Some(feature) = current.root().get(key) else { fail .Unavailable }
+        if key == "commands" { continue }
+        if key == "timedMessages" {
+            check_contact_ttl(engine, chat, before.root(), after.root(), previous, feature)?
+        } else if !same_preference_entry(previous, feature, "userPreference") { fail .Unauthorized }
+        let _ = check_saved_feature(engine, chat, next, key)?
+    }
+}
+
+/// Explicitly accept a complete contactUpdated observation. Dispatch,
+/// reduced notices and contactPrefsUpdated replies never call this path.
+pub fn LocalEngine.record_contact_update(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent)
+    -> MetadataResult fails { LocalError } {
+    check_event_access(engine, event)?
+    if event.tag != "contactUpdated" || !(chat.target is .Direct(_)) { fail .Unsupported }
+    if event.owner.session != chat.session || event.targets != [chat.target] { fail .Unauthorized }
+    let read = match event.contact_read {
+        .Err(reason) => fail reason
+        .Ok(value) => value
+    }
+    if read.chat != chat { fail .Unauthorized }
+    let i = metadata_index(engine, read)?
+    let .Some(saved) = read.reviewed else { fail .Unavailable }
+    let .Direct(old) = saved.subject else { fail .Unauthorized }
+    if old.status != .Active || old.chat_deleted || old.connection_id is .None { fail .Unavailable }
+    let doc = direct_document(event.envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = scoped_result(doc.root(), chat.session, "contactUpdated")?
+    metadata_user(engine, chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(from) = result.get("fromContact") else { fail .InvalidItem }
+    let .Some(to) = result.get("toContact") else { fail .InvalidItem }
+    let before = direct_metadata(chat, from)?
+    reconcile_metadata(mut before, saved)?
+    if before != saved { fail .StaleSession }
+    let after = direct_metadata(chat, to)?
+    reconcile_metadata(mut after, saved)?
+    let .Direct(next) = after.subject else { fail .Unauthorized }
+    let .Some(original) = from.get("activeConn") else { fail .Unavailable }
+    let .Some(connection) = to.get("activeConn") else { fail .Unavailable }
+    if !same_preference_entry(original, connection, "customUserProfileId") { fail .Unauthorized }
+    let expected = saved.clone()
+    let contact = old.clone()
+    contact.preferences = next.preferences.clone()
+    contact.merged_preferences = next.merged_preferences.clone()
+    contact.timing = next.timing
+    expected.subject = .Direct(contact)
+    expected.updated_at = after.updated_at
+    if saved.display_name != after.display_name {
+        expected.display_name = after.display_name.clone()
+        expected.local_name = after.local_name.clone()
+    }
+    if expected != after { fail .Unauthorized }
+    check_contact_settings(engine, chat, old, next, from, to)?
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+pub fn LocalStore.record_contact_update(mut store: LocalStore, chat: LocalChat, event: ClientEvent)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_contact_update(chat, event) }?
+}

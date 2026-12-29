@@ -1,0 +1,142 @@
+namespace vena_core
+
+priv fn edited_image_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = sent_captions(mut e)?.source
+    let edit = e.prepare_direct_caption(chat, 12, "latest", .Image(PREVIEW), 0)?
+    let entry = direct_caption_entry(.Image, "latest", true)
+    let _ = e.apply_edit(edit, edit_envelope("chatItemUpdated", entry))?
+    let info = e.prepare_item_info(chat, 12)?
+    let _ = e.record_item_info(info, caption_info(entry, .Image, "latest"))?
+    chat
+}
+
+test "direct media deletion reopens stopped and removed items without restoring active jobs or editing caller files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-delete-attachment-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let snapshot = "$dir/vena.snapshot"
+        let path = std.path.join_in(std.path.host_flavor(), dir, "demo.bin")
+        let bytes = std.sys.Random.bytes(33)?
+        std.sys.Fs.write(path, bytes)?
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 930, key, .Create)?
+        let image = direct_caption_entry(.Image, "latest", true)
+        let response = deletion_response(media_mark(image))
+        let body = original_direct_media(.File).replace(r#""folder/demo.bin""#, std.json.encode(path))
+        let first = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try edited_image_setup(mut e) }?
+            let mark = store.engine.prepare_delete(chat, [12], .InternalMark, 0)?
+            assert store.apply_delete(mark, response)? is .Applied(_)
+            let after = std.sys.Fs.read(snapshot)?
+            assert store.apply_delete(mark, response)? is .Replay { .. }
+            assert after == std.sys.Fs.read(snapshot)?
+            let input = media_input(.File)
+            input.file_path = path.clone()
+            let a = file_access(chat)
+            let batch = store.engine.prepare_attachments(a, [input], FILE_LIMIT)?
+            let local = body.replace("itemId\":11", "itemId\":21").replace("fileId\":101", "fileId\":111").replace("file-11", "file-21")
+            let _ = store.apply_attachments(a, batch, item_batch(local))?
+            let remove = store.engine.prepare_delete(chat, [21], .Internal, 0)?
+            assert store.apply_delete(remove, deletion_response(remove_entry(local)))? == .Applied([.Removed(21)])
+            assert std.sys.Fs.read(path)? == bytes
+            mark
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 930, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let before = std.sys.Fs.read(snapshot)?
+            assert (try opened.apply_delete(first, response)) is .Err(.StaleSession)
+            assert opened.engine.item(chat, 12)?.text == "latest"
+            assert opened.engine.file_transfer(chat, 12)?.phase == .StoppedByDeletion
+            let saved = opened.engine.state.chats[locate_chat(opened.engine, chat)?]
+            assert saved.edits.is_empty() && saved.retired_files == [111] && saved.retired_ids == [21]
+            assert (try opened.engine.item(chat, 21)) is .Err(.UnknownItem)
+            assert before == std.sys.Fs.read(snapshot)?
+            let pending = opened.engine.prepare_delete(chat, [12], .Internal, 0)?
+            let frame = deletion_response(remove_entry(marked_media(image).replace("sndStored", "sndCancelled")))
+            assert opened.apply_delete(pending, frame)? is .Applied(_)
+            let after = std.sys.Fs.read(snapshot)?
+            assert opened.apply_delete(pending, frame)? is .Replay { .. }
+            assert after == std.sys.Fs.read(snapshot)?
+        }
+        close_clean(move opened)?
+        let again = LocalStore.open(dir, 930, key, .Existing)?
+        defer LocalStore.release(move again)
+        let chat = text_chat(again.transaction { mut e => try startup(mut e) }?)
+        let saved = again.engine.state.chats[locate_chat(again.engine, chat)?]
+        assert saved.retired_files == [111, 102] && saved.retired_ids == [21, 12]
+        assert (try again.engine.item(chat, 12)) is .Err(.UnknownItem)
+        assert again.engine.file_jobs(chat)?.len() == 3 && std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "direct media deletion interruptions publish the entire mark or removal with history and job changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let image = direct_caption_entry(.Image, "latest", true)
+        let text = old_entry()
+        for mark in [true, false] {
+            let mode = if mark { DirectDeleteMode.InternalMark } else { DirectDeleteMode.Internal }
+            let one = if mark { media_mark(image) } else { remove_entry(image) }
+            let two = if mark { media_mark(text) } else { remove_entry(text) }
+            let frame = deletion_response("$one,$two")
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 511, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let chat = first.transaction { mut e => try edited_image_setup(mut e) }?
+                        let pending = first.engine.prepare_delete(chat, [12, 14, 8], mode, 0)?
+                        let expected = first.engine.clone()
+                        assert expected.apply_delete(pending, frame)? is .Partial { .. }
+                        let old = first.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try first.apply_delete(pending, frame)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.apply_delete(pending, frame)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 511, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                    let saved = opened.engine.state.chats[locate_chat(opened.engine, chat)?]
+                    assert opened.engine.file_transfer(chat, 14)?.phase == .Stored
+                    if opened.engine.state.chats == next {
+                        committed += 1
+                        assert saved.edits.is_empty()
+                        if mark {
+                            assert opened.engine.file_transfer(chat, 12)?.phase == .StoppedByDeletion
+                            assert saved.retired_files.is_empty()
+                        } else {
+                            assert saved.retired_ids == [12, 8] && saved.retired_files == [102]
+                        }
+                    } else {
+                        assert opened.engine.state.chats == prior
+                        assert opened.engine.file_transfer(chat, 12)?.phase == .Stored
+                        assert opened.engine.text_versions(chat, 12)?[1].stamp is .Some(_)
+                    }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

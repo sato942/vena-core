@@ -1,0 +1,127 @@
+namespace vena_core
+
+priv const ADDRESS_ABSENT: str = r#"{"error":{"type":"errorStore","storeError":{"type":"userContactLinkNotFound"}}}"#
+priv const ADDRESS_LINK: str = r#"{"connFullLink":"simplex:/sample","connShortLink":"sample-short"}"#
+priv const DEFAULT_SETTINGS: str = r#"{"businessAddress":false}"#
+priv const MENU_SETTINGS: str = r#"{"businessAddress":false,"autoAccept":{"acceptIncognito":false},"chatLayout":"terminal","autoReply":{"type":"voice","text":"welcome","duration":5}}"#
+
+priv fn address_frame(tag: str, profile: str, settings: str) -> str {
+    let body = "{\"userContactLinkId\":12,\"connLinkContact\":$ADDRESS_LINK,\"shortLinkDataSet\":true,\"shortLinkLargeDataSet\":true,\"addressSettings\":$settings}"
+    profile_frame(tag, profile, ",\"contactLink\":$body")
+}
+
+priv fn address_creation() -> str {
+    profile_frame("userContactLinkCreated", SIMPLE_PROFILE, ",\"connLinkContact\":$ADDRESS_LINK")
+}
+
+priv fn default_address(mut e: LocalEngine, s: HistorySession) fails { LocalError } {
+    let p = e.prepare_profile(s, .ShowAddress)?
+    let _ = e.apply_profile(p, address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))?
+}
+
+priv fn setup_options() -> BotOptions {
+    BotOptions {
+        display_name: "first", auto_accept: true, layout: .Some(.Terminal)
+        welcome_content: .Some(r#"{"type":"voice","text":"welcome","duration":5}"#)
+    }
+}
+
+priv fn setup_step(e: LocalEngine, s: HistorySession) -> PendingProfile fails { LocalError } {
+    let .Some(pending) = e.next_bot_setup(s, setup_options())? else { fail LocalError.InvalidItem }
+    pending
+}
+
+test "address settings require a real observation after creation and preserve the staged link on failure" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let read = setup_step(e, s)?
+    assert read.command(e)? == "/_show_address 7"
+    assert (try e.prepare_profile(s, .CreateAddress(.None))) is .Err(.InvalidRequest)
+    assert e.apply_profile(read, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_profile(read, ADDRESS_ABSENT.replace("NotFound", "Other"))? == .ApiError(.Store)
+    assert profile_data(e, s)?.address is .Unknown
+    assert e.apply_profile(read, ADDRESS_ABSENT)? == .Applied(.None)
+    assert e.apply_profile(read, ADDRESS_ABSENT)? == .Replay(.None)
+    let create = setup_step(e, s)?
+    assert create.command(e)? == "/_address 7"
+    let explicit = e.prepare_profile(s, .CreateAddress(.Some(false)))?
+    assert explicit.command(e)? == "/_address 7 pq_ratchet=off"
+    assert e.apply_profile(create, address_creation())? == .Applied(.None)
+    assert profile_data(e, s)?.address is .Created(_)
+    let again = setup_step(e, s)?
+    assert again.command(e)? == "/_show_address 7"
+    assert (try e.apply_profile(again, ADDRESS_ABSENT)) is .Err(.Unavailable)
+    let full = address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS)
+    assert (try e.apply_profile(again, full.replace("sample-short", "other"))) is .Err(.InvalidItem)
+    assert (try e.apply_profile(again, full.replace("sample", "different"))) is .Err(.InvalidItem)
+    assert e.apply_profile(again, full)? == .Applied(.None)
+    let settings = setup_step(e, s)?
+    assert settings.command(e)? == r#"/_address_settings 7 {"businessAddress": false, "autoAccept": {"acceptIncognito": false}, "chatLayout": "terminal", "autoReply": {"type": "voice", "text": "welcome", "duration": 5}}"#
+    let applied = address_frame("userContactLinkUpdated", SIMPLE_PROFILE, MENU_SETTINGS)
+    for bad in [applied.replace("Id\":12", "Id\":23"), applied.replace("duration\":5", "duration\":6"),
+        applied.replace("simplex:/sample", "simplex:/other"), applied.replace("shortLinkLargeDataSet\":true", "shortLinkLargeDataSet\":false")] {
+        assert (try e.apply_profile(settings, bad)) is .Err(_)
+    }
+    assert e.apply_profile(settings, applied)? == .Applied(.None)
+    let update = setup_step(e, s)?
+    assert update.command(e)?.contains(r#""contactLink": "sample-short""#)
+    assert e.apply_profile(update, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    let retry = setup_step(e, s)?
+    assert retry.command(e)? == update.command(e)?
+    let desired = setup_options().profile(.Some("sample-short"))?.encode()
+    let changed = changed_frame(SIMPLE_PROFILE, desired, "")
+    assert e.apply_profile(retry, changed)? is .Applied(.Some(_))
+    assert e.next_bot_setup(s, setup_options())? is .None
+}
+
+test "address settings bind address publication, removal and a rotated short link to the original owner" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let old = e.prepare_profile(s, .ProfileAddress(true))?
+    let change = e.prepare_profile(s, .AddressSettings { settings: MENU_SETTINGS, pq_ratchet: .Some(true) })?
+    assert change.command(e)?.starts_with("/_address_settings 7 pq_ratchet=on ")
+    let result = address_frame("userContactLinkUpdated", SIMPLE_PROFILE, MENU_SETTINGS).replace("sample-short", "rotated")
+    assert e.apply_profile(change, result)? == .Applied(.None)
+    assert (try old.command(e)) is .Err(.StaleSession)
+    let enable = e.prepare_profile(s, .ProfileAddress(true))?
+    assert enable.command(e)? == "/_profile_address 7 on"
+    let linked = r#"{"displayName":"first","fullName":"","contactLink":"rotated"}"#
+    let frame = changed_frame(SIMPLE_PROFILE, linked, "")
+    assert (try e.apply_profile(enable, frame.replace("rotated", "sample-short"))) is .Err(_)
+    assert e.apply_profile(enable, frame)? is .Applied(.Some(_))
+    let remove = e.prepare_profile(s, .DeleteAddress)?
+    assert remove.command(e)? == "/_delete_address 7"
+    let wrong = profile_frame("userContactLinkDeleted", linked, "")
+    assert (try e.apply_profile(remove, wrong)) is .Err(.InvalidProfile)
+    let success = profile_frame("userContactLinkDeleted", SIMPLE_PROFILE, "")
+    assert e.apply_profile(remove, success)? == .Applied(.None)
+    assert e.apply_profile(remove, success)? == .Replay(.None)
+    let saved = profile_data(e, s)?
+    assert saved.address is .Missing && !saved.profile.contains("contactLink")
+}
+
+test "address settings check incognito conflicts, layouts and structured welcome content" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let invalid = MENU_SETTINGS.replace("Incognito\":false", "Incognito\":true")
+    let business = invalid.replace("businessAddress\":false", "businessAddress\":true")
+    for bad in [invalid, business, MENU_SETTINGS.replace("terminal", "wrong"),
+        MENU_SETTINGS.replace("duration\":5", "duration\":-1"), MENU_SETTINGS.replace("voice", "image"),
+        MENU_SETTINGS.replace("voice", "unknown"), MENU_SETTINGS.replace("autoReply", "viewPwdHash")] {
+        let action = ProfileAction.AddressSettings { settings: bad.clone(), pq_ratchet: .None }
+        assert (try e.prepare_profile(s, action)) is .Err(_)
+    }
+    let opts = setup_options()
+    opts.welcome = .Some("two")
+    assert (try e.next_bot_setup(s, opts)) is .Err(.InvalidRequest)
+    opts.welcome = .None
+    for good in [r#"{"type":"text","text":"hi"}"#, r#"{"type":"file","text":"hi"}"#,
+        r#"{"type":"link","text":"hi","preview":{"uri":"https://example.invalid","title":"name","description":"","image":""}}"#,
+        r#"{"type":"image","text":"","image":"data:image/png;base64,iVBORw0KGgo="}"#,
+        r#"{"type":"video","text":"","duration":9,"image":"data:image/png;base64,iVBORw0KGgo="}"#] {
+        opts.welcome_content = .Some(good.clone())
+        assert e.next_bot_setup(s, opts)? is .Some(_)
+    }
+}

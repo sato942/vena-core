@@ -1,0 +1,119 @@
+namespace vena_core
+
+priv fn received_edited(body: str) -> str {
+    received_text(8, body).replace(r#""itemEdited":false"#, r#""itemEdited":true"#)
+}
+
+priv fn peer_delete(entry: str) -> str {
+    deletion_response(entry).replace(r#""byUser":true"#, r#""byUser":false"#)
+}
+
+test "received changes check lease, direction, identity, prior revision and tag on every application" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let first = received_text(8, "first")
+    let initial = e.decode_event(r, item_batch(first))?
+    let _ = e.record_direct_text(chat, initial)?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let changed = edit_envelope("chatItemUpdated", received_edited("next"))
+    let same = edit_envelope("chatItemNotChanged", first)
+    assert e.apply_received_edit(review, 0, same)? is .Unchanged(_)
+    for bad in [changed.replace("fake-8", "other"), changed.replace("userId\":7", "userId\":9"),
+        changed.replace("rcvNew", "rcvRead"), changed.replace("chatItemUpdated", "chatItemNotChanged"),
+        changed.replace("itemEdited\":true", "itemEdited\":false"), edit_response("next"),
+        changed.replace("hasLink\":false", "hasLink\":false,\"editable\":true"),
+        changed.replace("contactId\":42", "contactId\":99"), same.replace("NotChanged", "Updated")] {
+        assert (try e.apply_received_edit(review, 0, bad)) is .Err(_)
+    }
+    assert e.text_versions(chat, 8)?.len() == 1
+    assert e.apply_received_edit(review, 0, changed)? is .Updated(_)
+    assert e.apply_received_edit(review, 0, changed)? is .Replay(_)
+    assert (try e.record_direct_text(chat, initial)) is .Err(.AlreadyExists)
+    let second = e.review_received_text(r, chat, 8, 0)?
+    let back = edit_envelope("chatItemUpdated", received_edited("first"))
+    assert e.apply_received_edit(second, 0, back)? is .Updated(_)
+    assert (try e.apply_received_edit(review, 0, changed)) is .Err(.InvalidItem)
+    assert (try e.apply_received_delete(review, 0, peer_delete(remove_entry(first)))) is .Err(.InvalidItem)
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[0].revision == 2 && versions[1].text == "next"
+    assert e.item(chat, 8)?.unread
+    e.end_receive(r)?
+    assert (try e.apply_received_edit(second, 0, back)) is .Err(.InvalidReceiver)
+}
+
+test "received changes cannot replace the running read clock, revive expiry or assert a user deletion" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, item_batch(received_timed(8)))?
+    let _ = e.record_direct_text(chat, event)?
+    let before = e.review_received_text(r, chat, 8, 0)?
+    assert e.mark_read_at(chat, [8], 0)? == 1
+    let review = e.review_received_text(r, chat, 8, 1)?
+    let entry = timed_entry(received_edited("next")).replace("rcvNew", "rcvRead").replace("2026-01-01T00:00:30", "1970-01-01T00:00:30")
+    let changed = edit_envelope("chatItemUpdated", entry)
+    assert (try e.apply_received_edit(before, 1, changed)) is .Err(_)
+    assert (try e.apply_received_edit(review, 1, changed.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+    assert (try e.apply_received_edit(review, 30000000, changed)) is .Err(.Unauthorized)
+    assert e.apply_received_edit(review, 1, changed)? is .Updated(_)
+    assert e.item(chat, 8)?.viewed && e.next_direct_expiry(chat)? == .Some(30000000)
+    let remove = e.review_received_text(r, chat, 8, 2)?
+    let frame = peer_delete(remove_entry(entry))
+    for bad in [deletion_response(remove_entry(entry)), frame.replace("timed\":false", "timed\":true"),
+        peer_delete(""), frame.replace("fake-8", "wrong")] {
+        assert (try e.apply_received_delete(remove, 2, bad)) is .Err(_)
+    }
+    assert (try e.apply_received_delete(remove, 30000000, frame)) is .Err(.Unauthorized)
+    assert e.apply_received_delete(remove, 2, frame)? == .Applied([.Removed(8)])
+    assert e.apply_received_delete(remove, 2, frame)? is .Replay { .. }
+    assert (try e.record_direct_text(chat, event)) is .Err(.AlreadyExists)
+    assert e.next_direct_expiry(chat)? is .None
+    e.end_receive(r)?
+}
+
+test "received changes reopen with history and marking erases prior versions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-change-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let entry = received_edited("after").replace(r#""hasLink":false"#, r#""hasLink":false,"editable":false"#)
+        let response = edit_envelope("chatItemUpdated", entry)
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = store.engine.decode_event(r, item_batch(received_text(8, "before")))?
+            let _ = store.record_direct_text(chat, event)?
+            let review = store.engine.review_received_text(r, chat, 8, 0)?
+            assert store.apply_received_edit(review, 0, response)? is .Updated(_)
+            let snap = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.apply_received_edit(review, 0, response)? is .Replay(_)
+            assert snap == std.sys.Fs.read("$dir/vena.snapshot")?
+            store.end_receive(r)?
+            review
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try opened.apply_received_edit(prior, 0, response)) is .Err(.InvalidReceiver)
+            let versions = opened.engine.text_versions(chat, 8)?
+            assert versions.len() == 2 && versions[0].text == "after" && versions[1].text == "before"
+            let review = opened.engine.review_received_text(r, chat, 8, 0)?
+            let marked = peer_delete(mark_entry(entry))
+            assert opened.apply_received_delete(review, 0, marked)? is .Applied(_)
+            assert opened.apply_received_delete(review, 0, marked)? is .Replay { .. }
+            assert (try opened.engine.text_versions(chat, 8)) is .Err(.InvalidItem)
+            assert opened.engine.state.chats[locate_chat(opened.engine, chat)?].edits.is_empty()
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}

@@ -1,0 +1,174 @@
+namespace vena_core
+
+/// Ordered input to APISendMessages or APICreateChatItems. A supplied
+/// link preview is available in direct chats and ordinary groups.
+pub enum MessageInput {
+    Text { message: DirectText }
+    Link { message: DirectLink }
+    Attachment { input: AttachmentInput }
+}
+
+priv enum ReviewedMessage {
+    Text { message: ReviewedText }
+    Link { message: ReviewedText, preview: ReceivedLinkPreview }
+    Attachment { file: ReviewedAttachment }
+}
+
+priv struct MessageQuote {
+    source: QuoteReview
+    reply: MsgContentTag
+}
+
+pub struct PendingMessages {
+    priv access: AttachmentAccess
+    priv users: UserRead
+    priv revision: u64
+    priv ttl: Option<i64>
+    priv receiver: Option<Receiver>
+    priv raw: bool = false
+    priv support: Option<MetadataRead>
+    priv group: Option<GroupSendPolicy> = .None
+    priv limits: AttachmentLimits
+    priv reviewed: Vec<ReviewedMessage>
+    priv quote: Option<MessageQuote>
+    priv command_text: str
+}
+
+priv struct MessageBuilder {
+    out: std.bytes.Bytes
+    post: Option<PublicSend>
+    reviewed: Vec<ReviewedMessage>
+    quote: Option<MessageQuote> = .None
+    voice: bool = false
+    files: bool = false
+}
+
+priv fn start_messages(chat: LocalChat, count: u64, override_seconds: Option<i64>, post: Option<PublicSend>)
+    -> MessageBuilder fails { LocalError } {
+    if count == 0 { fail .InvalidRequest }
+    if count > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let out = std.bytes.Bytes.new()
+    out.push_str(if chat.target is .Local(_) { "/_create " } else { "/_send " })
+    out.push_str(send_argument(chat, post)?)
+    if override_seconds is .Some(seconds) {
+        if !(chat.target is .Direct(_)) { fail .Unsupported }
+        let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
+        out.push_str(" ttl=$seconds")
+    }
+    out.push_str(" json [")
+    MessageBuilder { out, post, reviewed: [] }
+}
+
+priv fn finish_message(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat, reply: MsgContentTag,
+    quoted: Option<i64>) fails { LocalError } {
+    if quoted is .Some(id) {
+        if !(chat.target is .Direct(_)) { fail .Unsupported }
+        if builder.quote is .Some(_) { fail .InvalidRequest }
+        let source = review_message_quote(engine, chat, id, reply)?
+        builder.quote = .Some(MessageQuote { source, reply })
+        builder.out.push_str(r#", "quotedItemId": "#)
+        builder.out.push_i64(id)
+    }
+    builder.out.push_str("}")
+    if builder.out.len() >= MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+}
+
+priv fn add_message_file(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat,
+    input: AttachmentInput, limits: AttachmentLimits) fails { LocalError } {
+    if !builder.reviewed.is_empty() { builder.out.push_str(", ") }
+    let file = put_attachment(mut builder.out, engine, chat, input, limits)?
+    if file.kind == .Voice { builder.voice = true }
+    builder.files = true
+    finish_message(mut builder, engine, chat, file.kind, input.quoted_item_id)?
+    builder.reviewed.push(.Attachment(move file))
+}
+
+priv fn add_message_text(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat,
+    message: DirectText) fails { LocalError } {
+    if !builder.reviewed.is_empty() { builder.out.push_str(", ") }
+    let reviewed = put_text_message(mut builder.out, engine, chat, message)?
+    finish_message(mut builder, engine, chat, .Text, message.quoted_item_id)?
+    builder.reviewed.push(.Text(move reviewed))
+}
+
+priv fn finish_messages(move builder: MessageBuilder, engine: LocalEngine, access: AttachmentAccess, index: u64,
+    limits: AttachmentLimits, override_seconds: Option<i64>) -> PendingMessages fails { LocalError } {
+    let chat = access.chat
+    let content: SupportContent = if builder.voice { .Voice } else { .Message }
+    let support = support_send_review(engine, chat, content)?
+    let group: Option<GroupSendPolicy> = .None
+    if chat.target is .Group(_) {
+        let policy = group_send_policy(engine, chat, builder.post)?
+        for input in builder.reviewed {
+            match input {
+                .Text(message) => check_group_content(policy, .Text, message.text, true)?
+                .Link { message, .. } => check_group_content(policy, .Link, message.text, true)?
+                .Attachment(file) => check_group_content(policy, file.kind, file.text, true)?
+            }
+        }
+        group = .Some(move policy)
+    }
+    let stored = engine.state.chats[index]
+    let ttl: Option<i64> = .None
+    if chat.target is .Direct(_) {
+        if builder.files { check_direct_media(engine, chat, index, builder.voice)? }
+        check_saved_timing(engine, chat, stored)?
+        let (expected, _) = direct_send_timing(stored, override_seconds)?
+        ttl = expected
+    }
+    builder.out.push_str("]")
+    let command_text = builder.out.to_str() catch { _ => fail .InvalidRequest }
+    PendingMessages { access: access.clone(), limits, command_text, support, group, ttl,
+        quote: move builder.quote, reviewed: move builder.reviewed, revision: metadata_revision(stored),
+        users: engine.prepare_user_read()?, receiver: engine.receiver }
+}
+
+priv fn message_scope(engine: LocalEngine, access: AttachmentAccess) -> u64 fails { LocalError } {
+    let i = check_attachment_access(engine, access)?
+    let chat = access.chat
+    if !(chat.target is .Direct(_) | .Local(_)) && !is_group(chat.target) { fail .Unsupported }
+    if is_support(chat.target) && support_index(engine, chat)? is .None { fail .Unavailable }
+    i
+}
+
+/// Direct batches allow one quote and an optional TTL. Groups and
+/// support require a current reviewed roster and distinct permissions.
+pub fn LocalEngine.prepare_messages(engine: LocalEngine, access: AttachmentAccess, messages: Vec<MessageInput>,
+    limits: AttachmentLimits, ttl: Option<i64>) -> PendingMessages fails { LocalError } {
+    prepare_message_batch(engine, access, messages, limits, ttl, .None)?
+}
+
+priv fn prepare_message_batch(engine: LocalEngine, access: AttachmentAccess, messages: Vec<MessageInput>,
+    limits: AttachmentLimits, ttl: Option<i64>, post: Option<PublicSend>) -> PendingMessages fails { LocalError } {
+    let i = message_scope(engine, access)?
+    let chat = access.chat
+    let builder = start_messages(chat, messages.len(), ttl, post)?
+    for input in messages {
+        match input {
+            .Text(message) => add_message_text(mut builder, engine, chat, message)?
+            .Link(message) => add_message_link(mut builder, engine, chat, message, limits)?
+            .Attachment(file) => add_message_file(mut builder, engine, chat, file, limits)?
+        }
+    }
+    finish_messages(move builder, engine, access, i, limits, ttl)?
+}
+
+priv fn check_messages(engine: LocalEngine, access: AttachmentAccess, pending: PendingMessages) -> u64 fails { LocalError } {
+    let i = check_attachment_access(engine, access)?
+    if pending.raw && engine.receiver != pending.receiver { fail .InvalidReceiver }
+    if access != pending.access || metadata_revision(engine.state.chats[i]) != pending.revision { fail .StaleSession }
+    check_user_read(engine, pending.users)?
+    if access.chat.target is .Direct(_) { check_saved_timing(engine, access.chat, engine.state.chats[i])? }
+    check_support_send(engine, access.chat, pending.support)?
+    check_group_send(engine, access.chat, pending.group)?
+    if pending.quote is .Some(quote) {
+        if review_message_quote(engine, access.chat, quote.source.row.item_id, quote.reply)? != quote.source { fail .InvalidItem }
+    }
+    i
+}
+
+/// Sensitive controller text. Formatting cannot enqueue or submit messages.
+pub fn PendingMessages.command(pending: PendingMessages, engine: LocalEngine, access: AttachmentAccess) -> str fails { LocalError } {
+    let _ = check_messages(engine, access, pending)?
+    pending.command_text.clone()
+}

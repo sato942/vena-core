@@ -1,0 +1,174 @@
+namespace vena_core
+
+priv const WELCOME_LINK: str = r#"{"type":"link","text":"test","preview":{"uri":"https://demo.invalid","title":"day","description":"overview","image":"","content":{"type":"video","duration":65}}}"#
+priv const WELCOME_IMAGE: str = r#"{"type":"image","text":"test","image":"data:image/png;base64,iVBORw0KGgo="}"#
+priv const WELCOME_VIDEO: str = r#"{"type":"video","text":"test","image":"data:image/png;base64,iVBORw0KGgo=","duration":65}"#
+priv const WELCOME_VOICE: str = r#"{"type":"voice","text":"test","duration":65}"#
+priv const WELCOME_CHAT: str = r#"{"type":"chat","text":"test","chatLink":{"type":"contact","connLink":"demo","profile":{"displayName":"Anonymous","fullName":""},"business":false},"ownerSig":{"chatBinding":"sample","ownerSig":"sample-sig"}}"#
+priv const WELCOME_REPORT: str = r#"{"type":"report","text":"test","reason":"other"}"#
+priv const WELCOME_FILE: str = r#"{"type":"file","text":"test"}"#
+priv const WELCOME_TEXT: str = r#"{"type":"text","text":"test"}"#
+
+priv fn welcome_plan(message: str, mode: str) -> str {
+    let kind = if mode == "INV" { "invitationLink" } else { "contactAddress" }
+    contact_plan(kind, LINK_PROFILE, mode == "business", ",\"message\":$message")
+}
+
+// The immediate row carries no itemSharedMsgId in the pinned constructor.
+priv fn welcome_page(message: str, mode: str, display: str, report: bool) -> str {
+    let business = mode == "business"
+    let frame = if business { business_page(BUSINESS_BASE, true) } else { contact_page(LINK_PROFILE, mode, "", true) }
+    let status = if report { "rcvRead" } else { "rcvNew" }
+    let label = std.json.encode(display)
+    frame.replace(WELCOME_TEXT, message).replace("\"itemText\":\"test\"", "\"itemText\":$label")
+        .replace("\"itemSharedMsgId\":\"demo-welcome\"", "\"showGroupAsSender\":$business")
+        .replace("\"rcvNew\"", "\"$status\"")
+}
+
+test "link welcome matches eight known messages in direct invitation and business pages without publishing" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let before = e.state.clone()
+    for mode in ["CON", "INV", "business"] {
+        for message in [WELCOME_TEXT, WELCOME_LINK, WELCOME_IMAGE, WELCOME_VIDEO, WELCOME_VOICE,
+            WELCOME_FILE, WELCOME_REPORT, WELCOME_CHAT] {
+            let report = message == WELCOME_REPORT
+            let display = if report { "report other: test" }
+                else if message == WELCOME_VOICE { "voice message (01:05); test" } else { "test" }
+            let pending = e.prepare_link_chat(request, welcome_plan(message, mode), .None)?
+            let frame = welcome_page(message, mode, display, report)
+            let .Success(page) = e.decode_prepared_chat(pending, frame)? else { fail LocalError.InvalidItem }
+            assert page.stats.unread_count == 1 && page.stats.min_unread_item_id == 71
+            assert page.items.len() == 1 && page.items[0].text == display
+            if mode == "business" {
+                assert page.target == .Group(49) && page.items[0].direction == .GroupReceived { member_id: 17 }
+            } else { assert page.target == .Direct(49) && page.items[0].direction == .DirectReceived }
+            let swapped = frame.replace(message, message.replace("test", "other"))
+            assert swapped != frame && (try e.decode_prepared_chat(pending, swapped)) is .Err(_)
+            assert (try e.decode_prepared_chat(pending, frame.replace("welcomeSharedMsgId", "missing"))) is .Err(_)
+        }
+    }
+    assert e.state == before
+}
+
+test "link welcome validates nested previews chat links and signature fields without following a link" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let pending = e.prepare_link_chat(request, welcome_plan(WELCOME_LINK, "CON"), .None)?
+    assert pending.command(e)? == r#"/_prepare contact 7 simplex:/example short {"profile": {"displayName": "demo", "fullName": "\u03a9"}, "business": false, "message": {"type": "link", "text": "test", "preview": {"uri": "https://demo.invalid", "title": "day", "description": "overview", "image": "", "content": {"type": "video", "duration": 65}}}}"#
+    let good = welcome_page(WELCOME_LINK, "CON", "test", false)
+    let reordered = good.replace(r#""type":"video","duration":65"#, r#""duration":65,"type":"video""#)
+    assert reordered != good && e.decode_prepared_chat(pending, reordered)? is .Success(_)
+    for bad in [good.replace("demo.invalid", "other.invalid"), good.replace("day", "night"),
+        good.replace("overview", "other"), good.replace("duration\":65", "duration\":66"),
+        good.replace("image\":\"\"", "image\":\"data:image/png;base64,iVBORw0KGgo=\"")] {
+        assert bad != good && (try e.decode_prepared_chat(pending, bad)) is .Err(_)
+    }
+    let business = e.prepare_link_chat(request, welcome_plan(WELCOME_CHAT, "business"), .None)?
+    let frame = welcome_page(WELCOME_CHAT, "business", "test", false)
+    for bad in [frame.replace("sample-sig", "altered"), frame.replace("Anonymous", "someone"),
+        frame.replace("memberId\":\"shop", "memberId\":\"other"), frame.replace("connLink\":\"demo", "connLink\":\"other"),
+        frame.replace("showGroupAsSender\":true", "showGroupAsSender\":false")] {
+        assert bad != frame && (try e.decode_prepared_chat(business, bad)) is .Err(_)
+    }
+    for nested in [r#"{"type":"invitation","invLink":"demo-inv","profile":{"displayName":"Someone","fullName":""}}"#,
+        r#"{"type":"group","connLink":"demo-group","groupProfile":{"displayName":"Room","fullName":""}}"#] {
+        let value = "{\"type\":\"chat\",\"text\":\"test\",\"chatLink\":$nested}"
+        let work = e.prepare_link_chat(request, welcome_plan(value, "INV"), .None)?
+        assert e.decode_prepared_chat(work, welcome_page(value, "INV", "test", false))? is .Success(_)
+    }
+}
+
+test "link welcome separates voice and report labels from the original text and status" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let blank = WELCOME_VOICE.replace("test", "").replace("65", "6009")
+    let voice = e.prepare_link_chat(request, welcome_plan(blank, "CON"), .None)?
+    let page = welcome_page(blank, "CON", "voice message (100:09)", false)
+    assert e.decode_prepared_chat(voice, page)? is .Success(_)
+    for bad in [page.replace("100:09", "100:9"), page.replace("6009", "6010"), page.replace("rcvNew", "rcvRead")] {
+        assert (try e.decode_prepared_chat(voice, bad)) is .Err(.InvalidItem)
+    }
+    for reason in ["spam", "content", "community", "profile", "other"] {
+        let message = WELCOME_REPORT.replace("test", "").replace("other", reason)
+        let work = e.prepare_link_chat(request, welcome_plan(message, "business"), .None)?
+        let result = welcome_page(message, "business", "report $reason", true)
+        assert e.decode_prepared_chat(work, result)? is .Success(_)
+        for bad in [result.replace("rcvRead", "rcvNew"), result.replace("report $reason", "report"),
+            result.replace("unreadCount\":1", "unreadCount\":0"), result.replace("reportsCount\":0", "reportsCount\":1")] {
+            assert bad != result && (try e.decode_prepared_chat(work, bad)) is .Err(_)
+        }
+    }
+}
+
+test "link welcome rejects file jobs quotes and mutations even with an identical media caption" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let pending = e.prepare_link_chat(request, welcome_plan(WELCOME_VIDEO, "CON"), .None)?
+    let page = welcome_page(WELCOME_VIDEO, "CON", "test", false)
+    let before = e.state.clone()
+    let echo = page.replace("itemId\":71", "itemId\":71,\"itemSharedMsgId\":\"demo-welcome\"")
+    assert e.decode_prepared_chat(pending, echo)? is .Success(_)
+    for bad in [page.replace(WELCOME_VIDEO, WELCOME_IMAGE), page.replace("duration\":65", "duration\":66"),
+        page.replace("iVBORw0KGgo=", "iVBORw0KGgoA"), page.replace("mentions\":{}", "mentions\":{\"name\":{}}"),
+        page.replace("reactions\":[]", "reactions\":[{}]"), page.replace("reactions\":", "quotedItem\":{},\"reactions\":"),
+        page.replace("reactions\":", "file\":{\"fileId\":1},\"reactions\":"), page.replace("rcvMsgContent", "rcvInvitation"),
+        page.replace("itemId\":71", "itemId\":71,\"itemTimed\":{}"), page.replace("itemId\":71", "itemId\":71,\"itemEdited\":true"),
+        page.replace("itemId\":71", "itemId\":71,\"itemLive\":true"), page.replace("itemId\":71", "itemId\":71,\"itemForwarded\":{}"),
+        page.replace("directRcv\"", "directRcv\",\"groupMember\":{}"), page.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        echo.replace("itemSharedMsgId\":\"demo-welcome", "itemSharedMsgId\":\"other")] {
+        assert bad != page && (try e.decode_prepared_chat(pending, bad)) is .Err(_)
+    }
+    for invalid in [WELCOME_VIDEO.replace("65", "2147483648"), WELCOME_IMAGE.replace("iVBORw0KGgo=", "AA=="),
+        WELCOME_FILE.replace("text\":", "filePath\":\"demo\",\"text\":"), WELCOME_LINK.replace("demo.invalid", "bad token"),
+        WELCOME_LINK.replace("video", "unknown"), WELCOME_VOICE.replace("65", "-1"), WELCOME_REPORT.replace("other", "future"),
+        WELCOME_CHAT.replace("chatBinding", "other"), WELCOME_TEXT.replace("\"text\",\"text\"", "\"unknown\",\"text\"")] {
+        assert (try e.prepare_link_chat(request, welcome_plan(invalid, "CON"), .None)) is .Err(_)
+    }
+    assert e.state == before
+}
+
+test "link welcome business video leaves no file job or saved preview after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-welcome-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let plan = welcome_plan(WELCOME_VIDEO, "business")
+        let result = welcome_page(WELCOME_VIDEO, "business", "test", false)
+        let first = LocalStore.open(dir, 796, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try client_fixture(mut e) }?
+            let saved = std.sys.Fs.read(path)?
+            let before = first.engine.state.clone()
+            let request = first.engine.prepare_connection_plan(s, "short", .Unknown)?
+            let work = first.engine.prepare_link_chat(request, plan, .None)?
+            assert first.engine.decode_prepared_chat(work, result)? is .Success(_)
+            assert first.engine.decode_prepared_chat(work, result)? is .Success(_)
+            assert saved == std.sys.Fs.read(path)? && first.engine.state == before
+            work
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 796, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try old.command(next.engine)) is .Err(.StaleSession)
+            assert (try next.engine.decode_prepared_chat(old, result)) is .Err(.StaleSession)
+            let fresh = next.engine.prepare_connection_plan(s, "short", .Unknown)?
+            let work = next.engine.prepare_link_chat(fresh, plan, .None)?
+            assert next.engine.decode_prepared_chat(work, result)? is .Success(_)
+            assert (try locate_chat(next.engine, LocalChat { session: s, target: .Group(49) })) is .Err(.Unauthorized)
+            assert saved == std.sys.Fs.read(path)?
+        }
+        close_clean(move next)?
+    }
+}

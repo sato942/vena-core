@@ -1,0 +1,164 @@
+namespace vena_core
+
+/// The three in-progress states are durable reservations. They survive
+/// missing replies, a failed command and process restart. None authorizes
+/// resubmission. Inspect the member and contact before continuing.
+@derive(Copy, Eq, std.Json)
+pub enum MemberChatPhase { Creating, Created, Sending, Sent, Received, Accepting, Started, Connected }
+
+@derive(Eq)
+pub struct MemberChatState {
+    pub phase: MemberChatPhase
+    pub contact: Option<LocalChat>
+    pub refresh: bool
+}
+
+@derive(Eq, std.Json)
+priv struct MemberChatBinding {
+    contact_id: i64
+    connection_id: i64
+    created_at: i64
+    metadata_revision: u64
+    // Never retain the invitation itself or an optional message.
+    invitation: Option<str>
+}
+
+@derive(Eq, std.Json)
+priv struct MemberContactEntry {
+    user_id: i64
+    group_id: i64
+    member_id: i64
+    profile_id: i64
+    fingerprint: str
+    member_connection: i64
+    revision: u64
+    generation: u64
+    roster_epoch: u64
+    phase: MemberChatPhase
+    direct: Option<MemberChatBinding>
+}
+
+priv fn member_chat_entry(roster: StoredRoster, member_id: i64) -> Option<MemberContactEntry> {
+    for entry in roster.member_chats {
+        if entry.member_id == member_id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn set_member_chat(mut roster: StoredRoster, entry: MemberContactEntry) fails { LocalError } {
+    for i in 0..roster.member_chats.len() {
+        if roster.member_chats[i].member_id == entry.member_id {
+            roster.member_chats[i] = entry.clone()
+            return
+        }
+    }
+    if roster.member_chats.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    roster.member_chats.push(entry.clone())
+}
+
+priv fn validate_member_chats(roster: StoredRoster) fails { LocalError } {
+    if roster.member_chats.is_empty() { return }
+    if roster.identity is .None || roster.member_chats.len() > MAX_GROUP_MEMBERS { fail .InvalidItem }
+    let members = member_positions(roster)
+    let old: Map<i64, str> = Map.new()
+    for prior in roster.retired { old.insert(prior.member_id, prior.fingerprint.clone()) }
+    let used: Map<i64, bool> = Map.new()
+    let profiles: Map<i64, bool> = Map.new()
+    let contacts: Map<i64, bool> = Map.new()
+    for entry in roster.member_chats {
+        if entry.user_id != roster.user_id || entry.group_id != roster.group_id || entry.member_id < 0 ||
+            entry.member_connection < 0 || entry.profile_id < 0 || entry.generation == 0 || entry.revision == 0 ||
+            entry.roster_epoch == 0 || entry.roster_epoch > roster.revision || used.contains(entry.member_id) ||
+            profiles.contains(entry.profile_id) {
+            fail .InvalidItem
+        }
+        used.insert(entry.member_id, true)
+        profiles.insert(entry.profile_id, true)
+        if members.lookup(entry.member_id) is .Some(i) {
+            let row = roster.members[i]
+            if row.fingerprint != entry.fingerprint || row.profile_id != entry.profile_id { fail .InvalidItem }
+            if entry.roster_epoch == roster.revision {
+                if row.connection_id != .Some(entry.member_connection) { fail .InvalidItem }
+                if entry.direct is .Some(direct) {
+                    if row.contact_id != .Some(direct.contact_id) { fail .InvalidItem }
+                } else if row.contact_id is .Some(_) { fail .InvalidItem }
+            }
+        } else if old.lookup(entry.member_id) != .Some(entry.fingerprint.clone()) { fail .InvalidItem }
+        if entry.direct is .Some(link) {
+            if link.contact_id < 0 || link.connection_id < 0 || link.connection_id == entry.member_connection ||
+                link.metadata_revision == 0 || contacts.contains(link.contact_id) || entry.phase == .Creating {
+                fail .InvalidItem
+            }
+            let incoming = entry.phase is .Received | .Accepting | .Started
+            if incoming != (link.invitation is .Some(_)) { fail .InvalidItem }
+            if link.invitation is .Some(digest) && !valid_digest(digest) { fail .InvalidItem }
+            contacts.insert(link.contact_id, true)
+        } else if entry.phase != .Creating { fail .InvalidItem }
+    }
+}
+
+priv fn member_chat_scope(state: LocalState, entry: MemberContactEntry) fails { LocalError } {
+    for chat in state.chats {
+        if chat.user_id != entry.user_id || chat.target == .Group(entry.group_id) { continue }
+        let .Some(other) = chat.roster else { continue }
+        for existing in other.member_chats {
+            if existing.profile_id == entry.profile_id || (entry.direct is .Some(target) &&
+                existing.direct is .Some(prior) && prior.contact_id == target.contact_id) { fail .AlreadyExists }
+        }
+    }
+}
+
+priv fn validate_member_targets(state: LocalState, roster: StoredRoster, mut owners: Map<str, bool>) fails { LocalError } {
+    for entry in roster.member_chats {
+        if entry.generation > state.generation { fail .InvalidItem }
+        let profile = "${entry.user_id}/profile/${entry.profile_id}"
+        if owners.contains(profile) { fail .InvalidItem }
+        owners.insert(move profile, true)
+        let .Some(link) = entry.direct else { continue }
+        let target = "${entry.user_id}/direct/${link.contact_id}"
+        if owners.contains(target) { fail .InvalidItem }
+        owners.insert(move target, true)
+        let found = false
+        for chat in state.chats {
+            if chat.user_id != entry.user_id || chat.target != .Direct(link.contact_id) { continue }
+            let .Some(data) = chat.metadata else { fail .InvalidItem }
+            let .Direct(person) = data.subject else { fail .InvalidItem }
+            if person.profile_id != entry.profile_id || data.created_at != link.created_at ||
+                data.revision < link.metadata_revision { fail .InvalidItem }
+            if data.revision == link.metadata_revision {
+                if person.connection_id != .Some(link.connection_id) || person.status != .Active || person.chat_deleted {
+                    fail .InvalidItem
+                }
+                match entry.phase {
+                    .Created => if person.connection_status != .Some(.New) { fail .InvalidItem }
+                    .Received => if person.connection_status != .Some(.Prepared) { fail .InvalidItem }
+                    .Connected => if person.connection_status != .Some(.Ready) { fail .InvalidItem }
+                    .Started => if !(person.connection_status is .Some(.Joined | .Requested | .Accepted | .SendReady | .Ready)) {
+                        fail .InvalidItem
+                    }
+                    _ => {}
+                }
+            }
+            found = true
+        }
+        if !found { fail .InvalidItem }
+    }
+}
+
+pub fn LocalEngine.member_chat_state(engine: LocalEngine, group: LocalChat, member_id: i64)
+    -> Option<MemberChatState> fails { LocalError } {
+    if !(group.target is .Group(_)) { fail .Unauthorized }
+    let i = locate_chat(engine, group)?
+    let .Some(roster) = engine.state.chats[i].roster else { return .None }
+    let .Some(entry) = member_chat_entry(roster, member_id) else { return .None }
+    let refresh = entry.generation != group.session.generation || entry.roster_epoch != roster.revision ||
+        roster.metadata_revision == 0 || entry.phase is .Creating | .Sending | .Accepting
+    let contact: Option<LocalChat> = .None
+    if entry.direct is .Some(link) {
+        let chat = LocalChat { session: group.session, target: .Direct(link.contact_id) }
+        let j = locate_chat(engine, chat)?
+        if metadata_revision(engine.state.chats[j]) != link.metadata_revision { refresh = true }
+        contact = .Some(chat)
+    }
+    .Some(MemberChatState { phase: entry.phase, contact, refresh })
+}

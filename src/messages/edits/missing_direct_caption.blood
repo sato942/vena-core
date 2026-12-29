@@ -1,0 +1,102 @@
+namespace vena_core
+
+// Scope is stable across a local read, a new connection for the same
+// contact, caption edits and file progress. A fresh operation still has
+// to check the current saved connection and its permissions.
+priv fn direct_caption_identity(identity: UserIdentity, target: ChatRef, data: ChatMetadata,
+    row: LocalItem, file: Option<FileTransfer>) -> str fails { LocalError } {
+    let .Direct(id) = target else { fail .Unauthorized }
+    let .Direct(peer) = data.subject else { fail .Unauthorized }
+    let .Some(shared) = row.shared_msg_id else { fail .Unauthorized }
+    if row.direction != .DirectReceived || !row.original_unseen || !direct_caption_item(row) ||
+        (file is .Some(_)) == (row.caption_media is .Some(_)) { fail .InvalidItem }
+    let scope = "vena/direct-caption/${std.json.encode(identity)}/$id/${peer.profile_id}/${data.created_at}"
+    let media = edit_media_identity(row, file)
+    let quoted = file_digest(std.json.encode(row.received_quote))
+    let ttl = if row.timer is .Some(t) { t.ttl_seconds } else { 0 }
+    file_digest("$scope/${row.item_id}/${row.item_ts}/${row.created_at}/$media/$quoted/$ttl/$shared")
+}
+
+priv fn check_saved_direct_caption(state: LocalState, chat: StoredChat, row: LocalItem, file: Option<FileTransfer>)
+    fails { LocalError } {
+    let .Some(identity) = roster_identity(state, chat.user_id) else { fail .InvalidStore }
+    let .Some(data) = chat.metadata else { fail .InvalidStore }
+    let origin = direct_caption_identity(identity, chat.target, data, row, file) catch { _ => fail .InvalidStore }
+    if row.direct_caption_origin != .Some(origin) { fail .InvalidStore }
+}
+
+// The contact is the sending actor. A caption without an invitation
+// makes no file request. A known refusal blocks a new offer.
+priv fn check_incoming_media(engine: LocalEngine, chat: LocalChat, peer: DirectMetadata,
+    row: LocalItem, initial: bool) fails { LocalError } {
+    if peer.status != .Active || peer.chat_deleted || peer.connection_status != .Some(.Ready) { fail .Unavailable }
+    if row.content == .Some(.Voice) {
+        let .Some(allowed) = direct_actor_permission(engine, chat, peer, "voice", false)? else { fail .Unavailable }
+        if !allowed { fail .Unauthorized }
+    }
+    if row.caption_media is .None && direct_actor_permission(engine, chat, peer, "files", false)? == .Some(false) {
+        fail .Unauthorized
+    }
+    if initial && row.timer is .Some(_) {
+        let .Some(timing) = peer.timing else { fail .Unavailable }
+        let _ = check_saved_feature(engine, chat, peer, "timedMessages")?
+        if !timing.enabled() { fail .Unauthorized }
+    }
+}
+
+priv fn review_caption_origin(engine: LocalEngine, chat: LocalChat, row: LocalItem, file: Option<FileTransfer>,
+    initial: bool = false) fails { LocalError } {
+    let .Some(digest) = row.direct_caption_origin else { return }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Direct(peer) = data.subject else { fail .Unauthorized }
+    if direct_caption_identity(group_writer(engine, chat.session)?, chat.target, data, row, file)? != digest {
+        fail .StaleSession
+    }
+    check_incoming_media(engine, chat, peer, row, initial)?
+    check_direct_shared(engine.state.chats[locate_chat(engine, chat)?], row)?
+}
+
+// After checking supplied_direct_contact, require the complete identity
+// even for deletion or terminal events that need no new send permission.
+priv fn require_caption_identity(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode) fails { LocalError } {
+    let .Some(contact) = direct_contact_identity(engine, chat, entry, .None)? else { fail .Unavailable }
+    if contact.created is .None || contact.connection is .None { fail .Unavailable }
+}
+
+priv fn check_caption_contact(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode, row: LocalItem,
+    initial: bool = false) fails { LocalError } {
+    if entry.len() != 2 { fail .InvalidItem }
+    let .Some(peer) = supplied_direct_contact(engine, chat, entry)? else { fail .Unavailable }
+    require_caption_identity(engine, chat, entry)?
+    check_incoming_media(engine, chat, peer, row, initial)?
+}
+
+priv fn missing_direct_media(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode, decoded: ClientItem,
+    limits: Option<AttachmentLimits>) -> MessageRow fails { LocalError } {
+    let item = decoded.item
+    if item.direction != .DirectReceived { fail .Unauthorized }
+    let .Some(meta) = item.record.get_view("meta") else { fail .InvalidItem }
+    let observed = if item.record.get_view("file") is .Some(_) {
+        let .Some(allowed) = limits else { fail .Unsupported }
+        if item.quoted_link is .Ok(.Some(link)) && link.image_bytes > allowed.max_preview_bytes { fail .LimitExceeded }
+        if item.record.get_view("quotedItem") is .Some(quote) && quote.get_view("content") is .Some(content) &&
+            content.get_view("image") is .Some(_) && nested_label(content, ["image"])?.len() > allowed.max_preview_bytes {
+            fail .LimitExceeded
+        }
+        let (row, offer) = project_attachment(decoded, false, false, allowed, .None, true)?
+        MessageRow { row, job: .Some(move offer) }
+    } else {
+        if item.record.get_view("quotedItem") is .Some(_) { fail .Unsupported }
+        let row = received_body_without_file(decoded, true, limits)?
+        row.timer = direct_timer(meta)?
+        row.reactions = reaction_counts(item.record)?
+        MessageRow { row, job: .None }
+    }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let digest = direct_caption_identity(group_writer(engine, chat.session)?, chat.target, data, observed.row, observed.job)?
+    observed.row.direct_caption_origin = .Some(digest)
+    check_caption_contact(engine, chat, entry, observed.row, true)?
+    let _ = supplied_caption(entry, item, observed.row.clone(), observed.job, false)?
+    validate_local_item(chat.target, observed.row)?
+    observed
+}

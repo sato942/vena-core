@@ -1,0 +1,62 @@
+namespace vena_core
+
+test "SDK user creation and removal survive reopen without importing stale sessions or unrelated work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-user-lifecycle-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let first = created_user(7, "first", 1)
+        let stale = {
+            errdefer LocalStore.release(move store)
+            let p = store.engine.prepare_user_creation(empty_users(store.engine)?, .None)?
+            let .Activated { session, .. } = store.apply_user_creation(p, active_result(first))? else { fail LocalError.InvalidProfile }
+            assert session.user_id == 7
+            p
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        let receipt = {
+            errdefer LocalStore.release(move opened)
+            assert (try opened.apply_user_creation(stale, active_result(first))) is .Err(.StaleSession)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            assert s.user_id == 7
+            let chat = text_chat(s)
+            opened.transaction { mut e => try e.register(chat, .None) }?
+            let _ = opened.transaction { mut e => try e.append(chat, received_source()) }?
+            opened.transaction { mut e => try e.stop() }?
+            let read = opened.engine.prepare_user_read()?
+            let .Listed(users) = opened.engine.decode_users(read, roster_result(roster_entry(first, 1)))? else {
+                fail LocalError.InvalidProfile
+            }
+            let p = opened.engine.prepare_user_creation(users, .None)?
+            let second = created_user(9, "second", 2)
+            let .Activated { session, .. } = opened.apply_user_creation(p, active_result(second))? else { fail LocalError.InvalidProfile }
+            let _ = opened.transaction { mut e => try e.start(session, StartOptions {}) }?
+            let roster = reviewed_pair_current_nine(opened.engine)?
+            let removal = opened.engine.prepare_user_removal(roster, 7, REMOVE_LOCAL)?
+            let .Verify(check) = opened.engine.decode_user_removal(removal, USER_REMOVED_OK)? else { fail LocalError.InvalidProfile }
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try opened.apply_user_removal(check, roster_result(""))) is .Err(.InvalidProfile)
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            let .Some(kept) = opened.apply_user_removal(check, roster_result(roster_entry(second, 0)))? else {
+                fail LocalError.InvalidProfile
+            }
+            assert kept.user_id == 9
+            check
+        }
+        close_clean(move opened)?
+        let final_store = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let s = final_store.transaction { mut e => try startup(mut e) }?
+            assert s.user_id == 9 && final_store.engine.state.chats.is_empty()
+            assert (try final_store.apply_user_removal(receipt, roster_result(""))) is .Err(.StaleSession)
+            assert (try final_store.transaction { mut e => try e.activate(7) }) is .Err(.InvalidProfile)
+        }
+        close_clean(move final_store)?
+    }
+}

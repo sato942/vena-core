@@ -1,0 +1,173 @@
+namespace vena_core
+
+/// A non-live replacement for one reviewed outgoing text, link or caption.
+pub struct PendingTextEdit {
+    priv chat: LocalChat
+    priv original: LocalItem
+    priv text: str
+    priv command_text: str
+    priv requires_clock: bool = false
+    priv direct_link: bool = false
+    priv link_preview: Option<ReceivedLinkPreview> = .None
+    priv users: Option<UserRead> = .None
+    priv file: Option<FileTransfer> = .None
+    priv contact_revision: Option<u64> = .None
+    priv raw_owner: Option<Receiver> = .None
+    priv group: Option<GroupSendPolicy> = .None
+    priv group_history: Option<u64> = .None
+    priv binding: Option<ForwardMentions> = .None
+}
+
+@derive(Eq)
+pub enum TextEditResult {
+    Updated { item: LocalItem }
+    Unchanged { item: LocalItem }
+    Replay { item: LocalItem }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+pub fn LocalEngine.prepare_edit(engine: LocalEngine, chat: LocalChat, id: i64, text: str) -> PendingTextEdit fails { LocalError } {
+    let original = engine.item(chat, id)?
+    if original.content != .Some(.Text) { fail .Unsupported }
+    if chat.target is .Local(_) {
+        let _ = editable_note(engine, chat, original)?
+    } else {
+        if !(chat.target is .Direct(_)) { fail .Unsupported }
+        if has_link_versions(engine, chat, original)? { fail .InvalidRequest }
+        if original.direction != .DirectSent || !original.editable || original.shared_msg_id is .None { fail .Unauthorized }
+    }
+    if text != original.text && original.edit_revision == std.u64.MAX { fail .LimitExceeded }
+    let out = std.bytes.Bytes.new()
+    out.push_str("/_update item ${chat.target.command_arg()} $id json ")
+    push_text_fields(mut out, text, [])?
+    out.push_str("}")
+    let command_text = out.to_str() catch { _ => fail .InvalidRequest }
+    if chat.target is .Local(_) { return reviewed_edit(engine, chat, move original, .None, text, move command_text)? }
+    PendingTextEdit { chat, original, text: text.clone(), command_text }
+}
+
+priv fn check_edit_time(row: LocalItem, now_us: i64) fails { LocalError } {
+    if row.direction == .LocalSent { return }
+    let day: i64 = 86400000000
+    if now_us >= std.i64.MIN + day && row.item_ts <= now_us - day { fail .Unauthorized }
+    if row.timer is .Some(timer) {
+        if timer.delete_at is .Some(at) { if now_us >= at { fail .Unauthorized } }
+    }
+}
+
+/// Opt into a current clock check even when the saved editable flag is stale.
+pub fn LocalEngine.prepare_edit_at(engine: LocalEngine, chat: LocalChat, id: i64, text: str, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    if chat.target is .Direct(_) {
+        let row = engine.item(chat, id)?
+        if has_link_versions(engine, chat, row)? {
+            return direct_link_edit(engine, chat, move row, text, .None, now_us)?
+        }
+    }
+    let edit = engine.prepare_edit(chat, id, text)?
+    check_edit_time(edit.original, now_us)?
+    edit.requires_clock = true
+    edit
+}
+
+pub fn PendingTextEdit.command_at(edit: PendingTextEdit, engine: LocalEngine, now_us: i64) -> str fails { LocalError } {
+    check_edit_scope(engine, edit)?
+    if engine.item(edit.chat, edit.original.item_id)? != edit.original { fail .InvalidItem }
+    check_edit_time(edit.original, now_us)?
+    edit.command_text.clone()
+}
+
+/// An intervening edit invalidates this command even if the body changed back.
+pub fn PendingTextEdit.command(edit: PendingTextEdit, engine: LocalEngine) -> str fails { LocalError } {
+    check_edit_scope(engine, edit)?
+    if edit.requires_clock { fail .InvalidRequest }
+    if engine.item(edit.chat, edit.original.item_id)? != edit.original { fail .InvalidItem }
+    edit.command_text.clone()
+}
+
+/// Validate the supplied synchronous result against both the reviewed row and
+/// the replacement. A later edit cannot be rolled back by an older response.
+pub fn LocalEngine.apply_edit(mut engine: LocalEngine, edit: PendingTextEdit, envelope: str) -> TextEditResult fails { LocalError } {
+    let chat = edit.chat
+    let i = locate_chat(engine, chat)?
+    check_edit_scope(engine, edit)?
+    let j = find_row(engine.state.chats[i], edit.original.item_id)?
+    let current = engine.state.chats[i].rows[j]
+    let changed = edit.text != edit.original.text || edit.link_preview != edit.original.link_preview
+    let expected = edit.original.clone()
+    if changed {
+        expected.text = edit.text.clone()
+        if edit.direct_link || (edit.group is .Some(_) && (edit.link_preview is .Some(_) || edit.original.link_preview is .Some(_))) {
+            expected.link_preview = edit.link_preview.clone()
+            expected.content = if edit.link_preview is .Some(_) { .Some(.Link) } else { .Some(.Text) }
+        }
+        expected.edit_revision += 1
+        // The core compares message content only. An unchanged response
+        // must still carry the original references, even for a new map.
+        if edit.group is .Some(_) { expected.forward_mentions = edit.binding.clone() }
+    }
+    let replay = current != edit.original
+    if changed && edit.group is .Some(_) && (expected.link_preview is .Some(_) || edit.original.group_preview_origin is .Some(_)) {
+        bind_group_revision(engine.state.chats[i], edit.original, mut expected, replay)?
+    }
+    if replay {
+        if chat.target is .Direct(_) && !edit.direct_link { expected.has_link = current.has_link }
+        if !changed || expected != current { fail .InvalidItem }
+    }
+    let doc = direct_document(envelope)?
+    if edit.group is .Some(_) { check_group_envelope(engine, chat.session, doc.root())? }
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let expected_tag = if changed { "chatItemUpdated" } else { "chatItemNotChanged" }
+    let result = direct_result(doc.root(), chat.session, expected_tag) catch {
+        DirectFailure.Command(kind) => {
+            if replay { fail .InvalidItem }
+            check_command_refusal(engine, chat.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if replay { fail .InvalidItem }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    if edit.group is .Some(policy) {
+        check_group_edit_result(engine, chat, result, entry, expected, edit.file, policy.links)?
+    } else if chat.target is .Local(_) {
+        metadata_user(engine, chat.session, result)?
+        if result.len() != 3 { fail .InvalidItem }
+        direct_info(entry, chat)?
+        // The local update keeps the original identity, status and link flag.
+        check_stored_content(entry, direct_record(entry, chat)?, expected, edit.file)?
+    } else if edit.direct_link {
+        if result.len() != 3 { fail .InvalidItem }
+        let decoded = client_item(engine, chat.session, entry, .Some(chat.target)) catch { _ => fail .InvalidItem }
+        check_link_edit_record(engine, chat, expected, result, entry, decoded, false)?
+    } else if edit.file is .Some(_) {
+        metadata_user(engine, chat.session, result)?
+        if result.len() != 3 { fail .InvalidItem }
+        direct_info(entry, chat)?
+        let record = direct_record(entry, chat)?
+        expected = supplied_caption(entry, record, move expected, edit.file, changed && !replay)?
+    } else {
+        let decoded = client_item(engine, chat.session, entry, .Some(chat.target)) catch { _ => fail .InvalidItem }
+        let row = project_text(decoded, edit.original.quote, .Some(expected.edit_revision))?
+        // Preserve the local read marker. Only a changed direct body can alter link filtering.
+        row.viewed = edit.original.viewed
+        row.reaction_revision = edit.original.reaction_revision
+        row.last_reaction_at = edit.original.last_reaction_at
+        if changed && !replay { expected.has_link = row.has_link }
+        if row != expected { fail .InvalidItem }
+    }
+    if replay { return .Replay(expected) }
+    if !changed { return .Unchanged(expected) }
+    validate_local_item(chat.target, expected)?
+    remember_edit(mut engine.state.chats[i], edit.original)?
+    engine.state.chats[i].rows[j] = expected.clone()
+    .Updated(expected)
+}
+
+pub fn LocalStore.apply_edit(mut store: LocalStore, edit: PendingTextEdit, envelope: str) -> TextEditResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_edit(edit, envelope) }?
+}

@@ -1,0 +1,98 @@
+namespace vena_core
+
+test "SDK activation refuses hidden credential omission, wrong identities and busy or stale sessions" {
+    let e = LocalEngine.with_owner(3)
+    let original = user_pair(mut e)?
+    let directory = reviewed_pair(e, hidden_demo_user(9, false, 1), 4)?
+    let target = e.prepare_activation(directory, 9)?
+    assert (try target.command(e, .None)) is .Err(.Unauthorized)
+    assert target.command(e, .Some("a\n\"é😀"))? == r#"/_user 9 "a\n\"\u00e9\ud83d\ude00""#
+    let accepted = active_result(hidden_demo_user(9, true, 5))
+    let other = LocalEngine.with_owner(4)
+    let _ = user_pair(mut other)?
+    assert (try other.apply_activation(target, accepted)) is .Err(.StaleSession)
+    let r = e.begin_receive(original)?
+    assert (try target.command(e, .Some("x"))) is .Err(.ReceiverBusy)
+    assert (try e.apply_activation(target, accepted)) is .Err(.ReceiverBusy)
+    e.end_receive(r)?
+    assert e.apply_activation(target, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_activation(target, NO_ACTIVE_USER)? == .ApiError(.Chat)
+    for bad in [active_result(demo_user(9, true, 5)), active_result(hidden_demo_user(9, true, 4)),
+        active_result(hidden_demo_user(7, true, 5)), active_result(hidden_demo_user(9, false, 5)),
+        accepted.replace("profileId\":39", "profileId\":41"),
+        accepted.replace("userContactId\":29", "userContactId\":50"),
+        accepted.replace("agentUserId\":19", "agentUserId\":99"),
+        accepted.replace("activeOrder\":5", "activeOrder\":5,\"activeOrder\":6")] {
+        assert (try e.apply_activation(target, bad)) is .Err(_)
+        assert e.current()? == .Some(original)
+    }
+    let .Activated { session, user } = e.apply_activation(target, accepted)? else { fail LocalError.InvalidProfile }
+    assert user.hidden && user.active && user.active_order == 5 && session.user_id == 9
+    assert session.generation == original.generation + 1 && e.current()? == .Some(session)
+    assert (try e.apply_activation(target, accepted)) is .Err(.StaleSession)
+    assert (try e.pending(private_thread(original), .Outbox)) is .Err(.StaleSession)
+}
+
+test "SDK activation checks start, exact order rollover and a same-user selection" {
+    let e = LocalEngine.new()
+    let session = e.create_profile(7)?
+    let item = roster_entry(demo_user(7, true, std.i64.MAX), 0)
+    let .Listed(directory) = e.decode_users(e.prepare_user_read()?, roster_result(item))? else { fail LocalError.InvalidProfile }
+    assert (try e.prepare_activation(directory, 7)) is .Err(.NotStarted)
+    let _ = e.start(session, StartOptions {})?
+    let p = e.prepare_activation(directory, 7)?
+    assert p.command(e, .None)? == "/_user 7"
+    assert p.command(e, .Some(""))? == "/_user 7 \"\""
+    assert (try e.apply_activation(p, active_result(demo_user(7, true, 1)))) is .Err(.InvalidProfile)
+    let .Activated { session: fresh, .. } = e.apply_activation(p, active_result(demo_user(7, true, 0)))? else {
+        fail LocalError.InvalidProfile
+    }
+    assert fresh.user_id == 7 && fresh.generation == session.generation + 1
+}
+
+test "SDK activation preserves outstanding work across refused selection, switch and reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-users-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 70, key, .Create)?
+        let accepted = active_result(demo_user(9, true, 4))
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let _ = store.transaction { mut e => try user_pair(mut e) }?
+            let roster = reviewed_pair(store.engine, demo_user(9, false, 1), 3)?
+            let p = store.engine.prepare_activation(roster, 9)?
+            let snapshot = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.apply_activation(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+            assert (try store.apply_activation(p, active_result(demo_user(9, true, 3)))) is .Err(.InvalidProfile)
+            assert snapshot == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.apply_activation(p, accepted)? is .Activated { .. }
+            p
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 70, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let active = opened.transaction { mut e => try startup(mut e) }?
+            assert active.user_id == 9
+            assert (try opened.apply_activation(prior, accepted)) is .Err(.StaleSession)
+            assert (try opened.engine.pending(private_thread(active), .Outbox)) is .Err(.Unauthorized)
+            let current = roster_entry(demo_user(9, true, 4), 0)
+            let target = roster_entry(demo_user(7, false, 3), 1)
+            let read = opened.engine.prepare_user_read()?
+            let .Listed(users) = opened.engine.decode_users(read, roster_result("$current,$target"))? else { fail LocalError.InvalidProfile }
+            let back = opened.engine.prepare_activation(users, 7)?
+            let .Activated { session, .. } = opened.apply_activation(back, active_result(demo_user(7, true, 5)))? else {
+                fail LocalError.InvalidProfile
+            }
+            let scope = private_thread(session)
+            assert opened.engine.pending(scope, .Inbox)?.len() == 1
+            assert opened.engine.pending(scope, .Outbox)?.len() == 1
+            assert opened.engine.item(scope, 3)?.unread
+        }
+        close_clean(move opened)?
+    }
+}

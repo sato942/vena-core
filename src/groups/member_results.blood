@@ -1,0 +1,154 @@
+namespace vena_core
+
+/// A command response reports a subset. Only a subsequent member list can
+/// replace the saved roster. Omitted IDs may include no-ops or failed writes.
+pub struct MemberReport {
+    priv operation: GroupOperation
+    priv read: RosterRead
+    priv version: Option<i64>
+    priv members: Vec<MemberRecord>
+    pub reported: Vec<i64>
+    pub omitted: Vec<i64>
+    pub signed: Option<bool>
+    pub pending_review: bool
+}
+
+pub fn MemberReport.confirmation_command(report: MemberReport, engine: LocalEngine) -> str fails { LocalError } {
+    report.read.command(engine)?
+}
+
+priv fn member_result_tag(operation: GroupOperation) -> str fails { LocalError } {
+    match operation {
+        .Assign(_) => "membersRoleUser"
+        .Block(_) => "membersBlockedForAllUser"
+        .Remove(_) => "userDeletedMembers"
+        .Approve(_) => "memberAccepted"
+        .Invite(_) | .Moderate => fail .Unsupported
+    }
+}
+
+priv fn check_member_change(operation: GroupOperation, before: MemberRecord, after: MemberRecord) fails { LocalError } {
+    if !same_member_identity(before, after) { fail .Unauthorized }
+    if after.updated_at < before.updated_at { fail .StaleSession }
+    let expected = before.clone()
+    expected.updated_at = after.updated_at
+    match operation {
+        .Assign(role) => expected.role = role
+        .Remove(_) => expected.status = "removed"
+        .Block(flag) => expected.blocked = flag
+        .Approve(role) => {
+            if after.status == "pending_review" {
+                if before.status != "pending_approval" { fail .InvalidItem }
+            } else {
+                if after.status != "connected" && after.status != "announced" { fail .InvalidItem }
+                expected.role = role
+            }
+            expected.status = after.status.clone()
+        }
+        _ => fail .Unsupported
+    }
+    if expected != after { fail .InvalidItem }
+}
+
+priv fn reported_members(action: GroupAction, result: std.json.DocNode, group_id: i64)
+    -> Vec<MemberRecord> fails { LocalError } {
+    if action.operation is .Approve(_) {
+        if result.len() != 4 { fail .InvalidItem }
+        let .Some(member) = result.get("member") else { fail .InvalidItem }
+        return [member_record(group_id, member)?]
+    }
+    let .Some(members) = result.get("members") else { fail .InvalidItem }
+    if result.len() != 6 || !members.is_array() || members.len() > action.ids.len() { fail .InvalidItem }
+    match action.operation {
+        .Assign(role) => if GroupRole.observed(contact_string(result, "toRole")?)? != role { fail .InvalidItem }
+        .Block(flag) => if contact_flag(result, "blocked")? != flag { fail .InvalidItem }
+        .Remove(messages) => if contact_flag(result, "withMessages")? != messages { fail .InvalidItem }
+        _ => fail .Unsupported
+    }
+    let rows: Vec<MemberRecord> = []
+    let entries = members.elems()
+    while entries.next(members) is .Some(node) { rows.push(member_record(group_id, node)?) }
+    rows
+}
+
+/// Call with the matching command result. A successful observation revokes
+/// every old review before returning, including after a partial response.
+pub fn LocalEngine.record_member_result(mut engine: LocalEngine, action: GroupAction, envelope: str)
+    -> ConnectionResult<MemberReport> fails { LocalError } {
+    if action.invitation is .Some(pending) {
+        return engine.record_group_invitation(pending, envelope)?
+    }
+    let tag = member_result_tag(action.operation)?
+    let .Group(id) = action.chat.target else { fail .Unauthorized }
+    let roster = engine.saved_roster(action.chat)?
+    let _ = action.command(engine, roster)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), action.chat.session, tag) catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, action.chat.session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    if contact_id_field(info, "groupId")? != id { fail .Unauthorized }
+    let read = engine.prepare_roster(action.chat)?
+    let .Some(before) = read.read.reviewed else { fail .Unavailable }
+    let data = group_metadata(info)?
+    reconcile_metadata(mut data, before)?
+    public_identity(data, roster_identity(engine.state, action.chat.session.user_id))?
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let .Group(old) = before.subject else { fail .InvalidItem }
+    if actor.role != old.role || actor.status != old.status || actor.blocked != old.blocked ||
+        actor.use_relays != old.use_relays { fail .StaleSession }
+    let signed: Option<bool> = if action.operation is .Approve(_) { .None } else { .Some(contact_flag(result, "msgSigned")?) }
+    let members = reported_members(action, result, id)?
+    let reported: Vec<i64> = []
+    let omitted: Vec<i64> = []
+    for member in members {
+        if !action.ids.contains(member.member_id) || reported.contains(member.member_id) { fail .InvalidItem }
+        let prior = engine.saved_member(action.chat, member.member_id)?
+        check_member_change(action.operation, prior, member)?
+        reported.push(member.member_id)
+    }
+    for target in action.ids { if !reported.contains(target) { omitted.push(target) } }
+    let pending_review = action.operation is .Approve(_) && members[0].status == "pending_review"
+    let i = locate_chat(engine, action.chat)?
+    invalidate_roster(mut engine.state.chats[i])?
+    read.read.roster_epoch = roster_revision(engine.state.chats[i])
+    .Success(MemberReport {
+        operation: action.operation, read: move read, version: actor.roster_version, members: move members
+        reported: move reported, omitted: move omitted, signed, pending_review
+    })
+}
+
+priv fn check_member_confirmation(report: MemberReport, data: ChatMetadata, roster: StoredRoster) fails { LocalError } {
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if report.version is .Some(version) && actor.roster_version.unwrap_or(-1) < version { fail .StaleSession }
+    let positions: Map<i64, u64> = Map.new()
+    for i in 0..roster.members.len() { positions.insert(roster.members[i].member_id, i) }
+    for row in report.members {
+        let .Some(index) = positions.lookup(row.member_id) else {
+            if report.operation is .Remove(_) { continue }
+            fail .StaleSession
+        }
+        let now = roster.members[index]
+        if !same_member_identity(row, now) { fail .Unauthorized }
+        if now.updated_at < row.updated_at || now.status != row.status || now.role != row.role ||
+            now.blocked != row.blocked { fail .StaleSession }
+    }
+}
+
+pub fn LocalEngine.confirm_member_result(mut engine: LocalEngine, report: MemberReport, envelope: str)
+    -> MetadataResult fails { LocalError } {
+    record_reviewed_roster(mut engine, report.read, envelope, .Some(report.clone()))?
+}
+
+pub fn LocalStore.record_member_result(mut store: LocalStore, action: GroupAction, envelope: str)
+    -> ConnectionResult<MemberReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_member_result(action, envelope) }?
+}
+
+pub fn LocalStore.confirm_member_result(mut store: LocalStore, report: MemberReport, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.confirm_member_result(report, envelope) }?
+}

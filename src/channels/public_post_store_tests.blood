@@ -1,0 +1,89 @@
+namespace vena_core
+
+test "public origin migrates schema sixteen without guessing the author, binds only exact observations and reopens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-source-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(733)
+        let info = channel_info("observer")?
+        let room = public_setup(mut e, info)?
+        let _ = e.append(room, LocalItem {
+            item_id: 7, created_at: 123, item_ts: 1767225600000000, direction: .ChannelReceived
+            text: "theirs", content: .Some(.Text), shared_msg_id: .Some("file-7"), unread: true
+        })?
+        e.state.version = 16
+        let legacy = before_public_posts(std.json.encode(e.state))
+        assert !legacy.contains("public_post")
+        publish_snapshot(path, 733, key.expose_bytes(), legacy)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 733, key, .Existing)? == LocalError.MigrationRequired
+        assert prior == std.sys.Fs.read(path)?
+        let source = public_source(info)
+        let frame = support_batch(source)
+        let copy = public_origin(text_entry(22, "theirs"), 7, false, false)
+        let reply = support_batch(copy)
+        let first = LocalStore.open(dir, 733, key, .Migrate)?
+        let (old, pending) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            let chat = text_chat(s)
+            let _ = first.transaction { mut engine => try refresh_support(mut engine, s, info, channel_rows()) }?
+            assert first.engine.item(group, 7)?.public_post is .None
+            assert (try first.engine.group_forward_access(group, chat, 1, true, [7], frame)) is .Err(.Unavailable)
+            let r = first.transaction { mut engine => try engine.begin_receive(s) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try first.record_public_posts(r, group, [7], frame.replace("theirs", "wrong"), FILE_LIMIT)) is .Err(.AlreadyExists)
+            assert saved == std.sys.Fs.read(path)?
+            let both = support_batch("$source,${public_voice(info)}")
+            let result = first.record_public_posts(r, group, [7, 14], both, FILE_LIMIT)?
+            assert result.replayed == [7] && result.inserted == [14] && result.offers.len() == 1
+            let a = first.engine.group_forward_access(group, chat, 1, true, [7], frame)?
+            let p = first.engine.prepare_forward(a, [7], .None, 0)?
+            assert first.apply_forward(a, p, 0, reply)? == .Accepted([22])
+            first.end_receive(r)?
+            (a, p)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 733, key, .Existing)?
+        let encoded = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            let chat = text_chat(s)
+            assert opened.engine.item(group, 7)?.public_post is .Some(_)
+            assert (try opened.apply_forward(old, pending, 0, reply)) is .Err(.StaleSession)
+            assert (try opened.engine.prepare_forward_info(chat, 22, group, 0)) is .Err(_)
+            let r = opened.transaction { mut engine => try engine.begin_receive(s) }?
+            assert (try check_receipt(opened.engine, r, group, 14, .Approve)) is .Err(_)
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, channel_rows()) }?
+            let _ = check_receipt(opened.engine, r, group, 14, .Approve)?
+            let a = opened.engine.group_forward_access(group, chat, 2, true, [7], frame)?
+            let p = opened.engine.prepare_forward(a, [7], .None, 0)?
+            let saved = std.sys.Fs.read(path)?
+            assert opened.record_public_posts(r, group, [7], frame, FILE_LIMIT)?.replayed == [7]
+            assert opened.apply_forward(a, p, 0, reply)? == .Replay([22])
+            assert saved == std.sys.Fs.read(path)?
+            let read = opened.engine.prepare_forward_info(chat, 22, group, 0)?
+            assert opened.engine.decode_forward_info(read, 0, origin_read(copy, source, 22, "theirs"))? is .Details { .. }
+            opened.end_receive(r)?
+            let current = std.json.encode(opened.engine.state)
+            assert !current.contains("demo-token") && !current.contains("demo-channel-link")
+            current
+        }
+        close_clean(move opened)?
+        for bad in [before_public_posts(encoded), encoded.replace("\"member\":null", "\"member\":\"bad\""),
+            encoded.replace("\"signature_report\":", "\"extra\":0,\"signature_report\":"),
+            encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":16")] {
+            assert bad != encoded
+            publish_snapshot(path, 733, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 733, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

@@ -1,0 +1,186 @@
+namespace vena_core
+
+pub enum MemberContactAction {
+    Create
+    Invite { contact: LocalChat, message: MemberMessage }
+    Inspect { contact: LocalChat }
+}
+
+@derive(Copy, Eq)
+priv enum MemberChatOperation { Create, Invite, Inspect, Accept }
+
+@derive(Eq)
+pub struct PendingMemberContact {
+    priv group: MetadataRead
+    priv member: MemberRecord
+    priv direct: Option<LocalChat>
+    priv registered: bool
+    priv before: Option<ChatMetadata>
+    priv entry: Option<MemberContactEntry>
+    priv operation: MemberChatOperation
+    priv text: str
+    priv origin: Option<MemberInvitationReview> = .None
+}
+
+priv fn member_direct_index(engine: LocalEngine, direct: LocalChat) -> Option<u64> fails { LocalError } {
+    if !(direct.target is .Direct(_)) { fail .Unauthorized }
+    for i in 0..engine.state.chats.len() {
+        let chat = engine.state.chats[i]
+        if chat.user_id == direct.session.user_id && chat.target == direct.target {
+            return .Some(locate_chat(engine, direct)?)
+        }
+    }
+    .None
+}
+
+priv fn member_chat_authority(engine: LocalEngine, group: LocalChat, member_id: i64, outgoing: bool)
+    -> MemberRecord fails { LocalError } {
+    let i = require_roster(engine, group)?
+    let _ = roster_authority(engine, group)?
+    let identity = group_writer(engine, group.session)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.use_relays || actor.role == .Relay { fail .Unsupported }
+    let .Some(.Group { direct_messages, contact_profile_id, .. }) = data.invitation else { fail .Unavailable }
+    if identity.profile_id != contact_profile_id { fail .InvalidProfile }
+    let member = engine.saved_member(group, member_id)?
+    if member.blocked || member.role == .Relay || member_state(member.status) != .Current ||
+        member.connection_id is .None || member.connection_status is .Some(.Deleted | .Failed) ||
+        member.profile_id == identity.profile_id || member.profile_id == actor.profile_id { fail .Unauthorized }
+    if outgoing {
+        let .Some(minimum) = direct_messages else { fail .Unauthorized }
+        if rank(actor.role) < rank(.Author) || rank(actor.role) < rank(minimum) { fail .Unauthorized }
+        let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+        for version in roster.versions {
+            if version.member_id == member_id {
+                if version.maximum < 9 { fail .Unsupported }
+                return member
+            }
+        }
+        fail .Unavailable
+    }
+    member
+}
+
+priv fn member_plan(engine: LocalEngine, group: LocalChat, member_id: i64, action: MemberContactAction, accept: bool)
+    -> PendingMemberContact fails { LocalError } {
+    let member = member_chat_authority(engine, group, member_id, !(action is .Inspect(_)))?
+    let i = require_roster(engine, group)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let entry = member_chat_entry(roster, member_id)
+    let operation = MemberChatOperation.Create
+    let direct: Option<LocalChat> = .None
+    let registered = false
+    let before: Option<ChatMetadata> = .None
+    let text = ""
+    let .Some(connection) = member.connection_id else { fail .Unavailable }
+    match action {
+        .Create => {
+            if entry is .Some(_) || member.contact_id is .Some(_) { fail .AlreadyExists }
+            if engine.state.chats.len() >= 512 { fail .LimitExceeded }
+            for chat in engine.state.chats {
+                if chat.user_id == group.session.user_id && chat.metadata is .Some(data) &&
+                    data.subject is .Direct(person) && person.profile_id == member.profile_id { fail .AlreadyExists }
+            }
+            text = "/_create member contact ${group.target.command_arg()} $member_id"
+        }
+        .Invite { contact, message } => {
+            direct = .Some(contact)
+            operation = .Invite
+            text = "/_invite member contact ${contact.target.command_arg()}${member_message_suffix(message)?}"
+        }
+        .Inspect(contact) => {
+            direct = .Some(contact)
+            operation = if accept { .Accept } else { .Inspect }
+            let prefix = if accept { "/_accept member contact" } else { "/_info" }
+            text = "$prefix ${contact.target.command_arg()}"
+        }
+    }
+    if text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    if direct is .Some(chat) {
+        if chat.session != group.session { fail .StaleSession }
+        let .Direct(id) = chat.target else { fail .Unauthorized }
+        if member.contact_id != .Some(id) { fail .Unauthorized }
+        if member_direct_index(engine, chat)? is .Some(j) {
+            registered = true
+            before = engine.state.chats[j].metadata.clone()
+            if before is .Some(saved) {
+                let .Direct(person) = saved.subject else { fail .Unauthorized }
+                if person.profile_id != member.profile_id { fail .Unauthorized }
+            }
+        } else if engine.state.chats.len() >= 512 { fail .LimitExceeded }
+        if entry is .Some(old) {
+            if old.member_connection != connection || old.fingerprint != member.fingerprint { fail .StaleSession }
+            if old.direct is .Some(binding) && binding.contact_id != id { fail .Unauthorized }
+        }
+        if operation != .Inspect {
+            let .Some(old) = entry else { fail .Unavailable }
+            let required = if accept { MemberChatPhase.Received } else { MemberChatPhase.Created }
+            if old.phase != required { fail .PendingWork }
+            let .Some(binding) = old.direct else { fail .Unavailable }
+            let .Some(saved) = before else { fail .Unavailable }
+            if old.generation != group.session.generation || old.roster_epoch != roster.revision ||
+                saved.revision != binding.metadata_revision { fail .StaleSession }
+            let .Direct(person) = saved.subject else { fail .Unauthorized }
+            if person.status != .Active || person.chat_deleted || person.connection_id != .Some(binding.connection_id) ||
+                person.connection_status != (if accept { .Some(.Prepared) } else { .Some(.New) }) { fail .Unavailable }
+        }
+    }
+    PendingMemberContact {
+        group: engine.prepare_metadata(group)?, member: move member, direct, registered, before: move before
+        entry: move entry, operation, text: move text
+    }
+}
+
+priv fn reserve_member_chat(mut engine: LocalEngine, move request: PendingMemberContact)
+    -> PendingMemberContact fails { LocalError } {
+    if request.operation == .Inspect { return request }
+    let group = request.group.chat
+    let i = require_roster(engine, group)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let row = request.member
+    let .Some(member_connection) = row.connection_id else { fail .Unavailable }
+    let entry = if request.entry is .Some(prior) { prior.clone() } else {
+        MemberContactEntry { user_id: group.session.user_id, group_id: row.group_id, member_id: row.member_id,
+            profile_id: row.profile_id, fingerprint: row.fingerprint.clone(), member_connection, revision: 0,
+            generation: group.session.generation, roster_epoch: roster.revision, phase: .Creating, direct: .None }
+    }
+    entry.revision = next_epoch(entry.revision)?
+    if request.operation == .Invite { entry.phase = .Sending }
+    if request.operation == .Accept { entry.phase = .Accepting }
+    member_chat_scope(engine.state, entry)?
+    let changed = roster.clone()
+    set_member_chat(mut changed, entry)?
+    validate_member_chats(changed)?
+    request.entry = .Some(move entry)
+    engine.state.chats[i].roster = .Some(move changed)
+    request
+}
+
+/// Reserve a mutation before exposing its command. An inspection is read-only
+/// until a scoped contact record is supplied to apply_member_contact.
+pub fn LocalEngine.begin_member_chat(mut engine: LocalEngine, group: LocalChat, member_id: i64, action: MemberContactAction)
+    -> PendingMemberContact fails { LocalError } {
+    let plan = member_plan(engine, group, member_id, action, false)?
+    reserve_member_chat(mut engine, move plan)?
+}
+
+pub fn LocalStore.begin_member_chat(mut store: LocalStore, group: LocalChat, member_id: i64, action: MemberContactAction)
+    -> PendingMemberContact needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.begin_member_chat(group, member_id, action) }?
+}
+
+pub fn PendingMemberContact.command(pending: PendingMemberContact, engine: LocalEngine) -> str fails { LocalError } {
+    if pending.origin is .Some(invitation) { local_scope(engine, invitation.owner)? }
+    let _ = pending.group.command(engine)?
+    let group = pending.group.chat
+    let i = require_roster(engine, group)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if member_chat_entry(roster, pending.member.member_id) != pending.entry { fail .StaleSession }
+    if pending.direct is .Some(chat) {
+        let index = member_direct_index(engine, chat)?
+        if pending.registered != (index is .Some(_)) { fail .StaleSession }
+        if index is .Some(j) && engine.state.chats[j].metadata != pending.before { fail .StaleSession }
+    }
+    pending.text.clone()
+}

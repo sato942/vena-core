@@ -1,0 +1,176 @@
+namespace vena_core
+
+pub struct PendingMetadataChange {
+    priv read: MetadataRead
+    priv preferences: Option<str>
+    priv custom_data: Option<str>
+    priv command_text: str
+}
+
+priv fn editable_metadata(read: MetadataRead) fails { LocalError } {
+    let .Some(old) = read.reviewed else { fail .Unavailable }
+    match old.subject {
+        .Direct(contact) => {
+            if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+        }
+        .Group(group) => {
+            if group.blocked || !active_actor(group.status) { fail .Unauthorized }
+        }
+    }
+}
+
+pub fn LocalEngine.prepare_contact_preferences(engine: LocalEngine, chat: LocalChat, preferences: str)
+    -> PendingMetadataChange fails { LocalError } {
+    let read = engine.prepare_metadata(chat)?
+    editable_metadata(read)?
+    let .Some(old) = read.reviewed else { fail .Unavailable }
+    let .Direct(contact) = old.subject else { fail .Unsupported }
+    if contact.connection_id is .None { fail .Unavailable }
+    let doc = direct_document(preferences)?
+    validate_preferences(doc.root(), false)?
+    let fields = settings_json(doc.root())?
+    let command_text = "/_set prefs ${chat.target.command_arg()} $fields"
+    if command_text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    PendingMetadataChange { read, preferences: .Some(fields), custom_data: .None, command_text }
+}
+
+pub fn LocalEngine.prepare_custom_data(engine: LocalEngine, chat: LocalChat, value: Option<str>)
+    -> PendingMetadataChange fails { LocalError } {
+    if is_support(chat.target) { fail .Unsupported }
+    let read = engine.prepare_metadata(chat)?
+    editable_metadata(read)?
+    if chat.target is .Group(_) {
+        let i = locate_chat(engine, chat)?
+        if engine.state.chats[i].roster is .Some(_) { let _ = require_roster(engine, chat)? }
+    }
+    let command_text = "/_set custom ${chat.target.command_arg()}"
+    let custom_data: Option<str> = .None
+    if value is .Some(json) {
+        let doc = direct_document(json)?
+        let fields = custom_object(doc.root())?
+        command_text.push(" $fields")
+        custom_data = .Some(fields)
+    }
+    if command_text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    PendingMetadataChange { read, preferences: .None, custom_data, command_text }
+}
+
+pub fn LocalEngine.prepare_custom_merge(engine: LocalEngine, chat: LocalChat, key: str, value: Option<str>)
+    -> PendingMetadataChange fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    engine.prepare_custom_data(chat, merged_custom_json(data.custom_data, key, value)?)?
+}
+
+pub fn PendingMetadataChange.command(pending: PendingMetadataChange, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    pending.command_text.clone()
+}
+
+priv fn metadata_ack(pending: PendingMetadataChange, envelope: str) -> MetadataResult fails { LocalError } {
+    let doc = direct_document(envelope)?
+    let result = client_envelope(doc.root()) catch {
+        HistoryError.ApiError(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let session = pending.read.chat.session
+    match contact_string(result, "type")? {
+        "cmdOk" => {
+            if result.get("user_") is .Some(node) {
+                let user = user_record(node)?
+                if !user.active || user.identity.user_id != session.user_id || result.len() != 2 { fail .InvalidProfile }
+                match_known(pending.read.users, user.identity)?
+            } else if result.len() != 1 { fail .InvalidItem }
+            .VerifyCustomData
+        }
+        "chatCmdError" => {
+            let _ = direct_result(doc.root(), session, "cmdOk") catch {
+                DirectFailure.Command(kind) => return .CommandError(kind)
+                _ => fail .InvalidItem
+            }
+            fail .InvalidItem
+        }
+        _ => fail .InvalidItem
+    }
+}
+
+pub fn PendingMetadataChange.confirmation_command(pending: PendingMetadataChange, engine: LocalEngine,
+    receipt: str) -> str fails { LocalError } {
+    if pending.preferences is .Some(_) { fail .InvalidRequest }
+    if metadata_ack(pending, receipt)? != .VerifyCustomData { fail .InvalidItem }
+    pending.read.command(engine)?
+}
+
+pub fn LocalEngine.apply_metadata_change(mut engine: LocalEngine, pending: PendingMetadataChange, envelope: str)
+    -> MetadataResult fails { LocalError } {
+    let read = pending.read
+    let i = metadata_index(engine, read)?
+    let current = engine.state.chats[i].metadata == read.reviewed
+    let .Some(preferences) = pending.preferences else {
+        if !current || read.roster_epoch != roster_revision(engine.state.chats[i]) { fail .StaleSession }
+        return metadata_ack(pending, envelope)?
+    }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), read.chat.session, "contactPrefsUpdated") catch {
+        DirectFailure.Command(kind) => {
+            if !current { fail .StaleSession }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if !current { fail .StaleSession }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, read.chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(old) = read.reviewed else { fail .Unavailable }
+    let .Some(from) = result.get("fromContact") else { fail .InvalidItem }
+    let .Some(to) = result.get("toContact") else { fail .InvalidItem }
+    let before = direct_metadata(read.chat, from)?
+    reconcile_metadata(mut before, old)?
+    if before != old { fail .StaleSession }
+    let after = direct_metadata(read.chat, to)?
+    reconcile_metadata(mut after, old)?
+    let .Direct(data) = after.subject else { fail .InvalidItem }
+    if !equal_settings(data.preferences, preferences)? { fail .InvalidItem }
+    let expected = old.clone()
+    let .Direct(contact) = old.subject else { fail .InvalidItem }
+    let changed = contact.clone()
+    changed.preferences = data.preferences.clone()
+    changed.merged_preferences = data.merged_preferences.clone()
+    changed.timing = data.timing
+    expected.subject = .Direct(changed)
+    expected.updated_at = after.updated_at
+    if expected != after { fail .InvalidItem }
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+/// A target-free cmdOk cannot establish which column changed. Require the
+/// actual contact or group, including its identity, before updating locally.
+pub fn LocalEngine.confirm_custom_data(mut engine: LocalEngine, pending: PendingMetadataChange,
+    receipt: str, observation: str) -> MetadataResult fails { LocalError } {
+    let read = pending.read
+    let i = metadata_index(engine, read)?
+    if pending.preferences is .Some(_) { fail .InvalidRequest }
+    if metadata_ack(pending, receipt)? != .VerifyCustomData { fail .InvalidItem }
+    let .Success(observed) = read_metadata_result(engine, read, observation)? else { fail .InvalidItem }
+    let .Some(old) = read.reviewed else { fail .Unavailable }
+    let after = observed.clone()
+    reconcile_metadata(mut after, old)?
+    if !equal_custom(pending.custom_data, after.custom_data)? { fail .InvalidItem }
+    let expected = old.clone()
+    expected.custom_data = after.custom_data.clone()
+    expected.updated_at = after.updated_at
+    if expected != after { fail .InvalidItem }
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+pub fn LocalStore.apply_metadata_change(mut store: LocalStore, pending: PendingMetadataChange, envelope: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_metadata_change(pending, envelope) }?
+}
+
+pub fn LocalStore.confirm_custom_data(mut store: LocalStore, pending: PendingMetadataChange,
+    receipt: str, observation: str) -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.confirm_custom_data(pending, receipt, observation) }?
+}

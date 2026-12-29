@@ -1,0 +1,156 @@
+namespace vena_core
+
+test "missing direct caption reopens with its clock quote and invitation and needs a fresh receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-direct-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let image = missing_timer(direct_update_media(.Image, "first"))
+        let voice = quoted_file_entry(direct_update_media(.Voice, "second", true), link_quote())
+        let event = caption_update_event(image)
+        let offered = caption_update_event(voice)
+        let first = caption_one(image, "first")
+        let second = caption_envelope(displayed_captions(voice, .Voice, "second"))
+        let store = LocalStore.open(dir, 885, key, .Create)?
+        let (prior, row, versions, job) = {
+            errdefer LocalStore.release(move store)
+            let (chat, r) = store.transaction { mut e => try missing_caption_setup(mut e) }?
+            let a = store.engine.prepare_missing_direct_edit(r, chat, 0, event)?
+            let b = store.engine.prepare_missing_direct_edit(r, chat, 0, offered, .Some(FILE_LIMIT))?
+            assert store.record_missing_direct_edit(a, 0, first)? is .Success(.Inserted(_))
+            let saved = std.sys.Fs.read(path)?
+            assert (try store.record_missing_direct_edit(b, 0, second.replace("Title", "other"))) is .Err(_)
+            assert std.sys.Fs.read(path)? == saved
+            assert store.record_missing_direct_edit(b, 0, second)? is .Success(.Inserted(_))
+            let _ = store.transaction { mut e => try e.mark_read_at(chat, [12], 7) }?
+            store.end_receive(r)?
+            (b, store.engine.item(chat, 14)?, store.engine.text_versions(chat, 12)?, store.engine.file_transfer(chat, 14)?)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 885, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try opened.record_missing_direct_edit(prior, 8, second)) is .Err(.InvalidReceiver)
+            let a = opened.engine.prepare_missing_direct_edit(r, chat, 8, event)?
+            let b = opened.engine.prepare_missing_direct_edit(r, chat, 8, offered, .Some(FILE_LIMIT))?
+            let before = std.sys.Fs.read(path)?
+            assert opened.record_missing_direct_edit(a, 9, first)? is .Success(.Replay(_))
+            assert opened.record_missing_direct_edit(b, 9, second)? is .Success(.Replay(_))
+            assert std.sys.Fs.read(path)? == before
+            assert opened.engine.next_direct_expiry(chat)? == .Some(30000007)
+            assert opened.engine.text_versions(chat, 12)? == versions && versions.len() == 1
+            assert opened.engine.item(chat, 14)? == row && row.received_quote is .Some(_)
+            assert opened.engine.file_jobs(chat)? == [job.clone()] && job.phase == .Offered
+            let _ = check_receipt(opened.engine, r, chat, 14, .Approve)?
+            let change = opened.engine.review_received_caption(r, chat, 14, 10)?
+            assert opened.apply_received_edit(change, 11, offered.replace("second", "third"))? is .Updated(_)
+            assert opened.expire_direct(chat, 30000007)? == [12]
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 885, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+        let changed = event.replace("itemId\":12", "itemId\":22")
+        assert (try last.engine.prepare_missing_direct_edit(r, chat, 30000008, changed)) is .Err(.AlreadyExists)
+        assert last.engine.state.chats[0].retired_ids == [12]
+        let history = last.engine.text_versions(chat, 14)?
+        assert history.len() == 3 && history[0].text == "voice message (01:05); third"
+        assert last.engine.item(chat, 14)?.received_quote == row.received_quote
+        assert last.engine.file_jobs(chat)? == [job.clone()]
+    }
+}
+
+test "missing direct caption migration retains schema 26 group media and ordinary direct invitations without new authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-origin-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(886)
+        let info = mention_info()?
+        let (group, r) = missing_group_setup(mut e, info)?
+        let entry = unseen_caption(info, .Video, "first")
+        let event = e.decode_event(r, group_change(entry))?
+        let read = e.prepare_missing_group_edit(group, 13, event)?
+        let _ = e.record_missing_group_edit(read, recreated_detail(entry, "first"))?
+        let chat = text_chat(group.session)
+        e.register(chat, .None)?
+        let batch = e.decode_event(r, caption_envelope(item_batch(linked_media(incoming_media_entry(12, 102, .Image), 12))))?
+        let _ = e.record_direct_messages(chat, batch, FILE_LIMIT)?
+        let old = e.state.clone()
+        old.version = 26
+        let mixed = before_group_preview_origin(std.json.encode(old))
+        let legacy = before_direct_caption_origin(mixed)
+        assert mixed != legacy
+        publish_snapshot(path, 886, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 886, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 886, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 886, key, .Existing)? == LocalError.MigrationRequired
+        assert saved == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 886, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let s = migrated.transaction { mut engine => try startup(mut engine) }?
+            let direct = text_chat(s)
+            assert migrated.engine.state.version == LOCAL_SCHEMA
+            assert migrated.engine.item(direct, 12)? == e.item(chat, 12)?
+            assert migrated.engine.item(direct, 12)?.direct_caption_origin is .None
+            assert migrated.engine.file_jobs(direct)? == e.file_jobs(chat)?
+            assert migrated.engine.item(roster_room(s), 13)? == e.item(group, 13)?
+            assert (try migrated.engine.text_versions(roster_room(s), 13)) is .Err(.Unavailable)
+            let _ = migrated.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            assert migrated.engine.text_versions(roster_room(s), 13)? == e.text_versions(group, 13)?
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 886, key, .Existing)?
+        close_clean(move opened)?
+    }
+}
+
+test "missing direct caption store validation binds the original contact media file quote and duration to the versions" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let video = missing_timer(direct_update_media(.Video, "first"))
+    let file = quoted_file_entry(direct_update_media(.File, "second", true), SOURCE_QUOTE)
+    let a = e.prepare_missing_direct_edit(r, chat, 0, caption_update_event(video))?
+    let b = e.prepare_missing_direct_edit(r, chat, 0, caption_update_event(file), .Some(FILE_LIMIT))?
+    let _ = e.record_missing_direct_edit(a, 0, caption_one(video, "first"))?
+    let _ = e.record_missing_direct_edit(b, 0, caption_envelope(displayed_captions(file, .File, "second")))?
+    let i = find_row(e.state.chats[0], 13)?
+    let j = find_row(e.state.chats[0], 11)?
+    let lost = e.state.clone()
+    lost.chats[0].rows[i].direct_caption_origin = .None
+    let swapped = e.state.clone()
+    swapped.chats[0].rows[i].direct_caption_origin = e.state.chats[0].rows[j].direct_caption_origin.clone()
+    let timer = e.state.clone()
+    timer.chats[0].rows[i].timer = .Some(DirectTimer { ttl_seconds: 15 })
+    let shared = e.state.clone()
+    shared.chats[0].rows[i].shared_msg_id = .Some("other")
+    let changed = e.state.clone()
+    changed.chats[0].rows[i].caption_media = .Some(QuoteMedia {
+        kind: .Video, duration: .Some(20), preview_hash: .Some(file_digest("changed"))
+    })
+    let no_quote = e.state.clone()
+    no_quote.chats[0].rows[j].received_quote = .None
+    let wrong_job = e.state.clone()
+    wrong_job.chats[0].files[0].file_id = 134
+    let shortened = e.state.clone()
+    shortened.chats[0].edits[1].prior.clear()
+    shortened.chats[0].rows[j].edit_revision = 1
+    let no_peer = e.state.clone()
+    no_peer.chats[0].metadata = .None
+    for bad in [lost, swapped, timer, shared, changed, no_quote, wrong_job, shortened, no_peer] {
+        assert (try validate_state(bad)) is .Err(.InvalidStore)
+    }
+    validate_state(e.state)?
+}

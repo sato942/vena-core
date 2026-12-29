@@ -1,0 +1,125 @@
+namespace vena_core
+
+priv fn publish_member_chat(mut engine: LocalEngine, pending: PendingMemberContact, chat: LocalChat,
+    move data: ChatMetadata, entry: MemberContactEntry) fails { LocalError } {
+    let group = pending.group.chat
+    let i = require_roster(engine, group)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let target = member_direct_index(engine, chat)?
+    let .Some(binding) = entry.direct else { fail .InvalidItem }
+    if pending.operation == .Create && target is .Some(_) { fail .AlreadyExists }
+    member_chat_scope(engine.state, entry)?
+    let changed = roster.clone()
+    set_member_chat(mut changed, entry)?
+    let refresh = pending.operation == .Create
+    if refresh {
+        changed.revision = next_epoch(changed.revision)?
+        changed.metadata_revision = 0
+    }
+    validate_member_chats(changed)?
+    let affected: Vec<(u64, StoredRoster)> = []
+    for j in 0..engine.state.chats.len() {
+        let other = engine.state.chats[j]
+        if other.user_id != group.session.user_id || j == i || other.target == chat.target { continue }
+        if other.metadata is .Some(saved) && saved.subject is .Direct(person) &&
+            (person.profile_id == entry.profile_id || person.connection_id == .Some(binding.connection_id)) {
+            fail .AlreadyExists
+        }
+        if !refresh { continue }
+        let .Some(review) = other.roster else { continue }
+        // Creation updates all rows using this contact profile. Do not
+        // project the new contact into another group without its own list.
+        for row in review.members {
+            if row.profile_id == entry.profile_id {
+                let stale = review.clone()
+                stale.metadata_revision = 0
+                stale.revision = next_epoch(stale.revision)?
+                affected.push((j, move stale))
+                break
+            }
+        }
+    }
+    // All fallible checks precede publication of the direct and group state.
+    if target is .Some(j) {
+        engine.state.chats[j].metadata = .Some(move data)
+    } else {
+        engine.register(chat, .None)?
+        engine.state.chats[engine.state.chats.len() - 1].metadata = .Some(move data)
+    }
+    engine.state.chats[i].roster = .Some(move changed)
+    for pair in move affected {
+        let (j, stale) = move pair
+        engine.state.chats[j].roster = .Some(move stale)
+    }
+}
+
+/// Report an abandoned request. Keep its reservation and invalidate the
+/// reviewed list. A contactInfo observation can reconcile the outcome.
+pub fn LocalEngine.mark_member_chat_uncertain(mut engine: LocalEngine, pending: PendingMemberContact) fails { LocalError } {
+    let _ = pending.command(engine)?
+    if pending.operation == .Inspect { fail .InvalidRequest }
+    let i = require_roster(engine, pending.group.chat)?
+    invalidate_roster(mut engine.state.chats[i])?
+}
+
+pub fn LocalStore.mark_member_chat_uncertain(mut store: LocalStore, pending: PendingMemberContact)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_member_chat_uncertain(pending) }?
+}
+
+priv fn member_chat_error(mut engine: LocalEngine, pending: PendingMemberContact, root: std.json.DocNode,
+    command: bool) fails { LocalError } {
+    if command {
+        let .Some(result) = root.get("result") else { fail .InvalidItem }
+        only_fields(result, ["type", "user", "chatError"])?
+        if result.get("user") is .Some(_) { let _ = group_writer_result(engine, pending.group.chat.session, result)? }
+    }
+    if pending.operation != .Inspect { engine.mark_member_chat_uncertain(pending)? }
+}
+
+pub fn LocalEngine.apply_member_chat(mut engine: LocalEngine, pending: PendingMemberContact, envelope: str)
+    -> ConnectionResult<MemberChatReport> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let session = pending.group.chat.session
+    let tag = match pending.operation {
+        .Create => "newMemberContact"
+        .Invite => "newMemberContactSentInv"
+        .Inspect => "contactInfo"
+        .Accept => "memberContactAccepted"
+    }
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = direct_result(root, session, tag) catch {
+        DirectFailure.Command(kind) => {
+            member_chat_error(mut engine, pending, root, true)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            member_chat_error(mut engine, pending, root, false)?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let identity = group_writer_result(engine, session, result)?
+    let .Some(node) = result.get("contact") else { fail .InvalidItem }
+    let id = contact_id_field(node, "contactId")?
+    if id == identity.user_contact_id { fail .Unauthorized }
+    let chat = LocalChat { session, target: .Direct(id) }
+    if pending.direct is .Some(target) && target != chat { fail .Unauthorized }
+    match pending.operation {
+        .Create | .Invite => member_chat_reply(engine, pending, result, node, identity)?
+        .Inspect => only_fields(result, ["type", "user", "contact", "connectionStats_", "customUserProfile"])?
+        .Accept => if result.len() != 3 { fail .InvalidItem }
+    }
+    let (data, entry) = member_chat_observation(pending, node, chat)?
+    let contact = as_contact(chat, data)?
+    publish_member_chat(mut engine, pending, chat, move data, entry)?
+    .Success(MemberChatReport { contact, phase: entry.phase, registered: !pending.registered,
+        refresh_roster: pending.operation == .Create, record: node.to_value() })
+}
+
+pub fn LocalStore.apply_member_chat(mut store: LocalStore, pending: PendingMemberContact, envelope: str)
+    -> ConnectionResult<MemberChatReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_member_chat(pending, envelope) }?
+}

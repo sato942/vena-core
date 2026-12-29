@@ -1,0 +1,150 @@
+namespace vena_core
+
+priv fn channel_relay(status: str) -> str {
+    let profile = r#"{"displayName":"Example","fullName":"Synthetic relay","shortDescr":"Testing"}"#
+    let address = "\"chatRelayId\":11,\"address\":\"sample-relay-address\",\"relayProfile\":$profile"
+    let config = r#""domains":["example.invalid","test.invalid"],"preset":false,"tested":false,"enabled":true,"deleted":false"#
+    let tail = r#""relayLink":"relay-short-token","relayCap":{"webDomain":"web.invalid"}"#
+    "{\"groupRelayId\":99,\"groupMemberId\":19,\"userChatRelay\":{$address,$config},\"relayStatus\":\"$status\",$tail}"
+}
+
+priv fn relay_frame(info: str, rows: str) -> str {
+    profile_frame("groupRelays", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"groupRelays\":[$rows]")
+}
+
+priv fn domain_frame(info: str, success: bool) -> str {
+    let reason = if success { "" } else { ",\"verificationFailure\":\"unresolved\"" }
+    let observed = info.replace("\"groupId\":42,\"localAlias\"", "\"groupDomainVerified\":$success,\"groupId\":42,\"localAlias\"")
+    profile_frame("groupDomainVerified", SIMPLE_PROFILE, ",\"groupInfo\":$observed$reason")
+}
+
+test "channel relay inspection accepts every declared status and keeps local settings with the owner" {
+    for role in ["owner", "admin", "moderator", "member", "observer"] {
+        let e = LocalEngine.new()
+        let info = channel_info(role)?
+        let room = peer_setup(mut e, info, channel_rows())?
+        let pending = e.prepare_public_group_query(room, .Relays)?
+        assert pending.command(e)? == "/_get relays #42"
+        let original = e.state.clone()
+        let expected: Vec<GroupRelayStatus> = [.New, .Invited, .Accepted, .AcknowledgedRoster, .Active, .Inactive, .Rejected]
+        let inputs = ["new", "invited", "accepted", "acknowledgedRoster", "active", "inactive", "rejected"]
+        for i in 0..inputs.len() {
+            let response = relay_frame(info, channel_relay(inputs[i]))
+            let .Success(.Relays(rows)) = pending.decode(e, response)? else { fail LocalError.InvalidItem }
+            assert rows.len() == 1
+            let row = rows[0]
+            assert row.member_id == 19 && row.relay_id == 99 && row.status == expected[i] && row.has_link
+            assert row.display_name == "Example" && row.description == .Some("Testing") && row.domains.len() == 2
+            assert row.web_domain == .Some("web.invalid")
+            if role == "owner" {
+                let .Some(settings) = row.settings else { fail LocalError.InvalidItem }
+                assert settings.chat_relay_id == 11 && settings.enabled && !settings.deleted && !settings.preset
+                assert settings.tested == .Some(false)
+            } else { assert row.settings is .None }
+        }
+        let minimal = channel_relay("active").replace("\"tested\":false,", "").replace("\"relayLink\":\"relay-short-token\",", "")
+            .replace("\"webDomain\":\"web.invalid\"", "").replace("\"example.invalid\",\"test.invalid\"", "\"\"")
+        let .Success(.Relays(short)) = pending.decode(e, relay_frame(info, minimal))? else { fail LocalError.InvalidItem }
+        assert short[0].domains.is_empty() && short[0].web_domain is .None && !short[0].has_link
+        let .Success(.Relays(empty)) = pending.decode(e, relay_frame(info, ""))? else { fail LocalError.InvalidItem }
+        assert empty.is_empty() && e.state == original
+    }
+}
+
+test "channel relay results reject incorrect users, duplicates, missing fields and unrelated relay members" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let rows = "${channel_rows()},${channel_peer(29, "relay")}"
+    let room = peer_setup(mut e, info, rows)?
+    let pending = e.prepare_public_group_query(room, .Relays)?
+    let first = channel_relay("active")
+    let second = first.replace("groupMemberId\":19", "groupMemberId\":29").replace("groupRelayId\":99", "groupRelayId\":98")
+        .replace("chatRelayId\":11", "chatRelayId\":12")
+    let answer = relay_frame(info, "$first,$second")
+    let .Success(.Relays(items)) = pending.decode(e, answer)? else { fail LocalError.InvalidItem }
+    assert items.len() == 2 && items[1].member_id == 29
+    assert pending.decode(e, NO_ACTIVE_USER)? is .ApiError(_)
+    assert pending.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+    for bad in [answer.replace("userId\":7", "userId\":8"), answer.replace("agentUserId\":17", "agentUserId\":18"),
+        answer.replace("groupId\":42", "groupId\":41"), answer.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        answer.replace("groupMemberId\":29", "groupMemberId\":19"), answer.replace("groupMemberId\":29", "groupMemberId\":17"),
+        answer.replace("groupMemberId\":29", "groupMemberId\":28"), answer.replace("groupRelayId\":98", "groupRelayId\":99"),
+        answer.replace("chatRelayId\":12", "chatRelayId\":11"), answer.replace("\"active\"", "\"future\""),
+        answer.replace("relayCap", "unknown"), answer.replace("tested\":false", "tested\":null"),
+        answer.replace("sample-relay-address", "with space"), answer.replace("relay-short-token", ""),
+        answer.replace("groupRelays\"", "groupRelaysAdded\""), answer.replace("demo-channel-link", "swapped")] {
+        assert bad != answer
+        assert (try pending.decode(e, bad)) is .Err(_)
+    }
+    let _ = refresh_support(mut e, room.session, channel_info("member")?, rows)?
+    assert (try pending.decode(e, answer)) is .Err(.StaleSession)
+}
+
+test "channel domain reports correlate the reviewed link and proof without trusting or writing the response" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let room = peer_setup(mut e, info, channel_rows())?
+    let pending = e.prepare_public_group_query(room, .VerifyDomain)?
+    assert pending.command(e)? == "/_verify domain #42"
+    let original = e.state.clone()
+    let success = domain_frame(info, true)
+    let refusal = domain_frame(info, false)
+    let .Success(.Domain(good)) = pending.decode(e, success)? else { fail LocalError.InvalidItem }
+    assert good.domain == "demo.invalid" && good.reported_match && good.failure is .None
+    let .Success(.Domain(bad)) = pending.decode(e, refusal)? else { fail LocalError.InvalidItem }
+    assert !bad.reported_match && bad.failure == .Some("unresolved")
+    assert e.state == original
+    for wrong in [success.replace("groupDomainVerified\":true", "groupDomainVerified\":false"),
+        refusal.replace("groupDomainVerified\":false", "groupDomainVerified\":true"),
+        success.replace("demo.invalid", "changed.invalid"), success.replace("sample-proof", "changed"),
+        success.replace("demo-channel-link", "changed"), success.replace("observer", "owner"),
+        refusal.replace("unresolved", ""), success.replace("groupId\":42", "groupId\":43"),
+        success.replace("groupDomainVerified\":true", "extra\":true")] {
+        assert wrong != success && wrong != refusal
+        assert (try pending.decode(e, wrong)) is .Err(_)
+    }
+    let observed = info.replace("\"localAlias\":\"\"", "\"localAlias\":\"\",\"groupDomainVerified\":true")
+    let _ = refresh_support(mut e, room.session, observed, channel_rows())?
+    assert e.public_group_view(room)?.metadata.reported_domain_verified == .Some(true)
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, room.session, info.replace(",$CHANNEL_CLAIM", ""), channel_rows())?
+    assert (try e.prepare_public_group_query(room, .VerifyDomain)) is .Err(.Unavailable)
+}
+
+test "channel raw commands and relay notifications recheck the receiver and immutable public identity" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?
+    let room = peer_setup(mut e, info, channel_rows())?
+    let client = e.start_dispatch(room.session)?
+    let receiver = client.receiver()
+    let commands = e.local_commands(receiver)?
+    let query = commands.prepare_public_group_query(e, room, "/_get relays #42")?
+    let domain = commands.prepare_public_group_query(e, room, "/_verify domain #42")?
+    assert query.command(e)? == "/_get relays #42" && domain.command(e)? == "/_verify domain #42"
+    for wrong in ["/_get relays #41", "/_get relays #42(_support)", "/_verify domain #42\n/_leave #42", "/_verify domain #042"] {
+        assert (try commands.prepare_public_group_query(e, room, wrong)) is .Err(.InvalidRequest)
+    }
+    assert (try commands.prepare_public_group_query(e, private_thread(room.session), "/_get relays #42")) is .Err(.Unauthorized)
+    let member = channel_peer(19, "relay")
+    let relay = channel_relay("active")
+    let event = profile_frame("groupRelayUpdated", SIMPLE_PROFILE, ",\"groupInfo\":$info,\"member\":$member,\"groupRelay\":$relay")
+    let channel = "{\"type\":\"group\",\"groupInfo\":$info}"
+    let item = item_entry(channel, RECEIVED.replace("DIRECTION", r#"{"type":"channelRcv"}"#))
+    let batch = support_batch(item)
+    let _ = e.decode_event(receiver, batch)?
+    for bad in [event.replace(PUBLIC_ID_A, PUBLIC_ID_B), event.replace("relayCap", "invalid"),
+        batch.replace(PUBLIC_ID_A, PUBLIC_ID_B), batch.replace("demo-creator", "replacement"),
+        batch.replace("memberContactProfileId\":37", "memberContactProfileId\":38"), batch.replace("admin", "owner"),
+        batch.replace("demo-channel-link", "rotated"), batch.replace("blockedByAdmin\":false", "blockedByAdmin\":true")] {
+        assert bad != batch && bad != event
+        assert (try e.decode_event(receiver, bad)) is .Err(_)
+    }
+    let delivery = deliver_sample(mut client, mut e, delivery_input(receiver, event, 1))?
+    let .RosterRefresh(group) = delivery.event.effect() else { fail LocalError.InvalidItem }
+    assert group == room
+    assert (try query.command(e)) is .Err(.StaleSession)
+    assert (try domain.decode(e, domain_frame(info, true))) is .Err(.StaleSession)
+    assert (try e.public_group_view(room)) is .Err(.StaleSession)
+    let _ = client.finish(mut e)?
+    assert (try commands.prepare_public_group_query(e, room, "/_get relays #42")) is .Err(.InvalidReceiver)
+}

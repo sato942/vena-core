@@ -1,0 +1,90 @@
+namespace vena_core
+
+priv fn merged_allow(p: std.json.DocNode, timed: bool) -> str fails { LocalError } {
+    if timed {
+        only_fields(p, ["allow", "ttl"])?
+        if optional_contact_id(p, "ttl")? is .Some(seconds) {
+            let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0)?
+        }
+    } else { only_fields(p, ["allow"])? }
+    let value = contact_string(p, "allow")?
+    if value != "always" && value != "yes" && value != "no" { fail .InvalidItem }
+    value
+}
+
+// Timed messages require both sides. Other features can allow the peer
+// even when the local user cannot use the feature, or vice versa.
+priv fn checked_merged_fields(merged: std.json.DocNode, preferences: std.json.DocNode) fails { LocalError } {
+    only_fields(merged, ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions", "commands"])?
+    if merged.get("commands") is .Some(menu) { let _ = checked_menu(menu, 1, 128)? }
+    for key in ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions"] {
+        let .Some(feature) = merged.get(key) else {
+            if preferences.get(key) is .Some(_) { fail .InvalidItem }
+            continue
+        }
+        only_fields(feature, ["enabled", "userPreference", "contactPreference"])?
+        let .Some(flags) = feature.get("enabled") else { fail .InvalidItem }
+        let .Some(user) = feature.get("userPreference") else { fail .InvalidItem }
+        let .Some(peer) = feature.get("contactPreference") else { fail .InvalidItem }
+        only_fields(flags, ["forUser", "forContact"])?
+        only_fields(user, ["type", "preference"])?
+        let source = contact_string(user, "type")?
+        if source != "contact" && source != "user" { fail .InvalidItem }
+        let .Some(local) = user.get("preference") else { fail .InvalidItem }
+        if preferences.get(key) is .Some(override) {
+            if source != "contact" || !same_fields(override.to_value(), local.to_value()) { fail .InvalidItem }
+        } else if key == "timedMessages" && local.get("ttl") is .Some(_) {
+            // mergeUserChatPrefs' inherits allow, never the profile's TTL.
+            fail .InvalidItem
+        }
+        let timed = key == "timedMessages"
+        let mine = merged_allow(local, timed)?
+        let theirs = merged_allow(peer, timed)?
+        let both = mine != "no" && theirs != "no"
+        let for_user = both || (!timed && theirs == "always")
+        let for_contact = both || (!timed && mine == "always")
+        if contact_flag(flags, "forUser")? != for_user || contact_flag(flags, "forContact")? != for_contact {
+            fail .InvalidItem
+        }
+    }
+}
+
+// Contact timing inherits allow, never the profile's duration. The
+// merged-field decoder has already checked the source and any override.
+priv fn inherited_differs(user: std.json.DocNode, full: std.json.DocNode, key: str) -> bool fails { LocalError } {
+    if contact_string(user, "type")? != "user" { return false }
+    let .Some(setting) = full.get(key) else { fail .InvalidProfile }
+    let .Some(value) = user.get("preference") else { fail .InvalidItem }
+    contact_string(value, "allow")? != contact_string(setting, "allow")?
+}
+
+/// Recheck inherited permissions against the active profile at use time.
+/// A missing observation cannot grant authority or override a later refusal.
+priv fn check_saved_feature(engine: LocalEngine, chat: LocalChat, contact: DirectMetadata, key: str)
+    -> Option<bool> fails { LocalError } {
+    let merged = direct_document(contact.merged_preferences)?
+    let .Some(feature) = merged.root().get(key) else { return .None }
+    let .Some(user) = feature.get("userPreference") else { fail .InvalidItem }
+    let .Some(flags) = feature.get("enabled") else { fail .InvalidItem }
+    if contact_string(user, "type")? == "user" && engine.profile_snapshot(chat.session)? is .Some(snapshot) {
+        let full = direct_document(snapshot.effective_preferences()?)?
+        if inherited_differs(user, full.root(), key)? { fail .StaleSession }
+    }
+    .Some(contact_flag(flags, "forUser")?)
+}
+
+priv fn direct_actor_permission(engine: LocalEngine, chat: LocalChat, contact: DirectMetadata, key: str, by_user: bool)
+    -> Option<bool> fails { LocalError } {
+    let flag = check_saved_feature(engine, chat, contact, key)?
+    if by_user || flag is .None { return flag }
+    let doc = direct_document(contact.merged_preferences)?
+    let .Some(feature) = doc.root().get(key) else { fail .InvalidItem }
+    let .Some(enabled) = feature.get("enabled") else { fail .InvalidItem }
+    .Some(contact_flag(enabled, "forContact")?)
+}
+
+priv fn check_saved_timing(engine: LocalEngine, chat: LocalChat, stored: StoredChat) fails { LocalError } {
+    if stored.metadata is .Some(data) && data.subject is .Direct(contact) {
+        let _ = check_saved_feature(engine, chat, contact, "timedMessages")?
+    }
+}

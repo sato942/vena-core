@@ -1,0 +1,193 @@
+namespace vena_core
+
+pub struct PendingGroupCreation {
+    priv session: HistorySession
+    priv users: UserRead
+    priv registered: Vec<ChatRef>
+    priv profile: GroupProfile
+    priv incognito: bool
+}
+
+/// Local publication status. The supplied signature flag on an update
+/// carries no evidence about delivery or independent signature checks.
+pub struct GroupWriteReport {
+    pub chat: LocalChat
+    pub metadata: ChatMetadata
+    pub change: MetadataResult
+    pub signed: Option<bool>
+}
+
+priv fn group_targets(engine: LocalEngine, session: HistorySession) -> Vec<ChatRef> {
+    let targets: Vec<ChatRef> = []
+    for saved in engine.state.chats {
+        if saved.user_id == session.user_id && saved.target is .Group(_) | .GroupSupport(_) | .MemberSupport { .. } {
+            targets.push(saved.target)
+        }
+    }
+    targets
+}
+
+priv fn group_writer(engine: LocalEngine, session: HistorySession) -> UserIdentity fails { LocalError } {
+    check_running(engine, session)?
+    let .Some(snapshot) = engine.profile_snapshot(session)? else { fail .InvalidProfile }
+    snapshot.user.identity
+}
+
+pub fn LocalEngine.prepare_group_creation(engine: LocalEngine, session: HistorySession, profile: GroupProfile, incognito: bool)
+    -> PendingGroupCreation fails { LocalError } {
+    let _ = group_writer(engine, session)?
+    if engine.state.chats.len() >= 512 { fail .LimitExceeded }
+    group_display_name(group_profile_name(profile)?)?
+    PendingGroupCreation {
+        session, users: engine.prepare_user_read()?, registered: group_targets(engine, session)
+        profile: profile.clone(), incognito
+    }
+}
+
+priv fn check_creation(pending: PendingGroupCreation, engine: LocalEngine) fails { LocalError } {
+    let _ = group_writer(engine, pending.session)?
+    check_user_read(engine, pending.users)?
+    if pending.registered != group_targets(engine, pending.session) { fail .StaleSession }
+    if engine.state.chats.len() >= 512 { fail .LimitExceeded }
+}
+
+pub fn PendingGroupCreation.command(pending: PendingGroupCreation, engine: LocalEngine) -> str fails { LocalError } {
+    check_creation(pending, engine)?
+    let flag = if pending.incognito { " incognito=on" } else { "" }
+    "/_group ${pending.session.user_id}$flag ${pending.profile.fields}"
+}
+
+priv fn group_writer_result(engine: LocalEngine, session: HistorySession, result: std.json.DocNode)
+    -> UserIdentity fails { LocalError } {
+    let identity = group_writer(engine, session)?
+    let .Some(node) = result.get("user") else { fail .InvalidProfile }
+    let returned = user_record(node)?
+    if !returned.active || returned.identity != identity { fail .InvalidProfile }
+    identity
+}
+
+priv fn check_group_envelope(engine: LocalEngine, session: HistorySession, root: std.json.DocNode) fails { LocalError } {
+    if root.len() != 1 { fail .InvalidItem }
+    if root.get("result") is .Some(node) && contact_string(node, "type")? == "chatCmdError" {
+        only_fields(node, ["type", "user", "chatError"])?
+        if node.get("user") is .Some(_) { let _ = group_writer_result(engine, session, node)? }
+    }
+}
+
+priv fn group_writer_info(identity: UserIdentity, info: std.json.DocNode, data: ChatMetadata) fails { LocalError } {
+    let .Some(member) = info.get("membership") else { fail .InvalidItem }
+    if contact_id_field(member, "memberContactId")? != identity.user_contact_id ||
+        contact_id_field(member, "memberContactProfileId")? != identity.profile_id { fail .InvalidProfile }
+    if data.group_profile is .None || info.get("businessChat") is .Some(_) ||
+        info.get("preparedGroup") is .Some(_) || info.get("relayOwnStatus") is .Some(_) { fail .Unsupported }
+}
+
+priv fn creator_info(identity: UserIdentity, pending: PendingGroupCreation, info: std.json.DocNode)
+    -> ChatMetadata fails { LocalError } {
+    let data = group_metadata(info)?
+    group_writer_info(identity, info, data)?
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let .Some(profile) = data.group_profile else { fail .InvalidItem }
+    if actor.use_relays || actor.roster_version is .Some(_) || !same_group_profile(pending.profile, profile)? { fail .InvalidItem }
+    check_creator(identity, pending, info, data)?
+    data
+}
+
+priv fn check_creator(identity: UserIdentity, pending: PendingGroupCreation, info: std.json.DocNode, data: ChatMetadata)
+    fails { LocalError } {
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    if actor.role != .Owner || actor.status != "creator" || actor.blocked ||
+        (actor.profile_id != identity.profile_id) != pending.incognito { fail .Unauthorized }
+    let .Some(member) = info.get("membership") else { fail .InvalidItem }
+    let .Some(by) = member.get("invitedBy") else { fail .InvalidItem }
+    if contact_string(by, "type")? != "user" || by.len() != 1 ||
+        member.get("invitedByGroupMemberId") is .Some(_) || member.get("activeConn") is .Some(_) { fail .Unauthorized }
+    let .Some(settings) = info.get("chatSettings") else { fail .InvalidItem }
+    let .Some(summary) = info.get("groupSummary") else { fail .InvalidItem }
+    let .Some(tags) = info.get("chatTags") else { fail .InvalidItem }
+    if data.local_alias != .Some("") || data.custom_data is .Some(_) || data.created_at != data.updated_at ||
+        settings.len() != 2 || contact_string(settings, "enableNtfs")? != "all" ||
+        contact_flag(settings, "favorite")? || contact_id_field(summary, "currentMembers")? != 1 ||
+        (!actor.use_relays && summary.len() != 1) || !tags.is_array() || tags.len() != 0 ||
+        contact_id_field(info, "membersRequireAttention")? != 0 {
+        fail .InvalidItem
+    }
+    for field in ["chatItemTTL", "uiThemes", "viaGroupLinkUri", "groupDomainVerified"] {
+        if info.get(field) is .Some(_) { fail .InvalidItem }
+    }
+    local_group_name(data.display_name, data.local_name)?
+}
+
+priv fn creation_target(engine: LocalEngine, pending: PendingGroupCreation, id: i64, data: ChatMetadata)
+    -> MetadataResult fails { LocalError } {
+    for target in pending.registered {
+        match target {
+            .Group(group) | .GroupSupport(group) | .MemberSupport { group_id: group, .. } =>
+                if id == group { fail .AlreadyExists }
+            _ => fail .InvalidRequest
+        }
+    }
+    let now = group_targets(engine, pending.session)
+    if now != pending.registered {
+        let expected = pending.registered.clone()
+        expected.push(.Group(id))
+        if now != expected { fail .StaleSession }
+        let chat = LocalChat { session: pending.session, target: .Group(id) }
+        let i = locate_chat(engine, chat)?
+        let stored = engine.state.chats[i]
+        if stored.metadata != .Some(data.clone()) || stored.roster is .Some(_) { fail .StaleSession }
+        return .Replay
+    }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    for saved in engine.state.chats {
+        if saved.user_id != pending.session.user_id { continue }
+        if saved.metadata is .Some(old) {
+            if old.local_name == data.local_name { fail .AlreadyExists }
+            if old.public_group is .Some(known) && data.public_group is .Some(created) &&
+                (known.identity == created.identity || known.link_digest == created.link_digest) { fail .AlreadyExists }
+            if old.subject is .Group(group) && (group.member_id == actor.member_id ||
+                group.member_fingerprint == actor.member_fingerprint) { fail .AlreadyExists }
+        }
+    }
+    .Applied
+}
+
+/// The reviewed request authorizes one new ordinary group. The supplied
+/// result supplies its ID. No invitations, support chats or banner rows
+/// are synthesized, and a fresh roster is required for later actions.
+pub fn LocalEngine.apply_group_creation(mut engine: LocalEngine, pending: PendingGroupCreation, envelope: str)
+    -> ConnectionResult<GroupWriteReport> fails { LocalError } {
+    let session = pending.session
+    check_user_read(engine, pending.users)?
+    check_running(engine, session)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), session, "groupCreated") catch {
+        DirectFailure.Command(kind) => {
+            let _ = pending.command(engine)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            let _ = pending.command(engine)?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let identity = group_writer_result(engine, session, result)?
+    if result.len() != 3 { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let id = contact_id_field(info, "groupId")?
+    let chat = LocalChat { session, target: .Group(id) }
+    let data = creator_info(identity, pending, info)?
+    validate_metadata(chat.target, data)?
+    let change = creation_target(engine, pending, id, data)?
+    if change == .Applied {
+        engine.register(chat, .None)?
+        engine.state.chats[engine.state.chats.len() - 1].metadata = .Some(data.clone())
+    }
+    .Success(GroupWriteReport { chat, metadata: move data, change, signed: .None })
+}
+
+pub fn LocalStore.apply_group_creation(mut store: LocalStore, pending: PendingGroupCreation, envelope: str)
+    -> ConnectionResult<GroupWriteReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_group_creation(pending, envelope) }?
+}

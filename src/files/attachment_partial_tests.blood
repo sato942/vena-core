@@ -1,0 +1,145 @@
+namespace vena_core
+
+priv const FILE_ERRORS: str = r#"{"result":{"type":"chatErrors","chatErrors":[{"type":"errorStore","storeError":{"type":"other"}},{"type":"errorAgent","agentError":{"type":"other"}}]}}"#
+
+priv fn file_pair(e: LocalEngine, a: AttachmentAccess) -> PendingAttachments fails { LocalError } {
+    e.prepare_attachments(a, [media_input(.File), media_input(.Image(PREVIEW))], FILE_LIMIT)?
+}
+
+test "partial attachments match ordered media and retain advanced transfer progress on replay" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let inputs: Vec<AttachmentInput> = [media_input(.Image(PREVIEW)), media_input(.File),
+        media_input(.Voice(65)), media_input(.Video { preview: PREVIEW, seconds: 20 })]
+    let p = e.prepare_attachments(a, inputs, FILE_LIMIT)?
+    let one = media_entry(8, 91, "sndStored")
+    let two = forward_media_entry(10, 93, .Video)
+    let reply = item_batch("$one,$two")
+    let before = e.state.clone()
+    assert e.apply_attachments(a, p, reply)? == .Incomplete { requested: 4, returned: 2 }
+    for event in [STORE_EVENT, MUTATION_COMMAND_ERROR, FILE_ERRORS.replace("chatErrors", "chatError"),
+        FILE_ERRORS.replace("storeError", "missing"), FILE_ERRORS.replace("\"result\":", "\"extra\":{},\"result\":")] {
+        assert (try e.reconcile_attachments(r, a, p, reply, event)) is .Err(_)
+    }
+    for bad in [item_batch("$two,$one"), item_batch(""), reply.replace("fileId\":93", "fileId\":91"),
+        reply.replace("itemId\":10", "itemId\":8"), reply.replace("folder/", "other/"),
+        reply.replace("duration\":20", "duration\":21"), reply.replace("contactId\":42", "contactId\":43"),
+        reply.replace("userId\":7", "userId\":8"), reply.replace("chatItems\":", "other\":0,\"chatItems\":")] {
+        assert bad != reply && (try e.reconcile_attachments(r, a, p, bad, FILE_ERRORS)) is .Err(_)
+    }
+    let changed = AttachmentAccess { chat, revision: 2, allowed: true }
+    assert (try e.reconcile_attachments(r, changed, p, reply, FILE_ERRORS)) is .Err(.StaleSession)
+    assert e.state == before
+    let ids: Vec<AttachmentId> = [AttachmentId { item_id: 8, file_id: 91 }, AttachmentId { item_id: 10, file_id: 93 }]
+    assert e.reconcile_attachments(r, a, p, reply, FILE_ERRORS)? ==
+        .Applied { files: ids.clone(), missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.observe_file(r, chat, 8, .Event, send_progress(2, 33))?
+    let saved = e.state.clone()
+    assert e.reconcile_attachments(r, a, p, reply, FILE_ERRORS)? ==
+        .Replay { files: ids, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    let mixed = reply.replace("itemId\":10", "itemId\":11").replace("fileId\":93", "fileId\":94")
+    assert (try e.reconcile_attachments(r, a, p, mixed, FILE_ERRORS)) is .Err(.AlreadyExists)
+    assert e.state == saved && e.file_jobs(chat)?.len() == 2
+    e.end_receive(r)?
+    let replacement = e.begin_receive(chat.session)?
+    assert (try e.reconcile_attachments(r, a, p, reply, FILE_ERRORS)) is .Err(.InvalidReceiver)
+    assert (try e.reconcile_attachments(replacement, a, p, reply, FILE_ERRORS)) is .Err(.InvalidReceiver)
+    e.end_receive(replacement)?
+}
+
+test "partial attachments distinguish duplicate ambiguity from two uniquely placed equal files" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let repeated = e.prepare_attachments(a, [media_input(.File), media_input(.File)], FILE_LIMIT)?
+    let saved = e.state.clone()
+    assert e.reconcile_attachments(r, a, repeated, file_batch(), STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert saved == e.state
+    let first = media_entry(8, 91, "sndStored")
+    let second = media_entry(9, 92, "sndStored")
+    let both = item_batch("$first,$second")
+    assert (try e.reconcile_attachments(r, a, repeated, both, STORE_EVENT)) is .Err(.InvalidRequest)
+    let three = e.prepare_attachments(a, [media_input(.File), media_input(.Voice(65)), media_input(.File)], FILE_LIMIT)?
+    let .Applied { missing_indexes, .. } = e.reconcile_attachments(r, a, three, both, STORE_EVENT)? else { fail LocalError.InvalidItem }
+    assert missing_indexes == [1] && e.file_jobs(chat)?.len() == 2
+    e.end_receive(r)?
+}
+
+test "partial attachments require the first complete command error when the entire batch failed" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = file_pair(e, a)?
+    let single = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    let snapshot = e.state.clone()
+    assert e.apply_attachments(a, single, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert (try e.reconcile_attachments(r, a, single, MUTATION_COMMAND_ERROR, STORE_EVENT)) is .Err(.InvalidRequest)
+    assert e.reconcile_attachments(r, a, p, MUTATION_COMMAND_ERROR, FILE_ERRORS)? == .Refused([.Store, .Agent])
+    let scoped = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":{\"userId\":7,\"activeUser\":true},\"chatError\":")
+    assert e.reconcile_attachments(r, a, p, scoped, FILE_ERRORS)? == .Refused([.Store, .Agent])
+    for bad in [MUTATION_API_ERROR, scoped.replace("userId\":7", "userId\":8"),
+        scoped.replace("other", "different"), scoped.replace("chatError\":", "extra\":1,\"chatError\":")] {
+        assert (try e.reconcile_attachments(r, a, p, bad, FILE_ERRORS)) is .Err(_)
+    }
+    assert (try e.reconcile_attachments(r, a, p, scoped, STORE_EVENT)) is .Err(.InvalidItem)
+    assert snapshot == e.state
+    e.end_receive(r)?
+}
+
+test "partial attachments remain private to the reviewed support thread and profile" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let a = file_access(chat)
+    let r = e.begin_receive(s)?
+    let scope = support_info(info, .Some(row.clone()))
+    let entry = media_entry(8, 91, "sndStored").replace(DIRECT, scope).replace("directSnd", "groupSnd")
+    let p = file_pair(e, a)?
+    let reply = support_batch(entry)
+    for bad in [item_batch(entry), reply.replace(scope, GROUP), reply.replace(scope, support_info(info, .None)),
+        reply.replace("demo-token-17", "replaced")] {
+        assert bad != reply && (try e.reconcile_attachments(r, a, p, bad, STORE_EVENT)) is .Err(_)
+    }
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.reconcile_attachments(r, a, p, reply, STORE_EVENT)? is .Applied { .. }
+    assert e.file_transfer(chat, 8)?.file_id == 91 && e.file_jobs(roster_room(s))?.is_empty()
+    assert (try e.prepare_timed_attachments(a, [media_input(.File)], FILE_LIMIT, 30)) is .Err(.Unsupported)
+    e.end_receive(r)?
+}
+
+test "timed attachments honor saved timing and media permission changes on complete and partial sends" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let old = file_pair(e, a)?
+    let info = reaction_metadata("always", "no", false, true).replace("reactions", "voice")
+    record_initial(mut e, chat, direct_info_frame(info))?
+    assert (try old.command(e, a)) is .Err(.StaleSession)
+    assert (try e.prepare_attachments(a, [media_input(.Voice(65))], FILE_LIMIT)) is .Err(.Unauthorized)
+    let r = e.begin_receive(chat.session)?
+    let p = file_pair(e, a)?
+    assert p.command(e, a)?.starts_with("/_send @42 json [")
+    let result = timed_entry(file_batch())
+    assert (try e.reconcile_attachments(r, a, p, file_batch(), STORE_EVENT)) is .Err(.InvalidItem)
+    assert e.reconcile_attachments(r, a, p, result, STORE_EVENT)? is .Applied { .. }
+    let files: Vec<AttachmentInput> = [media_input(.File)]
+    assert (try e.prepare_timed_attachments(a, files, FILE_LIMIT, 0)) is .Err(.InvalidRequest)
+    let override = e.prepare_timed_attachments(a, files, FILE_LIMIT, 10)?
+    assert override.command(e, a)?.starts_with("/_send @42 ttl=10 json [")
+    let next = timed_entry(item_batch(media_entry(9, 92, "sndStored")))
+    assert (try e.apply_attachments(a, override, next)) is .Err(.InvalidItem)
+    assert e.apply_attachments(a, override, next.replace("ttl\":30", "ttl\":10"))? is .Accepted(_)
+    assert (try e.expire_direct(chat, std.i64.MAX)) is .Err(.PendingWork)
+    let read = e.prepare_metadata(chat)?
+    let denied = info.replace("voice", "files")
+    let _ = e.record_metadata(read, direct_info_frame(denied))?
+    assert (try override.command(e, a)) is .Err(.StaleSession)
+    assert (try file_pair(e, a)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}

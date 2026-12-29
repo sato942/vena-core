@@ -1,0 +1,106 @@
+namespace vena_core
+
+test "direct edit check retains a recovered history across reopen and rejects a stale lease and changed stamps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-checked-edit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 791, key, .Create)?
+        let frame = direct_update("second")
+        let detail = direct_sequence("third")
+        let (old, history) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try direct_edit_setup(mut e) }?
+            let initial = first.engine.review_received_text(r, chat, 8, 0)?
+            assert first.apply_received_edit(initial, 0, direct_update("third"))? is .Updated(_)
+            let current = first.engine.review_received_text(r, chat, 8, 0)?
+            let pending = first.engine.prepare_received_edit_check(current, 0, frame)?
+            assert first.record_received_edit_check(pending, 0, detail)? is .Success(.Recovered(_))
+            first.end_receive(r)?
+            (pending, first.engine.text_versions(chat, 8)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 791, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let snapshot = std.sys.Fs.read(path)?
+            assert (try second.record_received_edit_check(old, 0, detail)) is .Err(.InvalidReceiver)
+            let current = second.engine.review_received_text(r, chat, 8, 0)?
+            let delayed = second.engine.prepare_received_edit_check(current, 0, frame)?
+            assert second.record_received_edit_check(delayed, 0, detail)? is .Success(.Superseded(_))
+            let changed = detail.replace("VersionId\":12", "VersionId\":13")
+            assert (try second.record_received_edit_check(delayed, 0, changed)) is .Err(.InvalidItem)
+            let fresh = second.engine.prepare_received_edit_check(current, 0, direct_update("third"))?
+            assert second.record_received_edit_check(fresh, 0, detail)? is .Success(.Confirmed(_))
+            assert history.len() == 3 && history == second.engine.text_versions(chat, 8)?
+            assert snapshot == std.sys.Fs.read(path)?
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "direct edit check writes all caption stamps and the unchanged invitation together across interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let offer = quoted_offer("rcvInvitation")
+        let entry = edited_note(offer.replace("caption", "next"))
+        let frame = edit_envelope("chatItemUpdated", entry)
+        let detail = caption_info(entry, .File, "next")
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 792, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                    let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let batch = first.engine.decode_event(r, item_batch(offer))?
+                    let _ = first.record_direct_messages(chat, batch, FILE_LIMIT)?
+                    let review = first.engine.review_received_caption(r, chat, 8, 0)?
+                    let pending = first.engine.prepare_received_edit_check(review, 0, frame)?
+                    let expected = first.engine.clone()
+                    assert expected.record_received_edit_check(pending, 0, detail)? is .Success(.Updated(_))
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.record_received_edit_check(pending, 0, detail)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.record_received_edit_check(pending, 0, detail)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 792, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                assert opened.engine.file_transfer(chat, 8)?.phase == .Offered
+                assert opened.engine.resolve_direct_quote(chat, 8)? == .Some(7) && opened.engine.item(chat, 8)?.unread
+                let history = opened.engine.text_versions(chat, 8)?
+                if opened.engine.state.chats == next {
+                    committed += 1
+                    assert history.len() == 2 && history[0].text == "next" && history[1].text == "caption"
+                    assert history[0].stamp is .Some(_) && history[1].stamp is .Some(_)
+                } else {
+                    assert opened.engine.state.chats == prior && history.len() == 1 && history[0].stamp is .None
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

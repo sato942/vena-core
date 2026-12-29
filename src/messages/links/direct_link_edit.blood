@@ -1,0 +1,130 @@
+namespace vena_core
+
+priv fn check_saved_link(preview: std.json.DocNode) fails { LocalError } {
+    let value = std.json.decode<ReceivedLinkPreview>(preview.to_value().encode()) catch { _ => fail .InvalidStore }
+    let expected = std.json.Doc.parse(std.json.encode(value)) catch { _ => fail .InvalidStore }
+    if !same_fields(expected.to_value(), preview.to_value()) { fail .InvalidStore }
+}
+
+priv fn check_saved_versions(edits: std.json.DocNode, schema: u64) fails { LocalError } {
+    let logs = edits.elems()
+    let total: u64 = 0
+    while logs.next(edits) is .Some(log) {
+        let .Some(prior) = log.get("prior") else { fail .InvalidStore }
+        if !prior.is_array() || prior.len() >= MAX_HISTORY_COUNT { fail .InvalidStore }
+        total += prior.len()
+        if total > MAX_CHAT_ROWS { fail .InvalidStore }
+        let versions = prior.elems()
+        while versions.next(prior) is .Some(version) {
+            if (version.get("display_only") is .Some(_)) != (schema >= 25) { fail .InvalidStore }
+            if (version.get("link_preview") is .Some(_)) != (schema >= 24) { fail .InvalidStore }
+            if version.get("link_preview") is .Some(preview) && !preview.is_null() { check_saved_link(preview)? }
+        }
+    }
+}
+
+// Once a direct message has had a preview, later text edits must keep
+// the same clock, identity and complete-history checks.
+priv fn has_link_versions(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> bool fails { LocalError } {
+    if row.link_preview is .Some(_) { return true }
+    if row.edit_revision == 0 || row.content != .Some(.Text) { return false }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    if edit_index(stored, row.item_id) is .Some(i) {
+        for version in stored.edits[i].prior {
+            if version.link_preview is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn check_link_edit_scope(engine: LocalEngine, chat: LocalChat, row: LocalItem, revision: Option<u64>)
+    fails { LocalError } {
+    if !(chat.target is .Direct(_)) || (row.link_preview is .None && row.content != .Some(.Text)) ||
+        row.forwarded is .Some(_) || row.forward_media is .Some(_) { fail .Unsupported }
+    if row.deleted_at is .Some(_) || row.shared_msg_id is .None { fail .Unauthorized }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    if revision != .Some(metadata_revision(stored)) { fail .StaleSession }
+    if engine.chat_metadata(chat)? is .Some(data) {
+        let .Direct(peer) = data.subject else { fail .Unauthorized }
+        if peer.status != .Active || peer.chat_deleted { fail .Unavailable }
+    }
+    if find_transfer(stored, row.item_id) is .Some(_) { fail .InvalidItem }
+    check_direct_shared(stored, row)?
+    if row.edit_revision > 0 {
+        let .Some(i) = edit_index(stored, row.item_id) else { fail .Unavailable }
+        if stored.edits[i].prior.len() + 1 < version_count(row)? { fail .Unavailable }
+    }
+}
+
+/// Replace a direct message with an explicit link. The original quote
+/// remains fixed. Use prepare_edit_at to replace a link with plain text.
+pub fn LocalEngine.prepare_link_edit(engine: LocalEngine, chat: LocalChat, id: i64, text: str,
+    preview: LinkPreviewInput, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    let row = engine.item(chat, id)?
+    direct_link_edit(engine, chat, move row, text, .Some(preview.clone()), now_us)?
+}
+
+priv fn direct_link_edit(engine: LocalEngine, chat: LocalChat, move row: LocalItem, text: str,
+    input: Option<LinkPreviewInput>, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    let revision: Option<u64> = .Some(metadata_revision(engine.state.chats[locate_chat(engine, chat)?]))
+    check_link_edit_scope(engine, chat, row, revision)?
+    if row.direction != .DirectSent || !row.editable { fail .Unauthorized }
+    check_edit_time(row, now_us)?
+    let out = std.bytes.Bytes.new()
+    let id = row.item_id
+    out.push_str("/_update item ${chat.target.command_arg()} $id json ")
+    let preview: Option<ReceivedLinkPreview> = .None
+    if input is .Some(value) {
+        preview = .Some(reviewed_preview(value, AttachmentLimits { max_bytes: 0 })?)
+        put_link_fields(mut out, text, value)?
+    } else { push_text_fields(mut out, text, [])? }
+    if preview != row.link_preview && row.edit_revision >= MAX_HISTORY_COUNT - 1 { fail .LimitExceeded }
+    out.push_str("}")
+    let command = out.to_str() catch { _ => fail .InvalidRequest }
+    let edit = reviewed_edit(engine, chat, move row, .None, text, move command)?
+    edit.requires_clock = true
+    edit.direct_link = true
+    edit.link_preview = move preview
+    edit.contact_revision = revision
+    edit
+}
+
+// The core updates the content and display text but keeps hasLink,
+// the original quote, and all independent local observations.
+priv fn check_link_edit_record(engine: LocalEngine, chat: LocalChat, expected: LocalItem, result: std.json.DocNode,
+    entry: std.json.DocNode, decoded: ClientItem, allow_empty_counts: bool) fails { LocalError } {
+    if entry.len() != 2 || decoded.chat != chat { fail .InvalidItem }
+    metadata_user(engine, chat.session, result)?
+    let _ = edit_contact(engine, chat, entry, .None)?
+    let mode: TextProjection = if expected.direction == .DirectReceived { .Receive }
+        else if expected.forwarded is .Some(_) { .Forward } else { .Send }
+    if expected.link_preview is .Some(_) { check_link_record(entry, decoded.item, expected)? }
+    else { check_direct_record(decoded.item, expected)? }
+    let row = project_direct_content(decoded, expected.quote, .Some(expected.edit_revision), mode, .None, expected.link_preview)?
+    // The lookup anchor is a local binding checked by prepare_forward_info.
+    if mode == .Forward { row.forward_anchor = expected.forward_anchor.clone() }
+    if allow_empty_counts && row.reactions.is_empty() { row.reactions = expected.reactions.clone() }
+    // The one-day window can close between submission and an item-info
+    // read. An observed loss of eligibility cannot grant a new edit.
+    if allow_empty_counts && mode == .Send && !row.editable { row.editable = expected.editable }
+    row.viewed = expected.viewed
+    row.original_unseen = expected.original_unseen
+    row.reaction_revision = expected.reaction_revision
+    row.last_reaction_at = expected.last_reaction_at
+    if row != expected { fail .InvalidItem }
+}
+
+/// Review an existing received link before applying an ordered update or
+/// preparing a paired version read. Deletion needs its own review.
+pub fn LocalEngine.review_received_link(engine: LocalEngine, receiver: Receiver, chat: LocalChat, id: i64,
+    now_us: i64) -> ReceivedChange fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    let original = engine.item(chat, id)?
+    if original.link_preview is .None { fail .Unsupported }
+    if original.direction != .DirectReceived { fail .Unauthorized }
+    let index = locate_chat(engine, chat)?
+    let change = ReceivedChange { receiver, chat, original, users: engine.prepare_user_read()?
+        contact_revision: metadata_revision(engine.state.chats[index]) }
+    received_available(engine, change, now_us)?
+    change
+}

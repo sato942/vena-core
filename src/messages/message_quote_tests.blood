@@ -1,0 +1,129 @@
+namespace vena_core
+
+priv fn quoted_file_input(content: AttachmentContent, source: i64) -> AttachmentInput {
+    let input = media_input(content)
+    input.quoted_item_id = .Some(source)
+    input
+}
+
+priv fn quoted_file_entry(entry: str, quote: str) -> str {
+    entry.replace(r#""mentions":{}"#, "\"mentions\":{},\"quotedItem\":$quote")
+}
+
+priv fn prepare_mixed_quote(e: LocalEngine, a: AttachmentAccess) -> PendingMessages fails { LocalError } {
+    let file = quoted_file_input(.File, 7)
+    e.prepare_messages(a, [mixed_text("caption"), .Attachment(file), mixed_text("end")], FILE_LIMIT, .None)?
+}
+
+priv fn mixed_quote_reply(partial: bool) -> str {
+    let entry = media_entry(8, 91, "sndStored")
+    trio_reply(partial).replace(entry, quoted_file_entry(entry, SOURCE_QUOTE))
+}
+
+test "mixed send a quoted file checks the reviewed source on command reply and later transfer events" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let _ = e.append(chat, received_source())?
+    let r = e.begin_receive(chat.session)?
+    let file = quoted_file_input(.File, 7)
+    let p = prepare_mixed_quote(e, a)?
+    let cmd = p.command(e, a)?
+    assert cmd.contains(r#""type": "file", "text": "caption"}, "mentions": {}, "quotedItemId": 7}"#)
+    let review = e.local_commands(r)?.prepare_messages(e, a, cmd, [file.clone()], FILE_LIMIT)?
+    let other = DirectText { text: "other", quoted_item_id: .Some(7) }
+    assert (try e.prepare_messages(a, [.Text(other), .Attachment(file.clone())], FILE_LIMIT, .None)) is .Err(.InvalidRequest)
+    assert (try e.prepare_attachments(a, [file.clone(), file.clone()], FILE_LIMIT)) is .Err(.InvalidRequest)
+    assert (try e.local_commands(r)?.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)) is .Err(.InvalidRequest)
+    let reply = mixed_quote_reply(false)
+    for bad in [trio_reply(false), reply.replace("original", "other"), reply.replace("source", "different"),
+        reply.replace("directRcv", "directSnd"), reply.replace("itemId\":7", "itemId\":6")] {
+        assert (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert e.file_jobs(chat)?.is_empty()
+    }
+    assert e.apply_messages(a, review, reply)? is .Accepted(_)
+    assert e.apply_messages(a, p, reply)? is .Replay(_)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7)
+    let row = e.item(chat, 8)?
+    assert row.quote is .Some(_) && row.content == .Some(.File)
+    assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    e.delete_item(chat, 7)?
+    assert e.resolve_direct_quote(chat, 8)? is .None
+    assert (try p.command(e, a)) is .Err(.UnknownItem)
+    assert (try e.observe_file(r, chat, 8, .Event, send_complete())) is .Err(.InvalidItem)
+    let complete = quoted_file_entry(send_complete(), SOURCE_QUOTE)
+    assert (try e.observe_file(r, chat, 8, .Event, complete.replace("source", "wrong"))) is .Err(_)
+    assert e.observe_file(r, chat, 8, .Event, complete)?
+    assert e.item(chat, 8)?.quote == row.quote
+    e.end_receive(r)?
+}
+
+test "mixed send image and video replies reduce quoted media to rendered text or a fallback filename" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let empty = media_input(.Video { preview: PREVIEW, seconds: 20 })
+    empty.text = ""
+    let sources = e.prepare_attachments(a, [empty, media_input(.Voice(65))], FILE_LIMIT)?
+    let one = forward_media_entry(11, 101, .Video).replace("caption", "")
+        .replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"demo\"")
+    let two = forward_media_entry(12, 102, .Voice)
+    let _ = e.apply_attachments(a, sources, item_batch("$one,$two"))?
+    let image = quoted_file_input(.Image(PREVIEW), 11)
+    let p = e.prepare_messages(a, [.Attachment(image), mixed_text("after")], FILE_LIMIT, .None)?
+    let photo = forward_media_entry(18, 108, .Image)
+    let q1 = sent_quote(11, r#"{"type":"text","text":"demo.bin"}"#)
+        .replace("itemId\":11", "itemId\":11,\"sharedMsgId\":\"demo\"")
+    let result = item_batch("${quoted_file_entry(photo, q1)},${text_entry(19, "after")}")
+    assert (try e.apply_messages(a, p, result.replace("demo.bin\"}", "wrong\"}"))) is .Err(_)
+    assert e.apply_messages(a, p, result)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 18)? == .Some(11)
+    let .Some(snapshot) = e.item(chat, 18)?.quote else { fail LocalError.InvalidItem }
+    assert snapshot.media is .None && snapshot.text == "demo.bin"
+    let video = quoted_file_input(.Video { preview: PREVIEW, seconds: 20 }, 12)
+    let pending = e.prepare_attachments(a, [video], FILE_LIMIT)?
+    let q2 = sent_quote(12, r#"{"type":"text","text":"voice message (01:05); caption"}"#)
+    let clip = quoted_file_entry(forward_media_entry(20, 110, .Video), q2)
+    let wrong = sent_quote(12, r#"{"type":"voice","text":"caption","duration":65}"#)
+    assert (try e.apply_attachments(a, pending, item_batch(clip.replace(q2, wrong)))) is .Err(.InvalidItem)
+    assert e.apply_attachments(a, pending, item_batch(clip))? is .Accepted(_)
+    assert !std.json.encode(e.state).contains(PREVIEW)
+}
+
+test "mixed send preview-only forwards remain quotable without granting a file job" {
+    let e = LocalEngine.new()
+    let pair = forward_media_fixture(mut e)?
+    let a = media_pair(e, pair, [12], false)?
+    let pending = approve_media(e, a, [12], missing_plan(1, "12", 1))?
+    let _ = e.apply_forward(a, pending, 0, item_batch(image_fallback(32, 12)))?
+    let p = e.prepare_reply(pair.destination, 32, "quote")?
+    let quote = sent_quote(32, "{\"type\":\"image\",\"text\":\"caption\",\"image\":\"$PREVIEW\"}")
+    let row = reply_entry(45, "quote", quote).replace("contactId\":42", "contactId\":43")
+    assert (try e.apply_text(p, item_batch(row.replace(PREVIEW, "data:image/jpg;base64,/9j/")))) is .Err(.InvalidItem)
+    assert e.apply_text(p, item_batch(row))? == .Accepted([45])
+    assert e.file_jobs(pair.destination)?.is_empty()
+}
+
+test "mixed send file and voice replies retain the media quote and tell apart otherwise identical files" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_attachments(a, [media_input(.Image(PREVIEW))], FILE_LIMIT)?
+    let _ = e.apply_attachments(a, p, item_batch(forward_media_entry(11, 101, .Image)))?
+    let q = sent_quote(11, "{\"type\":\"image\",\"text\":\"caption\",\"image\":\"$PREVIEW\"}")
+    let file = quoted_file_input(.File, 11)
+    let pair = e.prepare_messages(a, [.Attachment(media_input(.File)), .Attachment(file)], FILE_LIMIT, .None)?
+    let copy = item_batch(quoted_file_entry(media_entry(18, 108, "sndStored"), q))
+    let .Applied { missing_indexes, .. } = e.reconcile_messages(r, a, pair, copy, STORE_EVENT)? else { fail LocalError.InvalidItem }
+    assert missing_indexes == [0]
+    let voice = quoted_file_input(.Voice(65), 11)
+    let pending = e.prepare_attachments(a, [voice], FILE_LIMIT)?
+    let entry = quoted_file_entry(forward_media_entry(19, 109, .Voice), q)
+    let wrong = sent_quote(11, r#"{"type":"text","text":"caption"}"#)
+    assert (try e.apply_attachments(a, pending, item_batch(entry.replace(q, wrong)))) is .Err(.InvalidItem)
+    assert e.apply_attachments(a, pending, item_batch(entry))? is .Accepted(_)
+    let .Some(saved) = e.item(chat, 19)?.quote else { fail LocalError.InvalidItem }
+    assert saved.media is .Some(QuoteMedia { kind: .Image, .. })
+    e.end_receive(r)?
+}

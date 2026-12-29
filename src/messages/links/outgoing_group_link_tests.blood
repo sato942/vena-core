@@ -1,0 +1,268 @@
+namespace vena_core
+
+priv fn addressed_link(id: i64 = 18) -> DirectLink {
+    let input = sample_direct_link()
+    input.text = "Hi @New!"
+    input.mentions = [pick_mention("New", id)]
+    input
+}
+
+priv fn sent_room_link(info: str, id: i64, body: str) -> str {
+    ordinary_reply(info, sent_link_entry(id).replace("\"look\"", std.json.encode(body)))
+}
+
+priv fn addressed_link_entry(info: str, id: i64 = 18) -> str {
+    let name = mention_part("New", "@New")
+    with_mentions(sent_room_link(info, 10, "Hi @New!"), mention_key("New", id, "New"),
+        "{\"text\":\"Hi \"},$name,{\"text\":\"!\"}")
+}
+
+priv fn group_link_inputs() -> Vec<MessageInput> {
+    [mixed_text("look"), .Link(addressed_link()), .Attachment(media_input(.File))]
+}
+
+priv fn group_link_reply(info: str, partial: bool = false) -> str {
+    let prefix = if partial { "" } else { "${ordinary_reply(info, text_entry(11, "look"))}," }
+    support_batch("$prefix${addressed_link_entry(info)},${ordinary_reply(info, media_entry(8, 91, "sndStored"))}")
+}
+
+test "outgoing group link keeps member identity in typed and raw commands and requires a separate attachment" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_messages(a, [.Link(addressed_link())], FILE_LIMIT, .None)?
+    let line = r#"/_send #42 json [{"msgContent": {"type": "link", "text": "Hi @New!", "preview": {"uri": "https://example.invalid/preview", "title": "Title", "description": "Summary", "image": "data:image/png;base64,iVBORw0KGgo=", "content": {"type": "video", "duration": 19}}}, "mentions": {"New": 18}}]"#
+    assert p.command(e, a)? == line
+    let single = raw.prepare_messages(e, a, line, [], FILE_LIMIT)?
+    for bad in [line.replace("#42", "#42(_support)"), line.replace("#42", "@42"), line.replace("New\": 18", "New\": 90"),
+        line.replace("New\": 18", "Missing\": 18"), line.replace("video", "future"),
+        line.replace(" json ", " ttl=2 json "), line.replace(" json ", " sign=on json "), "$line "] {
+        assert bad != line && (try raw.prepare_messages(e, a, bad, [], FILE_LIMIT)) is .Err(_)
+    }
+    let pending = e.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+    let cmd = pending.command(e, a)?
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try raw.prepare_messages(e, a, line, [media_input(.File)], FILE_LIMIT)) is .Err(.InvalidRequest)
+    let parsed = raw.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)?
+    let response = group_link_reply(info)
+    let before = e.state.clone()
+    let entry = addressed_link_entry(info)
+    for bad in [response.replace(entry, addressed_link_entry(info, 19)), response.replace("demo-token-18", "demo-token-19"),
+        response.replace(entry, sent_room_link(info, 10, "Hi @New!")), response.replace("formattedText", "missing"),
+        response.replace("groupMemberId\":18", "groupMemberId\":19"), response.replace("folder/", "other/")] {
+        assert bad != response && (try e.apply_messages(a, parsed, bad)) is .Err(_) && before == e.state
+    }
+    let batch = SentBatch { item_ids: [11, 10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.apply_messages(a, parsed, response)? == .Accepted(batch.clone())
+    assert e.apply_messages(a, pending, response)? == .Replay(batch)
+    let row = e.item(group, 10)?
+    assert row.direction == .GroupSent && row.editable && row.has_link && row.link_preview is .Some(_)
+    assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    assert e.file_jobs(group)?.len() == 1 && !requires_file_job(row)
+    let replacement = e.prepare_group_edit(group, 10, "new", [], GROUP_EDIT_TIME)?
+    assert replacement.command_at(e, GROUP_EDIT_TIME)?.starts_with("/_update item #42 10 json ")
+    e.end_receive(r)?
+    assert (try single.command(e, a)) is .Err(.InvalidReceiver)
+    assert (try e.apply_messages(a, parsed, response)) is .Err(.InvalidReceiver)
+    assert p.command(e, a)? == line
+    validate_state(e.state)?
+}
+
+test "outgoing group link separates inline previews and plain URLs from restricted connection links and files" {
+    let e = LocalEngine.new()
+    let prefs = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"},"files":{"enable":"off"}"#)
+    let info = support_actor("author", prefs)?
+    let group = peer_setup(mut e, info, "")?
+    let a = file_access(group)
+    let page = sample_direct_link()
+    page.text = SAMPLE_URI
+    let limits = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() }
+    let p = e.prepare_messages(a, [mixed_text(SAMPLE_URI), .Link(page.clone())], limits, .None)?
+    let plain = ordinary_reply(info, text_entry(11, SAMPLE_URI)).replace("hasLink\":false", "hasLink\":true")
+    let rich = sent_room_link(info, 10, SAMPLE_URI)
+    let result = support_batch("$plain,$rich")
+    let masked = rich.replace("\"mentions\":{}", r#""mentions":{},"formattedText":[{"format":{"type":"simplexLink"},"text":"link"}]"#)
+    assert (try e.apply_messages(a, p, support_batch("$plain,$masked"))) is .Err(.Unauthorized)
+    assert (try e.prepare_messages(a, [.Link(page.clone()), .Attachment(media_input(.File))], FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_messages(a, [.Link(page.clone())], small, .None)) is .Err(.LimitExceeded)
+    for body in ["s i m p l e x :/", "https://example.invalid/cont act#demo", "h\u{a0}tt ps://example.invalid/G/#demo"] {
+        let link = page.clone()
+        link.text = body.clone()
+        assert (try e.prepare_messages(a, [.Link(link)], limits, .None)) is .Err(.Unauthorized)
+        assert (try e.prepare_messages(a, [.Link(page.clone()), mixed_text(body)], limits, .None)) is .Err(.Unauthorized)
+    }
+    assert e.apply_messages(a, p, result)? is .Accepted(_)
+    assert e.item(group, 11)?.content == .Some(.Text) && e.item(group, 11)?.link_preview is .None
+    assert e.item(group, 10)?.content == .Some(.Link) && e.file_jobs(group)?.is_empty()
+    let elevated = support_actor("admin", prefs)?
+    let _ = refresh_support(mut e, group.session, elevated, "")?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    page.text = "simplex:/"
+    let _ = e.prepare_messages(a, [.Link(page)], limits, .None)?
+    validate_state(e.state)?
+}
+
+test "outgoing group link preserves each preview kind empty text literal mentions and missing shared IDs" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let kinds: Vec<Option<LinkPreviewContent>> = [.None, .Some(.Page), .Some(.Image), .Some(.Video(.None)),
+        .Some(.Video(.Some(0))), .Some(.Video(.Some(19)))]
+    let records = ["", r#"{"type":"page"}"#, r#"{"type":"image"}"#, r#"{"type":"video"}"#,
+        r#"{"type":"video","duration":0}"#, SAMPLE_VIDEO]
+    let inputs: Vec<MessageInput> = []
+    let entries = ""
+    for i in 0..kinds.len() {
+        if i > 0 { entries.push(",") }
+        let image = if i < 2 { "" } else { PREVIEW }
+        let message = sample_direct_link(kinds[i], image)
+        message.text = if i == 0 { "" } else { "Hi @New!" }
+        let entry = ordinary_reply(info, sent_link_entry(i.to_i64() + 1, records[i], image))
+            .replace("\"look\"", std.json.encode(message.text))
+        entries.push(entry.replace(r#","itemSharedMsgId":"fake-1""#, "").replace(
+            r#""editable":true,"itemSharedMsgId":"fake-2""#, r#""editable":false,"itemSharedMsgId":"fake-2""#))
+        inputs.push(.Link(message))
+    }
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    let raw = e.local_commands(r)?.prepare_messages(e, a, p.command(e, a)?, [], FILE_LIMIT)?
+    let reply = support_batch(entries)
+    assert e.apply_messages(a, raw, reply)? == .Accepted(SentBatch { item_ids: [1, 2, 3, 4, 5, 6], files: [] })
+    assert e.apply_messages(a, p, reply)? is .Replay(_)
+    for i in 0..kinds.len() {
+        let row = e.item(group, i.to_i64() + 1)?
+        let .Some(link) = row.link_preview else { fail LocalError.InvalidItem }
+        assert link.content == kinds[i] && link.matches_uri(SAMPLE_URI) && link.has_image() == (i >= 2)
+        assert row.group_preview_origin is .Some(_) && row.editable == (i >= 2)
+        assert row.has_link && row.viewed && row.text.is_empty() == (i == 0)
+        if i > 0 { assert row.forward_mentions is .Some(ForwardMentions { retained: .None, .. }) }
+    }
+    assert e.item(group, 1)?.shared_msg_id is .None && e.item(group, 2)?.shared_msg_id is .Some(_)
+    assert e.text_versions(group, 6)?[0].link_preview == e.item(group, 6)?.link_preview
+    assert e.file_jobs(group)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "outgoing group link checks the entire preview actor group and media before publishing a mixed result" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let p = e.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+    let response = group_link_reply(info)
+    let prior = e.state.clone()
+    let item = addressed_link_entry(info)
+    let changed = item.replace(ordinary_info(info), support_info(info, .None))
+    for bad in [response.replace(SAMPLE_URI, "https://example.invalid/other"), response.replace("Title", "Other"),
+        response.replace("Summary", ""), response.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        response.replace(SAMPLE_VIDEO, r#"{"type":"video"}"#), response.replace("duration\":19", "duration\":18"),
+        response.replace(SAMPLE_VIDEO, GROUP_UNKNOWN_PREVIEW), response.replace("hasLink\":true", "hasLink\":false"),
+        response.replace(item, changed), response.replace(item, item.replace("demo-creator", "someone")),
+        response.replace(item, item.replace("groupSnd", "directSnd")), response.replace(item, item.replace("sndMsgContent", "rcvMsgContent")),
+        response.replace(item, item.replace("showGroupAsSender\":false", "showGroupAsSender\":true")),
+        response.replace("agentUserId\":17", "agentUserId\":18"), response.replace("editable\":true", "editable\":true,\"deletable\":false"),
+        response.replace("editable\":true", "editable\":true,\"itemLive\":true"),
+        response.replace("editable\":true", "editable\":true,\"forwardedByMember\":18"),
+        response.replace("editable\":true", "editable\":true,\"msgVerified\":\"verified\""),
+        response.replace("itemId\":10", "itemId\":8"),
+        response.replace(item, item.replace("\"mentions\":", "\"quotedItem\":$SOURCE_QUOTE,\"mentions\":")),
+        response.replace(item, item.replace("\"mentions\":", "\"file\":{},\"mentions\":")),
+        response.replace(item, item.replace("sndNew", "sndSent")), response.replace(item, item.replace("itemEdited\":false", "itemEdited\":true"))] {
+        assert bad != response && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert prior == e.state
+    }
+    assert e.apply_messages(a, p, response)? is .Accepted(_)
+    let same = response.replace(SAMPLE_VIDEO, r#"{"duration":19,"type":"video"}"#)
+    assert e.apply_messages(a, p, same)? is .Replay(_)
+    assert !std.json.encode(e.state).contains(SAMPLE_URI) && !std.json.encode(e.state).contains(PREVIEW)
+}
+
+test "outgoing group link partial results distinguish member references and previews in both matching passes" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let one = support_batch(addressed_link_entry(info))
+    let other = addressed_link()
+    other.preview.title = "Other"
+    let prior = e.state.clone()
+    let ambiguous = e.prepare_messages(a, [.Link(addressed_link()), .Link(addressed_link())], FILE_LIMIT, .None)?
+    assert e.reconcile_messages(r, a, ambiguous, one, STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    let p = e.prepare_messages(a, [.Link(addressed_link(19)), .Link(addressed_link()), .Link(other)], FILE_LIMIT, .None)?
+    assert e.apply_messages(a, p, one)? == .Incomplete { requested: 3, returned: 1 }
+    assert (try e.reconcile_messages(r, a, p, one, STORE_EVENT)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, p, one.replace("Title", "New"), FILE_ERRORS)) is .Err(.InvalidItem)
+    assert prior == e.state
+    let batch = SentBatch { item_ids: [10], files: [] }
+    assert e.reconcile_messages(r, a, p, one, FILE_ERRORS)? ==
+        .Applied { batch: batch.clone(), missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.reconcile_messages(r, a, p, one, FILE_ERRORS)? ==
+        .Replay { batch, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    e.end_receive(r)?
+    let replacement = e.begin_receive(group.session)?
+    assert (try e.reconcile_messages(replacement, a, p, one, FILE_ERRORS)) is .Err(.InvalidReceiver)
+}
+
+test "outgoing group link checks shared IDs among local sends without claiming another authors ID" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let a = file_access(group)
+    let theirs = room_preview(info, 15, "other").replace("fake-15", "fake-10")
+    let event = e.decode_event(r, support_batch(theirs))?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.inserted == [15]
+    let mine = sent_room_link(info, 10, "look")
+    let text = ordinary_reply(info, linked_media(text_entry(11, "other"), 11)).replace("file-11", "fake-10")
+    let both = e.prepare_messages(a, [.Link(sample_direct_link()), mixed_text("other")], FILE_LIMIT, .None)?
+    assert (try e.apply_messages(a, both, support_batch("$mine,$text"))) is .Err(.InvalidItem)
+    let p = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+    assert e.apply_messages(a, p, support_batch(mine))? is .Accepted(_)
+    let before = e.state.clone()
+    let other = support_batch(mine.replace("itemId\":10", "itemId\":11"))
+    assert (try e.apply_messages(a, p, other)) is .Err(.AlreadyExists)
+    let plain = e.prepare_group_text(group, ["other"])?
+    assert (try e.apply_text(plain, support_batch(text))) is .Err(.AlreadyExists)
+    assert e.state == before
+    validate_state(e.state)?
+}
+
+test "outgoing group link refuses unsupported destinations features changed rosters and denied access" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let a = file_access(group)
+    let quote = sample_direct_link()
+    quote.quoted_item_id = .Some(10)
+    assert (try e.prepare_messages(a, [.Link(quote)], FILE_LIMIT, .None)) is .Err(.Unsupported)
+    assert (try e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(10))) is .Err(.Unsupported)
+    let denied = a.clone()
+    denied.allowed = false
+    assert (try e.prepare_messages(denied, group_link_inputs(), FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    let p = e.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+    let response = group_link_reply(info)
+    let _ = refresh_support(mut e, group.session, info, mention_roster("Other"))?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.apply_messages(a, p, response)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, group.session, support_actor("observer", GROUP_SIMPLE)?, "")?
+    assert (try e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)) is .Err(.Unauthorized)
+    let private = LocalEngine.new()
+    let s = support_setup(mut private, support_actor("owner", GROUP_SIMPLE)?, with_summary(roster_row(17)))?
+    for target in [own_thread(s), private_thread(s)] {
+        assert (try private.prepare_messages(file_access(target), [.Link(sample_direct_link())], FILE_LIMIT, .None)) is .Err(_)
+    }
+    let public = LocalEngine.new()
+    let channel = public_setup(mut public, channel_info("owner")?)?
+    let dest = file_access(channel)
+    assert (try public.prepare_messages(dest, [.Link(sample_direct_link())], FILE_LIMIT, .None)) is .Err(.Unsupported)
+    let post = PublicSend { sender: .Group, sign: true }
+    assert (try public.prepare_public_messages(dest, post, [.Link(sample_direct_link())], FILE_LIMIT)) is .Err(.Unsupported)
+    let direct = LocalEngine.new()
+    let contact = file_access(text_chat(client_fixture(mut direct)?))
+    assert (try direct.prepare_messages(contact, [.Link(addressed_link())], FILE_LIMIT, .None)) is .Err(.Unsupported)
+}

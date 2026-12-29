@@ -1,0 +1,184 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum GroupLinkError { Missing, Duplicate }
+
+@derive(Copy, Eq)
+pub enum GroupLinkFailure {
+    Command { kind: HistoryErrorKind }
+    Api { kind: HistoryErrorKind }
+}
+
+pub enum GroupLinkResult {
+    Observed { change: MetadataResult, link: GroupLink, replaced: bool }
+    Conflict { change: MetadataResult }
+    ConfirmDeletion { change: MetadataResult }
+    Missing { change: MetadataResult, source: GroupLinkFailure }
+    Failed { source: GroupLinkFailure, detail: Option<GroupLinkError> }
+}
+
+priv fn read_group_link(node: std.json.DocNode) -> GroupLink fails { LocalError } {
+    if node.len() != 6 { fail .InvalidItem }
+    let token = contact_string(node, "groupLinkId")?
+    // The core generates 16 bytes and serializes ByteString as padded base64url.
+    if token.len() != 24 || !token.ends_with("==") { fail .InvalidItem }
+    let bytes = std.enc.base64_decode_vec_with(token, .Url, .Strict) catch { _ => fail .InvalidItem }
+    if bytes.len() != 16 { fail .InvalidItem }
+    let role = GroupRole.observed(contact_string(node, "acceptMemberRole")?)?
+    let _ = initial_link_role(role)?
+    let .Some(links) = node.get("connLinkContact") else { fail .InvalidItem }
+    only_fields(links, ["connFullLink", "connShortLink"])?
+    let full = contact_string(links, "connFullLink")?
+    check_full_link(full) catch { _ => fail .InvalidItem }
+    let short: Option<str> = .None
+    if links.get("connShortLink") is .Some(_) {
+        let value = contact_string(links, "connShortLink")?
+        if !value.is_empty() {
+            check_link_token(value) catch { _ => fail .InvalidItem }
+            if value == full { fail .InvalidItem }
+            short = .Some(move value)
+        }
+    }
+    let short_data = contact_flag(node, "shortLinkDataSet")?
+    let large_data = contact_flag(node, "shortLinkLargeDataSet")?
+    if (short_data && short is .None) || (large_data && !short_data) { fail .InvalidItem }
+    GroupLink { contact_link_id: contact_id_field(node, "userContactLinkId")?, group_link_id: token,
+        link: ConnectionLink { full, short }, short_data, large_data, role }
+}
+
+priv fn match_link_group(engine: LocalEngine, pending: PendingGroupLink, node: std.json.DocNode) fails { LocalError } {
+    let .Some(info) = node.get("groupInfo") else { fail .InvalidItem }
+    match_group_info(pending.read, info)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    let identity = group_writer(engine, pending.read.chat.session)?
+    if data.public_group is .Some(_) {
+        public_identity(data, .Some(identity))?
+    } else { group_writer_info(identity, info, data)? }
+}
+
+priv fn link_proposal(pending: PendingGroupLink) -> StoredGroupLinks fails { LocalError } {
+    let read = pending.read
+    let .Group(group_id) = read.chat.target else { fail .Unauthorized }
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let links = if pending.prior is .Some(old) { old.clone() } else {
+        StoredGroupLinks { user_id: read.chat.session.user_id, group_id, actor_id: actor.member_id,
+            generation: read.chat.session.generation, roster_epoch: read.roster_epoch, revision: 0,
+            phase: .Reviewed, current: .None }
+    }
+    links.generation = read.chat.session.generation
+    links.roster_epoch = read.roster_epoch
+    links
+}
+
+priv fn commit_group_links(mut engine: LocalEngine, pending: PendingGroupLink, move proposed: StoredGroupLinks)
+    -> MetadataResult fails { LocalError } {
+    let i = group_link_index(engine, pending.read.chat)?
+    let .Some(old) = engine.state.chats[i].roster else { fail .Unavailable }
+    if pending.prior is .Some(review) && review == proposed {
+        if old.links != pending.prior { fail .StaleSession }
+        return .Unchanged
+    }
+    proposed.revision = next_epoch(proposed.revision)?
+    if old.links != pending.prior {
+        if old.links is .Some(saved) && saved == proposed { return .Replay }
+        fail .StaleSession
+    }
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    validate_group_links(proposed, old, data)?
+    validate_link_scope(engine.state, proposed, old.revision)?
+    let updated = old.clone()
+    updated.links = .Some(move proposed)
+    engine.state.chats[i].roster = .Some(move updated)
+    .Applied
+}
+
+priv fn check_link_change(action: GroupLinkAction, before: Option<SavedGroupLink>, now: SavedGroupLink)
+    fails { LocalError } {
+    match action {
+        .Inspect => {}
+        .Create(role) => {
+            if before is .Some(_) || role != now.role || now.short_data != (now.short is .Some(_)) ||
+                now.large_data != now.short_data { fail .InvalidItem }
+        }
+        .SetRole(role) => {
+            let .Some(old) = before else { fail .Unavailable }
+            let expected = old.clone()
+            expected.role = role
+            if expected != now { fail .InvalidItem }
+        }
+        .SetShortLink => {
+            let .Some(old) = before else { fail .Unavailable }
+            if old.identity != now.identity || old.contact_link_id != now.contact_link_id ||
+                old.role != now.role || !now.short_data || !now.large_data || now.short is .None { fail .InvalidItem }
+        }
+        .Delete => fail .InvalidRequest
+    }
+}
+
+// An otherwise valid response can show that the controller changed a
+// different invitation. Preserve the last known identity until inspection.
+priv fn link_conflict(pending: PendingGroupLink, now: SavedGroupLink) -> bool fails { LocalError } {
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    if data.public_group is .Some(public) && !(now.short is .Some(token) && token == public.link_digest) { return true }
+    if !(pending.action is .SetRole(_) | .SetShortLink) { return false }
+    let .Some(prior) = pending.prior else { fail .Unavailable }
+    let .Some(old) = prior.current else { fail .Unavailable }
+    if old.identity != now.identity { return true }
+    if pending.action == .SetShortLink { return old.role != now.role }
+    old.short != now.short || old.short_data != now.short_data || old.large_data != now.large_data
+}
+
+/// Always pair with the command that produced the response. Inspect, role
+/// changes and short-link updates share a tag. A deletion response carries
+/// no link ID, so a subsequent lookup must establish absence.
+pub fn LocalEngine.apply_group_link(mut engine: LocalEngine, pending: PendingGroupLink, envelope: str)
+    -> GroupLinkResult fails { LocalError } {
+    let _ = pending.read.command(engine)?
+    let _ = group_link_index(engine, pending.read.chat)?
+    let tag = match pending.action {
+        .Create(_) => "groupLinkCreated"
+        .Delete => "groupLinkDeleted"
+        _ => "groupLink"
+    }
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = direct_result(root, pending.read.chat.session, tag) catch {
+        DirectFailure.Command(kind) => return link_failure(mut engine, pending, root, .Command(kind))?
+        DirectFailure.Api(kind) => return link_failure(mut engine, pending, root, .Api(kind))?
+        _ => fail .InvalidItem
+    }
+    let _ = group_writer_result(engine, pending.read.chat.session, result)?
+    match_link_group(engine, pending, result)?
+    let links = link_proposal(pending)?
+    if pending.action == .Delete {
+        if result.len() != 3 { fail .InvalidItem }
+        links.phase = .ConfirmDeletion
+        return .ConfirmDeletion(commit_group_links(mut engine, pending, move links)?)
+    }
+    let .Some(node) = result.get("groupLink") else { fail .InvalidItem }
+    if result.len() != 4 { fail .InvalidItem }
+    let link = read_group_link(node)?
+    let now = saved_group_link(link)
+    let replaced = links.current is .Some(old) && old.identity != now.identity
+    if link_conflict(pending, now)? {
+        // Reject collisions first. No string from a conflicting link
+        // should escape to the caller or become the reviewed invitation.
+        replace_link(mut links, now)?
+        validate_link_scope(engine.state, links, pending.read.roster_epoch)?
+        let prior = link_proposal(pending)?
+        if prior.phase != .ConfirmDeletion { prior.phase = .Refresh }
+        return .Conflict(commit_group_links(mut engine, pending, move prior)?)
+    }
+    check_link_change(pending.action, links.current, now)?
+    replace_link(mut links, now)?
+    links.phase = .Reviewed
+    let change = commit_group_links(mut engine, pending, move links)?
+    .Observed { change, link: move link, replaced }
+}
+
+pub fn LocalStore.apply_group_link(mut store: LocalStore, pending: PendingGroupLink, envelope: str)
+    -> GroupLinkResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_group_link(pending, envelope) }?
+}

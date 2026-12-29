@@ -1,0 +1,158 @@
+namespace vena_core
+
+test "member chat store survives lost creation and send replies without saving the message or resending" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-send-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let first = LocalStore.open(dir, 914, key, .Create)?
+        let create = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, chat_peer(false)) }?
+            first.begin_member_chat(room, 17, .Create)?
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 914, key, .Existing)?
+        let send = {
+            errdefer LocalStore.release(move second)
+            let room = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert (try create.command(second.engine)) is .Err(.StaleSession)
+            assert (try second.begin_member_chat(room, 17, .Create)) is .Err(.AlreadyExists)
+            let check = second.engine.check_member_creation(room, 17)?
+            let answer = second.resolve_member_creation(check, peer_list(info, chat_peer(true)))?
+            let .Success(.Some(chat)) = answer else { fail LocalError.InvalidItem }
+            let read = second.begin_member_chat(room, 17, .Inspect(chat))?
+            let _ = second.apply_member_chat(read, peer_info(peer_direct(false, false)))?
+            let request = second.begin_member_chat(room, 17, peer_invite(room.session, .Text("synthetic private message")))?
+            assert request.command(second.engine)? == "/_invite member contact @42 text synthetic private message"
+            assert !std.json.encode(second.engine.state).contains("synthetic private message")
+            request
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 914, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let room = roster_room(third.transaction { mut e => try startup(mut e) }?)
+            assert (try send.command(third.engine)) is .Err(.StaleSession)
+            let .Some(saved) = third.engine.member_chat_state(room, 17)? else { fail LocalError.InvalidItem }
+            assert saved.phase == .Sending && saved.refresh
+            let msg = peer_invite(room.session, .None)
+            assert (try third.begin_member_chat(room, 17, msg)) is .Err(.PendingWork)
+            for sent in [false, true] {
+                let read = third.begin_member_chat(room, 17, .Inspect(text_chat(room.session)))?
+                let outcome = third.apply_member_chat(read, peer_info(peer_direct(false, sent)))?
+                let .Success(report) = outcome else { fail LocalError.InvalidItem }
+                assert report.phase == (if sent { .Sent } else { .Sending })
+                assert (try third.begin_member_chat(room, 17, msg)) is .Err(.PendingWork)
+            }
+        }
+        close_clean(move third)?
+    }
+}
+
+test "member chat store requires a new review after reopen and saves acceptance before updating the dispatcher" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-accept-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let first = LocalStore.open(dir, 915, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, chat_peer(true)) }?
+            let _ = first.transaction { mut e => try peer_review(mut e, room, peer_received(false)) }?
+            let state = std.json.encode(first.engine.state)
+            assert !state.contains("synthetic-inv") && state.contains(file_digest("simplex:/synthetic-inv"))
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 915, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            let contact = text_chat(s)
+            let client = second.transaction { mut e => try e.start_dispatch(s) }?
+            assert (try second.begin_member_acceptance(mut client, room, 17, contact)) is .Err(.StaleSession)
+            assert client.member_contacts.is_empty()
+            let review = second.begin_member_chat(room, 17, .Inspect(contact))?
+            let _ = second.apply_member_chat(review, peer_info(peer_received(false)))?
+            let attempt = second.begin_member_acceptance(mut client, room, 17, contact)?
+            let original = std.sys.Fs.read(path)?
+            let success = acceptance_reply(peer_received(true))
+            assert (try second.apply_member_acceptance(mut client, attempt, success.replace("synthetic-inv", "swapped"))) is .Err(_)
+            assert std.sys.Fs.read(path)? == original && client.member_contacts[0].phase == .Pending
+            let _ = second.apply_member_acceptance(mut client, attempt, success)?
+            assert original != std.sys.Fs.read(path)?
+            assert second.finish_dispatch(mut client)?.member_contacts[0].phase == .Accepted
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 915, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            let client = third.transaction { mut e => try e.start_dispatch(s) }?
+            let .Some(saved) = third.engine.member_chat_state(room, 17)? else { fail LocalError.InvalidItem }
+            assert saved.phase == .Started && saved.refresh && saved.contact == .Some(text_chat(s))
+            assert (try third.begin_member_acceptance(mut client, room, 17, text_chat(s))) is .Err(.PendingWork)
+            let _ = third.finish_dispatch(mut client)?
+        }
+        close_clean(move third)?
+    }
+}
+
+test "member chat store migrates schema 12 without granting contact access or weakening the link review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let e = LocalEngine.with_owner(916)
+        let group = peer_setup(mut e, info, chat_peer(true))?
+        let link = e.prepare_group_link(group, .Inspect)?
+        let _ = e.apply_group_link(link, link_frame(info, GROUP_LINK_A, false))?
+        e.state.version = 12
+        let legacy = before_member_chats(std.json.encode(e.state))
+        assert !legacy.contains("member_chats")
+        publish_snapshot(path, 916, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 916, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let store = LocalStore.open(dir, 916, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut local => try startup(mut local) }?
+            let room = roster_room(s)
+            assert store.engine.group_link_state(room)? == .Refresh
+            assert store.engine.member_chat_state(room, 17)? is .None
+            assert (try store.begin_member_chat(room, 17, peer_invite(s, .None))) is .Err(.Unavailable)
+            let _ = store.transaction { mut local => try peer_review(mut local, room, peer_received(false)) }?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        let digest = file_digest("simplex:/synthetic-inv")
+        for bad in [current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":12"),
+            current.replace("member_chats", "unrecognized"), current.replace("\"member_connection\":18", "\"member_connection\":11"),
+            current.replace("\"phase\":\"Received\"", "\"phase\":\"Sent\""), current.replace(digest, "wrong"),
+            current.replace("\"member_chats\":[{", "\"member_chats\":[{\"message\":\"unexpected\","),
+            current.replace("\"metadata_revision\":1", "\"metadata_revision\":77")] {
+            assert current != bad
+            publish_snapshot(path, 916, key.expose_bytes(), bad)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 916, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == prior
+        }
+    }
+}

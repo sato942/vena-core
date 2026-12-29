@@ -1,0 +1,228 @@
+namespace vena_core
+
+/// The caller must review the relevant file and media permissions for this
+/// exact scope and advance the revision whenever that review goes stale.
+@derive(Eq)
+pub struct AttachmentAccess {
+    pub chat: LocalChat
+    pub revision: u64
+    pub allowed: bool
+}
+
+priv struct ReviewedAttachment {
+    name: str
+    size: i64
+    text: str
+    kind: MsgContentTag
+    duration: Option<i64>
+    preview_hash: Option<str>
+    path_hash: str
+    quoted_item_id: Option<i64>
+    binding: Option<ForwardMentions>
+}
+
+pub struct PendingAttachments {
+    priv batch: PendingMessages
+}
+
+@derive(Copy, Eq)
+pub struct AttachmentId {
+    pub item_id: i64
+    pub file_id: i64
+}
+
+@derive(Eq)
+pub enum AttachmentResult {
+    Accepted { files: Vec<AttachmentId> }
+    Replay { files: Vec<AttachmentId> }
+    Incomplete { requested: u64, returned: u64 }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn check_attachment_access(engine: LocalEngine, access: AttachmentAccess) -> u64 fails { LocalError } {
+    let i = locate_chat(engine, access.chat)?
+    if !access.allowed { fail .Unauthorized }
+    i
+}
+
+priv fn put_attachment(mut out: std.bytes.Bytes, engine: LocalEngine, chat: LocalChat, input: AttachmentInput,
+    limits: AttachmentLimits) -> ReviewedAttachment fails { LocalError } {
+    check_size(input.size, limits)?
+    let name = source_basename(input.file_path)?
+    let options = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str(r#"{"fileSource": {"filePath": "#)
+    std.json.push_str_with(mut out, input.file_path, options)
+    out.push_str("}, ")
+    let (kind, text, duration, preview_hash) = put_media_fields(mut out, input.content, input.text, limits, input.mentions)?
+    let binding = review_send_mentions(engine, chat, input.text, text, input.mentions)?
+    ReviewedAttachment {
+        name, size: input.size, text, kind, duration, preview_hash, path_hash: file_digest(input.file_path)
+        quoted_item_id: input.quoted_item_id, binding
+    }
+}
+
+// Caption updates use exactly the message fields of a composed upload.
+// The update never embeds a source path or substitutes the reviewed media.
+priv fn put_media_fields(mut out: std.bytes.Bytes, content: AttachmentContent, caption: str, limits: AttachmentLimits,
+    mentions: Vec<GroupMention>)
+    -> (MsgContentTag, str, Option<i64>, Option<str>) fails { LocalError } {
+    let (kind, image, duration) = split_content(content, limits)?
+    let text = attachment_text(kind, caption, duration)?
+    let options = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str(r#""msgContent": {"type": "#)
+    std.json.push_str_with(mut out, content_token(kind), options)
+    out.push_str(r#", "text": "#)
+    std.json.push_str_with(mut out, caption, options)
+    let preview_hash: Option<str> = .None
+    if image is .Some(preview) {
+        preview_hash = .Some(preview_digest(preview, limits)?)
+        out.push_str(r#", "image": "#)
+        std.json.push_str_with(mut out, preview, options)
+    }
+    if duration is .Some(seconds) {
+        out.push_str(r#", "duration": "#)
+        out.push_i64(seconds)
+    }
+    out.push_str("}")
+    put_mentions(mut out, mentions)?
+    (kind, text, duration, preview_hash)
+}
+
+pub fn LocalEngine.prepare_attachments(engine: LocalEngine, access: AttachmentAccess, files: Vec<AttachmentInput>, limits: AttachmentLimits) -> PendingAttachments fails { LocalError } {
+    prepare_file_batch(engine, access, files, limits, .None, .None)?
+}
+
+pub fn LocalEngine.prepare_timed_attachments(engine: LocalEngine, access: AttachmentAccess, files: Vec<AttachmentInput>,
+    limits: AttachmentLimits, ttl_seconds: i64) -> PendingAttachments fails { LocalError } {
+    if !(access.chat.target is .Direct(_)) { fail .Unsupported }
+    prepare_file_batch(engine, access, files, limits, .Some(ttl_seconds), .None)?
+}
+
+priv fn prepare_file_batch(engine: LocalEngine, access: AttachmentAccess, files: Vec<AttachmentInput>,
+    limits: AttachmentLimits, override_seconds: Option<i64>, post: Option<PublicSend>) -> PendingAttachments fails { LocalError } {
+    let i = check_attachment_access(engine, access)?
+    let builder = start_messages(access.chat, files.len(), override_seconds, post)?
+    for input in files { add_message_file(mut builder, engine, access.chat, input, limits)? }
+    PendingAttachments { batch: finish_messages(move builder, engine, access, i, limits, override_seconds)? }
+}
+
+pub fn PendingAttachments.command(pending: PendingAttachments, engine: LocalEngine, access: AttachmentAccess) -> str fails { LocalError } {
+    pending.batch.command(engine, access)?
+}
+
+priv fn reviewed_file(expected: ReviewedAttachment, row: LocalItem, job: FileTransfer) -> bool {
+    let quoted: Option<i64> = if row.quote is .Some(q) { .Some(q.item_id) } else { .None }
+    expected.binding == row.forward_mentions && expected.quoted_item_id == quoted &&
+        expected.name == job.name && expected.size == job.size && expected.text == row.text &&
+        expected.kind == job.kind && expected.duration == job.duration && expected.preview_hash == job.preview_hash &&
+        job.path_hash == .Some(expected.path_hash.clone())
+}
+
+priv fn same_file_origin(current: FileTransfer, original: FileTransfer) -> bool {
+    current.file_id == original.file_id && current.item_id == original.item_id && current.name == original.name &&
+        current.size == original.size && current.kind == original.kind && current.protocol == original.protocol &&
+        current.duration == original.duration && current.preview_hash == original.preview_hash &&
+        (original.path_hash is .None || current.path_hash == original.path_hash)
+}
+
+// Insert the row and its journal entry together. Replaying an old success
+// must never reset progress, consent, cancellation or a terminal observation.
+priv fn insert_file_batch(mut engine: LocalEngine, i: u64, session: HistorySession, move rows: Vec<LocalItem>,
+    move jobs: Vec<FileTransfer>) -> TextBatchResult fails { LocalError } {
+    let stored = engine.state.chats[i]
+    let new_files: Map<i64, bool> = Map.new()
+    let existing: u64 = 0
+    for job in jobs {
+        if (try transfer_index(stored, job.item_id)) is .Ok(index) {
+            if !same_file_origin(stored.files[index], job) { fail .AlreadyExists }
+            existing += 1
+        } else {
+            new_files.insert(job.file_id, true)
+        }
+    }
+    if existing != 0 && existing != jobs.len() { fail .AlreadyExists }
+    if existing == 0 {
+        if stored.files.len() + jobs.len() > MAX_FILE_JOBS { fail .LimitExceeded }
+        check_file_ids(engine, session, new_files)?
+    }
+    let result = insert_rows(mut engine.state.chats[i], move rows)?
+    if result is .Replay(_) {
+        if existing != jobs.len() { fail .AlreadyExists }
+        return result
+    }
+    for job in move jobs { engine.state.chats[i].files.push(move job) }
+    result
+}
+
+priv fn install_files(mut engine: LocalEngine, i: u64, session: HistorySession, move rows: Vec<LocalItem>, move jobs: Vec<FileTransfer>) -> AttachmentResult fails { LocalError } {
+    let ids: Vec<AttachmentId> = []
+    for job in jobs { ids.push(AttachmentId { item_id: job.item_id, file_id: job.file_id }) }
+    match insert_file_batch(mut engine, i, session, move rows, move jobs)? {
+        .Accepted(_) => .Accepted(ids)
+        .Replay(_) => .Replay(ids)
+        _ => fail .InvalidItem
+    }
+}
+
+pub fn LocalEngine.apply_attachments(mut engine: LocalEngine, access: AttachmentAccess, pending: PendingAttachments, response: str) -> AttachmentResult fails { LocalError } {
+    let result = engine.apply_messages(access, pending.batch, response)?
+    match move result {
+        .Accepted(batch) => .Accepted(move batch.files)
+        .Replay(batch) => .Replay(move batch.files)
+        .Incomplete { requested, returned } => .Incomplete { requested, returned }
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+    }
+}
+
+pub fn LocalStore.apply_attachments(mut store: LocalStore, access: AttachmentAccess, pending: PendingAttachments, response: str) -> AttachmentResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_attachments(access, pending, response) }?
+}
+
+/// Capture one incoming offer without accepting it. Use the stored row and
+/// a fresh receiver for subsequent operations, including after reopen.
+pub fn LocalEngine.record_file_offer(mut engine: LocalEngine, event: ClientEvent, index: u64, limits: AttachmentLimits) -> AttachmentResult fails { LocalError } {
+    check_event_access(engine, event)?
+    if event.tag != "newChatItems" { fail .Unsupported }
+    let entry = event.item(index)?
+    let i = locate_chat(engine, entry.chat)?
+    if entry.item.quoted_link is .Ok(.Some(link)) {
+        if link.image_bytes > limits.max_preview_bytes { fail .LimitExceeded }
+        check_quote_offer(engine, event, entry.chat, index)?
+    }
+    let (row, job) = project_attachment(entry, false, false, limits, .None)?
+    if engine.state.chats[i].metadata is .Some(data) && data.public_group is .Some(_) {
+        let result = engine.record_public_posts(event.owner, entry.chat, [row.item_id], event.envelope, limits)?
+        if !result.inserted.is_empty() { return .Accepted(result.offers) }
+        return .Replay([AttachmentId { item_id: row.item_id, file_id: job.file_id }])
+    }
+    let bound = false
+    if row.direction is .GroupReceived(_) && find_transfer(engine.state.chats[i], row.item_id) is .Some(_) {
+        bound = engine.item(entry.chat, row.item_id)?.group_edit_origin is .Some(_)
+    }
+    if row.direction is .GroupReceived(_) && (bound || remote_origin(row.forwarded) ||
+        (entry.item.record.get_view("mentions") is .Some(map) && (map.len() != 0 || row.user_mention))) {
+        check_group_incoming(engine, entry.chat, event)?
+        bind_group_message(engine, entry, mut row, .Some(job.clone()))?
+    } else if entry.chat.target is .Group(_) {
+        validate_local_item(entry.chat.target, row)?
+    }
+    if row.direction is .DirectReceived | .GroupReceived(_) && row.shared_msg_id is .Some(_) {
+        for old in engine.state.chats[i].rows {
+            if old.direction == row.direction && old.shared_msg_id == row.shared_msg_id &&
+                old.item_id != row.item_id { fail .AlreadyExists }
+        }
+    }
+    if (try transfer_index(engine.state.chats[i], row.item_id)) is .Ok(_) {
+        let current = engine.item(entry.chat, row.item_id)?
+        if !same_file_timer(current, row.timer, entry.item.status) { fail .AlreadyExists }
+        row.timer = current.timer
+        row.unread = current.unread
+        row.viewed = current.viewed
+    }
+    let rows: Vec<LocalItem> = [row]
+    let jobs: Vec<FileTransfer> = [job]
+    install_files(mut engine, i, entry.chat.session, move rows, move jobs)?
+}

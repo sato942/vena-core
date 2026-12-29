@@ -1,0 +1,152 @@
+namespace vena_core
+
+test "group preview reopens with the same author mentions and offer and rejects old receiver or obsolete history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-room-preview-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = group_preview_batch(info).replace(SAMPLE_VIDEO, GROUP_UNKNOWN_PREVIEW)
+        let first = LocalStore.open(dir, 887, key, .Create)?
+        let (prior, original, jobs) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let outcome = first.record_group_messages(chat, event, FILE_LIMIT)?
+            assert outcome.inserted == [10, 7, 14] && outcome.offers.len() == 1
+            assert first.transaction { mut e => try e.mark_read(chat, [10]) }? == 1
+            let encoded = std.json.encode(first.engine.state)
+            assert !encoded.contains(SAMPLE_URI) && !encoded.contains(PREVIEW) && !encoded.contains("private-extension")
+            first.end_receive(r)?
+            (event, first.engine.item(chat, 10)?, first.engine.file_jobs(chat)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 887, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.record_group_messages(chat, prior, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let early = second.engine.decode_event(r, frame)?
+            assert (try second.record_group_messages(chat, early, FILE_LIMIT)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.record_group_messages(chat, early, FILE_LIMIT)) is .Err(.Unavailable)
+            let replay = second.engine.decode_event(r, frame)?
+            let saved = std.sys.Fs.read(path)?
+            let result = second.record_group_messages(chat, replay, FILE_LIMIT)?
+            assert result.replayed == [10, 7, 14] && result.inserted.is_empty() && result.offers.is_empty()
+            assert second.engine.item(chat, 10)? == original && original.viewed && !original.unread
+            assert second.engine.file_jobs(chat)? == jobs && jobs[0].phase == .Offered
+            for bad in [frame.replace("9007199254740993", "9007199254740992"), frame.replace("Title", "new"),
+                frame.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19")] {
+                let other = second.engine.decode_event(r, bad)?
+                assert (try second.record_group_messages(chat, other, FILE_LIMIT)) is .Err(.AlreadyExists)
+            }
+            assert saved == std.sys.Fs.read(path)?
+            second.transaction { mut e => try e.delete_item(chat, 10) }?
+            assert (try second.record_group_messages(chat, replay, FILE_LIMIT)) is .Err(.StaleSession)
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 887, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        assert (try last.engine.item(chat, 10)) is .Err(.UnknownItem)
+        assert last.engine.item(chat, 7)?.text == "theirs" && last.engine.file_jobs(chat)? == jobs
+    }
+}
+
+test "group preview migrates schema 27 without inventing previews for older rows or replacing a direct preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-room-preview-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let e = LocalEngine.with_owner(888)
+        let (group, r) = missing_group_setup(mut e, info)?
+        let plain = origin_text(info, false).replace("theirs", SAMPLE_URI).replace("hasLink\":false", "hasLink\":true")
+        let event = e.decode_event(r, support_batch(plain))?
+        let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+        let direct = text_chat(group.session)
+        e.register(direct, .None)?
+        let known = e.decode_event(r, support_batch(link_entry(10, SAMPLE_VIDEO, PREVIEW)))?
+        let _ = e.record_direct_messages(direct, known, FILE_LIMIT)?
+        let old = e.state.clone()
+        old.version = 27
+        let mixed = std.json.encode(old)
+        let legacy = before_group_preview_origin(mixed)
+        assert legacy != mixed && !legacy.contains("group_preview_origin")
+        publish_snapshot(path, 888, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 888, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 888, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 888, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == saved
+        let opened = LocalStore.open(dir, 888, key, .Migrate)?
+        let row = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            assert opened.engine.state.version == LOCAL_SCHEMA && opened.engine.item(chat, 7)? == e.item(group, 7)?
+            assert opened.engine.item(chat, 7)?.link_preview is .None
+            assert opened.engine.item(text_chat(s), 10)? == e.item(direct, 10)?
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let receiver = opened.transaction { mut engine => try engine.begin_receive(s) }?
+            let link = opened.engine.decode_event(receiver, support_batch(addressed_preview(info)))?
+            assert opened.record_group_messages(chat, link, FILE_LIMIT)?.inserted == [10]
+            opened.end_receive(receiver)?
+            opened.engine.item(chat, 10)?
+        }
+        close_clean(move opened)?
+        let reopened = LocalStore.open(dir, 888, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let s = reopened.transaction { mut engine => try startup(mut engine) }?
+        assert reopened.engine.item(roster_room(s), 10)? == row && row.group_preview_origin is .Some(_)
+        assert reopened.engine.item(text_chat(s), 10)?.group_preview_origin is .None
+    }
+}
+
+test "group preview validates saved sender scope display metadata mentions and preview identity independently of edit access" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let entry = addressed_preview(info).replace(",\"itemSharedMsgId\":\"fake-10\"", "")
+    let event = e.decode_event(r, support_batch(entry))?
+    let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+    let row = e.item(group, 10)?
+    assert row.group_edit_origin is .None && row.group_preview_origin is .Some(_)
+    let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+    let prior = e.state.clone()
+    let wrong = prior.clone()
+    wrong.chats[0].rows[0].direction = .GroupReceived(18)
+    let changed = prior.clone()
+    let other = preview.clone()
+    other.title = "other"
+    changed.chats[0].rows[0].link_preview = .Some(move other)
+    let text = prior.clone()
+    text.chats[0].rows[0].text = "Hi @Old!"
+    let alias = prior.clone()
+    alias.chats[0].rows[0].forward_mentions = literal_mentions(group, row.text)
+    let forged = prior.clone()
+    forged.chats[0].rows[0].shared_msg_id = .Some("fabricated")
+    let reduced = prior.clone()
+    reduced.chats[0].rows[0].link_preview = .None
+    let missing = prior.clone()
+    missing.chats[0].rows[0].group_preview_origin = .None
+    let spoof = prior.clone()
+    spoof.chats[0].rows[0].group_preview_origin = .Some(file_digest("another"))
+    for bad in [wrong, changed, text, alias, forged, reduced, missing, spoof] {
+        assert (try validate_state(bad)) is .Err(.InvalidStore)
+    }
+    assert (try validate_state(prior, 27)) is .Err(.InvalidStore)
+    let _ = refresh_support(mut e, group.session, info, "")?
+    assert e.item(group, 10)? == row
+    validate_state(e.state)?
+}

@@ -1,0 +1,91 @@
+namespace vena_core
+
+test "middleware forwards structured content and per-item data without replacing chat, command, event or subscriber view" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let sub = client.subscribe(e, .None, 1)?
+    client.register(Handler { id: 1, route: .Event("newChatItems") })?
+    client.register(Handler { id: 2, route: .Command(["run"]) })?
+    client.register(Handler { id: 3, route: .Message })?
+    client.use_middleware(4)?
+    client.use_middleware(5)?
+    let first = received_entry("/run original")
+    let second = received_entry("second")
+    let input = delivery_input(client.receiver(), item_batch("$first,$second"), 10)
+    let log: Vec<u64> = []
+    let result = client.receive(mut e, input) { event, call =>
+        let original = event.items()[0].message_text == .Some("/run original")
+        let has_data = event.middleware_data() == .Some(r#"{"key":1}"#)
+        assert event.envelope() == input.envelope
+        match call {
+            .Event(id) => {
+                assert original && !has_data
+                log.push(id)
+            }
+            .Enter { id, index } => {
+                log.push(id)
+                if index == 1 || id == 4 {
+                    assert original && event.middleware_data() is .None
+                }
+                if index == 0 && id == 4 {
+                    return HandlerResult.Forward {
+                        content: .Some(r#"{"type":"text","text":"/other"}"#), data: .Some(r#"{"key":1}"#)
+                    }
+                }
+                if index == 0 {
+                    assert has_data && event.items()[0].message_text == .Some("/other")
+                    return HandlerResult.Forward { content: .Some(r#"{"type":"voice","text":"caption","duration":2}"#), data: .None }
+                }
+            }
+            .Invoke { id, index, command } => {
+                log.push(id)
+                if index == 0 {
+                    assert has_data && command == .Some(ParsedCommand { keyword: "run", arguments: "original" })
+                    let .Ok(item) = try event.item(index) else { return HandlerResult.Failed }
+                    assert item.message_type == .Some("voice") && item.message_text == .Some("caption")
+                    assert item.chat == text_chat(input.source.session) && item.item.text == "test"
+                    let .Ok(content) = try event.message_content(index) else { return HandlerResult.Failed }
+                    let .Ok(kind) = try nested_label(content, ["type"]) else { return HandlerResult.Failed }
+                    assert kind == "voice"
+                } else { assert original && !has_data && command is .None }
+            }
+            .Leave { id, index } => {
+                log.push(id + 10)
+                if id == 5 && index == 0 { assert has_data && event.items()[0].message_text == .Some("/other") }
+                else { assert original && !has_data }
+            }
+            _ => return HandlerResult.Failed
+        }
+        .Continue
+    }?
+    assert log == [1,4,5,2,15,14,4,5,3,15,14]
+    assert result.report.failures == 0 && result.report.invoked == 2
+    let .Some(copy) = client.next_delivery(e, sub)? else { fail LocalError.InvalidItem }
+    assert copy.item(0)?.message_text == .Some("/run original") && copy.middleware_data() is .None
+    assert result.event.item(0)?.message_type == .Some("text")
+    let _ = client.finish(mut e)?
+}
+
+test "middleware rejects invalid replacements, unwinds entered layers and continues the next item" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    client.use_middleware(1)?
+    client.use_middleware(2)?
+    client.register(Handler { id: 3, route: .Message })?
+    let entry = received_entry("plain")
+    let frame = delivery_input(client.receiver(), item_batch("$entry,$entry,$entry,$entry"), 0)
+    let leaves: Vec<u64> = []
+    let result = client.receive(mut e, frame) { _, call =>
+        match call {
+            .Enter { id: 2, index: 0 } => .Forward { content: .Some(r#"{"type":"text","text":"oops","chatInfo":{}}"#), data: .None }
+            .Enter { id: 2, index: 1 } => .Forward { content: .None, data: .Some("[]") }
+            .Enter { id: 2, index: 2 } => .Skip
+            .Leave { id, .. } => { leaves.push(id)
+                HandlerResult.Continue }
+            _ => .Continue
+        }
+    }?
+    assert result.report.invoked == 1 && result.report.failures == 2 && result.report.suppressed == 3
+    assert leaves == [1,1,1,2,1]
+    let _ = client.finish(mut e)?
+}

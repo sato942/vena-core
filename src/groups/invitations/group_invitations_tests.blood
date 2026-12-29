@@ -1,0 +1,168 @@
+namespace vena_core
+
+priv fn invite_info(id: i64) -> str {
+    let policy = r#","chatSettings":{"enableNtfs":"all","favorite":false},"fullGroupPreferences":{"directMessages":{"enable":"on","role":"author"}}"#
+    metadata_group(policy).replace("groupId\":42", "groupId\":$id")
+        .replace("\"memberCategory\":", "\"memberContactProfileId\":22,\"memberCategory\":")
+        .replace("memberRole\":\"member", "memberRole\":\"admin")
+}
+
+priv fn via_room(s: HistorySession) -> LocalChat { LocalChat { session: s, target: .Group(43) } }
+
+priv fn invite_person() -> str {
+    metadata_direct(30, r#","contactUsed":false"#).replace("\"connId\":11", "\"connId\":11,\"connLevel\":0")
+}
+
+priv fn via_row() -> str {
+    let conn = r#""activeConn":{"connType":"member","connId":11,"entityId":17,"connStatus":{"type":"ready"},"peerChatVRange":{"minVersion":1,"maxVersion":22}}"#
+    roster_row(17).replace("\"groupId\":42", "\"groupId\":43,$conn")
+}
+
+priv fn sent_invitee(direct: bool) -> str {
+    let extra = r#""invitedBy":{"type":"user"},"invitedByGroupMemberId":3"#
+    let row = roster_row(51).replace("connected", "invited").replace("\"groupId\":42", "\"groupId\":42,$extra")
+    if direct { row.replace("profileId\":53", "profileId\":5").replace("\"blockedByAdmin\":false",
+        "\"memberContactProfileId\":5,\"memberContactId\":42,\"blockedByAdmin\":false") }
+    else { row }
+}
+
+priv fn sent_frame(direct: bool, row: str) -> str {
+    let body = "\"groupInfo\":${invite_info(42)},\"member\":$row"
+    if direct { connection_response("sentGroupInvitation", "$body,\"contact\":${invite_person()}") }
+    else { connection_response("sentGroupInvitationViaGroup", "$body,\"viaGroupInfo\":${invite_info(43)},\"viaMember\":${via_row()}") }
+}
+
+priv fn invite_roster(mut e: LocalEngine, chat: LocalChat, info: str, rows: str) fails { LocalError } {
+    let read = e.prepare_roster(chat)?
+    let _ = e.record_roster(read, roster_frame(info, rows))?
+}
+
+priv fn invite_setup(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = client_fixture(mut e)?
+    e.register(via_room(s), .None)?
+    record_initial(mut e, text_chat(s), direct_info_frame(invite_person()))?
+    invite_roster(mut e, roster_room(s), invite_info(42), "")?
+    invite_roster(mut e, via_room(s), invite_info(43), via_row())?
+    s
+}
+
+test "group invitation matches both source forms, binds reissues and confirms only the reported member" {
+    for direct in [true, false] {
+        let e = LocalEngine.new()
+        let s = invite_setup(mut e)?
+        let room = roster_room(s)
+        let source = if direct { GroupInvitee.Contact(text_chat(s)) }
+            else { GroupInvitee.Via { chat: via_room(s), member_id: 17 } }
+        let pending = e.prepare_group_invitation(room, source, .Member)?
+        assert pending.reissue() is .None
+        let command = if direct { "/_add #42 42 member" } else { "/_add #42 #43 17 member" }
+        assert pending.command(e)? == command
+        let snapshot = e.saved_roster(room)?
+        if direct { assert snapshot.prepare(e, .Invite(.Member), [42])?.command(e, snapshot)? == command }
+        let row = sent_invitee(direct)
+        let frame = sent_frame(direct, row)
+        for bad in [sent_frame(!direct, sent_invitee(!direct)), frame.replace("invited\"", "connected\""),
+            frame.replace("invitedByGroupMemberId\":3", "invitedByGroupMemberId\":5"),
+            frame.replace("userId\":7", "userId\":8"), frame.replace("memberRole\":\"member", "memberRole\":\"owner"),
+            frame.replace("groupId\":42", "groupId\":43"), frame.replace("demo-token-51", "test"),
+            frame.replace("connId\":11", "connId\":13")] {
+            assert bad != frame
+            assert (try e.record_group_invitation(pending, bad)) is .Err(_)
+            assert e.saved_roster(room)? == snapshot
+        }
+        let .Success(report) = e.record_group_invitation(pending, frame)? else { fail LocalError.InvalidItem }
+        assert report.reported == [51] && report.confirmation_command(e)? == "/_members #42"
+        assert (try pending.command(e)) is .Err(.StaleSession)
+        assert (try e.saved_roster(room)) is .Err(.StaleSession)
+        let info = invite_info(42)
+        assert (try e.confirm_member_result(report, roster_frame(info, ""))) is .Err(.StaleSession)
+        assert e.confirm_member_result(report, roster_frame(info, row))? == .Applied
+        let error = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+        for failure in [error, NO_ACTIVE_USER] {
+            let aborted = e.prepare_group_invitation(room, source, .Moderator)?
+            let outcome = e.record_group_invitation(aborted, failure)?
+            if failure == NO_ACTIVE_USER { assert outcome is .ApiError(_) } else { assert outcome is .CommandError(_) }
+            assert (try aborted.command(e)) is .Err(.StaleSession)
+            assert (try e.prepare_group_invitation(room, source, .Moderator)) is .Err(.StaleSession)
+            invite_roster(mut e, room, info, row)?
+        }
+        let reissue = e.prepare_group_invitation(room, source, .Moderator)?
+        assert reissue.reissue() == .Some(51)
+        let changed = row.replace("memberRole\":\"member", "memberRole\":\"moderator")
+        let other = changed.replace("demo-token-51", "replacement")
+        assert (try e.record_group_invitation(reissue, sent_frame(direct, other))) is .Err(.StaleSession)
+        let response = sent_frame(direct, changed)
+        let result = if direct {
+            let action = e.saved_roster(room)?.prepare(e, .Invite(.Moderator), [42])?
+            e.record_member_result(action, response)?
+        } else { e.record_group_invitation(reissue, response)? }
+        let .Success(updated) = result else { fail LocalError.InvalidItem }
+        assert e.confirm_member_result(updated, roster_frame(info, changed))? == .Applied
+        invite_roster(mut e, room, info, changed.replace("invited\"", "connected\""))?
+        assert (try e.prepare_group_invitation(room, source, .Member)) is .Err(.AlreadyExists)
+    }
+}
+
+test "group invitation enforces source permissions, incognito, active actors and version 22 with a current connection" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let room = roster_room(s)
+    let via = via_room(s)
+    let source = GroupInvitee.Via { chat: via, member_id: 17 }
+    let contact = GroupInvitee.Contact(text_chat(s))
+    assert (try e.prepare_group_invitation(room, source, .Owner)) is .Err(.Unauthorized)
+    assert (try e.prepare_group_invitation(room, contact, .Author)) is .Err(.Unsupported)
+    assert (try e.prepare_group_invitation(via, source, .Member)) is .Err(.InvalidRequest)
+    assert (try e.prepare_group_invitation(private_thread(s), source, .Member)) is .Err(.Unauthorized)
+    let p = e.prepare_group_invitation(room, source, .Member)?
+    let old = via_row().replace("maxVersion\":22", "maxVersion\":21")
+    let info = invite_info(43)
+    invite_roster(mut e, via, info, old)?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_group_invitation(room, source, .Member)) is .Err(.Unsupported)
+    let switched = info.replace("useRelays\":false", "useRelays\":true")
+    assert (try invite_roster(mut e, via, switched, via_row())) is .Err(.Unauthorized)
+    for bad in [info.replace("\"on\"", "\"off\""), info.replace("\"author\"", "\"owner\""),
+        info.replace("memberContactProfileId\":22", "memberContactProfileId\":99"),
+        info.replace("memberRole\":\"admin", "memberRole\":\"observer")] {
+        invite_roster(mut e, via, bad, via_row())?
+        assert (try e.prepare_group_invitation(room, source, .Member)) is .Err(_)
+    }
+    let target = invite_info(42)
+    let legacy = e.saved_roster(room)?
+    let action = legacy.prepare(e, .Invite(.Member), [42])?
+    let incognito = invite_person().replace("connLevel\":0", "connLevel\":0,\"customUserProfileId\":90")
+    record_initial(mut e, text_chat(s), direct_info_frame(incognito))?
+    assert (try action.command(e, legacy)) is .Err(.StaleSession)
+    assert (try e.prepare_group_invitation(room, contact, .Member)) is .Err(.Unauthorized)
+    record_initial(mut e, text_chat(s), direct_info_frame(invite_person()))?
+    let changed = target.replace("useRelays\":false", "useRelays\":true")
+    assert (try invite_roster(mut e, room, changed, "")) is .Err(.Unauthorized)
+    for bad in [target.replace("connected", "accepted"),
+        target.replace("memberContactProfileId\":22", "memberContactProfileId\":23")] {
+        invite_roster(mut e, room, bad, "")?
+        assert (try e.prepare_group_invitation(room, contact, .Member)) is .Err(_)
+        assert (try e.saved_roster(room)?.prepare(e, .Invite(.Member), [42])) is .Err(_)
+    }
+}
+
+test "group invitation through a shared contact requires the member's own direct-message role" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let room = roster_room(s)
+    let contact = text_chat(s)
+    let via = via_room(s)
+    let person = invite_person().replace("connLevel\":0", "connLevel\":1")
+    record_initial(mut e, contact, direct_info_frame(person))?
+    assert (try e.prepare_group_invitation(room, .Contact(contact), .Member)) is .Err(.Unauthorized)
+    let shared = GroupInvitee.SharedContact { chat: contact, shared_group: via }
+    assert (try e.prepare_group_invitation(room, shared, .Member)) is .Err(.Unauthorized)
+    let row = via_row().replace("\"profileId\":19", "\"profileId\":5").replace("\"groupId\":43", "\"groupId\":43,\"memberContactId\":42")
+        .replace("groupMemberId\":17", "groupMemberId\":18").replace("entityId\":17", "entityId\":18").replace("demo-token-17", "demo-token-18")
+    invite_roster(mut e, via, invite_info(43), row)?
+    let pending = e.prepare_group_invitation(room, shared, .Member)?
+    assert pending.command(e)? == "/_add #42 42 member"
+    invite_roster(mut e, via, invite_info(43).replace("\"author\"", "\"admin\""), row)?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_group_invitation(room, shared, .Member)) is .Err(.Unauthorized)
+}

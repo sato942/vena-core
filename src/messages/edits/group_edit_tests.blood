@@ -1,0 +1,216 @@
+namespace vena_core
+
+priv const GROUP_EDIT_TIME: i64 = 1767225600000000
+
+priv fn editable_group_entry(entry: str, edited: bool) -> str {
+    entry.replace("\"itemEdited\":false", "\"editable\":true,\"itemEdited\":$edited")
+}
+
+priv fn group_edit_entry(info: str, body: str, edited: bool) -> str {
+    editable_group_entry(ordinary_reply(info, linked_media(text_entry(8, body), 8)), edited)
+}
+
+priv fn group_change(entry: str) -> str {
+    profile_observation(edit_envelope("chatItemUpdated", entry))
+}
+
+priv fn group_edit_setup(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let p = e.prepare_group_text(group, ["mine"])?
+    let _ = e.apply_text(p, support_batch(group_edit_entry(info, "mine", false)))?
+    group
+}
+
+priv fn group_versions(entry: str, body: str) -> str {
+    let first = version_entry(11, "mine", "2026-01-01T00:00:00Z")
+    let latest = version_entry(19, body, "2026-01-01T00:00:01Z")
+    profile_observation(info_response(entry, "$latest,$first"))
+}
+
+test "group edit checks scope clock errors and row identity before changing or replaying text" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_edit_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    let end = now + 86400000000
+    let p = e.prepare_group_edit(group, 8, "changed", [], now)?
+    assert p.command_at(e, end - 1)? == r#"/_update item #42 8 json {"msgContent": {"type": "text", "text": "changed"}, "mentions": {}}"#
+    assert (try p.command(e)) is .Err(.InvalidRequest)
+    assert (try p.command_at(e, end)) is .Err(.Unauthorized)
+    assert (try e.prepare_group_edit(group, 8, "changed", [], end)) is .Err(.Unauthorized)
+    assert (try e.prepare_group_edit(own_thread(group.session), 8, "changed", [], now)) is .Err(.Unauthorized)
+    assert (try e.prepare_edit(group, 8, "changed")) is .Err(.Unsupported)
+    assert (try e.prepare_item_info(group, 8)) is .Err(.Unsupported)
+    let result = group_change(group_edit_entry(info, "changed", true))
+    let original = e.item(group, 8)?
+    assert original.editable && original.group_edit_origin is .Some(_)
+    assert (try e.append(group, original)) is .Err(.InvalidRequest)
+    let before = e.state.clone()
+    assert e.apply_edit(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_edit(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [result.replace("demo-creator", "different"), result.replace("agentUserId", "other"),
+        result.replace("memberContactId\":27", "memberContactId\":28"), result.replace("groupSnd", "directSnd"),
+        result.replace(ordinary_info(info), support_info(info, .None)), result.replace("file-8", "file-9"),
+        result.replace("changed", "other"), result.replace("itemId\":8", "itemId\":9"),
+        result.replace("000123", "000124"), result.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        result.replace("itemEdited\":true", "itemEdited\":false"), result.replace("editable\":true", "editable\":false"),
+        result.replace("editable\":true", "editable\":true,\"itemLive\":true"), result.replace("hasLink\":false", "hasLink\":true"),
+        result.replace("chatItemUpdated", "chatItemNotChanged")] {
+        assert bad != result && (try e.apply_edit(p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let .Updated(row) = e.apply_edit(p, result)? else { fail LocalError.InvalidItem }
+    assert row.text == "changed" && row.edit_revision == 1 && row.group_edit_origin == original.group_edit_origin
+    assert (try p.command_at(e, now)) is .Err(.InvalidItem)
+    let after = e.state.clone()
+    assert e.apply_edit(p, result)? == .Replay(row)
+    assert (try e.apply_edit(p, MUTATION_API_ERROR)) is .Err(.InvalidItem)
+    assert e.state == after
+    let next = e.prepare_group_edit(group, 8, "mine", [], now)?
+    assert e.apply_edit(next, group_change(group_edit_entry(info, "mine", true)))? is .Updated(_)
+    assert (try e.apply_edit(p, result)) is .Err(.InvalidItem)
+    let versions = e.text_versions(group, 8)?
+    assert versions.len() == 3 && versions[0].text == "mine" && versions[1].text == "changed" && versions[2].text == "mine"
+    e.delete_item(group, 8)?
+    assert (try e.apply_edit(next, result)) is .Err(.UnknownItem)
+    validate_state(e.state)?
+}
+
+test "group edit binds ordered references on raw and typed commands and preserves old mentions for an unchanged body" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_edit_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let now = GROUP_EDIT_TIME
+    let p = e.prepare_group_edit(group, 8, "Hi @New!", [pick_mention("New", 18)], now)?
+    let line = r#"/_update item #42 8 json {"msgContent": {"type": "text", "text": "Hi @New!"}, "mentions": {"New": 18}}"#
+    assert p.command_at(e, now)? == line
+    let parsed = raw.prepare_edit(e, group, line, now)?
+    for bad in [line.replace(" json ", " live=on json "), line.replace("#42", "#42(_support)"),
+        line.replace("18", "50"), line.replace("@New", "@Missing"), line.replace(": 18", ":18"), "$line "] {
+        assert (try raw.prepare_edit(e, group, bad, now)) is .Err(_)
+    }
+    let entry = editable_group_entry(addressed_entry(info, 8, 18), true)
+    let other = editable_group_entry(addressed_entry(info, 8, 19), true)
+    let literal = group_edit_entry(info, "Hi @New!", true)
+    let result = group_change(entry)
+    let before = e.state.clone()
+    for bad in [other.clone(), literal.clone(), entry.replace("demo-token-18", "other"), entry.replace("formattedText", "wrong")] {
+        assert (try e.apply_edit(parsed, group_change(bad))) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_edit(parsed, result)? is .Updated(_)
+    e.end_receive(r)?
+    assert (try e.apply_edit(parsed, result)) is .Err(.InvalidReceiver)
+    assert e.apply_edit(p, result)? is .Replay(_)
+    let same = e.prepare_group_edit(group, 8, "Hi @New!", [pick_mention("New", 19)], now)?
+    let saved = e.state.clone()
+    let unchanged = result.replace("chatItemUpdated", "chatItemNotChanged")
+    assert (try e.apply_edit(same, unchanged.replace(entry, other))) is .Err(_)
+    assert (try e.apply_edit(same, unchanged.replace(entry, literal))) is .Err(_)
+    assert (try e.apply_edit(same, result)) is .Err(_)
+    assert e.apply_edit(same, unchanged)? is .Unchanged(_)
+    assert e.state == saved && e.text_versions(group, 8)?.len() == 2
+    let clear = e.prepare_group_edit(group, 8, "literal @New", [], now)?
+    let part = mention_part("New", "@New")
+    let stale = with_mentions(group_edit_entry(info, "literal @New", true), mention_key("New", 18, "New"),
+        "{\"text\":\"literal \"},$part")
+    assert (try e.apply_edit(clear, group_change(stale))) is .Err(.InvalidItem)
+    assert e.apply_edit(clear, group_change(group_edit_entry(info, "literal @New", true)))? is .Updated(_)
+    assert e.item(group, 8)?.forward_mentions is .Some(ForwardMentions { retained: .None, .. })
+    validate_state(e.state)?
+}
+
+test "group edit requires the original author a fresh role and a unique shared ID even after preparation" {
+    let e = LocalEngine.new()
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let info = support_actor("author", limited)?
+    let group = group_edit_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    assert (try e.prepare_group_edit(group, 8, "simplex:/", [], now)) is .Err(.Unauthorized)
+    let p = e.prepare_group_edit(group, 8, "new", [], now)?
+    let result = group_change(group_edit_entry(info, "new", true))
+    let duplicate = LocalItem { item_id: 9, created_at: 123, item_ts: now, direction: .GroupSent,
+        text: "other", content: .Some(.Text), shared_msg_id: .Some("file-8") }
+    let _ = e.append(group, duplicate)?
+    assert (try p.command_at(e, now)) is .Err(.AlreadyExists)
+    assert (try e.apply_edit(p, result)) is .Err(.AlreadyExists)
+    e.delete_item(group, 9)?
+    let _ = refresh_support(mut e, group.session, info, mention_roster("Different"))?
+    assert (try p.command_at(e, now)) is .Err(.StaleSession)
+    assert (try e.apply_edit(p, result)) is .Err(.StaleSession)
+    let current = e.prepare_group_edit(group, 8, "new", [], now)?
+    let _ = refresh_support(mut e, group.session, support_actor("observer", limited)?, mention_roster("Different"))?
+    assert (try e.prepare_group_edit(group, 8, "new", [], now)) is .Err(.Unauthorized)
+    assert (try e.apply_edit(current, result)) is .Err(.StaleSession)
+    assert e.text_versions(group, 8)?.len() == 1
+    assert (try refresh_support(mut e, group.session, info.replace("demo-creator", "different"), "")) is .Err(_)
+    assert e.item(group, 8)?.text == "mine"
+    validate_state(e.state)?
+}
+
+test "group edit excludes unproven sends received text files and public posts and supports mixed text" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    for id in [7i64, 8] {
+        assert (try e.prepare_group_edit(group, id, "new", [], now)) is .Err(.Unauthorized)
+    }
+    e.clear_history(group)?
+    let a = file_access(group)
+    let p = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    let entry = editable_group_entry(ordinary_reply(info, linked_media(text_entry(18, "start"), 18)), false)
+    let reply = ordinary_reply(info, mixed_reply()).replace(ordinary_reply(info, text_entry(18, "start")), entry)
+    assert e.apply_messages(a, p, reply)? == .Accepted(mixed_accepted())
+    assert (try e.prepare_group_edit(group, 8, "new", [], now)) is .Err(.Unauthorized)
+    let change = e.prepare_group_edit(group, 18, "new", [], now)?
+    let jobs = e.file_jobs(group)?
+    let updated = entry.replace("start", "new").replace("itemEdited\":false", "itemEdited\":true")
+    assert e.apply_edit(change, group_change(updated))? is .Updated(_)
+    assert e.file_jobs(group)? == jobs
+    let other = LocalEngine.new()
+    let channel = channel_info("owner")?
+    let public = peer_setup(mut other, channel, "")?
+    let post = post_text(other, public, .Member)?
+    let first = editable_group_entry(posted_text(channel, .Member, false, 8, "one"), false)
+    assert other.apply_text(post, support_batch(first))? == .Accepted([8])
+    assert !other.item(public, 8)?.editable
+    assert (try other.prepare_group_edit(public, 8, "new", [], now)) is .Err(.Unsupported)
+    validate_state(e.state)?
+}
+
+test "group edit checks every supplied version before retaining stamps and keeps delivery details transient" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = group_edit_setup(mut e, info)?
+    let old = e.prepare_group_item_info(group, 8)?
+    let change = e.prepare_group_edit(group, 8, "new", [], GROUP_EDIT_TIME)?
+    let entry = group_edit_entry(info, "new", true)
+    assert e.apply_edit(change, group_change(entry))? is .Updated(_)
+    let current = e.prepare_group_item_info(group, 8)?
+    let response = delivery_frame(group_versions(entry, "new"), member_status(17, "\"type\":\"sent\""))
+    let before = e.state.clone()
+    assert (try e.record_group_item_info(old, response)) is .Err(_)
+    for bad in [response.replace("mine", "other"), response.replace("VersionId\":19", "VersionId\":11"),
+        response.replace("VersionId\":11", "VersionId\":22"), response.replace("groupMemberId\":17", "groupMemberId\":99"),
+        response.replace("itemVersionTs\":\"2026-01-01T00:00:00Z", "itemVersionTs\":\"2026-01-01T00:00:02Z")] {
+        assert bad != response && (try e.record_group_item_info(current, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let .Success(details) = e.decode_group_item_info(current, response)? else { fail LocalError.InvalidItem }
+    assert details.members.len() == 1 && details.versions.len() == 2 && details.versions[0].version_id == 19
+    assert before == e.state
+    let .Success(saved) = e.record_group_item_info(current, response)? else { fail LocalError.InvalidItem }
+    assert saved == details
+    let versions = e.text_versions(group, 8)?
+    assert versions[1].stamp is .Some(VersionStamp { version_id: 11, .. })
+    assert (try e.record_group_item_info(current, response.replace("VersionId\":19", "VersionId\":21"))) is .Err(.InvalidItem)
+    let next = e.prepare_group_edit(group, 8, "later", [], GROUP_EDIT_TIME)?
+    let _ = e.apply_edit(next, group_change(group_edit_entry(info, "later", true)))?
+    let after = e.text_versions(group, 8)?
+    assert after[0].stamp is .None && after[1] == versions[0] && after[2] == versions[1]
+    e.clear_history(group)?
+    validate_state(e.state)?
+}

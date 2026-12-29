@@ -1,0 +1,140 @@
+namespace vena_core
+
+pub struct PendingRelayAddition {
+    priv read: MetadataRead
+    priv link_revision: u64
+    priv existing: Vec<GroupRelaySummary>
+    priv relay_ids: Vec<i64>
+}
+
+pub enum RelayAdditionResult {
+    Added { relays: Vec<GroupRelaySummary> }
+    Failed { attempts: Vec<RelayAttempt> }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn relay_owner_link(engine: LocalEngine, read: MetadataRead) -> u64 fails { LocalError } {
+    let _ = read.command(engine)?
+    let i = group_link_index(engine, read.chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if !actor.use_relays || actor.role != .Owner { fail .Unauthorized }
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if !(reviewed_link_state(roster, read.chat.session.generation) is .Available { .. }) { fail .Unavailable }
+    let .Some(links) = roster.links else { fail .Unavailable }
+    links.revision
+}
+
+/// Supply the response to the reviewed relay query. The roster, account
+/// link and existing relay IDs are independent of the proposed additions.
+pub fn LocalEngine.prepare_relay_addition(engine: LocalEngine, query: PendingPublicGroupQuery, envelope: str,
+    relay_ids: Vec<i64>) -> PendingRelayAddition fails { LocalError } {
+    if query.query != .Relays { fail .InvalidRequest }
+    let _ = relay_arguments(relay_ids)?
+    let revision = relay_owner_link(engine, query.read)?
+    let .Success(.Relays(existing)) = query.decode(engine, envelope)? else { fail .Unavailable }
+    let i = require_roster(engine, query.read.chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if roster.members.len() + relay_ids.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    for row in existing {
+        let .Some(settings) = row.settings else { fail .Unauthorized }
+        if relay_ids.contains(settings.chat_relay_id) { fail .AlreadyExists }
+    }
+    PendingRelayAddition {
+        read: query.read.clone(), link_revision: revision, existing: existing.clone(), relay_ids: relay_ids.clone()
+    }
+}
+
+pub fn PendingRelayAddition.command(pending: PendingRelayAddition, engine: LocalEngine) -> str fails { LocalError } {
+    if relay_owner_link(engine, pending.read)? != pending.link_revision { fail .StaleSession }
+    "/_add relays ${pending.read.chat.target.command_arg()} ${relay_arguments(pending.relay_ids)?}"
+}
+
+pub fn LocalCommands.prepare_relay_addition(commands: LocalCommands, engine: LocalEngine, query: PendingPublicGroupQuery,
+    envelope: str, relay_ids: Vec<i64>, text: str) -> PendingRelayAddition fails { LocalError } {
+    raw_group_scope(commands, engine, query.read.chat, text)?
+    let pending = engine.prepare_relay_addition(query, envelope, relay_ids)?
+    if text != pending.command(engine)? { fail .InvalidRequest }
+    pending
+}
+
+priv fn added_relays(stored: StoredChat, pending: PendingRelayAddition, result: std.json.DocNode)
+    -> Vec<GroupRelaySummary> fails { LocalError } {
+    if result.len() != 5 { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    match_group_info(pending.read, info)?
+    let .Some(node) = result.get("groupLink") else { fail .InvalidItem }
+    let .Some(roster) = stored.roster else { fail .Unavailable }
+    let .Some(links) = roster.links else { fail .Unavailable }
+    if links.current != .Some(saved_group_link(read_group_link(node)?)) { fail .StaleSession }
+    let .Some(data) = stored.metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let expected = pending.existing.len() + pending.relay_ids.len()
+    let rows = relay_rows(result, expected)?
+    if rows.len() != expected { fail .InvalidItem }
+    // The core reads the entire set back without an ORDER BY. Keep the
+    // returned order and match by stable IDs, never by result position.
+    let prior: Map<i64, u64> = Map.new()
+    for i in 0..pending.existing.len() {
+        let .Some(settings) = pending.existing[i].settings else { fail .Unauthorized }
+        prior.insert(settings.chat_relay_id, i)
+    }
+    let taken = member_positions(roster)
+    let retired: Map<i64, bool> = Map.new()
+    for old in roster.retired { retired.insert(old.member_id, true) }
+    for row in rows {
+        let .Some(settings) = row.settings else { fail .InvalidItem }
+        if prior.lookup(settings.chat_relay_id) is .Some(index) {
+            let old = pending.existing[index]
+            if old.member_id != row.member_id || old.relay_id != row.relay_id { fail .Unauthorized }
+        } else if !pending.relay_ids.contains(settings.chat_relay_id) || row.member_id == actor.member_id ||
+            taken.contains(row.member_id) || retired.contains(row.member_id) { fail .Unauthorized }
+    }
+    rows
+}
+
+/// After a lost or unusable response, revoke authority before reconciling.
+/// Successful and failed batches can both leave new controller rows.
+pub fn LocalEngine.mark_relay_addition_uncertain(mut engine: LocalEngine, pending: PendingRelayAddition)
+    fails { LocalError } {
+    let _ = pending.command(engine)?
+    let i = require_roster(engine, pending.read.chat)?
+    invalidate_roster(mut engine.state.chats[i])?
+}
+
+pub fn LocalEngine.apply_relay_addition(mut engine: LocalEngine, pending: PendingRelayAddition, envelope: str)
+    -> RelayAdditionResult fails { LocalError } {
+    let _ = pending.command(engine)?
+    let chat = pending.read.chat
+    let i = require_roster(engine, chat)?
+    let doc = direct_document(envelope)?
+    let tag = relay_batch_tag(engine, chat.session, doc.root(), "groupRelaysAdded", "groupRelaysAddFailed")?
+    let result = direct_result(doc.root(), chat.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            invalidate_roster(mut engine.state.chats[i])?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            invalidate_roster(mut engine.state.chats[i])?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let _ = group_writer_result(engine, chat.session, result)?
+    let report: RelayAdditionResult = if tag == "groupRelaysAddFailed" {
+        .Failed(relay_attempts(result, pending.relay_ids)?)
+    } else { .Added(added_relays(engine.state.chats[i], pending, result)?) }
+    invalidate_roster(mut engine.state.chats[i])?
+    report
+}
+
+pub fn LocalStore.apply_relay_addition(mut store: LocalStore, pending: PendingRelayAddition, envelope: str)
+    -> RelayAdditionResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_relay_addition(pending, envelope) }?
+}
+
+pub fn LocalStore.mark_relay_addition_uncertain(mut store: LocalStore, pending: PendingRelayAddition)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_relay_addition_uncertain(pending) }?
+}

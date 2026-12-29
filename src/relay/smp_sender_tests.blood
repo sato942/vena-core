@@ -1,0 +1,148 @@
+namespace vena_core
+
+priv fn basic_sender_uri(host: str) -> str {
+    let queue = queue_uri(host, "/?v=1-4&q=m&k=s&dh=${escape_field(fake_queue_key())}")
+    example_link(queue, ratchet_fields("3"))
+}
+
+priv fn setup_direct(mut engine: LocalEngine) -> LocalChat fails { LocalError } {
+    let session = engine.create_profile(1)?
+    let _ = engine.start(session, StartOptions {})?
+    let chat = LocalChat { session, target: .Direct(5) }
+    engine.register(chat, .None)?
+    chat
+}
+
+priv fn sender_link(chat: LocalChat, binding: SenderBinding, channel: str) -> ReceiptSession {
+    ReceiptSession {
+        chat, route: binding.route.clone(), finished: std.crypto.sha256(channel).to_vec(), version: 23
+    }
+}
+
+priv fn check_sender_frame(attempt: SenderAttempt) fails { LocalError } {
+    let wire = attempt.transmission
+    if wire.len() != 142 + attempt.link.route.queue.len() || wire[0] != 64 || wire[65] != '0' { fail .InvalidRequest }
+    let expected = std.bytes.Bytes.new()
+    expected.push_byte(32)
+    expected.push_bytes(attempt.link.finished)
+    expected.push_byte(24)
+    expected.push_bytes(attempt.correlation)
+    expected.push_byte(attempt.link.route.queue.len().to_u8())
+    expected.push_bytes(attempt.link.route.queue)
+    expected.push_str("SKEY ")
+    expected.push_bytes([44, 48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0])
+    expected.push_bytes(attempt.binding.signing_public)
+    if !std.crypto.ct_eq(wire[66..wire.len()], expected.view_range(33, expected.len())) { fail .InvalidRequest }
+    let public = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut public, attempt.binding.signing_public)
+    if std.crypto.ed25519_verify_bytes(public, expected.view_of(), wire[1..65]) != .Valid { fail .Authentication }
+}
+
+test "SMP sender setup reuses the sealed queue identity after a timeout and rejects substituted routes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sender-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let uri = basic_sender_uri("first.invalid,second.invalid")
+        let endpoint = inspect_invitation(uri)?.public_endpoint(.Off, [])?
+        assert endpoint.host == "first.invalid"
+        let store = LocalStore.open(dir, 42, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try setup_direct(mut e) }?
+            let bad = endpoint.clone()
+            bad.host = "second.invalid"
+            assert (try reserve_sender(mut store, chat, uri, bad, .Off, [])) is .Err(.InvalidRoute)
+            let identity = reserve_sender(mut store, chat, uri, endpoint, .Off, [])?
+            assert identity == reserve_sender(mut store, chat, uri, endpoint, .Off, [])?
+            let changed = "$uri&data=changed"
+            assert (try reserve_sender(mut store, chat, changed, endpoint, .Off, [])) is .Err(.InvalidRoute)
+            let link = sender_link(chat, identity, "initial")
+            let attempt = sender_attempt(store, link)?
+            check_sender_frame(attempt)?
+            let pending = store.transaction { mut e => try e.pending(chat, .Outbox) }?
+            assert pending.is_empty()
+            attempt
+        }
+        close_clean(move store)?
+        let resumed = LocalStore.open(dir, 42, key, .Existing)?
+        {
+            errdefer LocalStore.release(move resumed)
+            let session = resumed.transaction { mut e => try startup(mut e) }?
+            let chat = LocalChat { session, target: .Direct(5) }
+            let identity = reserve_sender(mut resumed, chat, uri, endpoint, .Off, [])?
+            assert identity == old.binding
+            let link = sender_link(chat, identity, "new session")
+            let retry = sender_attempt(resumed, link)?
+            check_sender_frame(retry)?
+            assert retry.correlation != old.correlation
+            assert retry.transmission != old.transmission
+            let late = parse_broker_item(sample_response(old.correlation, identity.route.queue, "OK"))?
+            let stale = try resumed.transaction { mut e => try complete_sender(mut e, old.link, old, late) }
+            assert stale is .Err(.StaleSession)
+            let unmatched = try resumed.transaction { mut e => try complete_sender(mut e, link, retry, late) }
+            assert unmatched is .Err(.InvalidResponse)
+            let denied = parse_broker_item(sample_response(retry.correlation, identity.route.queue, "ERR AUTH"))?
+            let rejected = try resumed.transaction { mut e => try complete_sender(mut e, link, retry, denied) }
+            assert rejected is .Err(.InvalidResponse)
+            let okay = parse_broker_item(sample_response(retry.correlation, identity.route.queue, "OK"))?
+            resumed.transaction { mut e => try complete_sender(mut e, link, retry, okay) }?
+            let repeated = try resumed.transaction { mut e => try complete_sender(mut e, link, retry, okay) }
+            assert repeated is .Err(.AlreadyExists)
+        }
+        close_clean(move resumed)?
+        let reopened = LocalStore.open(dir, 42, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let active = reopened.transaction { mut e => try startup(mut e) }?
+        let restored = LocalChat { session: active, target: .Direct(5) }
+        let done = sender_link(restored, old.binding, "last")
+        assert (try sender_attempt(reopened, done)) is .Err(.AlreadyExists)
+    }
+}
+
+test "SMP sender keys stay bound to their direct profile, store and original chat" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Random.Live } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(".", 3, key, .Create)?
+        defer LocalStore.release(move store)
+        let uri = basic_sender_uri("sample.invalid")
+        let endpoint = inspect_invitation(uri)?.public_endpoint(.Off, [])?
+        let chat = store.transaction { mut e => try setup_direct(mut e) }?
+        let identity = reserve_sender(mut store, chat, uri, endpoint, .Off, [])?
+        let other = LocalChat { session: chat.session, target: .Direct(6) }
+        store.transaction { mut e => try e.register(other, .None) }?
+        let copy = store.engine.state.chats[0].sender.clone()
+        store.engine.state.chats[1].sender = copy
+        let link = sender_link(other, identity, "first")
+        assert (try sender_attempt(store, link)) is .Err(.Authentication)
+        let current = sender_link(chat, identity, "first")
+        store.owner = 4
+        assert (try sender_attempt(store, current)) is .Err(.Authentication)
+        store.owner = 3
+        let .Some(stored) = store.engine.state.chats[0].sender.clone() else { fail LocalError.InvalidStore }
+        stored.sealed[14] = stored.sealed[14] ^ 1
+        store.engine.state.chats[0].sender = .Some(stored)
+        assert (try sender_attempt(store, current)) is .Err(.Authentication)
+    }
+}
+
+test "SMP direct endpoint selection keeps proxy-only routes offline and never switches queues" {
+    let label = std.bytes.Bytes.new()
+    label.resize(56, 'a')
+    let onion = "${label.to_str()?}.onion"
+    let no_public = inspect_invitation(basic_sender_uri(onion))?
+    assert (try no_public.public_endpoint(.All, [])) is .Err(.InvalidEndpoint)
+    let mixed = inspect_invitation(basic_sender_uri("$onion,public.invalid"))?
+    let direct = mixed.public_endpoint(.Preset, ["public.invalid"])?
+    assert direct.host == "public.invalid" && direct.port == 5223 && direct.alpn == .Smp1
+    let queue = queue_uri(onion, fake_queue_key())
+    let fallback = queue_uri("public.invalid", fake_queue_key())
+    let link = inspect_invitation(example_link("$queue;$fallback", ratchet_fields("3")))?
+    assert (try link.public_endpoint(.Off, [])) is .Err(.InvalidEndpoint)
+}

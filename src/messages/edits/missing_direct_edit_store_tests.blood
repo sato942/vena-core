@@ -1,0 +1,201 @@
+namespace vena_core
+
+test "missing direct edit reopens with one stamped version and blocks the same shared ID after expiry and restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-unseen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let event = missing_timer(missing_update("first"))
+        let reply = missing_timer(missing_detail())
+        let store = LocalStore.open(dir, 852, key, .Create)?
+        let (prior, versions) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let lease = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let saved = std.sys.Fs.read(path)?
+            let read = store.engine.prepare_missing_direct_edit(lease, chat, 0, event)?
+            assert (try store.record_missing_direct_edit(read, 0, reply.replace("fake-8", "fake-9"))) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == saved
+            assert store.record_missing_direct_edit(read, 0, reply)? is .Success(.Inserted(_))
+            let _ = store.transaction { mut e => try e.mark_read_at(chat, [8], 1) }?
+            store.end_receive(lease)?
+            (read, store.engine.text_versions(chat, 8)?)
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 852, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+            let lease = reopened.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try reopened.record_missing_direct_edit(prior, 2, reply)) is .Err(.InvalidReceiver)
+            let read = reopened.engine.prepare_missing_direct_edit(lease, chat, 2, event)?
+            let saved = std.sys.Fs.read(path)?
+            assert reopened.record_missing_direct_edit(read, 2, reply)? is .Success(.Replay(_))
+            let bad = reply.replace("VersionId\":10", "VersionId\":11")
+            assert (try reopened.record_missing_direct_edit(read, 2, bad)) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == saved
+            assert reopened.engine.text_versions(chat, 8)? == versions && versions.len() == 1
+            assert reopened.engine.next_direct_expiry(chat)? == .Some(30000001)
+            assert reopened.expire_direct(chat, 30000001)? == [8]
+            reopened.end_receive(lease)?
+        }
+        close_clean(move reopened)?
+        let final = LocalStore.open(dir, 852, key, .Existing)?
+        defer LocalStore.release(move final)
+        let chat = text_chat(final.transaction { mut e => try startup(mut e) }?)
+        let lease = final.transaction { mut e => try e.begin_receive(chat.session) }?
+        assert (try final.engine.prepare_missing_direct_edit(lease, chat, 30000002, renumber_missing(event))) is .Err(.AlreadyExists)
+        let card = final.engine.state.chats[0]
+        assert card.rows.is_empty() && card.edits.is_empty() && card.retired_ids == [8]
+        assert card.retired_direct == [RetiredDirect.Shared(file_digest("fake-8"))]
+        assert !std.json.encode(card).contains("fake-8")
+    }
+}
+
+test "missing direct edit migration preserves schema twenty rows and unknown retired identities without granting recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-unseen-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(853)
+        let chat = missing_setup(mut e)?
+        assert e.append(chat, received_source())?
+        let legacy = e.state.clone()
+        legacy.version = 20
+        legacy.chats[0].retired_ids.push(33)
+        let old = before_missing_edits(std.json.encode(legacy))
+        publish_snapshot(path, 853, key.expose_bytes(), old)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 853, key, .Existing)? == LocalError.MigrationRequired
+        assert saved == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 853, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move migrated)
+            let active = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            let lease = migrated.transaction { mut engine => try engine.begin_receive(active.session) }?
+            assert migrated.engine.state.version == LOCAL_SCHEMA
+            assert migrated.engine.state.chats[0].retired_direct == [RetiredDirect.Legacy]
+            assert migrated.engine.item(active, 7)? == received_source()
+            assert (try migrated.engine.prepare_missing_direct_edit(lease, active, 0, missing_update("first"))) is .Err(.Unavailable)
+            let batch = migrated.engine.decode_event(lease, missing_card(item_batch(received_text(8, "first"))))?
+            assert migrated.record_direct_text(active, batch)?.inserted == [8]
+            migrated.end_receive(lease)?
+            std.json.encode(migrated.engine.state)
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 853, key, .Existing)?
+        close_clean(move opened)?
+        for bad in [
+            current.replace("original_unseen", "unknown"), current.replace("retired_direct", "other"),
+            current.replace("retired_ids\":[33]", "retired_ids\":[]"),
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":20"),
+            current.replace("original_unseen\":false", "original_unseen\":true")
+        ] {
+            assert current != bad
+            publish_snapshot(path, 853, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 853, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}
+
+test "missing direct edit validation rejects a false prefix a missing first stamp and invalid retirement evidence" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let read = e.prepare_missing_direct_edit(lease, chat, 0, missing_update("first"))?
+    let _ = e.record_missing_direct_edit(read, 0, missing_detail())?
+    let state = e.state.clone()
+    let stripped = state.clone()
+    stripped.chats[0].edits.clear()
+    let altered = state.clone()
+    altered.chats[0].edits[0].current_stamp = .None
+    let synthetic = state.clone()
+    synthetic.chats[0].rows[0].original_unseen = false
+    let wrong_time = state.clone()
+    wrong_time.chats[0].rows[0].item_ts += 1
+    let invalid = state.clone()
+    invalid.chats[0].retired_ids.push(12)
+    invalid.chats[0].retired_direct.push(.Shared("invalid"))
+    let collision = state.clone()
+    collision.chats[0].retired_ids.push(12)
+    collision.chats[0].retired_direct.push(.Shared(file_digest("fake-8")))
+    for bad in [stripped, altered, synthetic, wrong_time, invalid, collision] {
+        assert (try validate_state(bad)) is .Err(.InvalidStore)
+    }
+    validate_state(e.state)?
+}
+
+priv fn publish_missing_edit(mut store: LocalStore, read: PendingMissingDirectEdit, reply: str, retiring: bool)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if retiring { let _ = store.expire_direct(read.chat(), 30000000)? }
+    else { let _ = store.record_missing_direct_edit(read, 0, reply)? }
+}
+
+test "missing direct edit publication cuts preserve a whole history and retire all its evidence together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = edited_note(timed_link(8))
+        let a = display_version(10)
+        let b = display_version(11)
+        for mode in 0..7 {
+            let retiring = mode == 1 || mode == 3 || mode == 5
+            let id: i64 = if mode < 4 { 8 } else { 12 }
+            let media = missing_timer(direct_update_media(.Image, "second", mode == 6))
+            let event = if mode < 2 { missing_timer(missing_update("third")) }
+                else if mode < 4 { missing_link_event(entry) }
+                else { missing_card(edit_envelope("chatItemUpdated", media)) }
+            let reply = if mode < 2 { missing_timer(missing_card(direct_sequence("third"))) }
+                else if mode < 4 { missing_link_detail(entry, "$b,$a") }
+                else { missing_card(displayed_captions(media, .Image, "second")) }
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 854, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let chat = first.transaction { mut e => try missing_setup(mut e) }?
+                        let lease = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let read = first.engine.prepare_missing_direct_edit(lease, chat, 0, event, .Some(FILE_LIMIT))?
+                        if retiring {
+                            let _ = first.record_missing_direct_edit(read, 0, reply)?
+                            let _ = first.transaction { mut e => try e.mark_read_at(chat, [id], 0) }?
+                        }
+                        let old = first.engine.state.clone()
+                        let expected = first.engine.clone()
+                        if retiring { assert expected.expire_direct(chat, 30000000)? == [id] }
+                        else { assert expected.record_missing_direct_edit(read, 0, reply)? is .Success(.Inserted(_)) }
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try publish_missing_edit(mut first, read, reply, retiring)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.record_missing_direct_edit(read, 1, reply)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 854, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == next { committed += 1 }
+                    else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

@@ -1,0 +1,147 @@
+namespace vena_core
+
+priv fn as_stored_note(entry: str) -> str {
+    as_note(entry).replace("XFTP", "LOCAL").replace(r#""hasLink":false"#, r#""hasLink":false,"editable":true"#)
+}
+
+priv fn note_file_entry(id: i64, file_id: i64, kind: MsgContentTag) -> str {
+    as_stored_note(forward_media_entry(id, file_id, kind))
+}
+
+priv fn note_files() -> Vec<AttachmentInput> {
+    [media_input(.File), media_input(.Image(PREVIEW)), media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))]
+}
+
+test "note media typed and raw creation binds each file and stores four kinds alongside text" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let a = file_access(folder)
+    let r = e.begin_receive(folder.session)?
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    let command = typed.command(e, a)?
+    assert command.starts_with("/_create *42 json [")
+    let p = raw.prepare_messages(e, a, command, note_files(), FILE_LIMIT)?
+    let before = e.state.clone()
+    let reply = as_stored_note(mixed_reply())
+    for bad in [command.replace("/_create ", "/_send "), command.replace("*42", "@42"), command.replace("folder/", "other/"),
+        command.replace("json ", "ttl=5 json "), command.replace("*42", "*43"), "$command "] {
+        assert (try raw.prepare_messages(e, a, bad, note_files(), FILE_LIMIT)) is .Err(_)
+    }
+    assert (try raw.prepare_messages(e, a, command, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.prepare_attachments(a, [quoted_file_input(.File, 18)], FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.prepare_timed_attachments(a, note_files(), FILE_LIMIT, 10)) is .Err(.Unsupported)
+    assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .Some(10))) is .Err(.Unsupported)
+    let denied = file_access(folder)
+    denied.allowed = false
+    assert (try e.apply_messages(denied, p, reply)) is .Err(.Unauthorized)
+    let second = note_file_entry(8, 91, .File)
+    for bad in [reply.replace("LOCAL", "XFTP"), reply.replace("LOCAL", "SMP"), reply.replace("sndStored", "sndComplete"),
+        reply.replace("fileId\":91", "fileId\":93"), reply.replace("folder/", "private/"), reply.replace("demo.bin", "wrong.bin"),
+        reply.replace(second, second.replace("000123", "000321")), reply.replace(second, linked_media(second, 8)),
+        reply.replace(second, second.replace("editable\":true", "editable\":false")), reply.replace("fileSize\":33", "fileSize\":30"),
+        reply.replace("filePath\":", "cryptoArgs\":{},\"filePath\":"), reply.replace("fileName\":", "fileExpires\":1,\"fileName\":")] {
+        assert bad != reply && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_messages(a, p, reply)? == .Accepted(mixed_accepted())
+    assert e.apply_messages(a, typed, reply)? == .Replay(mixed_accepted())
+    assert e.file_jobs(folder)?.len() == 4
+    for file in mixed_accepted().files {
+        let row = e.item(folder, file.item_id)?
+        let job = e.file_transfer(folder, file.item_id)?
+        assert job.protocol == .Local && job.phase == .Stored && job.file_id == file.file_id
+        assert row.direction == .LocalSent && row.forwarded is .None && row.editable
+        assert row.forward_media == .Some(.File(file.file_id)) && row.content == .Some(job.kind)
+    }
+    e.end_receive(r)?
+    assert (try e.apply_messages(a, p, reply)) is .Err(.InvalidReceiver)
+}
+
+test "note media rejects network actions and retires IDs on history cleanup without waiting for transfer" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let a = file_access(folder)
+    let r = e.begin_receive(folder.session)?
+    let p = e.prepare_attachments(a, [media_input(.File), media_input(.Image(PREVIEW))], FILE_LIMIT)?
+    let x = note_file_entry(11, 101, .File)
+    let y = note_file_entry(12, 102, .Image)
+    let reply = item_batch("$x,$y")
+    assert e.apply_attachments(a, p, reply)? is .Accepted(_)
+    let before = e.state.clone()
+    assert (try e.cancel_file(r, folder, 11)) is .Err(.Unsupported)
+    assert (try check_receipt(e, r, folder, 11, .Approve)) is .Err(.Unsupported)
+    assert (try e.observe_file(r, folder, 11, .Event, reply)) is .Err(.Unsupported)
+    let direct = file_access(text_chat(folder.session))
+    let send = e.prepare_attachments(direct, [media_input(.File)], FILE_LIMIT)?
+    let clash = item_batch(media_entry(25, 101, "sndStored"))
+    assert (try e.apply_attachments(direct, send, clash)) is .Err(.AlreadyExists)
+    assert (try e.apply_attachments(direct, send, clash.replace("XFTP", "LOCAL"))) is .Err(.Unsupported)
+    assert e.state == before
+    e.delete_item(folder, 11)?
+    assert e.file_jobs(folder)?.len() == 1 && e.file_transfer(folder, 12)?.file_id == 102
+    e.clear_history(folder)?
+    assert e.file_jobs(folder)?.is_empty()
+    assert (try e.apply_attachments(a, p, reply)) is .Err(.AlreadyExists)
+    assert (try e.apply_attachments(direct, send, clash)) is .Err(.AlreadyExists)
+    validate_journal(e.state)?
+    e.end_receive(r)?
+}
+
+test "note media reconciles one local error event with an ordered subset or no items" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let a = file_access(folder)
+    let r = e.begin_receive(folder.session)?
+    let one = media_input(.File)
+    let file = e.prepare_attachments(a, [one.clone()], FILE_LIMIT)?
+    let pair = e.prepare_messages(a, [mixed_text("caption"), .Attachment(one.clone())], FILE_LIMIT, .None)?
+    let repeated = e.prepare_attachments(a, [one.clone(), one.clone()], FILE_LIMIT)?
+    let short = item_batch(note_file_entry(11, 101, .File))
+    let before = e.state.clone()
+    assert e.reconcile_attachments(r, a, file, item_batch(""), STORE_EVENT)? == .NoItems { missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_messages(r, a, pair, item_batch(""), FILE_ERRORS)? ==
+        .NoItems { missing_indexes: [0, 1], errors: [.Store, .Agent] }
+    assert e.reconcile_attachments(r, a, repeated, short, STORE_EVENT)? is .Ambiguous { returned: 1, .. }
+    assert (try e.reconcile_messages(r, a, pair, MUTATION_COMMAND_ERROR, FILE_ERRORS)) is .Err(.InvalidRequest)
+    assert (try e.reconcile_messages(r, a, pair, short, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, pair, short)? is .Incomplete { .. } && e.state == before
+    let .Applied { batch, missing_indexes, errors } = e.reconcile_messages(r, a, pair, short, STORE_EVENT)? else { fail LocalError.InvalidItem }
+    assert batch.files == [AttachmentId { item_id: 11, file_id: 101 }] && missing_indexes == [0] && errors == [.Store]
+    assert e.reconcile_messages(r, a, pair, short, STORE_EVENT)? is .Replay { .. }
+    assert e.file_jobs(folder)?.len() == 1
+    e.end_receive(r)?
+}
+
+test "note media journal rejects network state missing jobs and altered file identities" {
+    let e = LocalEngine.new()
+    let folder = plain_media_notes(mut e)?
+    let i = locate_chat(e, folder)?
+    let saved = e.state.clone()
+    validate_journal(saved)?
+    for field in 0..9 {
+        let corrupt = saved.clone()
+        match field {
+            0 => { corrupt.chats[i].files[0].phase = .Completed }
+            1 => { corrupt.chats[i].files[0].protocol = .Xftp }
+            2 => { corrupt.chats[i].files[0].warning = true }
+            3 => { corrupt.chats[i].files[0].cancel_pending = true }
+            4 => { corrupt.chats[i].files[0].path_hash = .None }
+            5 => { corrupt.chats[i].files[0].file_id = 104 }
+            6 => { corrupt.chats[i].files[0].progress = .Some(FileProgress { transferred: 1, total: 2 }) }
+            7 => { corrupt.chats[i].files[0].descriptor = .Some(FileDescriptor { descriptor_id: 1, part: 2, digest: file_digest("test") }) }
+            _ => { corrupt.chats[i].files.clear() }
+        }
+        assert (try validate_journal(corrupt)) is .Err(.InvalidStore)
+    }
+    assert e.state == saved
+}
+
+test "note media in an inactive profile does not block its authorized removal" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(9)?
+    let _ = plain_media_notes(mut e)?
+    let _ = e.activate(9)?
+    let p = e.prepare_user_removal(reviewed_pair_current_nine(e)?, 7, REMOVE_LOCAL)?
+    assert p.command(e, .None)? == "/_delete user 7 del_smp=off"
+}

@@ -1,0 +1,140 @@
+namespace vena_core
+
+// A via-group invitation creates a new member profile. The local IDs in
+// the two groups are unrelated. Only a matched receipt binds the two.
+@derive(Eq, std.Json)
+priv enum InvitationSource {
+    Contact { contact_id: i64, profile_id: i64 }
+    Via { group_id: i64, member_id: i64, profile_id: i64, fingerprint: str }
+}
+
+@derive(Eq, std.Json)
+priv struct InvitationHost {
+    source: InvitationSource
+    member_id: i64
+    role: GroupRole
+    approved_role: Option<GroupRole>
+}
+
+@derive(Eq, std.Json)
+priv struct SentInvite {
+    source: InvitationSource
+    member_id: i64
+    profile_id: i64
+    fingerprint: str
+    created_at: i64
+}
+
+priv fn source_key(source: InvitationSource, target: i64) -> str fails { LocalError } {
+    match source {
+        .Contact { contact_id, profile_id } => {
+            if contact_id < 0 || profile_id < 0 { fail .InvalidItem }
+            "@$contact_id"
+        }
+        .Via { group_id, member_id, profile_id, fingerprint } => {
+            if group_id < 0 || group_id == target || member_id < 0 || profile_id < 0 ||
+                !valid_digest(fingerprint) { fail .InvalidItem }
+            "#$group_id/$member_id"
+        }
+    }
+}
+
+priv fn check_invited_row(binding: SentInvite, row: MemberRecord) fails { LocalError } {
+    if binding.member_id != row.member_id || binding.profile_id != row.profile_id ||
+        binding.fingerprint != row.fingerprint || binding.created_at != row.created_at { fail .Unauthorized }
+    if row.status == "invited" {
+        if row.category != "invitee" { fail .InvalidItem }
+        match binding.source {
+            .Contact { contact_id, profile_id } => {
+                if row.contact_id != .Some(contact_id) || row.profile_id != profile_id { fail .Unauthorized }
+            }
+            .Via { .. } => if row.contact_id is .Some(_) { fail .Unauthorized }
+        }
+    }
+}
+
+priv fn member_positions(roster: StoredRoster) -> Map<i64, u64> {
+    let positions: Map<i64, u64> = Map.new()
+    for i in 0..roster.members.len() { positions.insert(roster.members[i].member_id, i) }
+    positions
+}
+
+priv fn validate_invitation_routes(roster: StoredRoster, metadata: Option<ChatMetadata>) fails { LocalError } {
+    if roster.versions.len() > roster.members.len() || roster.sent.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let positions = member_positions(roster)
+    let last: i64 = -1
+    for peer in roster.versions {
+        let .Some(i) = positions.lookup(peer.member_id) else { fail .InvalidItem }
+        if peer.member_id <= last || peer.maximum < 1 || peer.maximum > 65535 ||
+            roster.members[i].connection_id is .None { fail .InvalidItem }
+        last = peer.member_id
+    }
+    if roster.host is .None && roster.sent.is_empty() { return }
+    let .Some(data) = metadata else { fail .InvalidItem }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    if roster.host is .Some(host) {
+        let _ = source_key(host.source, roster.group_id)?
+        if host.member_id < 0 || host.member_id == actor.member_id || rank(host.role) < rank(.Admin) { fail .InvalidItem }
+        if host.approved_role is .Some(role) && (role == .Relay || rank(role) > rank(host.role)) { fail .InvalidItem }
+        if roster.metadata_revision != 0 && actor.status == "invited" {
+            let .Some(index) = positions.lookup(host.member_id) else { fail .InvalidItem }
+            check_invitation_host(host, data, roster.members[index])?
+        }
+    }
+    let sources: Map<str, bool> = Map.new()
+    let ids: Map<i64, bool> = Map.new()
+    let tokens: Map<str, i64> = Map.new()
+    tokens.insert(actor.member_fingerprint.clone(), actor.member_id)
+    for row in roster.members { tokens.insert(row.fingerprint.clone(), row.member_id) }
+    for retired in roster.retired {
+        ids.insert(retired.member_id, true)
+        tokens.insert(retired.fingerprint.clone(), retired.member_id)
+    }
+    for link in roster.sent {
+        let key = source_key(link.source, roster.group_id)?
+        match link.source {
+            .Contact { profile_id, .. } => if profile_id != link.profile_id { fail .InvalidItem }
+            .Via { member_id, .. } => if member_id == link.member_id { fail .InvalidItem }
+        }
+        if link.member_id < 0 || link.member_id == actor.member_id || link.profile_id < 0 ||
+            !valid_digest(link.fingerprint) || sources.contains(key) || ids.contains(link.member_id) { fail .InvalidItem }
+        if tokens.lookup(link.fingerprint) is .Some(id) && id != link.member_id { fail .InvalidItem }
+        if positions.lookup(link.member_id) is .Some(i) {
+            check_invited_row(link, roster.members[i])?
+        } else if roster.metadata_revision != 0 { fail .InvalidItem }
+        sources.insert(key, true)
+        ids.insert(link.member_id, true)
+        tokens.insert(link.fingerprint.clone(), link.member_id)
+    }
+}
+
+priv fn keep_invitation_routes(mut next: StoredRoster, before: StoredRoster) fails { LocalError } {
+    next.host = before.host.clone()
+    let now = member_positions(next)
+    let prior = member_positions(before)
+    for link in before.sent {
+        if now.lookup(link.member_id) is .Some(i) {
+            let row = next.members[i]
+            check_invited_row(link, row)?
+            if !removed_member(row.status) { next.sent.push(link.clone()) }
+        } else if !prior.contains(link.member_id) {
+            // A fresh independent read after restart can find an already
+            // withdrawn invitation that never made it into a saved list.
+            if next.retired.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+            next.retired.push(RetiredMember { member_id: link.member_id, fingerprint: link.fingerprint.clone() })
+        }
+    }
+}
+
+priv fn check_invitation_host(host: InvitationHost, data: ChatMetadata, row: MemberRecord) fails { LocalError } {
+    let .Some(.Group { host_id, inviter_contact_id, .. }) = data.invitation else { fail .Unavailable }
+    if host_id != .Some(host.member_id) || row.member_id != host.member_id || row.category != "host" ||
+        row.role != host.role || row.status != "invited" || row.blocked { fail .Unauthorized }
+    match host.source {
+        .Contact { contact_id, profile_id } => {
+            if row.contact_id != .Some(contact_id) || row.profile_id != profile_id ||
+                inviter_contact_id != .Some(contact_id) { fail .Unauthorized }
+        }
+        .Via { .. } => if row.contact_id is .Some(_) || inviter_contact_id is .Some(_) { fail .Unauthorized }
+    }
+}

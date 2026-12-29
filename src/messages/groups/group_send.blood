@@ -1,0 +1,189 @@
+namespace vena_core
+
+// The full member-list review binds the actor's contact and profile to
+// this session. A saved roster alone cannot prove those fields on reopen.
+// Ordinary sends consult no private thread, counter or moderator route.
+priv fn ordinary_actor(engine: LocalEngine, chat: LocalChat, minimum: GroupRole) -> GroupRole fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let stored = engine.state.chats[i]
+    let .Some(data) = stored.metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.use_relays || data.public_group is .Some(_) { fail .Unsupported }
+    if actor.blocked || !active_actor(actor.status) || rank(actor.role) < rank(minimum) { fail .Unauthorized }
+    let _ = group_writer(engine, chat.session)?
+    for review in engine.support {
+        if review.group != chat { continue }
+        if review.revision != roster_revision(stored) || review.actor != actor.role { fail .StaleSession }
+        return actor.role
+    }
+    fail .Unavailable
+}
+
+@derive(Eq)
+priv struct GroupSendPolicy {
+    review: MetadataRead
+    post: Option<PublicSend>
+    signed: bool
+    files: bool
+    voice: bool
+    links: bool
+}
+
+priv fn group_feature_allowed(prefs: std.json.DocNode, name: str, role: GroupRole) -> bool fails { LocalError } {
+    let .Some(feature) = prefs.get(name) else { fail .InvalidItem }
+    let .Some(minimum) = group_minimum_role(feature)? else { return false }
+    rank(role) >= rank(minimum)
+}
+
+priv fn group_send_preferences(data: ChatMetadata) -> str fails { LocalError } {
+    if data.public_group is .Some(public) { return public.profile.effective_preferences()? }
+    let .Some(profile) = data.group_profile else { fail .Unavailable }
+    profile.effective_preferences()?
+}
+
+priv fn group_send_policy(engine: LocalEngine, chat: LocalChat, post: Option<PublicSend>) -> GroupSendPolicy fails { LocalError } {
+    let role = if post is .Some(choice) { public_writer(engine, chat, choice.sender)? }
+        else { ordinary_actor(engine, chat, .Author)? }
+    let review = engine.prepare_metadata(chat)?
+    let .Some(data) = review.reviewed else { fail .Unavailable }
+    let settings = group_send_preferences(data)?
+    let doc = direct_document(settings)?
+    let prefs = doc.root()
+    let .Some(timer) = prefs.get("timedMessages") else { fail .InvalidItem }
+    if contact_string(timer, "enable")? != "off" { fail .Unsupported }
+    let .Some(sign) = prefs.get("signMessages") else { fail .InvalidItem }
+    let signed = contact_string(sign, "enable")? == "on" || post is .Some(PublicSend { sign: true, .. })
+    if signed && post is .None { fail .Unsupported }
+    GroupSendPolicy {
+        review: move review, post, signed, files: group_feature_allowed(prefs, "files", role)?
+        voice: group_feature_allowed(prefs, "voice", role)?, links: group_feature_allowed(prefs, "simplexLinks", role)?
+    }
+}
+
+// Ordinary sends, edits and forwards from a direct chat use the visible
+// body. Public posts and other sources keep their own limits.
+priv fn check_group_content(policy: GroupSendPolicy, kind: MsgContentTag, text: str,
+    check_body: bool = false) fails { LocalError } {
+    let ordinary = check_body && policy.post is .None
+    match kind {
+        .Text => {}
+        .Link => { if !ordinary { fail .Unsupported } }
+        .Voice => { if !policy.voice { fail .Unauthorized } }
+        .File | .Image | .Video => { if !policy.files { fail .Unauthorized } }
+        _ => fail .Unsupported
+    }
+    if ordinary {
+        if !policy.links && possible_connection_link(text)? { fail .Unauthorized }
+    } else { check_group_text_links(policy.links, text)? }
+}
+
+priv fn check_group_text_links(allowed: bool, text: str) fails { LocalError } {
+    if allowed || !text.contains(":") { return }
+    let out = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        if ch > 32 && ch < 127 { out.push_byte(ch.to_u8()) }
+    }
+    let compact = out.to_str() catch { _ => fail .InvalidItem }
+    if compact.contains("simplex:") || compact.contains("https:") || compact.contains("http:") { fail .Unauthorized }
+}
+
+priv fn check_group_send(engine: LocalEngine, chat: LocalChat, review: Option<GroupSendPolicy>) fails { LocalError } {
+    if !(chat.target is .Group(_)) { return }
+    let .Some(read) = review else { fail .Unavailable }
+    check_group_binding(engine, chat, read)?
+}
+
+priv fn check_group_binding(engine: LocalEngine, chat: LocalChat, policy: GroupSendPolicy) fails { LocalError } {
+    let read = policy.review
+    if read.chat != chat { fail .Unauthorized }
+    let _ = read.command(engine)?
+    if policy.post is .Some(post) { let _ = public_writer(engine, chat, post.sender)? }
+    else { let _ = ordinary_actor(engine, chat, .Author)? }
+}
+
+pub fn LocalEngine.prepare_group_text(engine: LocalEngine, chat: LocalChat, messages: Vec<str>)
+    -> PendingTextBatch fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let policy = group_send_policy(engine, chat, .None)?
+    let batch = plain_text(engine, chat, messages, .None)?
+    finish_group_text(move batch, move policy)?
+}
+
+priv fn finish_group_text(move batch: PendingTextBatch, move policy: GroupSendPolicy) -> PendingTextBatch fails { LocalError } {
+    for message in batch.messages { check_group_content(policy, .Text, message.text, true)? }
+    batch.group = .Some(move policy)
+    batch.require_untimed = true
+    batch
+}
+
+/// A separate entry point for explicit mentions. The simple string
+/// helper keeps all @ text literal, including recognized display names.
+pub fn LocalEngine.prepare_composed_group_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>)
+    -> PendingTextBatch fails { LocalError } {
+    composed_group_text(engine, chat, messages, .None)?
+}
+
+priv fn composed_group_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>, post: Option<PublicSend>)
+    -> PendingTextBatch fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    if messages.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let policy = group_send_policy(engine, chat, post)?
+    for message in messages {
+        if message.quoted_item_id is .Some(_) { fail .Unsupported }
+    }
+    let batch = build_text(engine, chat, messages, .None, .None, post)?
+    finish_group_text(move batch, move policy)?
+}
+
+pub fn LocalCommands.prepare_group_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str) -> PendingTextBatch fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let messages = raw_group_text(commands, engine, chat, text, .None)?
+    let batch = engine.prepare_composed_group_text(chat, messages)?
+    if batch.command(engine)? != text { fail .InvalidRequest }
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}
+
+// Validate each supplied groupInfo, including later items in a partial
+// result, before the caller can publish any rows or file jobs.
+priv fn sent_items(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode, group: Option<GroupSendPolicy>,
+    check_body: bool = false)
+    -> Vec<ClientItem> fails { LocalError } {
+    if chat.target is .Group(_) {
+        let .Some(policy) = group else { fail .Unavailable }
+        let _ = group_writer_result(engine, chat.session, result)?
+        let shared: Map<str, i64> = Map.new()
+        let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+        let it = list.elems()
+        while it.next(list) is .Some(entry) {
+            let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+            group_source_info(engine, chat, info)?
+            let .Some(item) = entry.get("chatItem") else { fail .InvalidItem }
+            let .Some(direction) = item.get("chatDir") else { fail .InvalidItem }
+            let .Some(meta) = item.get("meta") else { fail .InvalidItem }
+            if direction.len() != 1 || contact_string(direction, "type")? != "groupSnd" { fail .InvalidItem }
+            if check_body && policy.post is .None {
+                check_formatted_connections(policy.links, item)?
+            } else if !policy.links && contact_flag(meta, "hasLink")? { fail .Unauthorized }
+            if policy.post is .Some(_) {
+                check_public_send_item(policy, meta)?
+            } else if contact_flag(meta, "showGroupAsSender")? ||
+                meta.get("forwardedByMember") is .Some(_) || meta.get("msgVerified") is .Some(_) { fail .Unsupported }
+            if policy.post is .Some(_) || meta.get("itemSharedMsgId") is .Some(_) {
+                // A later plain text or file result cannot reuse an ID
+                // already bound to a sent preview, or vice versa.
+                let id = contact_string(meta, "itemSharedMsgId")?
+                if id.is_empty() || id.len() > MAX_LOCAL_TEXT_BYTES || shared.contains(id) { fail .InvalidItem }
+                shared.insert(id, contact_id_field(meta, "itemId")?)
+            }
+        }
+        if shared.len() != 0 {
+            for old in engine.state.chats[locate_chat(engine, chat)?].rows {
+                if old.direction == .GroupSent && old.shared_msg_id is .Some(id) &&
+                    shared.lookup(id) is .Some(item) && item != old.item_id { fail .AlreadyExists }
+            }
+        }
+    }
+    client_items(engine, chat.session, result, .Some(chat.target)) catch { _ => fail .InvalidItem }
+}

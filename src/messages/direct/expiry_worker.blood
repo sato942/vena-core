@@ -1,0 +1,147 @@
+namespace vena_core
+
+/// One transient cursor per active session. The chat rows remain the
+/// only source of deadlines, even after a failed publication or restart.
+@derive(Copy)
+pub struct DirectExpiryWorker {
+    priv session: HistorySession
+    priv cursor: u64 = 0
+}
+
+@derive(Eq)
+pub enum ExpiryStep {
+    Expired { chat: LocalChat, item_ids: Vec<i64> }
+    Waiting { next_deadline: Option<i64>, blocked: Vec<LocalChat> }
+}
+
+pub fn DirectExpiryWorker.new(session: HistorySession) -> DirectExpiryWorker {
+    DirectExpiryWorker { session }
+}
+
+// Find at most one batch per turn. Skip active transfers individually.
+// Pending queue work still protects the whole chat, as in expire_direct.
+priv fn expiry_selection(worker: DirectExpiryWorker, engine: LocalEngine, now_us: i64)
+    -> (u64, ExpiryStep) fails { LocalError } {
+    let session = worker.session
+    check_running(engine, session)?
+    let total = engine.state.chats.len()
+    let blocked: Vec<LocalChat> = []
+    let next: Option<i64> = .None
+    for offset in 0..total {
+        let index = (worker.cursor + offset) % total
+        let stored = engine.state.chats[index]
+        if stored.user_id != session.user_id || !stored.available || !(stored.target is .Direct(_)) { continue }
+        let chat = LocalChat { session, target: stored.target }
+        let active: Map<i64, bool> = Map.new()
+        let checked = false
+        let held = false
+        let ids: Vec<i64> = []
+        for row in stored.rows {
+            let .Some(timer) = row.timer else { continue }
+            let .Some(at) = timer.delete_at else { continue }
+            if at > now_us {
+                if at <= next.unwrap_or(std.i64.MAX) { next = .Some(at) }
+                continue
+            }
+            if !stored.queue.is_empty() {
+                held = true
+                continue
+            }
+            if !checked {
+                for job in stored.files {
+                    if active_transfer(job) { active.insert(job.item_id, true) }
+                }
+                checked = true
+            }
+            if active.contains(row.item_id) {
+                held = true
+                continue
+            }
+            ids.push(row.item_id)
+            if ids.len() == MAX_HISTORY_COUNT { break }
+        }
+        if !ids.is_empty() { return (index, .Expired { chat, item_ids: move ids }) }
+        if held { blocked.push(chat) }
+    }
+    (0, .Waiting { next_deadline: next, blocked: move blocked })
+}
+
+/// Drive a single pass with a trusted UTC time in microseconds.
+pub fn DirectExpiryWorker.step(mut worker: DirectExpiryWorker, mut engine: LocalEngine, now_us: i64)
+    -> ExpiryStep fails { LocalError } {
+    let (index, result) = expiry_selection(worker, engine, now_us)?
+    if result is .Expired { item_ids, .. } {
+        retire_rows(mut engine.state.chats[index], item_ids, false)?
+        worker.cursor = index + 1
+    }
+    result
+}
+
+/// An idle pass avoids cloning or publishing the snapshot. The store is
+/// exclusively borrowed from selection through the end of the transaction.
+pub fn DirectExpiryWorker.step_store(mut worker: DirectExpiryWorker, mut store: LocalStore, now_us: i64)
+    -> ExpiryStep needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let (index, result) = expiry_selection(worker, store.engine, now_us)?
+    if result is .Expired { item_ids, .. } {
+        store.transaction { mut e => try retire_rows(mut e.state.chats[index], item_ids, false) }?
+        worker.cursor = index + 1
+    }
+    result
+}
+
+priv fn expiry_micros(ns: i64) -> i64 {
+    let us = ns / 1000
+    if ns < 0 && ns % 1000 != 0 { us - 1 } else { us }
+}
+
+// Rescan at least once per second for earlier timers, finished transfers,
+// queue changes and wall clock adjustments. Never subtract distant timestamps.
+priv fn expiry_wait_ns(next: Option<i64>, now_us: i64) -> u64 {
+    if next is .Some(at) {
+        if at <= now_us { return 0 }
+        if now_us > std.i64.MAX - 1000000 || at < now_us + 1000000 {
+            return (at - now_us).to_u64() * 1000
+        }
+    }
+    1000000000
+}
+
+priv fn expiry_stopped(stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    stop.is_cancelled() || std.tasks.scope_cancelled()
+}
+
+priv fn expiry_wait(step: ExpiryStep, stop: std.tasks.CancelToken, idle: std.sync.WaitFlag) -> bool
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let .Waiting { next_deadline, .. } = step else { return false }
+    idle.notify_all()
+    stop.wait_timeout(expiry_wait_ns(next_deadline, expiry_micros(std.sys.Clock.wall().ns)))
+}
+
+/// Run inside a caller-owned task. Cancellation never interrupts a commit.
+/// Release the lock before parking so other users can edit the same engine.
+/// The caller's flag signals the first idle scan, including a blocked scan.
+pub fn DirectExpiryWorker.run(mut worker: DirectExpiryWorker, engine: std.sync.Mutex<LocalEngine>,
+    stop: std.tasks.CancelToken, idle: std.sync.WaitFlag)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { LocalError } {
+    while !expiry_stopped(stop) {
+        let outcome: Option<Result<ExpiryStep, LocalError>> = engine.with { mut e =>
+            if expiry_stopped(stop) { Option.None } else { Option.Some(try worker.step(mut e, expiry_micros(std.sys.Clock.wall().ns))) }
+        }
+        let .Some(result) = outcome else { return }
+        if expiry_wait(result?, stop, idle) { return }
+    }
+}
+
+/// Join the worker before consuming the mutex and closing the store.
+pub fn DirectExpiryWorker.run_store(mut worker: DirectExpiryWorker, store: std.sync.Mutex<LocalStore>,
+    stop: std.tasks.CancelToken, idle: std.sync.WaitFlag)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { LocalError } {
+    while !expiry_stopped(stop) {
+        let outcome: Option<Result<ExpiryStep, LocalError>> = store.with { mut s =>
+            if expiry_stopped(stop) { Option.None } else { Option.Some(try worker.step_store(mut s, expiry_micros(std.sys.Clock.wall().ns))) }
+        }
+        let .Some(result) = outcome else { return }
+        if expiry_wait(result?, stop, idle) { return }
+    }
+}

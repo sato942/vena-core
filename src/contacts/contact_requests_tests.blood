@@ -1,0 +1,117 @@
+namespace vena_core
+
+priv const REQUEST_FIELDS: str = r#""contactRequest":{"contactRequestId":33,"agentInvitationId":"synthetic","contactId_":49,"profileId":5,"profile":{"profileId":5,"displayName":"test"},"updatedAt":"1970-01-01T00:00:01Z"}"#
+
+test "contact decisions reject stale reviews, wrong contact results and registration before connection" {
+    let engine = LocalEngine.with_owner(44)
+    let session = client_fixture(mut engine)?
+    let lease = engine.begin_receive(session)?
+    let event = connection_response("receivedContactRequest", REQUEST_FIELDS)
+    let review = engine.review_contact_request(lease, event)?
+    assert review.display_name == "test" && review.request_id == 33 && review.contact_id == .Some(49)
+    assert engine.review_contact_request(lease, event)? == review
+    for bad in [
+        event.replace("synthetic", "different"), event.replace("contactRequestId\":33", "contactRequestId\":34"),
+        event.replace("test", "changed"), event.replace("userId\":7", "userId\":8"),
+        event.replace("00:00:01Z", "00:00:02Z"), event.replace("profileId\":5", "profileId\":6")
+    ] {
+        assert (try engine.review_contact_request(lease, bad)) is .Err(.InvalidItem)
+    }
+    let changed = review.clone()
+    changed.contact_id = .Some(42)
+    assert (try engine.decide_contact(changed, .Accept)) is .Err(.InvalidItem)
+    let pending = engine.decide_contact(review, .Accept)?
+    assert pending.command(engine)? == "/_accept 33"
+    assert (try engine.decide_contact(review, .Reject)) is .Err(.AlreadyExists)
+    let accepting = contact_response("acceptingContactRequest", 49)
+    let connected = contact_response("contactConnected", 49)
+    assert (try engine.register_accepted_contact(pending, connected)) is .Err(.InvalidRequest)
+    assert engine.apply_contact_decision(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert engine.apply_contact_decision(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [
+        contact_response("acceptingContactRequest", 42), accepting.replace("profileId\":5", "profileId\":6"),
+        accepting.replace("chatDeleted\":false", "chatDeleted\":true"), accepting.replace("activeConn", "other"),
+        accepting.replace("ready", "failed"), accepting.replace("ready", "deleted"),
+        accepting.replace("contactId\":49", "contactRequestId\":34,\"contactId\":49"), connected.clone()
+    ] {
+        assert (try engine.apply_contact_decision(pending, bad)) is .Err(.InvalidItem)
+    }
+    let .Success(.Accepting { chat, connection_id }) = engine.apply_contact_decision(pending, accepting)? else { fail LocalError.InvalidItem }
+    assert connection_id == 11 && chat.target == .Direct(49)
+    assert (try engine.contact_info_command(chat)) is .Err(.Unauthorized)
+    assert (try pending.command(engine)) is .Err(.AlreadyExists)
+    assert engine.apply_contact_decision(pending, accepting)? is .Success(.Accepting { .. })
+    for bad in [contact_response("contactConnected", 42), connected.replace("connId\":11", "connId\":12"),
+        connected.replace("profileId\":5", "profileId\":6"), connected.replace("ready", "sndReady"),
+        connected.replace("connType\":\"contact", "connType\":\"member"), accepting.clone()] {
+        assert (try engine.register_accepted_contact(pending, bad)) is .Err(.InvalidItem)
+    }
+    assert engine.register_accepted_contact(pending, connected)?
+    assert !engine.register_accepted_contact(pending, connected)?
+    assert engine.contact_info_command(chat)? == "/_info @49"
+    engine.set_available(chat, false)?
+    assert (try engine.register_accepted_contact(pending, connected)) is .Err(.Unavailable)
+    engine.end_receive(lease)?
+    let _ = engine.begin_receive(session)?
+    assert (try engine.apply_contact_decision(pending, accepting)) is .Err(.InvalidReceiver)
+    assert (try engine.review_contact_request(lease, event)) is .Err(.InvalidReceiver)
+}
+
+test "rejection requires the matching invitation and optional original contact and grants no access" {
+    for linked in [true, false] {
+        let engine = LocalEngine.new()
+        let session = client_fixture(mut engine)?
+        let lease = engine.begin_receive(session)?
+        let fields = if linked { REQUEST_FIELDS } else { REQUEST_FIELDS.replace(r#""contactId_":49,"#, "") }
+        let event = connection_response("receivedContactRequest", fields)
+        let review = engine.review_contact_request(lease, event)?
+        let pending = engine.decide_contact(review, .Reject)?
+        assert pending.command(engine)? == "/_reject 33"
+        let bare = connection_response("contactRequestRejected", fields)
+        let with_contact = connection_response("contactRequestRejected", "$fields,\"contact_\":${contact_entry(49)}")
+        let response = if linked { with_contact.clone() } else { bare.clone() }
+        let wrong = if linked { bare.clone() } else { with_contact.clone() }
+        assert (try engine.apply_contact_decision(pending, wrong)) is .Err(.InvalidItem)
+        assert (try engine.apply_contact_decision(pending, response.replace("synthetic", "wrong"))) is .Err(.InvalidItem)
+        assert engine.apply_contact_decision(pending, response)? is .Success(.Rejected)
+        assert engine.apply_contact_decision(pending, response)? is .Success(.Rejected)
+        assert (try engine.decide_contact(review, .Accept)) is .Err(.AlreadyExists)
+        assert (try engine.register_accepted_contact(pending, contact_response("contactConnected", 49))) is .Err(.InvalidRequest)
+        assert (try engine.contact_info_command(LocalChat { session, target: .Direct(49) })) is .Err(.Unauthorized)
+    }
+}
+
+test "explicit contact registration survives reopen but request state belongs to the previous receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let connected = contact_response("contactConnected", 49)
+        let pending = {
+            errdefer LocalStore.release(move store)
+            let session = store.transaction { mut e => try client_fixture(mut e) }?
+            let lease = store.transaction { mut e => try e.begin_receive(session) }?
+            let event = connection_response("receivedContactRequest", REQUEST_FIELDS)
+            let review = store.transaction { mut e => try e.review_contact_request(lease, event) }?
+            let pending = store.transaction { mut e => try e.decide_contact(review, .Accept) }?
+            let response = contact_response("acceptingContactRequest", 49)
+            let _ = store.transaction { mut e => try e.apply_contact_decision(pending, response) }?
+            assert store.transaction { mut e => try e.register_accepted_contact(pending, connected) }?
+            assert !std.json.encode(store.engine.state).contains("synthetic")
+            store.end_receive(lease)?
+            assert store.engine.contact_requests.is_empty()
+            pending
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let session = opened.transaction { mut e => try startup(mut e) }?
+        let chat = LocalChat { session, target: .Direct(49) }
+        assert opened.engine.contact_info_command(chat)? == "/_info @49"
+        assert (try opened.transaction { mut e => try e.register_accepted_contact(pending, connected) }) is .Err(.InvalidReceiver)
+    }
+}

@@ -1,0 +1,234 @@
+namespace vena_core
+
+priv fn pick_mention(label: str, id: i64) -> GroupMention {
+    GroupMention { label: label.clone(), member_id: id }
+}
+
+priv fn addressed_text(member: i64) -> DirectText {
+    DirectText { text: "Hi @New!", mentions: [pick_mention("New", member)] }
+}
+
+priv fn addressed_entry(info: str, id: i64, member: i64) -> str {
+    let entry = ordinary_reply(info, linked_media(text_entry(id, "Hi @New!"), id))
+    let name = mention_part("New", "@New")
+    with_mentions(entry, mention_key("New", member, "New"), "{\"text\":\"Hi \"},$name,{\"text\":\"!\"}")
+}
+
+test "explicit mentions distinguish two same-name members across typed raw and plain text sends" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_composed_group_text(group, [addressed_text(18)])?
+    let line = r#"/_send #42 json [{"msgContent": {"type": "text", "text": "Hi @New!"}, "mentions": {"New": 18}}]"#
+    assert p.command(e)? == line
+    let parsed = raw.prepare_group_text(e, group, line)?
+    let plain = e.prepare_group_text(group, ["Hi @New!"])?
+    assert plain.command(e)? == line.replace("{\"New\": 18}", "{}")
+    let first = addressed_entry(info, 8, 18)
+    let other = addressed_entry(info, 8, 19)
+    let answer = support_batch(first)
+    let stripped = support_batch(ordinary_reply(info, linked_media(text_entry(8, "Hi @New!"), 8)))
+    let before = e.state.clone()
+    assert (try e.apply_text(plain, answer)) is .Err(.InvalidItem)
+    for bad in [stripped, support_batch(other), answer.replace("demo-token-18", "demo-token-19"),
+        answer.replace("formattedText", "missing"), answer.replace("userMention\":false", "userMention\":true"),
+        answer.replace("displayName\":\"New\"", "displayName\":\"Changed\""),
+        answer.replace("groupMemberId\":18", "groupMemberId\":19"), answer.replace("Hi ", "Hello ")] {
+        assert bad != answer && (try e.apply_text(parsed, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_text(parsed, answer)? == .Accepted([8])
+    assert e.apply_text(p, answer)? == .Replay([8])
+    let row = e.item(group, 8)?
+    assert !row.user_mention && row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    assert !std.json.encode(row).contains("demo-token") && !std.json.encode(row).contains("private-alias")
+    let second = e.prepare_composed_group_text(group, [addressed_text(19)])?
+    assert (try e.apply_text(second, support_batch(other))) is .Err(.AlreadyExists)
+    let read = e.prepare_group_item_info(group, 8)?
+    let detail = profile_observation(info_response(first, version_entry(8, row.text, "2026-01-01T00:00:00Z")))
+    assert e.decode_group_item_info(read, detail)? is .Success(_)
+    assert (try e.decode_group_item_info(read, detail.replace(first, other))) is .Err(_)
+    e.end_receive(r)?
+    assert (try parsed.command(e)) is .Err(.InvalidReceiver)
+    assert e.apply_text(p, answer)? is .Replay(_)
+    validate_state(e.state)?
+}
+
+test "explicit mentions preserve input order Unicode punctuation quoted spaces self and large member IDs" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let big: i64 = 9007199254740993
+    let peers = "${named_peer(18, "New Name")},${named_peer(big, "نجم!")}"
+    let group = peer_setup(mut e, info, peers)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let body = "**Hi** @'New Name' @'نجم!' @Local @'New Name' @Other"
+    let picks: Vec<GroupMention> = [pick_mention("نجم!", big), pick_mention("Local", 3), pick_mention("New Name", 18)]
+    let p = e.prepare_composed_group_text(group, [DirectText { text: body.clone(), mentions: picks }])?
+    let command = p.command(e)?
+    assert command == r#"/_send #42 json [{"msgContent": {"type": "text", "text": "**Hi** @'New Name' @'\u0646\u062c\u0645!' @Local @'New Name' @Other"}, "mentions": {"\u0646\u062c\u0645!": 9007199254740993, "Local": 3, "New Name": 18}}]"#
+    let parsed = raw.prepare_group_text(e, group, command)?
+    let keys = "${mention_key("New Name", 18, "New Name")},${mention_key("Local", 3, "Local")},${mention_key("نجم!", big, "نجم!")}"
+    let a = mention_part("New Name", "@'New Name'")
+    let b = mention_part("نجم!", "@'نجم!'")
+    let own = mention_part("Local", "@Local")
+    let extra = mention_part("Other", "@Other")
+    let heading = r#"{"format":{"type":"bold","singleStar":false},"text":"Hi"}"#
+    let gap = r#"{"text":" "}"#
+    let parts = "$heading,$gap,$a,$gap,$b,$gap,$own,$gap,$a,$gap,$extra"
+    let entry = ordinary_reply(info, linked_media(text_entry(8, body), 8))
+    let answer = support_batch(with_mentions(entry, keys, parts))
+    assert e.apply_text(parsed, answer)? == .Accepted([8])
+    assert e.apply_text(p, answer)? == .Replay([8])
+    assert !e.item(group, 8)?.user_mention
+    let a1 = e.group_forward_access(group, group, 1, true, [8], answer)?
+    let pending = e.prepare_forward(a1, [8], .None, 0)?
+    let copy = ordinary_reply(info, group_origin(text_entry(9, body), 8, true))
+    assert e.apply_forward(a1, pending, 0, support_batch(with_mentions(copy, keys, parts)))? == .Accepted([9])
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "explicit mentions pair partial text by identity and leave indistinguishable repeats pending" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let a = addressed_text(18)
+    let b = addressed_text(19)
+    let same = e.prepare_composed_group_text(group, [b.clone(), b.clone()])?
+    let different = e.prepare_composed_group_text(group, [a, b])?
+    let reply = support_batch(addressed_entry(info, 10, 19))
+    let prior = e.state.clone()
+    assert e.apply_text(different, reply)? == .Incomplete { requested: 2, returned: 1 }
+    assert e.reconcile_text(r, same, reply, STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert e.state == prior
+    assert e.reconcile_text(r, different, reply, STORE_EVENT)? == .Applied { item_ids: [10], missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_text(r, different, reply, STORE_EVENT)? is .Replay { .. }
+    let _ = refresh_support(mut e, group.session, info, mention_roster("Now"))?
+    assert (try different.command(e)) is .Err(.StaleSession)
+    assert (try e.reconcile_text(r, different, reply, STORE_EVENT)) is .Err(.StaleSession)
+    let fresh = e.prepare_composed_group_text(group, [addressed_text(19)])?
+    assert (try e.apply_text(fresh, reply)) is .Err(.StaleSession)
+    let changed = reply.replace("displayName\":\"New\"", "displayName\":\"Now\"")
+    assert e.apply_text(fresh, changed)? == .Replay([10])
+    let reviewed = e.group_forward_access(group, group, 1, true, [10], changed)?
+    let p = e.prepare_forward(reviewed, [10], .None, 0)?
+    let copy = ordinary_reply(info, group_origin(text_entry(12, "Hi @Now!"), 10, true))
+    let part = mention_part("Now", "@Now")
+    let current = with_mentions(copy, mention_key("Now", 19, "Now"), "{\"text\":\"Hi \"},$part,{\"text\":\"!\"}")
+    assert e.apply_forward(reviewed, p, 0, support_batch(current))? == .Accepted([12])
+    let demoted = info.replace("memberRole\":\"author", "memberRole\":\"observer")
+    let _ = refresh_support(mut e, group.session, demoted, mention_roster("Now"))?
+    assert (try fresh.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_composed_group_text(group, [addressed_text(18)])) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "explicit mentions reject duplicate hidden or unknown members and prevent cross-scope composition" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let chat = text_chat(group.session)
+    let folder = note_folder(group.session)
+    e.register(chat, .None)?
+    e.register(folder, .None)?
+    e.register(own_thread(group.session), .None)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let cmd = e.prepare_composed_group_text(group, [addressed_text(18)])?.command(e)?
+    let key = "\"New\": 18"
+    let before = e.state.clone()
+    for bad in ["\"New\": -1", "\"New\": 44", "\"New\": 18.0", "\"New\": \"18\"", "\"New\": 018",
+        "\"Other\": 18", "\"New\": 18, \"New\": 19", "\"New\": 18, \"Other\": 18", "\"New\": 9223372036854775808"] {
+        assert (try raw.prepare_group_text(e, group, cmd.replace(key, bad))) is .Err(_)
+    }
+    for body in ["@Newer", "mail@New", "@New.foo", "@New_1", "\\@New",
+        "`inside @New here`", "#secret @New here#",
+        "**bold @New here**", "[see @New here](https://example.invalid)", "@'New Name'", "@New،ك"] {
+        let input = DirectText { text: body.clone(), mentions: [pick_mention("New", 18)] }
+        assert (try e.prepare_composed_group_text(group, [input])) is .Err(_)
+        assert (try raw.prepare_group_text(e, group, cmd.replace("Hi @New!", body))) is .Err(_)
+    }
+    let repeated = DirectText { text: "@New @Other", mentions: [pick_mention("New", 18), pick_mention("Other", 18)] }
+    assert (try e.prepare_composed_group_text(group, [repeated])) is .Err(.InvalidRequest)
+    let many = DirectText { text: "@A @B @C @D", mentions: [pick_mention("A", 3), pick_mention("B", 17),
+        pick_mention("C", 18), pick_mention("D", 19)] }
+    assert (try e.prepare_composed_group_text(group, [many])) is .Err(.LimitExceeded)
+    let quoted = addressed_text(18)
+    quoted.quoted_item_id = .Some(1)
+    assert (try e.prepare_composed_group_text(group, [quoted])) is .Err(.Unsupported)
+    assert (try e.prepare_composed_text(chat, [addressed_text(18)])) is .Err(.Unsupported)
+    for target in [chat, folder, own_thread(group.session)] {
+        assert (try e.prepare_composed_group_text(target, [addressed_text(18)])) is .Err(.Unauthorized)
+        assert (try e.prepare_messages(file_access(target), [.Text(addressed_text(18))], FILE_LIMIT, .None)) is .Err(_)
+        assert (try raw.prepare_messages(e, file_access(target), cmd, [], FILE_LIMIT)) is .Err(_)
+    }
+    assert e.state == before
+    let blocked = named_peer(18, "New").replace("blockedByAdmin\":false", "blockedByAdmin\":true")
+    let _ = refresh_support(mut e, group.session, info, blocked)?
+    assert (try e.prepare_composed_group_text(group, [addressed_text(18)])) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}
+
+test "explicit mentions bind every repeated offset while limiting name expansion only on forwarding" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let body = ""
+    let parts = ""
+    let name = mention_part("Old", "@Old")
+    for i in 0..=MAX_MENTION_LABELS {
+        if i != 0 {
+            body.push(" ")
+            parts.push(",{\"text\":\" \"},")
+        }
+        body.push("@Old")
+        parts.push(name)
+    }
+    let msg = DirectText { text: body.clone(), mentions: [pick_mention("Old", 18)] }
+    let p = e.prepare_composed_group_text(group, [msg])?
+    let entry = ordinary_reply(info, linked_media(text_entry(8, body), 8))
+    let key = mention_key("Old", 18, "New")
+    let answer = support_batch(with_mentions(entry, key, parts))
+    let forged = with_mentions(entry, key, "{\"text\":\"${body[0..body.len() - 4]}\"},$name")
+    assert (try e.apply_text(p, support_batch(forged))) is .Err(.InvalidItem)
+    assert e.apply_text(p, answer)? == .Accepted([8])
+    assert e.apply_text(p, answer)? == .Replay([8])
+    assert (try e.group_forward_access(group, group, 1, true, [8], answer)) is .Err(.LimitExceeded)
+    let detail = profile_observation(info_response(with_mentions(entry, key, parts), version_entry(8, body, "2026-01-01T00:00:00Z")))
+    let read = e.prepare_group_item_info(group, 8)?
+    assert e.decode_group_item_info(read, detail)? is .Success(_)
+    validate_state(e.state)?
+}
+
+test "explicit mentions bind the visible occurrence outside code spans and only accept valid raw maps" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let tick = std.text.from_scalar(96)
+    let body = "${tick}skip @New here$tick @New،"
+    let msg = DirectText { text: body.clone(), mentions: [pick_mention("New", 18)] }
+    let p = e.prepare_composed_group_text(group, [msg])?
+    let cmd = p.command(e)?
+    let parsed = raw.prepare_group_text(e, group, cmd)?
+    for replacement in ["null", "[]", "{\"New\":18}", "{\"New\": 18, \"\\u004eew\": 19}", "{\"New\": true}"] {
+        let bad = cmd.replace("{\"New\": 18}", replacement)
+        assert bad != cmd && (try raw.prepare_group_text(e, group, bad)) is .Err(_)
+    }
+    let key = mention_key("New", 18, "New")
+    let name = mention_part("New", "@New")
+    let entry = ordinary_reply(info, linked_media(text_entry(8, body), 8))
+    let inside = "{\"text\":\"${tick}skip \"},$name,{\"text\":\" here$tick @New،\"}"
+    assert (try e.apply_text(p, support_batch(with_mentions(entry, key, inside)))) is .Err(.InvalidItem)
+    let code = r#"{"format":{"type":"snippet"},"text":"skip @New here"},{"text":" "}"#
+    let shown = "$code,$name,{\"text\":\"،\"}"
+    let reply = support_batch(with_mentions(entry, key, shown))
+    assert e.apply_text(parsed, reply)? == .Accepted([8])
+    e.end_receive(r)?
+}

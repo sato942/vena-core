@@ -1,0 +1,226 @@
+namespace vena_core
+
+test "direct link deletion checks actor policy saved connection and full contact consistency on both copies" {
+    for full in [false, true] {
+        let e = LocalEngine.new()
+        let chat = reaction_link_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let sent = reaction_link_entry(true)
+        let received = reaction_link_entry(false)
+        let old = e.prepare_delete(chat, [8], .Broadcast, 0)?
+        let incoming = e.review_received_delete(r, chat, 10, 0)?
+        let card = delete_preferences(full)
+        let other = card.replace("connId\":11", "connId\":12")
+        let reduced = r#"{"contactId":42}"#
+        let both = e.prepare_delete(chat, [8, 10], .Internal, 0)?
+        let one = remove_entry(sent.replace(reduced, card))
+        let two = remove_entry(received.replace(reduced, other))
+        assert (try e.apply_delete(both, deletion_response("$one,$two"))) is .Err(.StaleSession)
+        record_initial(mut e, chat, direct_info_frame(card))?
+        assert (try old.command(e, 0)) is .Err(.StaleSession)
+        assert (try e.apply_received_delete(incoming, 0, peer_delete(remove_entry(received)))) is .Err(.StaleSession)
+        let p = e.prepare_delete(chat, [8], .Broadcast, 0)?
+        let peer = e.review_received_delete(r, chat, 10, 0)?
+        let result = if full { remove_entry(sent) } else { link_mark(sent) }
+        let event = if full { link_mark(received) } else { remove_entry(received) }
+        let wrong = if full { link_mark(sent) } else { remove_entry(sent) }
+        let wrong_peer = if full { remove_entry(received) } else { link_mark(received) }
+        let before = e.state.clone()
+        assert (try e.apply_delete(p, deletion_response(wrong))) is .Err(.Unauthorized)
+        assert (try e.apply_received_delete(peer, 0, peer_delete(wrong_peer))) is .Err(.Unauthorized)
+        assert (try e.apply_delete(p, deletion_response(result.replace(reduced, delete_preferences(!full))))) is .Err(.Unauthorized)
+        assert (try e.apply_delete(p, deletion_response(result.replace(reduced, other)))) is .Err(.StaleSession)
+        assert (try e.apply_received_delete(peer, 0, peer_delete(event.replace(reduced, other)))) is .Err(.StaleSession)
+        let original = if full { received.clone() } else { sent.clone() }
+        let changed = link_replacement(original.replace(reduced, card), marked_link(original.replace(reduced, other)))
+        if full { assert (try e.apply_received_delete(peer, 0, peer_delete(changed))) is .Err(.StaleSession) }
+        else { assert (try e.apply_delete(p, deletion_response(changed))) is .Err(.StaleSession) }
+        assert e.state == before
+        let reply = deletion_response(result.replace(reduced, card))
+        let observed = peer_delete(event.replace(reduced, card))
+        assert e.apply_delete(p, reply)? is .Applied(_)
+        assert e.apply_delete(p, reply)? is .Replay { .. }
+        assert e.apply_received_delete(peer, 0, observed)? is .Applied(_)
+        assert e.apply_received_delete(peer, 0, observed)? is .Replay { .. }
+        let kept: i64 = if full { 10 } else { 8 }
+        let removed: i64 = if full { 8 } else { 10 }
+        assert e.item(chat, kept)?.deleted_at is .Some(_) && e.item(chat, kept)?.link_preview is .Some(_)
+        assert (try e.item(chat, removed)) is .Err(.UnknownItem)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "direct link deletion uses separate command and broker windows and preserves opaque attribution" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let edge = e.item(chat, 8)?.item_ts + 108000000000
+    let p = e.prepare_delete(chat, [8], .Broadcast, edge - 1)?
+    let line = p.command(e, edge - 1)?
+    assert line == "/_delete item @42 8 broadcast"
+    let parsed = raw.prepare_delete(e, chat, line, edge - 1)?
+    assert (try parsed.command(e, edge)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(chat, [8], .Broadcast, edge)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(chat, [10], .Broadcast, 0)) is .Err(.Unauthorized)
+    assert (try e.review_received_delete(r, chat, 8, 0)) is .Err(.Unauthorized)
+    let source = link_entry(11, REACTION_OPAQUE, PREVIEW)
+    let entry = source.replace("hasLink\":true", "hasLink\":true,\"itemForwarded\":{\"type\":\"unknown\"}")
+    let event = e.decode_event(r, item_batch(entry))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let peer = e.review_received_delete(r, chat, 11, 0)?
+    let at = "2026-01-04T06:00:00Z"
+    let before = "2026-01-04T05:59:59.999999Z"
+    let mark = link_mark(entry, before)
+    let observed = peer_delete(mark)
+    let prior = e.state.clone()
+    assert (try e.apply_received_delete(peer, 0, peer_delete(link_mark(entry, at)))) is .Err(.Unauthorized)
+    assert (try e.apply_received_edit(peer, 0, observed)) is .Err(.Unsupported)
+    for bad in [peer_delete(link_mark(source)), peer_delete(remove_entry(entry.replace("2.00", "2.0"))),
+        peer_delete(link_replacement(entry, marked_link(entry.replace("0993", "0992")))),
+        deletion_response(mark), observed.replace("timed\":false", "timed\":true"), peer_delete(""),
+        observed.replace("userId\":7", "userId\":8"), observed.replace("deletedTs\":", "missing\":")] {
+        assert bad != observed && (try e.apply_received_delete(peer, 0, bad)) is .Err(_)
+        assert e.state == prior
+    }
+    let reordered = observed.replace(REACTION_OPAQUE, r#"{"data":[2.00,9007199254740993,"opaque"],"type":"audio"}"#)
+    assert e.apply_received_delete(peer, 0, reordered)? is .Applied(_)
+    assert e.apply_received_delete(peer, 0, observed)? is .Replay { .. }
+    let row = e.item(chat, 11)?
+    assert row.forwarded == .Some(.Unknown) && row.deleted_at == .Some(text_micros(before)?) && row.unread
+    assert !std.json.encode(e.state).contains("opaque")
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.apply_received_delete(peer, 0, observed)) is .Err(.InvalidReceiver)
+    assert (try parsed.command(e, edge - 1)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+    validate_state(e.state)?
+}
+
+test "direct link deletion rechecks the first read and keeps marked rows on their original expiry" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let send = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(30))?
+    let sent = timed_sent_link(8)
+    assert e.apply_messages(a, send, item_batch(sent))? is .Accepted(_)
+    let due: i64 = 1767225630000000
+    let p = e.prepare_delete(chat, [8], .Broadcast, due - 1)?
+    assert (try p.command(e, due)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(chat, [8], .Broadcast, due)) is .Err(.Unauthorized)
+    let item = timed_link(10)
+    let event = e.decode_event(r, item_batch(item))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let stale = e.review_received_delete(r, chat, 10, 0)?
+    assert e.mark_read_at(chat, [10], due - 30000000)? == 1
+    assert (try e.apply_received_delete(stale, due - 1, peer_delete(remove_entry(item)))) is .Err(.InvalidItem)
+    let current = item.replace("rcvNew", "rcvRead").replace(r#""ttl":30"#, r#""ttl":30,"deleteAt":"2026-01-01T00:00:30Z""#)
+    let review = e.review_received_delete(r, chat, 10, due - 1)?
+    let reply = peer_delete(link_mark(current))
+    assert (try e.review_received_delete(r, chat, 10, due)) is .Err(.Unauthorized)
+    assert (try e.apply_received_delete(review, due, reply)) is .Err(.Unauthorized)
+    assert (try e.apply_received_delete(review, due - 1, reply.replace("ttl\":30", "ttl\":31"))) is .Err(.InvalidItem)
+    assert e.apply_received_delete(review, due - 1, reply)? is .Applied(_)
+    assert e.apply_delete(p, deletion_response(link_mark(sent)))? is .Applied(_)
+    assert e.next_direct_expiry(chat)? == .Some(due) && e.item(chat, 10)?.viewed
+    assert e.expire_direct(chat, due - 1)?.is_empty()
+    assert e.expire_direct(chat, due)? == [8, 10]
+    assert e.next_direct_expiry(chat)? is .None
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link deletion refuses ambiguous shared IDs and separates internal authority from broadcast" {
+    let e = LocalEngine.new()
+    let chat = reaction_link_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let send = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+    let missing = sent_link_entry(11).replace(r#","itemSharedMsgId":"fake-11""#, "")
+    assert e.apply_messages(a, send, item_batch(missing))? is .Accepted(_)
+    assert (try e.prepare_delete(chat, [11], .Broadcast, 0)) is .Err(.Unauthorized)
+    let p = e.prepare_delete(chat, [8], .Broadcast, 0)?
+    let other = received_timed(12).replace("fake-12", "fake-8")
+    let event = e.decode_event(r, item_batch(other))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let result = deletion_response(remove_entry(reaction_link_entry(true)))
+    assert (try p.command(e, 0)) is .Err(.AlreadyExists)
+    assert (try e.apply_delete(p, result)) is .Err(.AlreadyExists)
+    assert e.mark_read_at(chat, [12], 0)? == 1 && e.expire_direct(chat, 30000000)? == [12]
+    assert (try e.prepare_delete(chat, [8], .Broadcast, 0)) is .Err(.AlreadyExists)
+    let internal = e.prepare_delete(chat, [11, 8], .Internal, 0)?
+    let one = remove_entry(missing)
+    let two = remove_entry(reaction_link_entry(true))
+    let frame = deletion_response("$one,$two")
+    assert e.apply_delete(internal, frame)? == .Applied([.Removed(11), .Removed(8)])
+    assert e.apply_delete(internal, frame)? is .Replay { .. }
+    let old = received_source()
+    old.item_id = 25
+    old.content = .Some(.Link)
+    old.has_link = true
+    old.shared_msg_id = .Some("legacy")
+    assert e.append(chat, old)?
+    assert (try e.prepare_delete(chat, [25], .Internal, 0)) is .Err(.Unsupported)
+    assert (try e.review_received_delete(r, chat, 25, 0)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link deletion rejects changed reactions pending work and a different retirement under the same local number" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_delete(chat, [10], .Internal, 0)?
+    let change = e.review_received_delete(r, chat, 10, 0)?
+    let entry = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+    let result = deletion_response(remove_entry(entry))
+    let event = peer_delete(remove_entry(entry))
+    assert e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 1, body: [1] })?
+    assert (try p.command(e, 0)) is .Err(.PendingWork)
+    assert (try e.apply_received_delete(change, 0, event)) is .Err(.PendingWork)
+    assert e.acknowledge(chat, .Outbox, 1)?
+    let a = ReactionAccess { chat, enabled: true }
+    let reaction = e.prepare_reaction(a, 10, .Check, true)?
+    let reply = reaction_response(entry, "✅", true, reaction_count("✅", true, 1))
+    assert e.apply_reaction(a, reaction, reply)? is .Applied { .. }
+    assert (try e.apply_delete(p, result)) is .Err(.InvalidItem)
+    assert (try e.apply_received_delete(change, 0, event)) is .Err(.InvalidItem)
+    e.delete_item(chat, 10)?
+    let other = entry.replace("fake-10", "different")
+    let replacement = e.decode_event(r, item_batch(other))?
+    let _ = e.record_direct_messages(chat, replacement, FILE_LIMIT)?
+    assert (try e.apply_delete(p, result)) is .Err(.InvalidItem)
+    let fresh = e.prepare_delete(chat, [10], .Internal, 0)?
+    assert e.apply_delete(fresh, deletion_response(remove_entry(other)))? == .Applied([.Removed(10)])
+    assert (try e.apply_delete(p, result)) is .Err(.InvalidItem)
+    assert (try e.apply_received_delete(change, 0, event)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct link deletion keeps a quoted preview and revokes lookup and outstanding replies" {
+    for mark in [true, false] {
+        let e = LocalEngine.new()
+        let chat = link_quote_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let text = e.prepare_reply(chat, 10, "reply")?
+        let result = item_batch(reply_entry(8, "reply", link_quote()))
+        assert e.apply_text(text, result)? == .Accepted([8])
+        let saved = e.item(chat, 8)?
+        let pending = e.prepare_reply(chat, 10, "pending")?
+        assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+        let review = e.review_received_delete(r, chat, 10, 0)?
+        let original = link_entry(10, SAMPLE_VIDEO, PREVIEW)
+        let removal = if mark { link_mark(original) } else { remove_entry(original) }
+        assert e.apply_received_delete(review, 0, peer_delete(removal))? is .Applied(_)
+        assert e.item(chat, 8)? == saved && e.resolve_direct_quote(chat, 8)? is .None
+        assert (try pending.command(e)) is .Err(_)
+        assert (try e.prepare_reply(chat, 10, "new")) is .Err(_)
+        assert (try e.review_received_delete(r, chat, 10, 0)) is .Err(_)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

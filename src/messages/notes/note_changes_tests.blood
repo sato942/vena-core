@@ -1,0 +1,186 @@
+namespace vena_core
+
+priv fn edited_note(entry: str) -> str {
+    entry.replace(r#""itemEdited":false"#, r#""itemEdited":true"#)
+}
+
+priv fn note_update(id: i64, body: str) -> str {
+    edit_envelope("chatItemUpdated", edited_note(note_entry(id, body)))
+}
+
+priv fn note_version(id: i64, body: str, sent: str) -> str {
+    version_entry(id, body, sent).replace("1970-01-01T00:00:00.000123Z", "2026-01-01T00:00:00.000123Z")
+}
+
+priv fn note_history_frame() -> str {
+    let old = note_version(16, "same", "2026-01-01T00:00:00Z")
+    let latest = note_version(19, "new", "2026-01-01T00:00:01Z")
+    info_response(edited_note(note_entry(11, "new")), "$latest,$old")
+}
+
+test "note changes update and unchanged responses preserve identity and reject stale edits even after changing back" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let before = e.item(folder, 11)?
+    let initial = e.prepare_item_info(folder, 11)?
+    assert initial.command(e)? == "/_get item info *42 11"
+    let frame = info_response(note_entry(11, "same"), note_version(11, "same", "2026-01-01T00:00:00Z"))
+    let saved = e.state.clone()
+    assert e.record_item_info(initial, frame)? is .Versions(_)
+    let same = e.prepare_edit(folder, 11, "same")?
+    let unchanged = edit_envelope("chatItemNotChanged", note_entry(11, "same"))
+    assert e.apply_edit(same, unchanged)? == .Unchanged(before.clone())
+    assert saved == e.state
+    let pending = e.prepare_edit_at(folder, 11, "new", std.i64.MAX)?
+    assert pending.command_at(e, std.i64.MAX)? ==
+        r#"/_update item *42 11 json {"msgContent": {"type": "text", "text": "new"}, "mentions": {}}"#
+    let other = e.prepare_edit(folder, 11, "unrelated")?
+    let next = note_update(11, "new")
+    assert e.apply_edit(pending, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_edit(pending, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    let .Updated(row) = e.apply_edit(pending, next)? else { fail LocalError.InvalidItem }
+    assert row.text == "new" && row.item_id == 11 && row.edit_revision == 1 && row.editable
+    assert row.created_at == before.created_at && row.item_ts == before.item_ts && row.shared_msg_id is .None
+    assert e.apply_edit(pending, next)? == .Replay(row.clone())
+    assert (try e.apply_edit(pending, MUTATION_COMMAND_ERROR)) is .Err(.InvalidItem)
+    assert (try e.apply_edit(same, unchanged)) is .Err(.InvalidItem)
+    assert (try e.decode_item_info(initial, frame)) is .Err(.InvalidItem)
+    let repeat = e.prepare_edit(folder, 11, "new")?
+    assert e.apply_edit(repeat, next.replace("chatItemUpdated", "chatItemNotChanged"))? == .Unchanged(row)
+    let revert = e.prepare_edit(folder, 11, "same")?
+    let _ = e.apply_edit(revert, note_update(11, "same"))?
+    assert (try other.command(e)) is .Err(.InvalidItem)
+    assert (try e.apply_edit(pending, next)) is .Err(.InvalidItem)
+    let versions = e.text_versions(folder, 11)?
+    assert versions.len() == 3 && versions[0].revision == 2 && versions[1].text == "new" && versions[2].revision == 0
+    assert e.pending(folder, .Outbox)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "note changes reject conflicting metadata fabricated results and foreign scopes before writing" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let p = e.prepare_edit(folder, 11, "new")?
+    let before = e.state.clone()
+    let reply = note_update(11, "new")
+    for bad in [reply.replace("userId\":7", "userId\":8"),
+        reply.replace("activeUser\":true", "activeUser\":false"), reply.replace("noteFolderId\":42", "noteFolderId\":43"),
+        reply.replace("itemId\":11", "itemId\":12"), reply.replace("itemEdited\":true", "itemEdited\":false"),
+        reply.replace("chatItemUpdated", "chatItemNotChanged"), reply.replace("new", "wrong"),
+        reply.replace("000123", "000122"), reply.replace("00:00:00Z", "00:00:01Z"),
+        reply.replace("sndNew", "sndSent"), reply.replace("editable\":true", "editable\":false"),
+        reply.replace("hasLink\":false", "hasLink\":true"), reply.replace("localSnd", "localRcv"),
+        reply.replace("hasLink\":false", "hasLink\":false,\"itemSharedMsgId\":\"other\""),
+        reply.replace("hasLink\":false", "hasLink\":false,\"sentViaProxy\":true"),
+        reply.replace("deletable\":true", "deletable\":false"), reply.replace("mentions\":{}", "mentions\":{\"x\":1}"),
+        reply.replace("itemText\":\"new", "itemText\":\"other"), timed_entry(reply),
+        reply.replace("chatItemUpdated\"", "chatItemUpdated\",\"other\":true"),
+        reply.replace("\"result\":", "\"other\":true,\"result\":"),
+        edit_envelope("chatItemUpdated", edited_note(saved_note(11, "new", 7, "snd"))),
+        edit_envelope("chatItemUpdated", edited_note(note_file_entry(11, 101, .File))),
+        edit_envelope("chatItemUpdated", editable_entry(text_entry(11, "new"), true))] {
+        assert bad != reply && (try e.apply_edit(p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert (try e.prepare_edit(folder, 11, "")) is .Err(.InvalidRequest)
+    e.set_available(folder, false)?
+    assert (try e.apply_edit(p, reply)) is .Err(.Unavailable)
+    e.set_available(folder, true)?
+    let _ = e.activate(7)?
+    assert (try e.apply_edit(p, reply)) is .Err(.StaleSession)
+}
+
+test "note changes retain only verified versions and detect missing or corrupt local history" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let update = e.prepare_edit(folder, 11, "new")?
+    let _ = e.apply_edit(update, note_update(11, "new"))?
+    let info = e.prepare_item_info(folder, 11)?
+    let frame = note_history_frame()
+    let old = e.state.clone()
+    assert e.decode_item_info(info, frame)? is .Versions(_)
+    let rich = frame.replace("chatItemVersionId\":19", "formattedText\":[{\"text\":\"new\"}],\"chatItemVersionId\":19")
+    assert e.decode_item_info(info, rich)? is .Versions(_)
+    assert e.text_versions(folder, 11)?[0].stamp is .None
+    for bad in [frame.replace("same", "invented"), frame.replace("VersionId\":19", "VersionId\":16"),
+        rich.replace("formattedText\":[{\"text\":\"new\"}]", "markdownBlocks\":[]"),
+        frame.replace("00:00:00Z", "00:00:01Z"), frame.replace("fileXftpServers\":[]", "fileXftpServers\":[\"one.invalid\"]"),
+        frame.replace("itemVersions\":", "other\":{},\"itemVersions\":"), frame.replace("editable\":true", "editable\":false"),
+        frame.replace("chatItemVersionId\":16", "extra\":true,\"chatItemVersionId\":16")] {
+        assert bad != frame && (try e.record_item_info(info, bad)) is .Err(_)
+        assert e.state == old
+    }
+    assert e.record_item_info(info, frame)? is .Versions(_)
+    let stamps = e.text_versions(folder, 11)?
+    assert stamps[0].stamp is .Some(VersionStamp { version_id: 19, .. }) && stamps[1].stamp is .Some(VersionStamp { version_id: 16, .. })
+    assert (try e.record_item_info(info, frame.replace("VersionId\":16", "VersionId\":15"))) is .Err(.InvalidItem)
+    let index = locate_chat(e, folder)?
+    let changed = e.item(folder, 11)?
+    let second = e.prepare_edit(folder, 11, "later")?
+    let _ = e.apply_edit(second, note_update(11, "later"))?
+    assert e.text_versions(folder, 11)?[1] == stamps[0]
+    let bad = e.state.clone()
+    bad.chats[index].edits[0].prior.clear()
+    assert (try validate_state(bad)) is .Err(.InvalidStore)
+    bad.chats[index].edits.clear()
+    assert (try validate_state(bad)) is .Err(.InvalidStore)
+    e.delete_item(folder, 11)?
+    assert (try e.append(folder, changed)) is .Err(.InvalidRequest)
+    assert e.state.chats[index].edits.is_empty()
+    validate_state(e.state)?
+}
+
+test "note changes cannot edit an attributed or received row or reuse a review after the source changes" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    store_two_notes(mut e, pair)?
+    let folder = note_folder(pair.source.session)
+    assert (try e.prepare_edit(folder, 21, "changed")) is .Err(.Unauthorized)
+    assert (try e.prepare_item_info(folder, 21)) is .Err(.Unsupported)
+    let received = LocalItem { item_id: 50, direction: .LocalReceived, content: .Some(.Text), text: "in",
+        item_ts: 12, created_at: 13 }
+    let _ = e.append(folder, received)?
+    assert (try e.prepare_edit(folder, 50, "out")) is .Err(.Unauthorized)
+    let p = e.prepare_notes(folder, ["new"])?
+    let _ = e.apply_text(p, item_batch(note_entry(26, "new")))?
+    let access = e.note_forward_access(folder, pair.destination, 2, true)?
+    let forward = e.prepare_forward(access, [26], .None, 0)?
+    let delete = e.prepare_delete(folder, [26], .Internal, 0)?
+    let update = e.prepare_edit(folder, 26, "next")?
+    let _ = e.apply_edit(update, note_update(26, "next"))?
+    assert (try forward.command(e, access, 0)) is .Err(.InvalidItem)
+    assert (try delete.command(e, 0)) is .Err(.InvalidItem)
+    assert (try e.apply_delete(delete, deletion_response(remove_entry(note_entry(26, "new"))))) is .Err(.InvalidItem)
+    let again = e.prepare_forward(access, [26], .None, 0)?
+    let next = text_entry(32, "next").replace("contactId\":42", "contactId\":43")
+    assert e.apply_forward(access, again, 0, item_batch(next))? == .Accepted([32])
+    assert e.item(pair.destination, 32)?.edit_revision == 0
+}
+
+test "note changes enforce the last retained version and reject malformed edit logs without removing notes" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let i = locate_chat(e, folder)?
+    let j = find_row(e.state.chats[i], 11)?
+    let prior: Vec<LocalTextVersion> = []
+    for revision in 0..MAX_HISTORY_COUNT - 1 {
+        prior.push(LocalTextVersion { revision, text: "version $revision", stamp: .None })
+    }
+    e.state.chats[i].rows[j].edit_revision = MAX_HISTORY_COUNT - 1
+    e.state.chats[i].edits.push(EditHistory { item_id: 11, prior, current_stamp: .None })
+    validate_state(e.state)?
+    let before = e.state.clone()
+    assert (try e.prepare_edit(folder, 11, "too many")) is .Err(.LimitExceeded)
+    let same = e.prepare_edit(folder, 11, "same")?
+    let reply = edit_envelope("chatItemNotChanged", edited_note(note_entry(11, "same")))
+    assert e.apply_edit(same, reply)? is .Unchanged(_)
+    assert e.state == before && e.text_versions(folder, 11)?.len() == MAX_HISTORY_COUNT
+    let corrupt = before.clone()
+    corrupt.chats[i].edits[0].prior[2].text = "version 1"
+    assert (try validate_state(corrupt)) is .Err(.InvalidStore)
+    let remove = e.prepare_note_removal(folder, [11], .Internal)?
+    let result = deletion_response(remove_entry(edited_note(note_entry(11, "same"))))
+    assert e.apply_delete(remove, result)? == .Applied([.Removed(11)])
+    assert e.state.chats[i].edits.is_empty()
+    validate_state(e.state)?
+}

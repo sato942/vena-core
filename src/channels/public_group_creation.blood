@@ -1,0 +1,147 @@
+namespace vena_core
+
+pub struct PendingPublicGroupCreation {
+    priv creation: PendingGroupCreation
+    priv relay_ids: Vec<i64>
+}
+
+pub enum PublicGroupCreationResult {
+    Created { report: GroupWriteReport, link: GroupLink, relays: Vec<GroupRelaySummary> }
+    Failed { attempts: Vec<RelayAttempt> }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn public_creation_prefix(session: HistorySession, incognito: bool, ids: Vec<i64>) -> str fails { LocalError } {
+    let flag = if incognito { " incognito=on" } else { "" }
+    "/_public group ${session.user_id}$flag ${relay_arguments(ids)?} "
+}
+
+pub fn LocalEngine.prepare_public_group_creation(engine: LocalEngine, session: HistorySession, profile: GroupProfile,
+    incognito: bool, relay_ids: Vec<i64>) -> PendingPublicGroupCreation fails { LocalError } {
+    let creation = engine.prepare_group_creation(session, profile, incognito)?
+    let _ = relay_arguments(relay_ids)?
+    let doc = direct_document(profile.fields)?
+    if doc.root().get("memberAdmission") is .Some(admission) && admission.get("review") is .Some(_) { fail .Unsupported }
+    PendingPublicGroupCreation { creation: move creation, relay_ids: relay_ids.clone() }
+}
+
+pub fn PendingPublicGroupCreation.command(pending: PendingPublicGroupCreation, engine: LocalEngine)
+    -> str fails { LocalError } {
+    let base = pending.creation
+    check_creation(base, engine)?
+    let prefix = public_creation_prefix(base.session, base.incognito, pending.relay_ids)?
+    prefix.push(base.profile.fields)
+    prefix
+}
+
+pub fn LocalCommands.prepare_public_group_creation(commands: LocalCommands, engine: LocalEngine, session: HistorySession,
+    incognito: bool, relay_ids: Vec<i64>, text: str) -> PendingPublicGroupCreation fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    if session != commands.owner.session { fail .StaleSession }
+    let prefix = public_creation_prefix(session, incognito, relay_ids)?
+    if text.len() > prefix.len() + 131072 { fail .LimitExceeded }
+    let json = text.strip_prefix(prefix) catch { _ => fail .InvalidRequest }
+    let pending = engine.prepare_public_group_creation(session, GroupProfile.parse(json)?, incognito, relay_ids)?
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+priv fn public_creator_info(identity: UserIdentity, pending: PendingGroupCreation, info: std.json.DocNode)
+    -> ChatMetadata fails { LocalError } {
+    let data = group_metadata(info)?
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let .Some(public) = data.public_group else { fail .InvalidItem }
+    public_identity(data, .Some(identity))?
+    check_creator(identity, pending, info, data)?
+    if public.kind != .Channel || public.prepared || public.access is .Some(_) || public.own_relay_status is .Some(_) ||
+        public.public_member_count != .Some(1) || actor.roster_version != .Some(0) ||
+        !same_group_profile(pending.profile, public.profile)? { fail .InvalidItem }
+    for key in ["chatTs", "userMemberProfileSentAt"] {
+        if info.get(key) is .Some(_) && text_micros(contact_string(info, key)?)? != data.created_at { fail .InvalidItem }
+    }
+    data
+}
+
+priv fn creation_link(state: LocalState, chat: LocalChat, data: ChatMetadata, result: std.json.DocNode)
+    -> GroupLink fails { LocalError } {
+    let .Group(id) = chat.target else { fail .Unauthorized }
+    let .Some(public) = data.public_group else { fail .InvalidItem }
+    let .Some(node) = result.get("groupLink") else { fail .InvalidItem }
+    let link = read_group_link(node)?
+    let saved = saved_group_link(link)
+    if !link.short_data || !link.large_data ||
+        !(saved.short is .Some(digest) && digest == public.link_digest) { fail .InvalidItem }
+    let seen: Map<str, bool> = Map.new()
+    checked_link_identity(mut seen, saved.identity, saved.short)?
+    check_other_links(state, chat.session.user_id, id, saved, true)?
+    link
+}
+
+priv fn creation_relays(result: std.json.DocNode, actor: GroupMetadata, ids: Vec<i64>)
+    -> Vec<GroupRelaySummary> fails { LocalError } {
+    let relays = relay_rows(result, ids.len())?
+    if relays.len() != ids.len() { fail .InvalidItem }
+    for i in 0..ids.len() {
+        let row = relays[i]
+        let .Some(settings) = row.settings else { fail .InvalidItem }
+        if settings.chat_relay_id != ids[i] || row.member_id == actor.member_id { fail .Unauthorized }
+        // The handler returns its inserted row with either the initial
+        // status or the successful New -> Invited transition.
+        if !(row.status is .New | .Invited) || row.has_link || row.web_domain is .Some(_) { fail .InvalidItem }
+    }
+    relays
+}
+
+/// Register only a complete creation. No member list, relay authority,
+/// verified domain or reusable group link is installed by this response.
+pub fn LocalEngine.apply_public_group_creation(mut engine: LocalEngine, pending: PendingPublicGroupCreation,
+    envelope: str) -> PublicGroupCreationResult fails { LocalError } {
+    let base = pending.creation
+    let session = base.session
+    check_user_read(engine, base.users)?
+    check_running(engine, session)?
+    let doc = direct_document(envelope)?
+    let tag = relay_batch_tag(engine, session, doc.root(), "publicGroupCreated", "publicGroupCreationFailed")?
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => {
+            check_creation(base, engine)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            check_creation(base, engine)?
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let identity = group_writer_result(engine, session, result)?
+    if contact_string(result, "type")? == "publicGroupCreationFailed" {
+        check_creation(base, engine)?
+        return .Failed(relay_attempts(result, pending.relay_ids)?)
+    }
+    if result.len() != 5 { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let id = contact_id_field(info, "groupId")?
+    let chat = LocalChat { session, target: .Group(id) }
+    let data = public_creator_info(identity, base, info)?
+    validate_metadata(chat.target, data)?
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let link = creation_link(engine.state, chat, data, result)?
+    let relays = creation_relays(result, actor, pending.relay_ids)?
+    let change = creation_target(engine, base, id, data)?
+    // Metadata alone cannot distinguish a replay with substituted relay
+    // or full invitation fields. Retain one digest until the session ends.
+    let digest = file_digest(envelope)
+    if change == .Applied {
+        engine.register(chat, .None)?
+        engine.state.chats[engine.state.chats.len() - 1].metadata = .Some(data.clone())
+        engine.last_public_creation = .Some(move digest)
+    } else if engine.last_public_creation != .Some(move digest) { fail .StaleSession }
+    let report = GroupWriteReport { chat, metadata: move data, change, signed: .None }
+    .Created { report: move report, link: move link, relays: move relays }
+}
+
+pub fn LocalStore.apply_public_group_creation(mut store: LocalStore, pending: PendingPublicGroupCreation,
+    envelope: str) -> PublicGroupCreationResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_public_group_creation(pending, envelope) }?
+}

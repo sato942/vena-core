@@ -1,0 +1,161 @@
+namespace vena_core
+
+test "receive destination policy rejects existing bytes, unsafe names and duplicate outstanding destinations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-policy-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let offer = sample_offer(e, r)?
+        let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+        let destination = FileDestination { directory: dir.clone(), leaf: "selected.bin" }
+        assert (try e.receive_into(r, chat, 8, .Refuse, destination, .None)) is .Err(.Unauthorized)
+        let existing = std.path.join_in(std.path.host_flavor(), dir, "selected.bin")
+        let data = std.sys.Random.bytes(33)?
+        std.sys.Fs.write(existing, data)?
+        assert (try e.receive_into(r, chat, 8, .Approve, destination, .None)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.read(existing)? == data
+        for name in ["", "..", "x/other", "x\\other", ".hidden", "other.", "aux", "CON.txt", "Lpt1.txt", "more:ads", "x\ny", "bad "] {
+            destination.leaf = name.clone()
+            assert (try e.receive_into(r, chat, 8, .Approve, destination, .None)) is .Err(_)
+        }
+        assert e.file_transfer(chat, 8)?.phase == .Offered
+        destination.leaf = "new-1.bin"
+        let path = std.path.join_in(std.path.host_flavor(), dir, "new-1.bin")
+        assert e.receive_into(r, chat, 8, .Approve, destination, .Some(false))? == "/freceive 91 approved_relays=on inline=off $path"
+        assert !std.sys.Fs.exists(path)?
+        let second = inbound_media("rcvInvitation").replace(r#""itemId":8"#, r#""itemId":9"#).replace("91", "92")
+        let other = e.decode_event(r, item_batch(second))?
+        let _ = e.record_file_offer(other, 0, FILE_LIMIT)?
+        assert (try e.receive_into(r, chat, 9, .Approve, destination, .None)) is .Err(.AlreadyExists)
+        let entry = inbound_media("rcvAccepted")
+        let accepted = transfer_frame("rcvFileAccepted", "\"chatItem\":$entry")
+        let source = accepted.replace(r#""fileSize":33"#, r#""fileSize":33,"fileSource":{"filePath":"wrong"}"#)
+        assert (try e.observe_file(r, chat, 8, .ReceiveResult, source)) is .Err(.Unauthorized)
+        assert e.observe_file(r, chat, 8, .ReceiveResult, accepted)?
+        let start = inbound_media("rcvTransfer").replace(r#""rcvTransfer""#, r#""rcvTransfer","rcvProgress":0,"rcvTotal":1"#)
+        assert e.observe_file(r, chat, 8, .Event, transfer_frame("rcvFileStart", "\"chatItem\":$start"))?
+        let nested = start.replace("rcvProgress\":0", "rcvProgress\":12").replace("rcvTotal\":1", "rcvTotal\":33")
+        let progress = transfer_frame("rcvFileProgressXFTP", "$RECEIVE_META,\"receivedSize\":12,\"totalSize\":33,\"chatItem_\":$nested")
+        assert (try e.observe_file(r, chat, 8, .Event, progress.replace("rcvTotal\":33", "rcvTotal\":32"))) is .Err(.InvalidItem)
+        assert e.observe_file(r, chat, 8, .Event, progress)?
+        assert (try e.observe_file(r, chat, 8, .Event, receive_progress(10, 33))) is .Err(.InvalidItem)
+        let complete = inbound_media("rcvComplete")
+        assert e.observe_file(r, chat, 8, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))?
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.read(existing)? == data
+        e.end_receive(r)?
+    }
+}
+
+test "journal reopens with descriptor, progress and pending cancellation, then retires the file ID" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-store-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let destination = FileDestination { directory: dir.clone(), leaf: "chosen.bin" }
+        let store = LocalStore.open(dir, 77, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let offer = sample_offer(store.engine, r)?
+            let _ = store.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }?
+            let desc = descriptor_event()
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, desc) }?
+            let _ = store.receive_into(r, chat, 8, .Approve, destination, .None)?
+            let event = receive_progress(12, 33)
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, event) }?
+            let before = std.sys.Fs.read(path)?
+            assert !store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, event) }?
+            assert before == std.sys.Fs.read(path)?
+            assert store.transaction { mut e => try e.cancel_file(r, chat, 8) }? == "/fcancel 91"
+            let encoded = std.json.encode(store.engine.state)
+            assert !encoded.contains("synthetic-descriptor") && !encoded.contains("chosen.bin") && !encoded.contains(dir)
+            store.end_receive(r)?
+            r
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let job = opened.engine.file_transfer(chat, 8)?
+            assert job.phase == .Started && job.progress == .Some(FileProgress { transferred: 12, total: 33 })
+            let .Some(d) = job.descriptor else { fail LocalError.InvalidStore }
+            assert job.cancel_pending && d.part == 3 && d.descriptor_id == 2
+            assert (try opened.receive_into(r, chat, 8, .Approve, destination, .None)) is .Err(.AlreadyExists)
+            let result = transfer_frame("rcvFileCancelled", RECEIVE_META)
+            let stale = opened.transaction { mut e => try e.observe_file(prior, chat, 8, .CancelResult, result) } catch {
+                LocalError.InvalidReceiver => false
+                _ => ?
+            }
+            assert !stale
+            assert opened.transaction { mut e => try e.observe_file(r, chat, 8, .CancelResult, result) }?
+            let _ = opened.transaction { mut e => try e.delete_item(chat, 8) }?
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let final_store = LocalStore.open(dir, 77, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+            assert final_store.engine.file_jobs(chat)?.is_empty()
+            let a = file_access(chat)
+            let p = final_store.engine.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+            assert (try final_store.apply_attachments(a, p, file_batch())) is .Err(.AlreadyExists)
+        }
+        close_clean(move final_store)?
+    }
+}
+
+test "schema five needs explicit migration and schema six rejects damaged or misplaced journal records" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(77)
+        let chat = text_chat(client_fixture(mut e)?)
+        let batch = e.prepare_text(chat, ["temporary"])?
+        let _ = e.apply_text(batch, item_batch(timed_entry(text_entry(9, "temporary"))))?
+        let old = e.state.clone()
+        old.version = 5
+        let legacy = before_file_journal(std.json.encode(old))
+        assert !legacy.contains("retired_files") && legacy.contains("timer")
+        publish_snapshot(path, 77, key.expose_bytes(), legacy)?
+        assert cannot_open(dir, 77, key, .Existing)? == LocalError.MigrationRequired
+        let migrated = LocalStore.open(dir, 77, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let current = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.file_jobs(current)?.is_empty()
+            assert migrated.engine.item(current, 9)? == e.item(chat, 9)?
+        }
+        close_clean(move migrated)?
+        let _ = sample_send(mut e, chat)?
+        let encoded = std.json.encode(e.state)
+        for damaged in [
+            encoded.replace("\"version\":$LOCAL_SCHEMA", r#""version":5"#),
+            encoded.replace(r#""retired_files":[]"#, r#""retired_files":[91]"#),
+            encoded.replace(r#""file_id":91"#, r#""file_id":-1"#),
+            encoded.replace(r#""files":"#, r#""absent":"#),
+            encoded.replace(r#""progress":null"#, r#""progress":{"transferred":1,"total":2}"#),
+            encoded.replace(r#""cancel_pending":"#, r#""unknown":"#),
+            encoded.replace("demo.bin", "../demo.bin")
+        ] {
+            assert damaged != encoded
+            publish_snapshot(path, 77, key.expose_bytes(), damaged)?
+            assert cannot_open(dir, 77, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}

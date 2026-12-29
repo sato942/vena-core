@@ -1,0 +1,118 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum MemberContactPhase { Pending, Accepted, NeedsRefresh }
+
+@derive(Eq)
+pub struct MemberContactAttempt {
+    priv lease: Receiver
+    priv contact_id: i64
+    priv group: i64
+    priv member: i64
+    priv revision: u64
+    priv authority: RosterAuthority
+    priv phase: MemberContactPhase
+    priv tracked: Option<PendingMemberContact> = .None
+}
+
+pub fn MemberContactAttempt.command(attempt: MemberContactAttempt, client: ClientDispatch, engine: LocalEngine, roster: GroupRoster) -> str fails { LocalError } {
+    let _ = member_contact_index(client, engine, attempt)?
+    if check_roster(roster, engine)? != attempt.group { fail .Unauthorized }
+    if attempt.revision != roster.revision { fail .StaleSession }
+    let m = participant(roster, attempt.member)?
+    if m.state != .Current || m.role == .Relay { fail .Unauthorized }
+    "/_accept member contact @${attempt.contact_id}"
+}
+
+/// The caller supplies an independently established invitation mapping.
+/// Never infer a contact ID from a group member ID or display name.
+pub fn ClientDispatch.begin_member_contact(mut client: ClientDispatch, engine: LocalEngine, roster: GroupRoster, member_id: i64, contact_id: i64) -> MemberContactAttempt fails { LocalError } {
+    let attempt = member_attempt(client, engine, roster, member_id, contact_id, false)?
+    client.member_contacts.push(attempt.clone())
+    attempt
+}
+
+priv fn member_attempt(client: ClientDispatch, engine: LocalEngine, roster: GroupRoster, member_id: i64,
+    contact_id: i64, tracked: bool) -> MemberContactAttempt fails { LocalError } {
+    check_dispatch(client, engine)?
+    if client.lease.session != roster.chat.session { fail .StaleSession }
+    let group = check_roster(roster, engine)?
+    if roster.channel { fail .Unsupported }
+    let m = participant(roster, member_id)?
+    if m.state != .Current || m.role == .Relay { fail .Unauthorized }
+    let authority = roster_authority(engine, roster.chat)?
+    if authority.revision != 0 {
+        let row = engine.saved_member(roster.chat, member_id)?
+        if row.blocked { fail .Unauthorized }
+        if row.contact_id is .Some(id) && id != contact_id { fail .Unauthorized }
+    }
+    // The trusted, lease-only path cannot bypass a durable reservation.
+    if !tracked { check_untracked_contact(engine, client.lease.session, group, member_id, contact_id)? }
+    let _ = locate_chat(engine, LocalChat { session: client.lease.session, target: .Direct(contact_id) })?
+    for prior in client.member_contacts {
+        if prior.contact_id == contact_id || (prior.group == group && prior.member == member_id) { fail .AlreadyExists }
+    }
+    if client.member_contacts.len() >= 256 { fail .LimitExceeded }
+    MemberContactAttempt { lease: client.lease, group, member: member_id, contact_id,
+        revision: roster.revision, authority, phase: .Pending }
+}
+
+priv fn check_untracked_contact(engine: LocalEngine, session: HistorySession, group: i64, member_id: i64,
+    contact_id: i64) fails { LocalError } {
+    for chat in engine.state.chats {
+        if chat.user_id != session.user_id { continue }
+        let .Some(saved) = chat.roster else { continue }
+        for entry in saved.member_chats {
+            if (entry.group_id == group && entry.member_id == member_id) ||
+                (entry.direct is .Some(link) && link.contact_id == contact_id) { fail .AlreadyExists }
+        }
+    }
+}
+
+priv fn member_contact_index(client: ClientDispatch, engine: LocalEngine, attempt: MemberContactAttempt) -> u64 fails { LocalError } {
+    check_dispatch(client, engine)?
+    if client.lease != attempt.lease { fail .InvalidReceiver }
+    for i in 0..client.member_contacts.len() {
+        if client.member_contacts[i] == attempt {
+            if attempt.tracked is .Some(pending) { let _ = pending.command(engine)? }
+            else { check_untracked_contact(engine, attempt.lease.session, attempt.group, attempt.member, attempt.contact_id)? }
+            let _ = locate_chat(engine, LocalChat { session: attempt.lease.session, target: .Direct(attempt.contact_id) })?
+            let group = LocalChat { session: attempt.lease.session, target: .Group(attempt.group) }
+            if attempt.authority != roster_authority(engine, group)? { fail .StaleSession }
+            return i
+        }
+    }
+    fail .UnknownItem
+}
+
+/// On connection failure the pinned core emits a direct chat-info update.
+/// Retain uncertainty about whether the connection started. Do not retry it.
+pub fn ClientDispatch.member_contact_update(mut client: ClientDispatch, engine: LocalEngine, attempt: MemberContactAttempt, event: str) -> std.json.Value fails { LocalError } {
+    let index = member_contact_index(client, engine, attempt)?
+    if client.paused { fail .PendingWork }
+    let doc = client_document(event) catch { _ => fail .InvalidItem }
+    let result = scoped_result(doc.root(), attempt.lease.session, "chatInfoUpdated")?
+    if doc.root().len() != 1 || result.len() != 3 { fail .InvalidItem }
+    metadata_user(engine, attempt.lease.session, result)?
+    let .Some(info) = result.get("chatInfo") else { fail .InvalidItem }
+    let target = decode_target(info, attempt.lease.session.user_id) catch { _ => fail .InvalidItem }
+    if target != .Direct(attempt.contact_id) { fail .Unauthorized }
+    client.member_contacts[index].phase = .NeedsRefresh
+    info.to_value()
+}
+
+/// The raw helper returns the contact only. A repeated acceptance cannot
+/// complete the same pending attempt twice.
+pub fn ClientDispatch.member_contact_accepted(mut client: ClientDispatch, engine: LocalEngine, attempt: MemberContactAttempt, response: str) -> std.json.Value fails { LocalError } {
+    if attempt.tracked is .Some(_) { fail .InvalidRequest }
+    let index = member_contact_index(client, engine, attempt)?
+    let doc = client_document(response) catch { _ => fail .InvalidItem }
+    let result = scoped_result(doc.root(), attempt.lease.session, "memberContactAccepted")?
+    if doc.root().len() != 1 || result.len() != 3 { fail .InvalidItem }
+    metadata_user(engine, attempt.lease.session, result)?
+    let .Some(contact) = result.get("contact") else { fail .InvalidItem }
+    let id = number(contact, "contactId") catch { _ => fail .InvalidItem }
+    if id != attempt.contact_id { fail .Unauthorized }
+    client.member_contacts[index].phase = .Accepted
+    contact.to_value()
+}

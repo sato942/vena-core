@@ -1,0 +1,85 @@
+namespace vena_core
+
+/// One key in ComposedMessage.mentions. The ID names a membership in
+/// the chosen group. The label is the visible name without @ or quotes.
+@derive(Eq)
+pub struct GroupMention {
+    pub label: str
+    pub member_id: i64
+}
+
+priv const MAX_SEND_MENTIONS: u64 = 3
+
+priv fn raw_mentions(entry: std.json.DocNode) -> Vec<GroupMention> fails { LocalError } {
+    let .Some(map) = entry.get("mentions") else { fail .InvalidRequest }
+    if !map.is_object() { fail .InvalidRequest }
+    if map.len() > MAX_SEND_MENTIONS { fail .LimitExceeded }
+    let fields = map.fields()
+    let out: Vec<GroupMention> = []
+    while fields.next(map) is .Some(field) {
+        let .Some(member_id) = field.value.as_i64() else { fail .InvalidRequest }
+        out.push(GroupMention { label: field.key_str(), member_id })
+    }
+    out
+}
+
+priv fn put_mentions(mut out: std.bytes.Bytes, mentions: Vec<GroupMention>) fails { LocalError } {
+    if mentions.len() > MAX_SEND_MENTIONS { fail .LimitExceeded }
+    let options = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str(r#", "mentions": {"#)
+    for i in 0..mentions.len() {
+        let m = mentions[i]
+        if m.member_id < 0 { fail .InvalidRequest }
+        check_mention_label(m.label)?
+        for j in 0..i {
+            if mentions[j].label == m.label || mentions[j].member_id == m.member_id { fail .InvalidRequest }
+        }
+        if i != 0 { out.push_str(", ") }
+        std.json.push_str_with(mut out, m.label, options)
+        out.push_str(": ")
+        out.push_i64(m.member_id)
+    }
+    out.push_str("}")
+}
+
+// The label is not a lookup key for the roster. Multiple members can
+// have the same name. Bind the selected ID to its stable token instead.
+priv fn review_send_mentions(engine: LocalEngine, chat: LocalChat, caption: str, body: str,
+    mentions: Vec<GroupMention>) -> Option<ForwardMentions> fails { LocalError } {
+    if mentions.is_empty() { return literal_mentions(chat, body) }
+    if !(chat.target is .Group(_)) { fail .Unsupported }
+    // The pending batch separately checks permission to post as the
+    // selected sender. Review mention targets under the same visibility.
+    group_read_authority(engine, chat)?
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let keys: Vec<MentionKey> = []
+    for m in mentions {
+        let member = if m.member_id == actor.member_id { actor.member_fingerprint.clone() }
+        else {
+            let peer = engine.saved_member(chat, m.member_id)?
+            if peer.blocked || peer.role == .Relay || member_state(peer.status) != .Current { fail .Unauthorized }
+            peer.fingerprint.clone()
+        }
+        let _ = mention_profile_name(engine, chat, m.member_id)?
+        for key in keys { if key.member == member { fail .InvalidRequest } }
+        keys.push(MentionKey { label: m.label.clone(), member })
+    }
+    let _ = visible_mentions(caption, keys)?
+    let source = mention_digest(body, move keys)
+    .Some(ForwardMentions { source: source.clone(), retained: .Some(move source) })
+}
+
+// Validate the returned formatted parts and group references independently
+// of the request. Both ordered matching passes compare the resulting proof.
+priv fn bind_sent_mentions(engine: LocalEngine, entry: ClientItem, mut row: LocalItem) fails { LocalError } {
+    if !(entry.chat.target is .Group(_)) { return }
+    let .Some(map) = entry.item.record.get_view("mentions") else { fail .InvalidItem }
+    if map.len() == 0 { return }
+    if row.direction != .GroupSent || row.forwarded is .Some(_) { fail .InvalidItem }
+    let doc = direct_document(entry.item.record.encode())?
+    let .Some(plan) = mention_plan(engine, entry.chat, row, doc.root(), .Observe)? else { fail .InvalidItem }
+    if plan.unresolved { fail .InvalidItem }
+    row.forward_mentions = .Some(ForwardMentions { source: plan.source.clone(), retained: .Some(plan.source.clone()) })
+    // The caller validates the complete row after binding its sender.
+}

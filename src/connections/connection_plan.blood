@@ -1,0 +1,207 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum PlanResolveMode { AllGroups, Unknown, Never }
+
+@derive(Copy, Eq)
+pub enum PlanKind { Invitation, ContactAddress, GroupLink }
+
+@derive(Copy, Eq)
+pub enum PlanState {
+    Ok
+    OwnLink
+    Connecting
+    ConfirmReconnect
+    Prohibited
+    Known
+    ViaAddress
+    NoRelays
+    UpdateRequired
+}
+
+@derive(Eq, std.Json)
+pub struct ConnectionLink {
+    pub full: str
+    pub short: Option<str> = .None
+}
+
+/// These are the supplied core's observations. They never verify a link owner,
+/// grant a chat, initiate a reconnect or establish a network connection.
+pub struct ObservedPlan {
+    pub session: HistorySession
+    pub link: ConnectionLink
+    pub kind: PlanKind
+    pub state: PlanState
+    pub target: Option<ChatRef>
+    pub group_updated: Option<bool>
+    pub owner_report: Option<OwnerReport>
+    pub link_badge: Option<LinkBadge>
+    pub details: std.json.Value
+}
+
+pub enum PlanResult {
+    Observed { plan: ObservedPlan }
+    PlanError { kind: HistoryErrorKind }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+pub struct PendingConnectionPlan {
+    priv session: HistorySession
+    priv users: UserRead
+    priv target: str
+    priv mode: PlanResolveMode
+    priv signature: Option<PlanSignature> = .None
+}
+
+priv fn check_full_link(text: str) fails { LocalError } {
+    check_link_token(text)?
+    if !(text.starts_with("simplex:/") || text.starts_with("https://")) { fail .InvalidRequest }
+    if text == "simplex:/" || text == "https://" { fail .InvalidRequest }
+}
+
+priv fn plan_link(node: std.json.DocNode) -> ConnectionLink fails { LocalError } {
+    let full = contact_string(node, "connFullLink")?
+    check_full_link(full) catch { _ => fail .InvalidItem }
+    let short: Option<str> = .None
+    if node.get("connShortLink") is .Some(_) {
+        let token = contact_string(node, "connShortLink")?
+        check_link_token(token) catch { _ => fail .InvalidItem }
+        short = .Some(token)
+    }
+    ConnectionLink { full, short }
+}
+
+pub fn LocalEngine.prepare_connection_plan(engine: LocalEngine, session: HistorySession, target: str, mode: PlanResolveMode) -> PendingConnectionPlan fails { LocalError } {
+    check_running(engine, session)?
+    check_link_token(target)?
+    PendingConnectionPlan { session, users: engine.prepare_user_read()?, target: target.clone(), mode }
+}
+
+pub fn PendingConnectionPlan.command(pending: PendingConnectionPlan, engine: LocalEngine) -> str fails { LocalError } {
+    check_running(engine, pending.session)?
+    check_user_read(engine, pending.users)?
+    let option = match pending.mode {
+        .AllGroups => " resolve=allGroups"
+        .Never => " resolve=never"
+        .Unknown => ""
+    }
+    let command = "/_connect plan ${pending.session.user_id} ${pending.target}$option"
+    if pending.signature is .Some(signature) { command.push(" sig=${signature.fields}") }
+    if command.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    command
+}
+
+priv fn plan_state(kind: PlanKind, node: std.json.DocNode) -> PlanState fails { LocalError } {
+    match contact_string(node, "type")? {
+        "ok" => .Ok
+        "ownLink" => .OwnLink
+        "known" => .Known
+        "connecting" => if kind == .Invitation { .Connecting } else { fail .InvalidItem }
+        "connectingConfirmReconnect" => if kind != .Invitation { .ConfirmReconnect } else { fail .InvalidItem }
+        "connectingProhibit" => if kind != .Invitation { .Prohibited } else { fail .InvalidItem }
+        "contactViaAddress" => if kind == .ContactAddress { .ViaAddress } else { fail .InvalidItem }
+        "noRelays" => if kind == .GroupLink { .NoRelays } else { fail .InvalidItem }
+        "updateRequired" => if kind == .GroupLink { .UpdateRequired } else { fail .InvalidItem }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn plan_target(kind: PlanKind, state: PlanState, node: std.json.DocNode) -> Option<ChatRef> fails { LocalError } {
+    let key = ""
+    if kind == .GroupLink {
+        if state == .OwnLink || state == .Known { key = "groupInfo" }
+        if state == .Prohibited { key = "groupInfo_" }
+    } else {
+        if state == .Known || state == .Prohibited || state == .ViaAddress { key = "contact" }
+        if state == .Connecting { key = "contact_" }
+    }
+    for field in ["contact", "contact_", "groupInfo", "groupInfo_"] {
+        if field != key && node.get(field) is .Some(_) { fail .InvalidItem }
+    }
+    if key.is_empty() { return .None }
+    let .Some(entity) = node.get(key) else {
+        if key == "contact_" || key == "groupInfo_" { return .None }
+        fail .InvalidItem
+    }
+    if kind == .GroupLink { return .Some(.Group(contact_id_field(entity, "groupId")?)) }
+    .Some(.Direct(contact_id_field(entity, "contactId")?))
+}
+
+/// Full and short links must match literally. Use decode_name_plan for a
+/// reported name association, which cannot authorize a prepared chat.
+pub fn LocalEngine.decode_connection_plan(engine: LocalEngine, pending: PendingConnectionPlan, envelope: str) -> PlanResult fails { LocalError } {
+    check_running(engine, pending.session)?
+    check_user_read(engine, pending.users)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), pending.session, "connectionPlan") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, pending.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, pending.session, result)?
+    only_fields(result, ["type", "user", "connLink", "connectionPlan"])?
+    let .Some(link_node) = result.get("connLink") else { fail .InvalidItem }
+    only_fields(link_node, ["connFullLink", "connShortLink"])?
+    let link = plan_link(link_node)?
+    if link.full != pending.target && link.short != .Some(pending.target.clone()) { fail .InvalidItem }
+    if (try name_target(pending.target)) is .Ok(_) { fail .InvalidItem }
+    observed_plan(pending, move link, result)?
+}
+
+priv fn observed_plan(pending: PendingConnectionPlan, move link: ConnectionLink, result: std.json.DocNode)
+    -> PlanResult fails { LocalError } {
+    let .Some(plan) = result.get("connectionPlan") else { fail .InvalidItem }
+    if !plan.is_object() || plan.len() != 2 { fail .InvalidItem }
+    let kind: PlanKind = match contact_string(plan, "type")? {
+        "invitationLink" => .Invitation
+        "contactAddress" => .ContactAddress
+        "groupLink" => .GroupLink
+        "error" => {
+            let .Some(error) = plan.get("chatError") else { fail .InvalidItem }
+            let family = error_kind(error) catch { _ => fail .InvalidItem }
+            return .PlanError(family)
+        }
+        _ => fail .Unsupported
+    }
+    let key = match kind {
+        .Invitation => "invitationLinkPlan"
+        .ContactAddress => "contactAddressPlan"
+        .GroupLink => "groupLinkPlan"
+    }
+    let .Some(details) = plan.get(key) else { fail .InvalidItem }
+    let state = plan_state(kind, details)?
+    let target = plan_target(kind, state, details)?
+    check_plan_fields(kind, state, details)?
+    let group_updated: Option<bool> = .None
+    if kind == .GroupLink && state == .Known {
+        group_updated = .Some(contact_flag(details, "groupUpdated")?)
+    }
+    let owner_report = plan_owner_report(pending, kind, state, link, details)?
+    let link_badge = contact_link_badge(details, link)?
+    .Observed(ObservedPlan {
+        session: pending.session, link, kind, state, target, group_updated, owner_report, link_badge, details: details.to_value()
+    })
+}
+
+priv fn check_plan_fields(kind: PlanKind, state: PlanState, details: std.json.DocNode) fails { LocalError } {
+    match state {
+        .Ok => if kind == .GroupLink {
+            only_fields(details, ["type", "groupSLinkInfo_", "groupSLinkData_", "ownerVerification"])?
+        } else { only_fields(details, ["type", "contactSLinkData_", "ownerVerification"])? }
+        .OwnLink => if kind == .GroupLink { only_fields(details, ["type", "groupInfo"])? }
+            else { only_fields(details, ["type"])? }
+        .Known => if kind == .GroupLink {
+            only_fields(details, ["type", "groupInfo", "groupUpdated", "linkOwners", "ownerVerification"])?
+        } else { only_fields(details, ["type", "contact"])? }
+        .Prohibited => if kind == .GroupLink { only_fields(details, ["type", "groupInfo_"])? }
+            else { only_fields(details, ["type", "contact"])? }
+        .ViaAddress => only_fields(details, ["type", "contact"])?
+        .Connecting => only_fields(details, ["type", "contact_"])?
+        .ConfirmReconnect => only_fields(details, ["type"])?
+        .NoRelays | .UpdateRequired => only_fields(details, ["type", "groupSLinkData_"])?
+    }
+}

@@ -1,0 +1,71 @@
+namespace vena_core
+
+test "dispatch publication cuts never run a handler, expire a waiter or enqueue before the file state commits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let material = std.sys.Random.bytes(32)?
+        let key = std.crypto.Secret.new(move material)
+        defer std.crypto.Secret.wipe(move key)
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 23, key, .Create)?
+                let old = {
+                    errdefer LocalStore.release(move store)
+                    let client = store.transaction { mut e => try routed_fixture(mut e) }?
+                    let r = client.receiver()
+                    let chat = text_chat(r.session)
+                    let _ = store.transaction { mut e => try sample_send(mut e, chat) }?
+                    let sub = client.subscribe(store.engine, .None, 1)?
+                    client.register(Handler { id: 1, route: .Event("sndFileCompleteXFTP") })?
+                    let ticket = client.wait_for(store.engine, .Connection, 5)?
+                    client.accepted(store.engine, ticket, 2)?
+                    let input = delivery_input(r, send_complete(), 7)
+                    let calls: u64 = 0
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.receive_event(mut client, input, { _, _ =>
+                        calls += 1
+                        .Continue
+                    })
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.receive_event(mut client, input, { _, _ => .Continue })) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    assert calls == 0 && client.next_delivery(store.engine, sub)? is .None
+                    assert client.clock == 2 && client.cancel(ticket)?.accepted
+                    assert store.engine.file_transfer(chat, 8)?.phase == .Stored
+                    let stopped = store.finish_dispatch(mut client)?
+                    assert stopped.discarded_events == 0 && stopped.source == r
+                    r
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 23, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                let session = reopened.transaction { mut e => try startup(mut e) }?
+                let client = reopened.transaction { mut e => try e.start_dispatch(session) }?
+                let chat = text_chat(session)
+                let original = reopened.engine.file_transfer(chat, 8)?.phase
+                assert original == .Stored || original == .Completed
+                let stale = delivery_input(old, send_complete(), 7)
+                assert (try reopened.receive_event(mut client, stale, { _, _ => .Continue })) is .Err(.InvalidReceiver)
+                let sub = client.subscribe(reopened.engine, .None, 1)?
+                client.register(Handler { id: 4, route: .Event("sndFileCompleteXFTP") })?
+                let input = delivery_input(client.receiver(), send_complete(), 8)
+                let result = reopened.receive_event(mut client, input) { _, _ => .Failed }?
+                let .Transfer { changed, .. } = result.event.effect() else { fail LocalError.InvalidItem }
+                assert changed == (original == .Stored) && result.report.failures == 1
+                assert client.next_delivery(reopened.engine, sub)? is .Some(_)
+                assert reopened.engine.file_transfer(chat, 8)?.phase == .Completed
+                let _ = reopened.finish_dispatch(mut client)?
+            }
+        }
+        assert uncertain > 0
+    }
+}

@@ -1,0 +1,160 @@
+namespace vena_core
+
+priv fn group_incoming_result(engine: LocalEngine, chat: LocalChat, root: std.json.DocNode)
+    -> std.json.DocNode from { root } fails { LocalError } {
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    if root.len() != 1 { fail .InvalidItem }
+    let result = direct_result(root, chat.session, "newChatItems") catch { _ => fail .InvalidItem }
+    if result.len() != 3 { fail .InvalidItem }
+    let _ = group_writer_result(engine, chat.session, result)?
+    result
+}
+
+priv fn check_group_incoming(engine: LocalEngine, chat: LocalChat, event: ClientEvent) fails { LocalError } {
+    let doc = direct_document(event.envelope)?
+    let _ = group_incoming_result(engine, chat, doc.root())?
+}
+
+priv fn bind_group_message(engine: LocalEngine, entry: ClientItem, mut row: LocalItem, file: Option<FileTransfer>)
+    fails { LocalError } {
+    let info = direct_document(entry.chat_info.encode())?
+    let doc = direct_document(entry.item.record.encode())?
+    bind_group_record(engine, entry, mut row, file, info.root(), doc.root())?
+}
+
+priv fn bind_group_record(engine: LocalEngine, entry: ClientItem, mut row: LocalItem, file: Option<FileTransfer>,
+    info: std.json.DocNode, record: std.json.DocNode) fails { LocalError } {
+    let chat = entry.chat
+    if !(chat.target is .Group(_)) || !(row.direction is .GroupReceived(_)) { fail .Unauthorized }
+    group_source_info(engine, chat, info)?
+    if record.get("quotedItem") is .Some(_) { fail .Unsupported }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if meta.get("editable") is .Some(value) && value.as_bool() != .Some(false) { fail .InvalidItem }
+    let author = observed_group_author(engine, chat, row, record)?
+    check_received_link(engine, chat, row)?
+    check_received_connection_links(engine, chat, row, record)?
+    if row.link_preview is .Some(_) {
+        check_direct_fields(entry.item, row)?
+        if !reaction_counts(entry.item.record)?.is_empty() { fail .Unsupported }
+    } else { check_stored_item(record, entry.item, row, file)? }
+    if (file is .Some(_) || row.caption_media is .Some(_) || row.link_preview is .Some(_) || !row.text.is_empty()) &&
+        row.shared_msg_id is .Some(_) && row.forwarded is .None {
+        let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+        row.group_edit_origin = .Some(group_edit_identity(group_writer(engine, chat.session)?, chat.target, data, row, file, author)?)
+    }
+    bind_group_mentions(engine, chat, mut row, record)?
+    if row.link_preview is .Some(_) {
+        let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+        row.group_preview_origin = .Some(group_preview_identity(group_writer(engine, chat.session)?, chat.target, data, row, author)?)
+    }
+    validate_local_item(chat.target, row)?
+}
+
+priv fn bind_group_mentions(engine: LocalEngine, chat: LocalChat, mut row: LocalItem, record: std.json.DocNode,
+    require_resolved: bool = false)
+    fails { LocalError } {
+    if mention_plan(engine, chat, row, record, .Observe)? is .Some(plan) {
+        if (row.original_unseen || require_resolved) && plan.unresolved { fail .Unavailable }
+        row.forward_mentions = .Some(ForwardMentions { source: plan.source.clone(), retained: .Some(plan.source.clone()) })
+    } else { row.forward_mentions = literal_mentions(chat, row.text) }
+}
+
+// Pair decoded items with the original record at the same position.
+// Unknown preview content must retain the exact JSON number tokens.
+priv fn incoming_group_rows(engine: LocalEngine, chat: LocalChat, event: ClientEvent, limits: AttachmentLimits)
+    -> Vec<MessageRow> fails { LocalError } {
+    if event.targets != [chat.target] { fail .Unauthorized }
+    let doc = direct_document(event.envelope)?
+    let result = group_incoming_result(engine, chat, doc.root())?
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if !list.is_array() || list.len() != event.items.len() { fail .InvalidItem }
+    let nodes = list.elems()
+    let rows: Vec<MessageRow> = []
+    let reviewed = false
+    for entry in event.items {
+        if entry.chat != chat || !(entry.item.direction is .GroupReceived(_)) { fail .Unauthorized }
+        let .Some(node) = nodes.next(list) else { fail .InvalidItem }
+        let .Some(info) = node.get("chatInfo") else { fail .InvalidItem }
+        let .Some(record) = node.get("chatItem") else { fail .InvalidItem }
+        let message = if entry.message_type == .Some("link") {
+            if !reviewed {
+                let scope = match event.group_previews {
+                    .Ok(saved) => saved
+                    .Err(reason) => fail reason
+                }
+                if scope != group_preview_scope(engine, chat)? { fail .StaleSession }
+                check_size(0, limits)?
+                reviewed = true
+            }
+            if node.len() != 2 { fail .InvalidItem }
+            let preview = incoming_group_preview(entry, record, limits)?
+            MessageRow { row: received_body_without_file(entry, false, .None, .Some(move preview))?, job: .None }
+        } else if record.get("file") is .Some(_) {
+            let (row, job) = project_attachment(entry, false, false, limits, .None)?
+            MessageRow { row: move row, job: .Some(move job) }
+        } else {
+            MessageRow { row: received_body_without_file(entry, false, .None)?, job: .None }
+        }
+        bind_group_record(engine, entry, mut message.row, message.job, info, record)?
+        rows.push(move message)
+    }
+    rows
+}
+
+priv fn incoming_group_body(engine: LocalEngine, entry: ClientItem, unseen: bool, limits: Option<AttachmentLimits>)
+    -> LocalItem fails { LocalError } {
+    let row = received_body_without_file(entry, unseen, limits)?
+    bind_group_message(engine, entry, mut row, .None)?
+    row
+}
+
+// An update can preserve the media content without the original CIFile.
+// Each caller must bind its own author and validate the full item.
+priv fn received_body_without_file(entry: ClientItem, unseen: bool, limits: Option<AttachmentLimits>,
+    preview: Option<ReceivedLinkPreview> = .None)
+    -> LocalItem fails { LocalError } {
+    let item = entry.item
+    if item.record.get_view("file") is .Some(_) { fail .Unsupported }
+    if item.status != "rcvNew" && item.status != "rcvRead" { fail .Unsupported }
+    let kind = MsgContentTag.Text
+    let caption_media: Option<QuoteMedia> = .None
+    if preview is .Some(_) {
+        if entry.message_type != .Some("link") { fail .InvalidItem }
+        kind = .Link
+    } else if entry.message_type != .Some("text") {
+        if !unseen { fail .Unsupported }
+        let allowed = if limits is .Some(input) { input } else { AttachmentLimits { max_bytes: 0 } }
+        check_size(0, allowed)?
+        let doc = direct_document(item.record.encode())?
+        let .Some(content) = doc.root().get("content") else { fail .InvalidItem }
+        let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+        let (tag, preview_hash, duration) = projected_content(message, allowed)?
+        kind = tag
+        caption_media = .Some(QuoteMedia { kind, preview_hash, duration })
+    }
+    let .Some(meta) = item.record.get_view("meta") else { fail .InvalidItem }
+    let .Some(link) = meta.get_view("hasLink") else { fail .InvalidItem }
+    let .Some(has_link) = link.as_bool() else { fail .InvalidItem }
+    let .Some(flag) = meta.get_view("userMention") else { fail .InvalidItem }
+    let .Some(user_mention) = flag.as_bool() else { fail .InvalidItem }
+    LocalItem {
+        item_id: item.item_id, direction: item.direction, text: item.text.clone(), content: .Some(kind), caption_media
+        item_ts: text_micros(item.timestamp)?, created_at: text_micros(nested_label(meta, ["createdAt"])?)?
+        unread: item.status == "rcvNew", user_mention, has_link, link_preview: preview.clone()
+        shared_msg_id: shared_id(meta, "itemSharedMsgId")?, forwarded: direct_attribution(meta)?
+        original_unseen: unseen, edit_revision: if unseen { 1 } else { 0 }
+    }
+}
+
+/// Capture an ordered batch from one ordinary group. The event must be
+/// tied to the current receiver. Recording an invitation never approves it.
+pub fn LocalEngine.record_group_messages(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unsupported }
+    record_message_event(mut engine, chat, event, .Some(limits))?
+}
+
+pub fn LocalStore.record_group_messages(mut store: LocalStore, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_group_messages(chat, event, limits) }?
+}

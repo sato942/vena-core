@@ -1,0 +1,192 @@
+namespace vena_core
+
+/// A forward's original item is an independent read in a second scope.
+/// The stored fingerprint is useful for detecting reuse, never for granting
+/// access. Exclude mutable text, clock activation and reaction state.
+priv fn forward_anchor(engine: LocalEngine, chat: LocalChat, row: LocalItem, file_id: Option<i64>) -> Option<str> fails { LocalError } {
+    if row.forwarded is .Some(prior) {
+        if !(prior is .Unknown) { return row.forward_anchor.clone() }
+    }
+    if chat.target is .Local(_) { return .None }
+    let .Some(shared) = row.shared_msg_id else { return .None }
+    let sent = row.direction is .DirectSent | .GroupSent
+    let scope = "vena/direct"
+    if chat.target is .Group(_) {
+        let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+        let author = group_author(engine, chat, row)?
+        if row.public_post is .Some(post) {
+            scope = "vena/public/${data.created_at}/${file_digest(std.json.encode(post))}"
+        } else {
+            let .Some(token) = author else { fail .Unauthorized }
+            scope = "vena/group/${data.created_at}/$token"
+        }
+    }
+    let prefix = "$scope/${chat.session.user_id}/${chat.target.command_arg()}/${row.item_id}/${row.created_at}/${row.item_ts}/$sent/"
+    // Local maintenance can release an item ID. Transfer IDs remain
+    // retired for this profile, even when a copy is only a caption.
+    // Direct edits can convert between text and a link. Both keep the
+    // same message identity. Check the observed body separately.
+    if row.content != .Some(.Text) && row.link_preview is .None {
+        let .Some(id) = file_id else { return .None }
+        return .Some(file_digest("vena/media/$id/$prefix$shared"))
+    }
+    .Some(file_digest("$prefix$shared"))
+}
+
+priv struct ForwardRead {
+    item: PendingItemInfo
+    job: Option<FileTransfer>
+    revision: u64
+    group: Option<MetadataRead> = .None
+}
+
+pub struct PendingForwardInfo {
+    priv copy: ForwardRead
+    priv original: ForwardRead
+    priv users: UserRead
+    priv raw_owner: Option<Receiver> = .None
+    priv history: Option<ForwardHistory> = .None
+}
+
+@derive(Eq)
+pub enum ForwardItemInfo {
+    Details { original: LocalItem, newest_first: Vec<DirectTextVersion> }
+    Media { original: LocalItem, copy: LocalItem, server_count: u64 }
+    Group { original: LocalItem, copy: GroupItemDetails }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn review_forward_read(engine: LocalEngine, chat: LocalChat, id: i64, now_us: i64) -> ForwardRead fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let group: Option<MetadataRead> = .None
+    if chat.target is .Group(_) { group = .Some(group_read_review(engine, chat)?) }
+    let row = engine.item(chat, id)?
+    if group is .Some(_) { let _ = group_author(engine, chat, row)? }
+    let job: Option<FileTransfer> = .None
+    let link = row.link_preview is .Some(_)
+    if link && group is .Some(_) {
+        if row.direction != .GroupSent || row.forwarded is .None { fail .Unsupported }
+        validate_group_preview(chat.target, row)?
+        check_group_copy_origin(engine, chat, row)?
+    } else if row.content == .Some(.Text) || link {
+        forward_source_ok(row, now_us)?
+        let _ = version_count(row)?
+    } else {
+        if row.deleted_at is .Some(_) { fail .InvalidItem }
+        if row.timer is .Some(timer) && timer.delete_at is .Some(deadline) && deadline <= now_us { fail .Unauthorized }
+        if row.caption_media is .None && !(row.forward_media is .Some(.Preview(_))) {
+            let file = engine.file_transfer(chat, id) catch { _ => fail .Unsupported }
+            validate_transfer(file, row)?
+            if file.cancel_pending || file.phase == .Requested { fail .PendingWork }
+            job = .Some(move file)
+        }
+    }
+    ForwardRead {
+        item: PendingItemInfo { chat, reviewed: move row, link_versions: link }, job, group, revision: metadata_revision(engine.state.chats[i])
+    }
+}
+
+pub fn LocalEngine.prepare_forward_info(engine: LocalEngine, destination: LocalChat, item_id: i64,
+    source: LocalChat, now_us: i64) -> PendingForwardInfo fails { LocalError } {
+    let _ = forward_chats(engine, source, destination)?
+    if !(source.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    let copy = review_forward_read(engine, destination, item_id, now_us)?
+    let .Some(attribution) = copy.item.reviewed.forwarded else { fail .InvalidRequest }
+    let (target, original_id, sent) = match attribution {
+        .Contact { contact_id, item_id: id, sent: outgoing, .. } => (ChatRef.Direct(contact_id), id, outgoing)
+        .Group { group_id, item_id: id, sent: outgoing, .. } => (ChatRef.Group(group_id), id, outgoing)
+        .PublicGroup { group_id, item_id: id, sent: outgoing, .. } => (ChatRef.Group(group_id), id, outgoing)
+        .Unknown | .GroupLink(_) | .GroupName(_) | .GroupReference { .. } => fail .Unsupported
+    }
+    if source.target != target || copy.item.reviewed.forward_anchor is .None { fail .Unauthorized }
+    let original = review_forward_read(engine, source, original_id, now_us)?
+    let row = original.item.reviewed
+    if row.forwarded is .Some(prior) && !(prior is .Unknown) { fail .Unauthorized }
+    if attribution is .Group { member_fingerprint, shared_fingerprint, .. } {
+        if row.public_post is .Some(_) || group_author(engine, source, row)? != .Some(member_fingerprint.clone()) ||
+            shared_fingerprint != group_shared_fingerprint(row.shared_msg_id) { fail .Unauthorized }
+    }
+    if attribution is .PublicGroup { member_fingerprint, shared_fingerprint, kind, .. } {
+        let .Some(post) = row.public_post else { fail .Unauthorized }
+        if kind != .Some(post.kind) || member_fingerprint != group_author(engine, source, row)? ||
+            shared_fingerprint != group_shared_fingerprint(row.shared_msg_id) { fail .Unauthorized }
+    }
+    let file_id: Option<i64> = if original.job is .Some(file) { .Some(file.file_id) } else { .None }
+    if (row.direction is .DirectSent | .GroupSent) != sent ||
+        forward_anchor(engine, source, row, file_id)? != copy.item.reviewed.forward_anchor { fail .Unauthorized }
+    let history: Option<ForwardHistory> = .None
+    if copy.item.link_versions || original.item.link_versions {
+        let saved = copy.item.reviewed
+        if !(source.target is .Direct(_)) || !(destination.target is .Direct(_) | .Group(_)) ||
+            saved.public_post is .Some(_) { fail .Unsupported }
+        let stored = engine.state.chats[locate_chat(engine, source)?]
+        if (saved.text != row.text || saved.link_preview != row.link_preview) &&
+            !earlier_edit_body(stored, row.item_id, saved.text, saved.link_preview) { fail .Unauthorized }
+        history = .Some(forward_history(engine, source, destination))
+        if copy.group is .None { check_forward_contact(engine, copy.item)? }
+        check_forward_contact(engine, original.item)?
+    } else { check_forward_media_pair(engine, copy, original)? }
+    PendingForwardInfo { copy, original, users: engine.prepare_user_read()?, history }
+}
+
+priv fn check_forward_contact(engine: LocalEngine, item: PendingItemInfo) fails { LocalError } {
+    let stored = engine.state.chats[locate_chat(engine, item.chat)?]
+    if stored.metadata is .Some(data) {
+        let .Direct(contact) = data.subject else { fail .Unauthorized }
+        if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+    }
+    if item.reviewed.shared_msg_id is .Some(_) { check_direct_shared(stored, item.reviewed)? }
+    if find_transfer(stored, item.reviewed.item_id) is .Some(_) { fail .InvalidItem }
+}
+
+priv fn check_group_copy_origin(engine: LocalEngine, chat: LocalChat, row: LocalItem) fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let origin = group_preview_identity(group_writer(engine, chat.session)?, chat.target, data, row, .None)?
+    if row.group_preview_origin != .Some(origin) { fail .StaleSession }
+}
+
+priv fn check_forward_read(engine: LocalEngine, read: ForwardRead, now_us: i64) fails { LocalError } {
+    let chat = read.item.chat
+    if read.group is .Some(review) { check_group_read(engine, chat, review)? }
+    check_info_request(engine, read.item)?
+    if metadata_revision(engine.state.chats[locate_chat(engine, chat)?]) != read.revision { fail .StaleSession }
+    if read.item.reviewed.timer is .Some(timer) && timer.delete_at is .Some(deadline) && deadline <= now_us { fail .Unauthorized }
+    if read.job is .Some(file) && engine.file_transfer(chat, file.item_id)? != file { fail .StaleSession }
+}
+
+priv fn check_forward_info(engine: LocalEngine, pending: PendingForwardInfo, now_us: i64) fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    check_user_read(engine, pending.users)?
+    check_forward_read(engine, pending.copy, now_us)?
+    check_forward_read(engine, pending.original, now_us)?
+    if pending.history is .Some(old) {
+        if old != forward_history(engine, pending.original.item.chat, pending.copy.item.chat) { fail .StaleSession }
+        if pending.copy.group is .None { check_forward_contact(engine, pending.copy.item)? }
+        check_forward_contact(engine, pending.original.item)?
+    }
+}
+
+pub fn PendingForwardInfo.command(pending: PendingForwardInfo, engine: LocalEngine, now_us: i64) -> str fails { LocalError } {
+    check_forward_info(engine, pending, now_us)?
+    pending.copy.item.command(engine)?
+}
+
+/// Validate the response in both scopes and return the already authorized
+/// original row. An edited text original can differ from its copy.
+/// Media returns both projections after checking the copy's synthetic
+/// version. Group copies also validate member statuses. Neither a server
+/// count nor a supplied status establishes a route or peer receipt.
+pub fn LocalEngine.decode_forward_info(engine: LocalEngine, pending: PendingForwardInfo, now_us: i64,
+    envelope: str) -> ForwardItemInfo fails { LocalError } {
+    check_forward_info(engine, pending, now_us)?
+    if pending.original.job is .Some(_) || pending.copy.group is .Some(_) {
+        return decode_forward_media_info(engine, pending, envelope)?
+    }
+    let source = pending.original.item.clone()
+    match decode_versions(engine, pending.copy.item, envelope, .Some(source))? {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Versions(newest_first) => .Details { original: pending.original.item.reviewed.clone(), newest_first }
+    }
+}

@@ -1,0 +1,152 @@
+namespace vena_core
+
+pub const MAX_SUBSCRIBERS: u64 = 32
+pub const MAX_BUFFERED_EVENTS: u64 = 128
+pub const MAX_BUFFERED_EVENT_BYTES: u64 = 4194304
+
+@derive(Copy, Eq)
+pub struct Subscription {
+    priv owner: Receiver
+    priv serial: u64
+}
+
+priv struct Subscriber {
+    ticket: Subscription
+    tag: Option<str>
+    capacity: u64
+    pending: u64 = 0
+}
+
+priv struct BufferedEvent {
+    event: ClientEvent
+    readers: Vec<u64>
+}
+
+priv fn interested(reader: Subscriber, tag: str) -> bool {
+    if reader.tag is .Some(name) { return name == tag }
+    true
+}
+
+/// A missing tag observes every supported delivery. Subscriber cursors
+/// share one retained event per input, including waiter-owned messages.
+pub fn ClientDispatch.subscribe(mut client: ClientDispatch, engine: LocalEngine, tag: Option<str>, capacity: u64)
+    -> Subscription fails { LocalError } {
+    check_dispatch(client, engine)?
+    if capacity == 0 || capacity > MAX_BUFFERED_EVENTS { fail .InvalidRequest }
+    if client.subscribers.len() >= MAX_SUBSCRIBERS { fail .LimitExceeded }
+    if tag is .Some(name) {
+        if name.is_empty() || name.len() > 256 { fail .InvalidRequest }
+        let _ = event_fields(name) catch { _ => fail .Unsupported }
+    }
+    client.serial = next_epoch(client.serial)?
+    let ticket = Subscription { owner: client.lease, serial: client.serial }
+    client.subscribers.push(Subscriber { ticket, tag: tag.clone(), capacity })
+    ticket
+}
+
+priv fn check_capacity(client: ClientDispatch, tag: str, bytes: u64) fails { LocalError } {
+    let matched = false
+    for reader in client.subscribers {
+        if !interested(reader, tag) { continue }
+        if reader.pending >= reader.capacity { fail .PendingWork }
+        matched = true
+    }
+    if matched && (client.buffer.len() >= MAX_BUFFERED_EVENTS ||
+        bytes > MAX_BUFFERED_EVENT_BYTES - client.buffered_bytes) { fail .PendingWork }
+}
+
+priv fn enqueue_delivery(mut client: ClientDispatch, event: ClientEvent) {
+    let readers: Vec<u64> = []
+    for reader in mut client.subscribers {
+        if !interested(reader, event.tag) { continue }
+        reader.pending += 1
+        readers.push(reader.ticket.serial)
+    }
+    if readers.is_empty() { return }
+    client.buffered_bytes += event.envelope.len()
+    let saved = event.clone()
+    saved.delivered = true
+    client.buffer.push(BufferedEvent { event: move saved, readers })
+}
+
+priv fn subscriber_index(client: ClientDispatch, ticket: Subscription) -> u64 fails { LocalError } {
+    if ticket.owner != client.lease { fail .InvalidReceiver }
+    for i in 0..client.subscribers.len() {
+        if client.subscribers[i].ticket == ticket { return i }
+    }
+    fail .UnknownItem
+}
+
+priv fn release_event(mut client: ClientDispatch, i: u64, reader: u64) fails { LocalError } {
+    for j in 0..client.buffer[i].readers.len() {
+        if client.buffer[i].readers[j] == reader {
+            let _ = client.buffer[i].readers.remove(j) catch { _ => fail .UnknownItem }
+            if client.buffer[i].readers.is_empty() {
+                let done = client.buffer.remove(i) catch { _ => fail .UnknownItem }
+                client.buffered_bytes -= done.event.envelope.len()
+            }
+            return
+        }
+    }
+    fail .UnknownItem
+}
+
+/// Draining existing deliveries is allowed during a pause. A revoked chat
+/// blocks the entire event. Cancel this subscriber to discard its backlog.
+pub fn ClientDispatch.next_delivery(mut client: ClientDispatch, engine: LocalEngine, ticket: Subscription)
+    -> Option<ClientEvent> fails { LocalError } {
+    check_dispatch(client, engine)?
+    let index = subscriber_index(client, ticket)?
+    for i in 0..client.buffer.len() {
+        if !client.buffer[i].readers.contains(ticket.serial) { continue }
+        check_event_access(engine, client.buffer[i].event)?
+        let event = client.buffer[i].event.clone()
+        release_event(mut client, i, ticket.serial)?
+        client.subscribers[index].pending -= 1
+        return .Some(move event)
+    }
+    .None
+}
+
+pub fn ClientDispatch.unsubscribe(mut client: ClientDispatch, ticket: Subscription) -> u64 fails { LocalError } {
+    let index = subscriber_index(client, ticket)?
+    let reader = client.subscribers.remove(index) catch { _ => fail .UnknownItem }
+    let i = client.buffer.len()
+    while i > 0 {
+        i -= 1
+        if client.buffer[i].readers.contains(ticket.serial) { release_event(mut client, i, ticket.serial)? }
+    }
+    reader.pending
+}
+
+priv fn event_support_epochs(engine: LocalEngine, event: ClientEvent) -> Vec<u64> fails { LocalError } {
+    let epochs: Vec<u64> = []
+    for target in event.targets {
+        if !is_support(target) { continue }
+        let chat = LocalChat { session: event.owner.session, target }
+        if support_index(engine, chat)? is .Some(i) { epochs.push(engine.support[i].revision) }
+        else { epochs.push(0) }
+    }
+    epochs
+}
+
+priv fn check_event_access(engine: LocalEngine, event: ClientEvent) fails { LocalError } {
+    local_scope(engine, event.owner)?
+    if event.has_user() && event.identity != bound_identity(engine, event.owner) { fail .StaleSession }
+    if event.effect is .BusinessRequest(review) { business_scope(engine, review)? }
+    if event.effect is .BusinessLink(review) { business_link_scope(engine, review)? }
+    if event.effect is .GroupInvitation(review) {
+        let _ = review.origin.command(engine)?
+        if review.prior is .None {
+            for saved in engine.state.chats {
+                if saved.user_id == review.target.session.user_id && saved.target == review.target.target && !saved.available {
+                    fail .Unavailable
+                }
+            }
+        }
+    }
+    for target in event.targets {
+        let _ = locate_chat(engine, LocalChat { session: event.owner.session, target })?
+    }
+    if event.support_epochs != event_support_epochs(engine, event)? { fail .StaleSession }
+}

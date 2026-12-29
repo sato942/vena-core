@@ -1,0 +1,144 @@
+namespace vena_core
+
+// Protected state for a direct invitation's sender queue. Only public
+// metadata and sealed key material may be copied by a store transaction.
+@derive(Eq, std.Json)
+priv struct SenderBinding {
+    route: ReceiptRoute
+    invitation_hash: Vec<u8>
+    signing_public: Vec<u8>
+    queue_public: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+priv struct StoredSender {
+    binding: SenderBinding
+    sealed: Vec<u8>
+    secured: bool = false
+}
+
+priv fn validate_stored_sender(sender: StoredSender) fails { LocalError } {
+    let binding = sender.binding
+    let route = binding.route
+    if route.endpoint.fingerprint.len() != 32 || !dns_host(route.endpoint.host) || route.endpoint.port == 0 ||
+        route.queue.is_empty() || route.queue.len() > 255 || binding.invitation_hash.len() != 32 ||
+        binding.signing_public.len() != 32 || binding.queue_public.len() != 32 || sender.sealed.len() != 92 {
+        fail .InvalidStore
+    }
+}
+
+priv fn sender_context(owner: u64, chat: LocalChat, binding: SenderBinding) -> str {
+    // Durable identity intentionally excludes transient session generations.
+    "vena_core/sender/1/$owner/${chat.session.user_id}/${chat.target.command_arg()}/${std.json.encode(binding)}"
+}
+
+priv fn attach_sender(mut engine: LocalEngine, chat: LocalChat, sender: StoredSender) fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .InvalidRoute }
+    if engine.state.chats[i].sender is .Some(_) { fail .AlreadyExists }
+    validate_stored_sender(sender)?
+    engine.state.chats[i].sender = .Some(sender.clone())
+}
+
+/// The trusted owner must supply the selected chat and expected endpoint.
+/// There is no implicit invitation acceptance or contact creation here.
+priv fn reserve_sender(mut store: LocalStore, chat: LocalChat, text: str, endpoint: SmpEndpoint, mode: WebPortMode, presets: Vec<str>) -> SenderBinding
+    needs { std.sys.Random, std.sys.Fs } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let i = locate_chat(store.engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .InvalidRoute }
+    let link = inspect_invitation(text) catch { _ => fail .InvalidRequest }
+    let expected = link.public_endpoint(mode, presets) catch { _ => fail .InvalidRoute }
+    if expected != endpoint || link.queues[0].mode != .Messaging { fail .InvalidRoute }
+    let route = ReceiptRoute { endpoint: expected, queue: link.queues[0].sender_id.clone() }
+    let invitation_hash = std.crypto.sha256(text).to_vec()
+    if store.engine.state.chats[i].sender is .Some(prior) {
+        if prior.binding.route != route || prior.binding.invitation_hash != invitation_hash { fail .InvalidRoute }
+        return prior.binding.clone()
+    }
+    let seeds = std.sys.Random.bytes(64) catch { _ => fail .StoreFailure }
+    defer std.crypto.Wipe.wipe_in_place(mut seeds)
+    if seeds.len() != 64 { fail .StoreFailure }
+    let signer = chain_secret(seeds[0..32])
+    defer std.crypto.Secret.wipe(move signer)
+    let dh = [0u8; 32]
+    defer std.mem.volatile_zero(mut dh)
+    let _ = std.slice.copy_bytes(mut dh, seeds[32..64])
+    // Confirm that agreement is possible before reserving the sender.
+    let shared = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(dh, link.queues[0].public_key, mut shared) catch { _ => fail .InvalidRoute }
+    let binding = SenderBinding {
+        route, invitation_hash, signing_public: signer.ed25519_public().to_vec()
+        queue_public: std.crypto.x25519_public(dh).to_vec()
+    }
+    let nonce = std.sys.Random.bytes(12) catch { _ => fail .StoreFailure }
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    let context = sender_context(store.owner, chat, binding)
+    std.crypto.aes_gcm_seal(store.key.expose_bytes(), nonce, context, seeds, mut sealed) catch { _ => fail .StoreFailure }
+    let candidate = StoredSender { binding: binding.clone(), sealed: sealed.into_vec() }
+    store.transaction { mut engine => try attach_sender(mut engine, chat, candidate) }?
+    binding
+}
+
+priv struct SenderAttempt {
+    link: ReceiptSession
+    binding: SenderBinding
+    correlation: Vec<u8>
+    transmission: Vec<u8>
+}
+
+priv fn pending_sender(engine: LocalEngine, link: ReceiptSession) -> StoredSender fails { LocalError } {
+    let index = locate_chat(engine, link.chat)?
+    let .Some(sender) = engine.state.chats[index].sender else { fail .InvalidRoute }
+    if sender.binding.route != link.route || link.finished.len() != 32 ||
+        link.version < SMP_RELAY_MIN || link.version > SMP_RELAY_MAX { fail .InvalidRoute }
+    if sender.secured { fail .AlreadyExists }
+    sender.clone()
+}
+
+/// SKEY carries and signs with the same Ed25519 public identity on every
+/// retry. The fresh correlation and channel belong to this attempt alone.
+priv fn sender_attempt(store: LocalStore, link: ReceiptSession) -> SenderAttempt
+    needs { std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let sender = pending_sender(store.engine, link)?
+    validate_stored_sender(sender)?
+    let context = sender_context(store.owner, link.chat, sender.binding)
+    let plain = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut plain)
+    std.crypto.aes_gcm_open(store.key.expose_bytes(), sender.sealed[0..12], context, sender.sealed[12..92], mut plain) catch {
+        _ => fail .Authentication
+    }
+    if plain.len() != 64 { fail .InvalidStore }
+    let signer = chain_secret(plain.view_range(0, 32))
+    defer std.crypto.Secret.wipe(move signer)
+    if !std.crypto.ct_eq(signer.ed25519_public(), sender.binding.signing_public) { fail .Authentication }
+    let correlation = std.sys.Random.bytes(24) catch { _ => fail .StoreFailure }
+    if correlation.len() != 24 { fail .StoreFailure }
+    let signed = std.bytes.Bytes.new()
+    signed.push_byte(32)
+    signed.push_bytes(link.finished)
+    signed.push_byte(24)
+    signed.push_bytes(correlation)
+    signed.push_byte(link.route.queue.len().to_u8())
+    signed.push_bytes(link.route.queue)
+    signed.push_str("SKEY ")
+    write_smp_public_key(mut signed, .Ed25519, sender.binding.signing_public) catch { _ => fail .InvalidStore }
+    let transmission = signed_transmission(link.version, signed, signer)
+    SenderAttempt { link: link.clone(), binding: sender.binding, correlation, transmission }
+}
+
+/// Only the eventual authenticated transport may report a response. The
+/// result is persisted by the surrounding LocalStore transaction.
+priv fn complete_sender(mut engine: LocalEngine, link: ReceiptSession, attempt: SenderAttempt, incoming: BrokerTransmission) fails { LocalError } {
+    if attempt.link != link { fail .InvalidRoute }
+    let current = pending_sender(engine, link)?
+    if current.binding != attempt.binding || incoming.correlation != attempt.correlation ||
+        incoming.queue != link.route.queue || incoming.reply != .Ok { fail .InvalidResponse }
+    let i = locate_chat(engine, link.chat)?
+    let secured = current.clone()
+    secured.secured = true
+    engine.state.chats[i].sender = .Some(secured)
+}

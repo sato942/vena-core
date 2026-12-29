@@ -1,0 +1,259 @@
+namespace vena_core
+
+@derive(Copy, Eq, std.Json)
+pub enum FilePhase {
+    Stored
+    Offered
+    Requested
+    Accepted
+    Started
+    Completed
+    Cancelled
+    SenderCancelled
+    Failed
+    // Local consequence of a matching deletion mark, no relay receipt.
+    StoppedByDeletion
+}
+
+@derive(Copy, Eq)
+pub enum RelayConsent { Refuse, Approve }
+
+@derive(Copy, Eq)
+pub enum FileInput { ReceiveResult, CancelResult, Event }
+
+/// A single offer captured from a registered chat on one receive lease.
+/// Peer-supplied names are never used as local filesystem destinations.
+pub struct IncomingFile {
+    priv owner: Receiver
+    priv chat: LocalChat
+    priv item_id: i64
+    priv direction: HistoryDirection
+    priv file_id: i64
+    priv bytes: i64
+    priv protocol: str
+    priv name: str
+    priv phase: FilePhase = .Offered
+    priv cancelling: bool = false
+    priv progress: Option<FileProgress> = .None
+    priv descriptor: Option<FileDescriptor> = .None
+    priv warning: bool = false
+}
+
+pub fn IncomingFile.phase(file: IncomingFile) -> FilePhase { file.phase }
+pub fn IncomingFile.size(file: IncomingFile) -> i64 { file.bytes }
+pub fn IncomingFile.cancel_pending(file: IncomingFile) -> bool { file.cancelling }
+pub fn IncomingFile.progress(file: IncomingFile) -> Option<FileProgress> { file.progress }
+pub fn IncomingFile.descriptor(file: IncomingFile) -> Option<FileDescriptor> { file.descriptor.clone() }
+pub fn IncomingFile.warned(file: IncomingFile) -> bool { file.warning }
+
+priv fn file_number(record: std.json.DocNode, field: str) -> i64 fails { LocalError } {
+    number(record, field) catch { _ => fail .InvalidItem }
+}
+
+priv fn file_text(record: std.json.DocNode, field: str) -> str fails { LocalError } {
+    string_field(record, field) catch { _ => fail .InvalidItem }
+}
+
+pub fn ClientEvent.file_offer(event: ClientEvent, engine: LocalEngine, index: u64) -> IncomingFile fails { LocalError } {
+    if engine.receiver != .Some(event.owner) { fail .InvalidReceiver }
+    check_event_access(engine, event)?
+    let item = event.item(index)?
+    let _ = locate_chat(engine, item.chat)?
+    if !(item.item.direction is .DirectReceived | .GroupReceived(_) | .ChannelReceived) { fail .InvalidItem }
+    let doc = client_document(item.item.record.encode()) catch { _ => fail .InvalidItem }
+    // Timed offers need the journal's clock. Received group reports also
+    // need the journal to check the sender and bind attribution on replay.
+    if doc.root().get("meta") is .Some(meta) {
+        if meta.get("itemTimed") is .Some(_) { fail .Unsupported }
+        if direct_attribution(meta.to_value())? is .Some(origin) && !(origin is .Unknown) { fail .Unsupported }
+    }
+    let .Some(file) = doc.root().get("file") else { fail .InvalidItem }
+    if file.get("fileProhibited") is .Some(_) { fail .Unauthorized }
+    let .Some(status) = file.get("fileStatus") else { fail .InvalidItem }
+    if file_text(status, "type")? != "rcvInvitation" { fail .InvalidItem }
+    let protocol = file_text(file, "fileProtocol")?
+    if protocol != "XFTP" && protocol != "SMP" { fail .Unsupported }
+    let name = file_text(file, "fileName")?
+    file_component(name)?
+    let bytes = file_number(file, "fileSize")?
+    if bytes <= 0 { fail .InvalidItem }
+    let id = file_number(file, "fileId")?
+    check_transient_id(engine, item.chat.session, id)?
+    IncomingFile {
+        owner: event.owner, chat: item.chat, item_id: item.item.item_id, direction: item.item.direction
+        file_id: id, bytes, protocol, name
+    }
+}
+
+priv fn file_owner(file: IncomingFile, engine: LocalEngine) fails { LocalError } {
+    if engine.receiver != .Some(file.owner) { fail .InvalidReceiver }
+    let _ = locate_chat(engine, file.chat)?
+    check_transient_id(engine, file.chat.session, file.file_id)?
+}
+
+priv fn check_transient_id(engine: LocalEngine, session: HistorySession, id: i64) fails { LocalError } {
+    let ids: Map<i64, bool> = Map.new()
+    ids.insert(id, true)
+    check_file_ids(engine, session, ids)?
+}
+
+priv fn flag_option(value: Option<bool>, name: str) -> str {
+    let .Some(enabled) = value else { return "" }
+    if enabled { " $name=on" } else { " $name=off" }
+}
+
+/// A refusal emits nothing and leaves the offer untouched.
+pub fn IncomingFile.receive_command(mut file: IncomingFile, engine: LocalEngine, consent: RelayConsent, encrypted: Option<bool>, inline_mode: Option<bool>) -> str fails { LocalError } {
+    file_owner(file, engine)?
+    if consent == .Refuse { fail .Unauthorized }
+    if file.phase != .Offered || file.cancelling { fail .AlreadyExists }
+    let encryption = flag_option(encrypted, "encrypt")
+    let mode = flag_option(inline_mode, "inline")
+    file.phase = .Requested
+    "/freceive ${file.file_id} approved_relays=on$encryption$mode"
+}
+
+priv fn terminal_file(phase: FilePhase) -> bool {
+    phase is .Completed | .Cancelled | .SenderCancelled | .Failed | .StoppedByDeletion
+}
+
+pub fn IncomingFile.cancel_command(mut file: IncomingFile, engine: LocalEngine) -> str fails { LocalError } {
+    file_owner(file, engine)?
+    if terminal_file(file.phase) || file.cancelling { fail .AlreadyExists }
+    file.cancelling = true
+    "/fcancel ${file.file_id}"
+}
+
+priv fn check_file_entry(file: IncomingFile, entry: std.json.DocNode, tag: str) fails { LocalError } {
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let target = decode_target(info, file.chat.session.user_id) catch { _ => fail .InvalidItem }
+    if target != file.chat.target { fail .Unauthorized }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let item = decode_item(record, target) catch { _ => fail .InvalidItem }
+    if item.item_id != file.item_id || item.direction != file.direction { fail .Unauthorized }
+    let .Some(attached) = record.get("file") else { fail .InvalidItem }
+    if attached.get("fileProhibited") is .Some(_) { fail .Unauthorized }
+    if file_number(attached, "fileId")? != file.file_id || file_number(attached, "fileSize")? != file.bytes ||
+        file_text(attached, "fileProtocol")? != file.protocol || file_text(attached, "fileName")? != file.name { fail .Unauthorized }
+    let .Some(status) = attached.get("fileStatus") else { fail .InvalidItem }
+    let state = file_text(status, "type")?
+    if tag == "rcvFileComplete" && state != "rcvComplete" { fail .InvalidItem }
+    if (tag == "rcvFileStart" || tag == "rcvFileProgressXFTP") && state != "rcvTransfer" { fail .InvalidItem }
+    if tag == "rcvFileDescrReady" && !(state == "rcvInvitation" || state == "rcvAccepted" || state == "rcvTransfer") { fail .InvalidItem }
+    if state == "rcvTransfer" && (status.get("rcvProgress") is .Some(_) || status.get("rcvTotal") is .Some(_)) {
+        let _ = progress_pair(status, "rcvProgress", "rcvTotal")?
+    }
+    if tag == "rcvFileAccepted" && state != "rcvAccepted" { fail .InvalidItem }
+    if tag == "rcvFileWarning" && state != "rcvWarning" { fail .InvalidItem }
+    if tag == "rcvFileError" && state != "rcvError" { fail .InvalidItem }
+    if (tag == "rcvFileCancelled" || tag == "rcvFileSndCancelled") && state != "rcvCancelled" { fail .InvalidItem }
+}
+
+priv fn file_transition(file: IncomingFile, input: FileInput, result: std.json.DocNode) -> FilePhase fails { LocalError } {
+    let tag = file_text(result, "type")?
+    let transfer = result.get("rcvFileTransfer")
+    if transfer is .Some(record) {
+        if file_number(record, "fileId")? != file.file_id { fail .Unauthorized }
+        if record.get("fileProhibited") is .Some(_) { fail .Unauthorized }
+        if record.get("fileInvitation") is .Some(invitation) {
+            if file_number(invitation, "fileSize")? != file.bytes { fail .Unauthorized }
+            if invitation.get("fileName") is .Some(_) && file_text(invitation, "fileName")? != file.name { fail .Unauthorized }
+        }
+        if record.get("grpMemberId") is .Some(_) {
+            let author = file_number(record, "grpMemberId")?
+            if file.direction != .GroupReceived(author) && file.direction != .ChannelReceived { fail .Unauthorized }
+        }
+    }
+    let alert = tag == "rcvFileError" || tag == "rcvFileWarning"
+    if alert {
+        let .Some(error) = result.get("agentError") else { fail .InvalidItem }
+        match file_text(error, "type")? {
+            "CMD" | "CONN" | "NO_USER" | "SMP" | "NTF" | "XFTP" | "FILE" | "NO_NAME_SERVERS"
+            | "PROXY" | "RCP" | "BROKER" | "AGENT" | "NOTICE" | "INTERNAL" | "CRITICAL" | "INACTIVE" => {}
+            _ => fail .InvalidItem
+        }
+    } else if result.get("agentError") is .Some(_) { fail .InvalidItem }
+    let optional = alert || tag == "rcvFileCancelled" || tag == "rcvFileProgressXFTP"
+    if optional || tag == "rcvFileSndCancelled" || tag == "rcvFileAcceptedSndCancelled" || tag == "rcvFileDescrReady" {
+        if transfer is .None { fail .InvalidItem }
+    } else if transfer is .Some(_) { fail .InvalidItem }
+    if !optional && result.get("chatItem_") is .Some(_) { fail .InvalidItem }
+    if optional || tag == "rcvFileAcceptedSndCancelled" {
+        if result.get("chatItem") is .Some(_) { fail .InvalidItem }
+        if result.get("chatItem_") is .Some(entry) { check_file_entry(file, entry, tag)? }
+    } else {
+        let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+        check_file_entry(file, entry, tag)?
+    }
+    match input {
+        .CancelResult => {
+            if tag != "rcvFileCancelled" || (!file.cancelling && file.phase != .Cancelled) { fail .InvalidRequest }
+            .Cancelled
+        }
+        .ReceiveResult => match tag {
+            "rcvFileAccepted" => .Accepted
+            "rcvFileAcceptedSndCancelled" => .SenderCancelled
+            _ => fail .InvalidRequest
+        }
+        .Event => match tag {
+            "rcvFileAccepted" => .Accepted
+            "rcvFileStart" | "rcvFileProgressXFTP" => .Started
+            "rcvFileDescrReady" => file.phase
+            "rcvFileComplete" => .Completed
+            "rcvFileSndCancelled" => .SenderCancelled
+            "rcvFileError" => .Failed
+            "rcvFileWarning" => file.phase
+            _ => fail .Unsupported
+        }
+    }
+}
+
+/// Apply one scoped observation. A cancellation request alone never proves
+/// cancellation. The first terminal outcome cannot be overwritten.
+pub fn IncomingFile.observe(mut file: IncomingFile, engine: LocalEngine, source: Receiver, input: FileInput, envelope: str) -> bool fails { LocalError } {
+    file_owner(file, engine)?
+    if source != file.owner { fail .InvalidReceiver }
+    let doc = client_document(envelope) catch { _ => fail .InvalidItem }
+    let result = client_result(doc.root(), file.chat.session) catch { _ => fail .InvalidItem }
+    check_transfer_scope(engine, file.chat, result)?
+    observe_incoming(mut file, input, result)?
+}
+
+priv fn observe_incoming(mut file: IncomingFile, input: FileInput, result: std.json.DocNode) -> bool fails { LocalError } {
+    let tag = file_text(result, "type")?
+    check_file_fields(result, tag, true)?
+    let next = file_transition(file, input, result)?
+    if tag == "rcvFileDescrReady" {
+        if file.protocol != "XFTP" { fail .Unsupported }
+        let descr = ready_descriptor(result)?
+        if file.descriptor is .Some(old) {
+            if old != descr { fail .InvalidItem }
+            return false
+        }
+        if terminal_file(file.phase) { fail .Unavailable }
+        file.descriptor = .Some(descr)
+        return true
+    }
+    if file.phase == .Offered && (input == .ReceiveResult || !(next is .SenderCancelled | .Cancelled | .Failed)) {
+        fail .InvalidRequest
+    }
+    if tag == "rcvFileProgressXFTP" {
+        if file.protocol != "XFTP" { fail .Unsupported }
+        if terminal_file(file.phase) { fail .Unavailable }
+        let progress = transfer_progress(result, true, file.progress)?
+        if file.progress == .Some(progress) { return false }
+        file.progress = .Some(progress)
+        file.phase = .Started
+        return true
+    }
+    if tag == "rcvFileWarning" {
+        if terminal_file(file.phase) { fail .Unavailable }
+        file.warning = true
+    }
+    if next == file.phase { return false }
+    if terminal_file(file.phase) { fail .Unavailable }
+    if next == .Accepted && file.phase == .Started { return false }
+    file.phase = next
+    if terminal_file(next) { file.cancelling = false }
+    true
+}

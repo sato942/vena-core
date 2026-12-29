@@ -1,0 +1,199 @@
+namespace vena_core
+
+/// The caller supplies an observation for each file in the selected
+/// source rows. No path is read, copied or retained in a pending request.
+pub enum ForwardLocation {
+    Original { path: str }
+    Copy { path: str, leaf: str }
+    Unavailable
+}
+
+pub struct ForwardFileInput {
+    pub item_id: i64
+    pub file_id: i64
+    pub location: ForwardLocation
+}
+
+@derive(Copy, Eq)
+pub enum ForwardFileProblem { NotAccepted, InProgress, Failed, Missing }
+
+@derive(Copy, Eq)
+pub enum ForwardDisposition { Text, Attachment, Caption, Preview, Skip, Link }
+
+@derive(Copy, Eq)
+pub struct ForwardChoice {
+    pub item_id: i64
+    pub file_id: Option<i64>
+    pub disposition: ForwardDisposition
+    pub problem: Option<ForwardFileProblem>
+}
+
+@derive(Eq)
+pub enum ForwardConfirmation {
+    FilesNotAccepted { file_ids: Vec<i64> }
+    FilesInProgress { count: u64 }
+    FilesFailed { count: u64 }
+    FilesMissing { count: u64 }
+}
+
+@derive(Eq)
+priv struct ForwardFileReview {
+    job: FileTransfer
+    problem: Option<ForwardFileProblem>
+    name: str
+    path_hash: Option<str>
+}
+
+@derive(Eq)
+priv struct ForwardFilePolicy {
+    permission: AttachmentAccess
+    limits: AttachmentLimits
+    files: Vec<ForwardFileReview>
+}
+
+priv fn forward_file_problem(row: LocalItem, job: FileTransfer) -> Option<ForwardFileProblem> fails { LocalError } {
+    if job.cancel_pending { fail .PendingWork }
+    // A cancelled or failed outgoing transfer can still have a local
+    // source. Only a completed incoming transfer is considered loaded.
+    if row.direction is .DirectSent | .LocalSent | .GroupSent { return .None }
+    if !receiving(row.direction) { fail .Unsupported }
+    if job.warning && !terminal_file(job.phase) { return .Some(.Failed) }
+    match job.phase {
+        .Offered => .Some(.NotAccepted)
+        .Requested => fail .PendingWork
+        .Accepted | .Started => .Some(.InProgress)
+        .Cancelled | .SenderCancelled | .Failed => .Some(.Failed)
+        .Completed => .None
+        _ => fail .InvalidItem
+    }
+}
+
+priv fn forward_file_review(row: LocalItem, job: FileTransfer, input: ForwardFileInput, limits: AttachmentLimits)
+    -> ForwardFileReview fails { LocalError } {
+    if job.file_id != input.file_id || row.item_id != input.item_id { fail .Unauthorized }
+    if row.deleted_at is .Some(_) { fail .InvalidItem }
+    validate_transfer(job, row)?
+    let problem = forward_file_problem(row, job)?
+    let name = ""
+    let path_hash: Option<str> = .None
+    match input.location {
+        .Unavailable => { if problem is .None { problem = .Some(.Missing) } }
+        .Original(path) | .Copy { path, .. } => {
+            if problem is .Some(_) { fail .Unavailable }
+            check_size(job.size, limits)?
+            name = source_basename(path)?
+            if job.path_hash != .Some(file_digest(path)) { fail .Unauthorized }
+            path_hash = job.path_hash.clone()
+            if input.location is .Copy { leaf, .. } {
+                check_output_leaf(leaf)?
+                name = leaf.clone()
+                path_hash = .Some(file_digest(leaf))
+                if path_hash == job.path_hash { fail .AlreadyExists }
+            }
+        }
+    }
+    ForwardFileReview { job: job.clone(), problem, name, path_hash }
+}
+
+priv fn check_forward_files(engine: LocalEngine, access: ForwardAccess, source: u64, destination: u64)
+    fails { LocalError } {
+    let .Some(policy) = access.files else { return }
+    if policy.permission.chat != access.destination || !policy.permission.allowed { fail .Unauthorized }
+    let stored = engine.state.chats[source]
+    let voice = false
+    for file in policy.files {
+        let index = transfer_index(stored, file.job.item_id)?
+        if stored.files[index] != file.job { fail .StaleSession }
+        if file.job.kind == .Voice && file.problem is .None { voice = true }
+    }
+    if access.destination.target is .Direct(_) {
+        check_direct_media(engine, access.destination, destination, voice)?
+    }
+}
+
+/// Extend an existing pair review with a separately authorized
+/// destination and selected file IDs. Renew it on any permission, path,
+/// file availability or transfer change.
+pub fn LocalEngine.forward_file_access(engine: LocalEngine, pair: ForwardAccess, permission: AttachmentAccess,
+    limits: AttachmentLimits, inputs: Vec<ForwardFileInput>) -> ForwardAccess fails { LocalError } {
+    let (i, j) = forward_pair(engine, pair)?
+    if permission.chat != pair.destination || !permission.allowed { fail .Unauthorized }
+    if inputs.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    check_size(0, limits)?
+    let indexes: Map<i64, u64> = Map.new()
+    for input in inputs {
+        if input.item_id < 0 || input.file_id < 0 || indexes.contains(input.item_id) { fail .InvalidRequest }
+        indexes.insert(input.item_id, MAX_CHAT_ROWS)
+    }
+    let stored = engine.state.chats[i]
+    index_reviewed_rows(stored, mut indexes)
+    let files: Vec<ForwardFileReview> = []
+    for input in inputs {
+        let index = indexes.get(input.item_id) catch { _ => fail .UnknownItem }
+        if index >= stored.rows.len() { fail .UnknownItem }
+        if pair.source.target is .Group(_) { check_source_row(pair, stored.rows[index])? }
+        let job = stored.files[transfer_index(stored, input.item_id)?]
+        let file = forward_file_review(stored.rows[index], job, input, limits)?
+        files.push(move file)
+    }
+    let access = pair.clone()
+    access.files = .Some(ForwardFilePolicy { permission: permission.clone(), limits, files })
+    check_forward_files(engine, access, i, j)?
+    check_copy_destinations(engine, access, j, [])?
+    access
+}
+
+// Recheck exact path observations before command emission and installation.
+// Only a replay of the same destination IDs can already own a copied path.
+priv fn check_copy_destinations(engine: LocalEngine, access: ForwardAccess, destination: u64, results: Vec<FileTransfer>)
+    fails { LocalError } {
+    let .Some(policy) = access.files else { return }
+    let copies: Map<str, bool> = Map.new()
+    for file in policy.files {
+        if file.path_hash == file.job.path_hash { continue }
+        if file.path_hash is .Some(hash) {
+            if copies.contains(hash) { fail .AlreadyExists }
+            copies.insert(hash.clone(), true)
+        }
+    }
+    if !copies.is_empty() {
+        for i in 0..engine.state.chats.len() {
+            for file in engine.state.chats[i].files {
+                if file.path_hash is .Some(hash) && copies.contains(hash) {
+                    if i != destination { fail .AlreadyExists }
+                    let replay = for job in results {
+                        if same_file_origin(file, job) { break true }
+                    } else { false }
+                    if !replay { fail .AlreadyExists }
+                }
+            }
+        }
+    }
+}
+
+priv fn forward_file_choice(access: ForwardAccess, row: LocalItem) -> ForwardChoice fails { LocalError } {
+    let choice = ForwardChoice { item_id: row.item_id, file_id: .None, disposition: .Text, problem: .None }
+    if row.content == .Some(.Text) { return choice }
+    if row.link_preview is .Some(_) {
+        choice.disposition = .Link
+        return choice
+    }
+    let .Some(policy) = access.files else { fail .Unsupported }
+    if row.forward_media is .Some(.Preview(_)) {
+        choice.disposition = .Preview
+        return choice
+    }
+    for file in policy.files {
+        let job = file.job
+        if job.item_id != row.item_id { continue }
+        choice.file_id = .Some(job.file_id)
+        choice.problem = file.problem
+        if file.problem is .None { choice.disposition = .Attachment }
+        else if job.kind == .Image { choice.disposition = .Preview }
+        else if row.text.is_empty() || (job.kind == .Voice && row.text == attachment_text(.Voice, "", job.duration)?) {
+            choice.disposition = .Skip
+        } else { choice.disposition = .Caption }
+        return choice
+    }
+    fail .Unauthorized
+}

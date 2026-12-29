@@ -1,0 +1,108 @@
+namespace vena_core
+
+test "partial attachments reopen timed jobs, discard ambiguous outcomes and require fresh reviews" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-partial-files-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let request: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW))]
+        let result = timed_entry(file_batch())
+        let first = LocalStore.open(dir, 938, key, .Create)?
+        let (old, pending) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try client_fixture(mut e) }?
+            let a = file_access(text_chat(s))
+            let r = first.transaction { mut e => try e.begin_receive(s) }?
+            let repeated = first.engine.prepare_attachments(a, [media_input(.File), media_input(.File)], FILE_LIMIT)?
+            let saved = std.sys.Fs.read(path)?
+            assert first.reconcile_attachments(r, a, repeated, file_batch(), STORE_EVENT)? is .Ambiguous { .. }
+            assert first.reconcile_attachments(r, a, repeated, MUTATION_COMMAND_ERROR, FILE_ERRORS)? is .Refused(_)
+            assert saved == std.sys.Fs.read(path)?
+            let p = first.engine.prepare_timed_attachments(a, request, FILE_LIMIT, 30)?
+            assert first.reconcile_attachments(r, a, p, result, STORE_EVENT)? is .Applied { .. }
+            let before = std.sys.Fs.read(path)?
+            assert first.reconcile_attachments(r, a, p, result, STORE_EVENT)? is .Replay { .. }
+            assert before == std.sys.Fs.read(path)?
+            first.end_receive(r)?
+            (a, p)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 938, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let a = file_access(text_chat(s))
+            let r = opened.transaction { mut e => try e.begin_receive(s) }?
+            assert opened.engine.file_jobs(a.chat)?.len() == 1
+            assert opened.engine.file_transfer(a.chat, 8)?.file_id == 91
+            assert opened.engine.next_direct_expiry(a.chat)? == .Some(1767225630000000)
+            assert (try pending.command(opened.engine, old)) is .Err(.StaleSession)
+            assert (try opened.reconcile_attachments(r, a, pending, result, STORE_EVENT)) is .Err(_)
+            let p = opened.engine.prepare_timed_attachments(a, request, FILE_LIMIT, 30)?
+            assert opened.reconcile_attachments(r, a, p, result, STORE_EVENT)? is .Replay { .. }
+            assert (try opened.expire_direct(a.chat, std.i64.MAX)) is .Err(.PendingWork)
+            let done = timed_entry(send_complete())
+            assert opened.transaction { mut e => try e.observe_file(r, a.chat, 8, .Event, done) }?
+            assert opened.expire_direct(a.chat, std.i64.MAX)? == [8]
+            assert (try opened.reconcile_attachments(r, a, p, result, STORE_EVENT)) is .Err(.AlreadyExists)
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 938, key, .Existing)?
+        defer LocalStore.release(move last)
+        let session = last.transaction { mut e => try startup(mut e) }?
+        assert last.engine.file_jobs(text_chat(session))?.is_empty()
+        assert (try last.engine.item(text_chat(session), 8)) is .Err(.UnknownItem)
+    }
+}
+
+test "partial attachments interrupted publication keeps a unique result and its job together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 938, key, .Create)?
+                {
+                    errdefer LocalStore.release(move first)
+                    let s = first.transaction { mut e => try client_fixture(mut e) }?
+                    let a = file_access(text_chat(s))
+                    let r = first.transaction { mut e => try e.begin_receive(s) }?
+                    let p = file_pair(first.engine, a)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    match try first.reconcile_attachments(r, a, p, file_batch(), STORE_EVENT) {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.reconcile_attachments(r, a, p, file_batch(), STORE_EVENT)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.file_jobs(a.chat)?.is_empty()
+                    first.end_receive(r)?
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 938, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let session = opened.transaction { mut e => try startup(mut e) }?
+                let a = file_access(text_chat(session))
+                let jobs = opened.engine.file_jobs(a.chat)?
+                let page = opened.engine.history(read_page(a.chat, .Last(2)))?
+                assert jobs.len() == page.items.len() && jobs.len() <= 1
+                if !jobs.is_empty() {
+                    committed += 1
+                    assert jobs[0].file_id == 91 && jobs[0].item_id == 8 && ids(page) == [8]
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

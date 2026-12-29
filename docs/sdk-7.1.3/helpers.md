@@ -1,8 +1,30 @@
-# ChatApi behavior
+# Python ChatApi helpers and local equivalents
 
 [SDK map](README.md) · [Exact signatures and defaults](signatures.md#api) · [Generated commands](commands.md) · [Responses](messages.md#responses) · [Client](client.md) · [Errors](native.md#errors)
 
 This page follows [api.py](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/api.py) in declaration order. Each row gives the helper, the local command it builds and what the caller receives. Follow the command link for every input and declared response. An unlisted response normally raises `ChatCommandError`. An error in the outer envelope raises `ChatAPIError` before the helper sees a response. Direct key access can also fail for malformed objects. The wrapper does no general schema validation.
+
+## Compare helper results
+
+The Python methods below include 56 asynchronous `api_*` helpers. Vena implements selected parts through separate Blood types. Use the [command map](../compatibility.md#capability-map) to check the distinction between creating text, interpreting supplied results and changing state.
+
+| Python behavior | Closest working Blood path |
+| --- | --- |
+| The [user helpers](#users-and-member-contacts) return users, a list, absence or acknowledgment. | [User reads](../../src/users/user_reads.blood) project supplied fields. [Creation and selection](../independent.md#create-or-select-a-profile) return a new session. [Removal](../../src/users/user_removal.blood) also requires the follow-up list. |
+| [Address helpers](#addresses) and [profile updates](#users-and-member-contacts) return links, settings or summaries. | [Profile results](../../src/profiles/profile_results.blood) retain the local change despite partial contact failures. An unchanged update omits the summary. An unchanged address toggle supplies a zero summary. |
+| [Group and contact helpers](#chats-and-custom-data) can return a list or a generic success. | [Metadata reads](../../src/chats/metadata_reads.blood) keep registration separate from group listing. [Custom data changes](../../src/chats/metadata_changes.blood) require a second read. [Auto-accept changes](../../src/profiles/profile_accept.blood) require a fresh user list. |
+| `api_get_chat` returns the nested chat. | [`HistoryRequest.decode`](../../src/engine/history.blood) also retains the supplied user, target, statistics and navigation. [`LocalEngine.history`](../../src/engine/local_history.blood) queries Vena rows and can correct member attention. |
+| `api_get_chats` returns the available list. | `previews` projects the latest row and statistics, reports incomplete results and queues unavailable scopes. It has no full ChatListQuery implementation. |
+| `api_send_messages` submits through the core and returns items. | [`prepare_text` and `prepare_composed_text`](../../src/messages/direct/text_batch.blood) prepare direct batches. [`prepare_group_text`](../independent.md#ordinary-group-sends) checks the current ordinary group and member role. [`prepare_composed_group_text`](../independent.md#composing-group-mentions) also accepts explicit group member IDs. [Public sends](../independent.md#posting-to-public-groups-and-channels) require an explicit sender and the current roster. `apply_text` returns ordered IDs for a complete local commit. [`decode_send`](../../src/client/client_events.blood) returns a read-only batch. [Attachment batches](../../src/files/outgoing_file.blood) return item and file ID pairs. [Mixed batches](../independent.md#mixed-message-batches) return ordered item IDs and the file subset. [Direct](../independent.md#outgoing-direct-links) and [ordinary group links](../independent.md#outgoing-group-link-previews) use supplied previews and create no file IDs. The caller supplies the response. No command is submitted. [Note creation](../independent.md#local-notes) uses a separate native command outside this helper. |
+| `api_send_text_message` and `api_send_text_reply` can refer to a source item. | [`prepare_reply`](../../src/messages/direct/text_quote.blood) resolves the source in the exact direct chat and retains a snapshot after a matching supplied response. A [quoted link](../independent.md#quoted-direct-links) keeps its preview in a text reply. |
+| `api_update_chat_item` returns the nested item for either success tag. | [`apply_edit`](../../src/messages/edits/text_edit.blood) returns a local row and distinguishes changed, unchanged and replayed outcomes. A [direct link](../independent.md#direct-link-edits) or [sent ordinary group link](../independent.md#sent-group-link-edits) can change with the same text. A group mention map change alone leaves the item unchanged. [Notes](../independent.md#note-edits-and-versions) support text and caption edits. |
+| `api_delete_chat_items` returns a list of deletions. | [`apply_delete`](../../src/messages/direct/direct_delete.blood) returns direct removal or marking effects and missing IDs for text, [links](../independent.md#deleting-direct-links) and attachments. [Local notes](../independent.md#note-removal) always yield removal effects. |
+| `api_chat_item_reaction` returns the reaction wrapper. | [`apply_reaction`](../../src/messages/direct/direct_reaction.blood) returns the direct row with updated counts and the reaction time. A [direct link](../independent.md#direct-reactions) keeps its saved preview. |
+| `api_receive_file` requests relay approval. | [Transient commands](../../src/files/incoming_file.blood) and [journaled receipt](../../src/files/file_actions.blood) require explicit consent. The journal checks a caller-selected destination. |
+| `api_cancel_file` accepts either cancellation response. | [`cancel_file`](../../src/files/file_actions.blood) records intent. [`observe_file`](../../src/files/file_events.blood) checks the matching direction, receiver and effect. |
+| `api_create_member_contact` and `api_send_member_contact_invitation` return a contact. | [Member chat results](../../src/groups/member_contacts/member_chat_commit.blood) expose the private contact record, projection, registration status and required refresh. [Message options](../../src/groups/member_contacts/member_message.blood) cover the helper's plain string and JSON forms. |
+| `api_accept_member_contact` uses raw text and returns a contact. | [Durable acceptance](../../src/groups/member_contacts/member_acceptance.blood) requires a matched, prepared invitation and a live dispatcher. [Lease-only tracking](../../src/groups/member_contacts/member_contact.blood) remains available for a separately trusted mapping. |
+| Group link helpers return a preferred string, a full record or no value. | [GroupLink.preferred](../../src/groups/links/group_links.blood) uses the short string when nonempty. [Typed results](../../src/groups/links/group_link_results.blood) expose the observed record and local change, a conflict or a pending deletion. Inspect again to confirm absence. |
 
 ## Controller lifecycle
 
@@ -41,16 +63,24 @@ This page follows [api.py](https://github.com/simplex-chat/simplex-chat/blob/b7b
 | `api_receive_file` | [ReceiveFile](commands.md#receivefile) | Sets `userApprovedRelays` true. No encryption, inline or path override. `rcvFileAccepted.chatItem` is acceptance only. `rcvFileAcceptedSndCancelled` raises a sender-cancelled `ChatCommandError`. |
 | `api_cancel_file` | [CancelFile](commands.md#cancelfile) | `sndFileCancelled` or `rcvFileCancelled` → no value. |
 
-The list shorthand loses support scope. The update, deletion and reaction helpers assemble a fresh ref with only type and ID. Preserve a scoped ref explicitly for any Vena operation and reject a path that cannot represent it. File sends travel with [composed messages](records.md#composedmessage). See [transfer events](events.md#files) for later progress and terminal signals.
+The Python list shorthand loses support scope. Update, deletion and reaction helpers also construct a fresh reference from type and ID alone. Vena keeps the complete target in [`LocalChat`](../../src/engine/local_engine.blood). Use [reviewed support text](../independent.md#private-support) for a private thread. Its local row deletion has no peer effect. Upstream file sends travel with [composed messages](records.md#composedmessage) and generate later [transfer events](events.md#files).
 
 ## Groups and links
+
+The table describes the Python return values. Vena exposes [reviewed members](../independent.md#reviewed-group-members) and a [change report](../../src/groups/member_results.blood) even where a helper returns no value. The [core approval branch](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2940-L2969) can move an invitee to pending review without granting the requested role.
+
+Vena checks both [invitation results](../../src/groups/invitations/invitation_results.blood) against the approved source and returns a member report. For [joining and leaving](../../src/groups/invitations/group_transition.blood) it returns the local metadata outcome. Acceptance still requires an independent member list before acting. The numeric join command cannot select a mute mode.
+
+For [ordinary group creation and updates](../independent.md#group-creation-and-profile-updates), Vena returns `GroupWriteReport` with the scoped chat, recorded metadata, publication outcome and optional reported signature flag. The Python helper fixes incognito to false. The typed creation request also supports true, as in the generated serializer. [Public replacements](../independent.md#channel-profile-updates) use the same report. The helper returns the updated group only. The access-only command has no generated Python helper.
+
+[Public creation](../independent.md#public-group-creation) and [relay management](../independent.md#channel-relay-management) have separate typed Vena operations. The pinned Python package exposes those commands without dedicated convenience methods.
 
 | Helper | Command | Accepted result and transformation |
 | --- | --- | --- |
 | `api_add_member` | [APIAddMember](commands.md#apiaddmember) | `sentGroupInvitation.member` from a contact and role. |
 | `api_add_member_via_group` | [APIAddMemberViaGroup](commands.md#apiaddmemberviagroup) | `sentGroupInvitationViaGroup.member` using the source group and member ID. |
 | `api_join_group` | [APIJoinGroup](commands.md#apijoingroup) | `userAcceptedGroupSent.groupInfo`. |
-| `api_accept_member` | [APIAcceptMember](commands.md#apiacceptmember) | `memberAccepted.member` for the requested role. |
+| `api_accept_member` | [APIAcceptMember](commands.md#apiacceptmember) | `memberAccepted.member` which can still be pending review. |
 | `api_set_members_role` | [APIMembersRole](commands.md#apimembersrole) | `membersRoleUser` → no value. |
 | `api_block_members_for_all` | [APIBlockMembersForAll](commands.md#apiblockmembersforall) | `membersBlockedForAllUser` → no value. Boolean controls block or unblock. |
 | `api_remove_members` | [APIRemoveMembers](commands.md#apiremovemembers) | `userDeletedMembers.members`. Maps `member_ids` to `groupMemberIds`. Defaults to keeping messages. |
@@ -67,6 +97,8 @@ The list shorthand loses support scope. The update, deletion and reaction helper
 Preferred link means a nonempty short link, otherwise the full link. A successful invitation, approval or role response alone cannot establish what another member saw. The [source role notes](syntax.md#role-and-scope-limits) identify the declared prerequisites.
 
 ## Connections
+
+Vena implements [preferred link and connection results](../../src/connections/connection_results.blood), [literal link planning](../../src/connections/connection_plan.blood) and [contact decisions](../../src/contacts/contact_requests.blood) for supplied inputs. A pending invitation or acceptance alone never enables a chat.
 
 | Helper | Command | Accepted result and transformation |
 | --- | --- | --- |

@@ -1,0 +1,412 @@
+namespace vena_core
+
+test "group send reopen preserves history and file jobs and requires a fresh actor review before replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-send-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("author", GROUP_SIMPLE)?
+        let text = group_copies(info, text_entry(1, "one"))
+        let mixed = ordinary_reply(info, mixed_reply())
+        let copied = group_file_copies(info)
+        let first = LocalStore.open(dir, 771, key, .Create)?
+        let (prior, old) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try group_forward_setup(mut e, info) }?
+            let a = file_access(group)
+            let p = first.engine.prepare_group_text(group, ["one"])?
+            let m = first.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+            assert first.apply_text(p, text)? == .Accepted([1])
+            assert first.apply_messages(a, m, mixed)? == .Accepted(mixed_accepted())
+            let pair = media_pair(first.engine, group_pair(first.engine, group)?, [11, 14], true)?
+            let ready = approve_media(first.engine, pair, [11, 14], group_file_plan())?
+            assert first.apply_forward(pair, ready, 0, copied)? == .Accepted([31, 34])
+            (p, m)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 771, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let a = file_access(group)
+            assert second.engine.file_jobs(group)?.len() == 6
+            assert second.engine.item(group, 1)?.text == "one" && second.engine.item(group, 34)?.forwarded is .Some(_)
+            assert (try second.apply_text(prior, text)) is .Err(.StaleSession)
+            assert (try second.apply_messages(a, old, mixed)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_group_text(group, ["one"])) is .Err(.Unavailable)
+            assert (try group_pair(second.engine, group)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, roster_row(17)) }?
+            let path = "$dir/vena.snapshot"
+            let before = std.sys.Fs.read(path)?
+            let p = second.engine.prepare_group_text(group, ["one"])?
+            let m = second.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+            let pair = media_pair(second.engine, group_pair(second.engine, group)?, [11, 14], true)?
+            let ready = approve_media(second.engine, pair, [11, 14], group_file_plan())?
+            assert second.apply_text(p, text)? == .Replay([1])
+            assert second.apply_messages(a, m, mixed)? == .Replay(mixed_accepted())
+            assert second.apply_forward(pair, ready, 0, copied)? == .Replay([31, 34])
+            assert before == std.sys.Fs.read(path)?
+        }
+        close_clean(move second)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GroupPublication {
+    Mixed, IntoGroup, FromGroup, Mentions, PublicCapture, PublicForward, PublicMixed, IntoPublic, Remote
+    Edit, Caption, ReceivedEdit, ReceivedCaption, EditHistory, LinkBatch, PartialLinkBatch
+    ChangePreview, AddPreview, RemovePreview, PreviewStamps
+    ReceivedPreview, ReceivedPlain, ReceivedConversion, ReceivedPreviewHistory
+    LinkForward, PartialLinkForward
+}
+
+priv fn publish_public_batch(mut e: LocalEngine, group: LocalChat, mode: GroupPublication) fails { LocalError } {
+    let info = channel_info("observer")?
+    let frame = support_batch("${public_source(info)},${public_voice(info)}")
+    if mode == .Remote { frame = reported_entry(frame, REPORTED_LINK) }
+    if mode is .PublicCapture | .Remote {
+        let r = e.begin_receive(group.session)?
+        let _ = e.record_public_posts(r, group, [7, 14], frame, FILE_LIMIT)?
+        e.end_receive(r)?
+    } else {
+        let a = e.group_forward_access(group, text_chat(group.session), 1, true, [7], frame)?
+        let p = e.prepare_forward(a, [7], .None, 0)?
+        let _ = e.apply_forward(a, p, 0, support_batch(public_origin(text_entry(22, "theirs"), 7, false, false)))?
+    }
+}
+
+priv fn publish_group_batch(mut e: LocalEngine, group: LocalChat, info: str, mode: GroupPublication) fails { LocalError } {
+    if mode is .ReceivedPreview | .ReceivedPlain | .ReceivedConversion | .ReceivedPreviewHistory {
+        let .Some(receiver) = e.receiver else { fail .InvalidReceiver }
+        let entry = if mode == .ReceivedConversion { converted_preview(info) }
+            else if mode == .ReceivedPlain { received_plain(info) }
+            else { revised_preview(info, "Changed", GROUP_UNKNOWN_PREVIEW) }
+        let event = e.decode_event(receiver, group_change(entry)) catch { _ => fail .InvalidItem }
+        if mode == .ReceivedPreviewHistory {
+            let p = e.prepare_group_edit_check(group, 10, event)?
+            let detail = preview_sequence(entry, displayed_version(14))
+            let .Success(.Updated(_)) = e.record_group_edit_check(p, detail)? else { fail .InvalidItem }
+        } else {
+            let id: i64 = if mode == .ReceivedConversion { 7 } else { 10 }
+            let .Updated(_) = e.record_group_edit(group, id, event)? else { fail .InvalidItem }
+        }
+    } else if mode == .ChangePreview {
+        let p = e.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], GROUP_EDIT_TIME)?
+        let _ = e.apply_edit(p, group_change(edited_room_link(info, "Next")))?
+    } else if mode == .AddPreview {
+        let p = e.prepare_group_link_edit(group, 8, "mine", changed_preview("Title"), [], GROUP_EDIT_TIME)?
+        let _ = e.apply_edit(p, group_change(room_text_as_link(info, "mine")))?
+    } else if mode == .RemovePreview {
+        let p = e.prepare_group_edit(group, 10, "look", [], GROUP_EDIT_TIME)?
+        let _ = e.apply_edit(p, group_change(room_link_as_text(info, "look")))?
+    } else if mode == .PreviewStamps {
+        let p = e.prepare_group_item_info(group, 10)?
+        let _ = e.record_group_item_info(p, room_link_versions(info, "Next", false))?
+    } else if mode == .EditHistory {
+        let .Some(receiver) = e.receiver else { fail .InvalidReceiver }
+        let event = e.decode_event(receiver, incoming_group_update(info, "second")) catch { _ => fail .InvalidItem }
+        let review = e.prepare_group_edit_check(group, 7, event)?
+        let .Success(.Recovered(_)) = e.record_group_edit_check(review, missing_middle(info))? else { fail .InvalidItem }
+    } else if mode == .ReceivedCaption {
+        let .Some(receiver) = e.receiver else { fail .InvalidReceiver }
+        let frame = group_change(edited_note(mention_offer(info, .Voice)))
+        let event = e.decode_event(receiver, frame) catch { _ => fail .InvalidItem }
+        let _ = e.record_group_edit(group, 14, event)?
+    } else if mode == .ReceivedEdit {
+        let .Some(receiver) = e.receiver else { fail .InvalidReceiver }
+        let event = e.decode_event(receiver, received_group_mention(info, 18)) catch { _ => fail .InvalidItem }
+        let _ = e.record_group_edit(group, 7, event)?
+    } else if mode == .Caption {
+        let p = e.prepare_group_caption(group, 12, "new", .Image(PREVIEW), [], GROUP_EDIT_TIME)?
+        let _ = e.apply_edit(p, group_change(group_caption_entry(info, .Image, "new", true)))?
+    } else if mode == .Edit {
+        let p = e.prepare_group_edit(group, 8, "Hi @New!", [pick_mention("New", 18)], GROUP_EDIT_TIME)?
+        let _ = e.apply_edit(p, group_change(editable_group_entry(addressed_entry(info, 8, 18), true)))?
+    } else if mode == .PublicMixed {
+        let a = file_access(group)
+        let p = e.prepare_public_messages(a, PublicSend { sender: .Group, sign: true }, mixed_inputs(), FILE_LIMIT)?
+        let _ = e.apply_messages(a, p, posted_mixed(channel_info("owner")?))?
+    } else if mode == .IntoPublic {
+        let a = media_pair(e, public_contact_access(e, group, .Group)?, [11, 14], true)?
+        let p = approve_media(e, a, [11, 14], group_file_plan())?
+        let _ = e.apply_forward(a, p, 0, public_copies(channel_info("owner")?))?
+    } else if mode is .PublicCapture | .PublicForward | .Remote {
+        publish_public_batch(mut e, group, mode)?
+    } else if mode is .LinkBatch | .PartialLinkBatch {
+        let a = file_access(group)
+        let r = e.begin_receive(group.session)?
+        let p = e.prepare_messages(a, group_link_inputs(), FILE_LIMIT, .None)?
+        if mode == .PartialLinkBatch {
+            let .Applied { .. } = e.reconcile_messages(r, a, p, group_link_reply(info, true), STORE_EVENT)? else { fail .InvalidItem }
+        } else {
+            let .Accepted(_) = e.apply_messages(a, p, group_link_reply(info))? else { fail .InvalidItem }
+        }
+        e.end_receive(r)?
+    } else if mode == .Mentions {
+        let a = file_access(group)
+        let p = e.prepare_messages(a, addressed_batch(), FILE_LIMIT, .None)?
+        let _ = e.apply_messages(a, p, addressed_result(info))?
+    } else if mode == .FromGroup {
+        let pair = origin_media_pair(e, group, info)?
+        let ready = approve_media(e, pair, [11, 14], group_file_plan())?
+        let _ = e.apply_forward(pair, ready, 0, origin_media_result())?
+    } else if mode is .LinkForward | .PartialLinkForward {
+        let (a, p) = approved_group_link_copy(e, group)?
+        if mode == .PartialLinkForward {
+            let r = e.begin_receive(group.session)?
+            let .Applied { .. } = e.reconcile_forward(r, a, p, 0, mixed_group_copies(info, true), [STORE_EVENT])?
+                else { fail .InvalidItem }
+            e.end_receive(r)?
+        } else {
+            let .Accepted(_) = e.apply_forward(a, p, 0, mixed_group_copies(info, false))? else { fail .InvalidItem }
+        }
+    } else if mode == .IntoGroup {
+        let pair = media_pair(e, group_pair(e, group)?, [11, 14], true)?
+        let ready = approve_media(e, pair, [11, 14], group_file_plan())?
+        let _ = e.apply_forward(pair, ready, 0, group_file_copies(info))?
+    } else {
+        let a = file_access(group)
+        let m = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+        let _ = e.apply_messages(a, m, ordinary_reply(info, mixed_reply()))?
+    }
+}
+
+test "group send and group source interruptions recover the prior or next chat for mixed sends and both forward directions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("author", GROUP_SIMPLE)?
+        for mode in [GroupPublication.Mixed, .IntoGroup, .FromGroup, .Mentions, .PublicCapture, .PublicForward,
+            .PublicMixed, .IntoPublic, .Remote, .Edit, .Caption, .ReceivedEdit, .ReceivedCaption, .EditHistory,
+            .LinkBatch, .PartialLinkBatch, .ChangePreview, .AddPreview, .RemovePreview, .PreviewStamps,
+            .ReceivedPreview, .ReceivedPlain, .ReceivedConversion, .ReceivedPreviewHistory, .LinkForward, .PartialLinkForward] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 771, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move first)
+                        let group = if mode is .PublicMixed | .IntoPublic {
+                            let channel = channel_info("owner")?
+                            first.transaction { mut e => try group_forward_setup(mut e, channel) }?
+                        } else if mode is .PublicCapture | .PublicForward | .Remote {
+                            let channel = channel_info("observer")?
+                            let chat = first.transaction { mut e => try public_setup(mut e, channel) }?
+                            if mode == .PublicForward {
+                                first.transaction { mut e => try publish_public_batch(mut e, chat, .PublicCapture) }?
+                            }
+                            chat
+                        } else if mode is .ReceivedPreview | .ReceivedPlain | .ReceivedPreviewHistory {
+                            let (chat, _) = first.transaction { mut e => try received_preview_setup(mut e, info) }?
+                            chat
+                        } else if mode is .ReceivedEdit | .ReceivedCaption | .EditHistory | .ReceivedConversion {
+                            let (chat, receiver) = first.transaction { mut e => try received_group_setup(mut e, info) }?
+                            if mode == .ReceivedCaption {
+                                let frame = support_batch(group_edit_offer(info, .Voice, "start"))
+                                let event = first.engine.decode_event(receiver, frame)?
+                                let _ = first.record_group_messages(chat, event, FILE_LIMIT)?
+                            } else if mode == .EditHistory {
+                                let event = first.engine.decode_event(receiver, incoming_group_update(info, "third"))?
+                                let _ = first.record_group_edit(chat, 7, event)?
+                            }
+                            chat
+                        } else if mode == .Caption {
+                            first.transaction { mut e => try group_caption_setup(mut e, info) }?
+                        } else if mode is .ChangePreview | .RemovePreview | .PreviewStamps {
+                            let chat = first.transaction { mut e => try editable_room_link(mut e, info) }?
+                            if mode == .PreviewStamps {
+                                first.transaction { mut e => try publish_group_batch(mut e, chat, info, .ChangePreview) }?
+                            }
+                            chat
+                        } else if mode is .Edit | .AddPreview {
+                            first.transaction { mut e => try group_edit_setup(mut e, info) }?
+                        } else if mode is .Mentions | .LinkBatch | .PartialLinkBatch {
+                            first.transaction { mut e => try peer_setup(mut e, info, mention_roster("New")) }?
+                        } else if mode is .LinkForward | .PartialLinkForward {
+                            first.transaction { mut e => try group_link_forward_setup(mut e, info) }?
+                        } else if mode == .FromGroup {
+                            first.transaction { mut e => try group_media_source(mut e, info) }?
+                        } else { first.transaction { mut e => try group_forward_setup(mut e, info) }? }
+                        let old = first.engine.state.clone()
+                        let expected = first.engine.clone()
+                        publish_group_batch(mut expected, group, info, mode)?
+                        assert expected.state.chats != old.chats
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try first.transaction { mut e => try publish_group_batch(mut e, group, info, mode) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == old
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.transaction { mut e => try publish_group_batch(mut e, group, info, mode) }) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 771, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let s = opened.transaction { mut e => try startup(mut e) }?
+                    let destination = if mode is .FromGroup | .PublicForward { text_chat(s) } else { roster_room(s) }
+                    if opened.engine.state.chats == next {
+                        committed += 1
+                        let count: u64 = if mode is .Mixed | .PublicMixed | .Caption { 4 }
+                            else if mode is .Mentions | .PublicCapture | .Remote | .ReceivedCaption | .LinkBatch |
+                                .PartialLinkBatch | .LinkForward | .PartialLinkForward { 1 }
+                            else if mode is .PublicForward | .Edit | .ReceivedEdit | .EditHistory |
+                                .ChangePreview | .AddPreview | .RemovePreview | .PreviewStamps |
+                                .ReceivedPreview | .ReceivedPlain | .ReceivedConversion | .ReceivedPreviewHistory { 0 } else { 2 }
+                        assert opened.engine.file_jobs(destination)?.len() == count
+                        if mode is .LinkForward | .PartialLinkForward {
+                            check_group_link_copy(opened.engine, destination, mode == .PartialLinkForward)?
+                        }
+                        if mode is .ReceivedPreview | .ReceivedPlain | .ReceivedConversion | .ReceivedPreviewHistory {
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            let id: i64 = if mode == .ReceivedConversion { 7 } else { 10 }
+                            let versions = opened.engine.text_versions(destination, id)?
+                            let end: u64 = if mode == .ReceivedPreviewHistory { 2 } else { 1 }
+                            assert versions.len() == end + 1 && versions[0].text == versions[end].text
+                            assert (versions[0].link_preview is .Some(_)) == (mode != .ReceivedPlain)
+                            assert (versions[end].link_preview is .Some(_)) == (mode != .ReceivedConversion)
+                            assert versions[1].display_only == (end == 2)
+                            assert (versions[0].stamp is .Some(_)) == (end == 2)
+                        }
+                        if mode is .ChangePreview | .AddPreview | .RemovePreview | .PreviewStamps {
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            let id: i64 = if mode == .AddPreview { 8 } else { 10 }
+                            let history = opened.engine.text_versions(destination, id)?
+                            assert history.len() == 2 && history[0].text == history[1].text
+                            assert (history[0].link_preview is .Some(_)) == (mode != .RemovePreview)
+                            assert (history[1].link_preview is .Some(_)) == (mode != .AddPreview)
+                            assert (history[0].stamp is .Some(_)) == (mode == .PreviewStamps)
+                        }
+                        if mode is .LinkBatch | .PartialLinkBatch {
+                            let link = opened.engine.item(destination, 10)?
+                            assert link.link_preview is .Some(_) && link.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+                            assert opened.engine.file_transfer(destination, 8)?.file_id == 91
+                            assert ((try opened.engine.item(destination, 11)) is .Ok(_)) == (mode == .LinkBatch)
+                        }
+                        if mode == .EditHistory {
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            let history = opened.engine.text_versions(destination, 7)?
+                            assert history.len() == 3 && history[0].text == "third" && history[1].text == "second"
+                            assert history[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+                        }
+                        if mode == .ReceivedCaption {
+                            assert opened.engine.file_transfer(destination, 14)?.phase == .Offered
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            let history = opened.engine.text_versions(destination, 14)?
+                            assert history.len() == 2 && history[1].text == "voice message (01:05); start"
+                        }
+                        if mode == .Caption {
+                            let row = opened.engine.item(destination, 12)?
+                            assert row.edit_revision == 1 && row.text == "new"
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            assert opened.engine.text_versions(destination, 12)?[1].text == "caption"
+                        }
+                        if mode is .Edit | .ReceivedEdit {
+                            let id: i64 = if mode == .Edit { 8 } else { 7 }
+                            let original = if mode == .Edit { "mine" } else { "theirs" }
+                            let row = opened.engine.item(destination, id)?
+                            assert row.edit_revision == 1 && row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+                            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                            assert opened.engine.text_versions(destination, id)?[1].text == original
+                        }
+                        if mode is .PublicMixed | .IntoPublic {
+                            let id: i64 = if mode == .PublicMixed { 15 } else { 34 }
+                            let row = opened.engine.item(destination, id)?
+                            assert row.public_post is .Some(PublicPost { member: .None, .. })
+                            assert (row.forwarded is .Some(.Contact { .. })) == (mode == .IntoPublic)
+                        }
+                        if mode is .PublicCapture | .PublicForward | .Remote {
+                            assert opened.engine.item(roster_room(s), 7)?.public_post is .Some(_)
+                            assert opened.engine.file_transfer(roster_room(s), 14)?.phase == .Offered
+                            if mode == .Remote {
+                                for id in [7i64, 14] {
+                                    let row = opened.engine.item(destination, id)?
+                                    assert row.forwarded is .Some(.GroupLink(_)) && row.forward_anchor is .None
+                                }
+                            }
+                            if mode == .PublicForward {
+                                assert opened.engine.item(destination, 22)?.forwarded is .Some(.PublicGroup { .. })
+                            }
+                        }
+                        if mode == .Mentions {
+                            assert opened.engine.item(destination, 8)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+                            assert opened.engine.item(destination, 14)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+                        }
+                    } else {
+                        assert opened.engine.state.chats == prior
+                        if mode == .ReceivedCaption { assert opened.engine.file_transfer(destination, 14)?.phase == .Offered }
+                        else if mode == .Caption { assert opened.engine.file_jobs(destination)?.len() == 4 }
+                        else { assert opened.engine.file_jobs(destination)?.is_empty() }
+                    }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}
+
+test "explicit mentions survive reopen and require new roster evidence before mixed replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-send-mentions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let reply = addressed_result(info)
+        let first = LocalStore.open(dir, 733, key, .Create)?
+        let (old, pending) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try peer_setup(mut e, info, mention_roster("New")) }?
+            let a = file_access(group)
+            let p = first.engine.prepare_messages(a, addressed_batch(), FILE_LIMIT, .None)?
+            assert first.apply_messages(a, p, reply)? is .Accepted(_)
+            (a, p)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 733, key, .Existing)?
+        let bad = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let a = file_access(group)
+            assert (try second.apply_messages(old, pending, reply)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_messages(a, addressed_batch(), FILE_LIMIT, .None)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let p = second.engine.prepare_messages(a, addressed_batch(), FILE_LIMIT, .None)?
+            let prior = std.sys.Fs.read(path)?
+            let wrong = reply.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19")
+            assert (try second.apply_messages(a, p, wrong)) is .Err(.InvalidItem)
+            assert second.apply_messages(a, p, reply)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == prior
+            assert second.engine.file_transfer(group, 14)?.file_id == 104
+            let json = std.json.encode(second.engine.state)
+            assert !json.contains("private-alias") && !json.contains("demo-token") && !json.contains("folder/")
+            let i = locate_chat(second.engine, group)?
+            let damaged = second.engine.state.clone()
+            for row in mut damaged.chats[i].rows {
+                if row.item_id == 14 && row.forward_mentions is .Some(proof) {
+                    row.forward_mentions = .Some(ForwardMentions { source: proof.source.clone(), retained: .Some(file_digest("other")) })
+                }
+            }
+            std.json.encode(damaged)
+        }
+        close_clean(move second)?
+        publish_snapshot(path, 733, key.expose_bytes(), bad)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 733, key, .Existing)? == LocalError.InvalidStore
+        assert before == std.sys.Fs.read(path)?
+    }
+}

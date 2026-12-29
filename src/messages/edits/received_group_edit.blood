@@ -1,0 +1,175 @@
+namespace vena_core
+
+// The event has no edit sequence number. Bind the observed local revision
+// at decode time without copying the prior message body into another queue.
+priv struct GroupEditObservation {
+    chat: LocalChat
+    item_id: i64
+    origin: Option<str> = .None
+    revision: u64 = 0
+    fingerprint: str = ""
+    metadata: u64
+    roster: u64
+    history: u64
+    file: Option<FileTransfer> = .None
+}
+
+priv fn observe_group_edit(engine: LocalEngine, chat: LocalChat, id: i64) -> GroupEditObservation fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let stored = engine.state.chats[i]
+    let j = find_row(stored, id) catch {
+        LocalError.UnknownItem => {
+            // Absence can authorize a separate read only under the
+            // roster and membership in force when the event arrived.
+            let _ = ordinary_actor(engine, chat, .Observer)?
+            return GroupEditObservation {
+                chat, item_id: id, metadata: metadata_revision(stored), roster: roster_revision(stored), history: history_change(engine, chat)
+            }
+        }
+        _ => fail .InvalidItem
+    }
+    let row = stored.rows[j]
+    if !(row.direction is .GroupReceived(_)) { fail .Unauthorized }
+    let .Some(origin) = row.group_edit_origin else { fail .Unavailable }
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    let file: Option<FileTransfer> = .None
+    if group_caption_item(row) && row.caption_media is .None {
+        let job = engine.file_transfer(chat, id)?
+        if job.cancel_pending || job.phase == .Requested { fail .PendingWork }
+        file = .Some(move job)
+    }
+    GroupEditObservation {
+        chat, item_id: id, origin: .Some(origin.clone()), revision: row.edit_revision, file
+        history: history_change(engine, chat)
+        fingerprint: file_digest(std.json.encode(row)), metadata: metadata_revision(stored), roster: roster_revision(stored)
+    }
+}
+
+priv fn group_update_links(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> bool fails { LocalError } {
+    let .GroupReceived(id) = row.direction else { fail .Unauthorized }
+    let author = engine.saved_member(chat, id)?
+    if rank(author.role) < rank(.Author) || author.blocked || member_state(author.status) != .Current { fail .Unauthorized }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let settings = direct_document(group_send_preferences(data)?)?
+    if row.original_unseen && group_caption_item(row) {
+        let feature = if row.content == .Some(.Voice) { "voice" } else { "files" }
+        if !group_feature_allowed(settings.root(), feature, author.role)? { fail .Unauthorized }
+    }
+    group_feature_allowed(settings.root(), "simplexLinks", author.role)?
+}
+
+priv fn reviewed_group_event(engine: LocalEngine, chat: LocalChat, id: i64, event: ClientEvent)
+    -> GroupEditObservation fails { LocalError } {
+    check_event_access(engine, event)?
+    if event.owner.session != chat.session { fail .InvalidReceiver }
+    if event.tag != "chatItemUpdated" || !(chat.target is .Group(_)) { fail .Unsupported }
+    if event.targets != [chat.target] { fail .Unauthorized }
+    let review = match event.group_edit {
+        .Err(reason) => fail reason
+        .Ok(value) => value
+    }
+    if review.chat != chat || review.item_id != id { fail .Unauthorized }
+    let i = locate_chat(engine, chat)?
+    let stored = engine.state.chats[i]
+    if metadata_revision(stored) != review.metadata || roster_revision(stored) != review.roster { fail .StaleSession }
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    review.clone()
+}
+
+priv fn inspect_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, event: ClientEvent)
+    -> LocalItem fails { LocalError } {
+    let review = reviewed_group_event(engine, chat, id, event)?
+    if review.origin is .None { fail .UnknownItem }
+    if review.history != history_change(engine, chat) { fail .StaleSession }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let j = find_row(stored, id)?
+    let current = stored.rows[j].clone()
+    if current.group_edit_origin != review.origin { fail .StaleSession }
+    if current.edit_revision == review.revision {
+        if file_digest(std.json.encode(current)) != review.fingerprint { fail .StaleSession }
+    } else if current.edit_revision != review.revision + 1 { fail .StaleSession }
+    if check_group_edit_origin(engine, chat, current)? != review.file { fail .StaleSession }
+    let doc = direct_document(event.envelope)?
+    let result = direct_result(doc.root(), chat.session, "chatItemUpdated") catch { _ => fail .InvalidItem }
+    let _ = group_writer_result(engine, chat.session, result)?
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    if result.len() != 3 { fail .InvalidItem }
+    let next = received_edit_row(engine, chat, current, review.file, entry)?
+    if current.edit_revision != review.revision {
+        if current.text != next.text || current.link_preview != next.link_preview { fail .StaleSession }
+        if current != next { fail .InvalidItem }
+    }
+    next
+}
+
+priv fn received_edit_row(engine: LocalEngine, chat: LocalChat, current: LocalItem, file: Option<FileTransfer>,
+    entry: std.json.DocNode) -> LocalItem fails { LocalError } {
+    if entry.len() != 2 { fail .InvalidItem }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    group_source_info(engine, chat, info)?
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let _ = observed_group_author(engine, chat, current, record)?
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if meta.get("editable") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+    if contact_flag(meta, "userMention")? != current.user_mention { fail .Unsupported }
+    let item = direct_record(entry, chat)?
+    if item.status != "rcvNew" && item.status != "rcvRead" { fail .InvalidItem }
+    if item.text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let next = current.clone()
+    if !group_caption_item(current) {
+        let .Some(content) = record.get("content") else { fail .InvalidItem }
+        let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+        if content.len() != 2 { fail .InvalidItem }
+        let kind = file_text(message, "type")?
+        if kind == "link" {
+            next.content = .Some(.Link)
+            next.link_preview = .Some(read_link_preview(message, AttachmentLimits { max_bytes: 0 }, true)?)
+        } else if kind == "text" && !item.text.is_empty() {
+            next.content = .Some(.Text)
+            next.link_preview = .None
+        } else { fail .InvalidItem }
+    }
+    let rich = current.group_preview_origin is .Some(_) || next.link_preview is .Some(_)
+    let allowed = group_update_links(engine, chat, current)?
+    if rich {
+        if !allowed && possible_connection_link(item.text)? { fail .Unauthorized }
+    } else { check_group_text_links(allowed, item.text)? }
+    check_formatted_connections(allowed, record)?
+    if item.text != current.text || next.link_preview != current.link_preview || current.edit_revision == 0 {
+        if version_count(current)? >= MAX_HISTORY_COUNT { fail .LimitExceeded }
+        next.edit_revision += 1
+        next.text = item.text.clone()
+    }
+    check_stored_item(record, item, next, file)?
+    bind_group_mentions(engine, chat, mut next, record, rich)?
+    if rich && next.edit_revision != current.edit_revision {
+        let stored = engine.state.chats[locate_chat(engine, chat)?]
+        bind_group_revision(stored, current, mut next, false)?
+    }
+    validate_local_item(chat.target, next)?
+    next
+}
+
+/// An event repeating an older body needs prepare_group_edit_check to
+/// distinguish a delayed observation from an intentional return.
+pub fn LocalEngine.record_group_edit(mut engine: LocalEngine, chat: LocalChat, id: i64, event: ClientEvent)
+    -> TextEditResult fails { LocalError } {
+    let next = inspect_group_edit(engine, chat, id, event)?
+    let i = locate_chat(engine, chat)?
+    let j = find_row(engine.state.chats[i], id)?
+    let current = engine.state.chats[i].rows[j].clone()
+    if current.text == next.text && current.link_preview == next.link_preview {
+        if current.edit_revision == 0 { fail .PendingWork }
+        if next != current { fail .InvalidItem }
+        return .Replay(next)
+    }
+    if earlier_edit_body(engine.state.chats[i], id, next.text, next.link_preview) { fail .PendingWork }
+    remember_edit(mut engine.state.chats[i], current)?
+    engine.state.chats[i].rows[j] = next.clone()
+    .Updated(next)
+}
+
+pub fn LocalStore.record_group_edit(mut store: LocalStore, chat: LocalChat, id: i64, event: ClientEvent)
+    -> TextEditResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_group_edit(chat, id, event) }?
+}

@@ -1,0 +1,150 @@
+namespace vena_core
+
+priv fn routed_fixture(mut engine: LocalEngine) -> ClientDispatch fails { LocalError } {
+    let session = engine.create_profile(7)?
+    let _ = engine.start(session, StartOptions { services: true })?
+    for target in targets() { engine.register(LocalChat { session, target }, .None)? }
+    engine.start_dispatch(session)?
+}
+
+priv fn deliver_sample(mut client: ClientDispatch, mut engine: LocalEngine, input: EventInput)
+    -> EventDelivery fails { LocalError } {
+    client.receive(mut engine, input) { _, _ => .Continue }?
+}
+
+test "routed service request and userless completion require a current lease and accepted connection" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let pending = client.wait_for(engine, .Connection, 8)?
+    client.accepted(engine, pending, 2)?
+    client.register(Handler { id: 1, route: .Event("serviceRequest") })?
+    client.register(Handler { id: 2, route: .Event("serviceRequest") })?
+    client.register(Handler { id: 3, route: .Event("serviceReplySent") })?
+    let request = delivery_input(r, SERVICE_REQUEST, 9)
+    let sent = delivery_input(r, SERVICE_SENT, 10)
+    client.pause(true)
+    assert (try deliver_sample(mut client, mut engine, request)) is .Err(.PendingWork)
+    client.pause(false)
+    assert (try engine.decode_event(r, SERVICE_REQUEST)) is .Err(.UnexpectedResult)
+    let order: Vec<u64> = []
+    let started = client.receive(mut engine, request) { event, call =>
+        assert event.has_user() && event.effect() is .Service(_)
+        if call is .Event(id) { order.push(id) }
+        .Failed
+    }?
+    assert started.report.failures == 2 && order == [1, 2] && started.report.expired.is_empty()
+    let .Service(review) = started.event.effect() else { fail LocalError.InvalidItem }
+    assert client.service_command(engine, review, "{}")? == "/_service_response 7 r1 {}"
+    assert (try client.dispatch(engine, started.event, 9, { _, _ => .Continue })) is .Err(.InvalidRequest)
+    assert (try deliver_sample(mut client, mut engine, request)) is .Err(.AlreadyExists)
+    assert (try deliver_sample(mut client, mut engine, sent)) is .Err(.UnknownItem)
+    assert (try deliver_sample(mut client, mut engine, delivery_input(r, SERVICE_ACCEPTED, 10))) is .Err(.Unsupported)
+    client.service_accepted(engine, review, SERVICE_ACCEPTED)?
+    let wrong = SERVICE_SENT.replace("\"result\":{", "\"result\":{\"user\":{\"userId\":7,\"activeUser\":true},")
+    assert (try deliver_sample(mut client, mut engine, delivery_input(r, wrong, 10))) is .Err(.InvalidItem)
+    let old = delivery_input(r, SERVICE_SENT, 8)
+    assert (try deliver_sample(mut client, mut engine, old)) is .Err(.InvalidRequest)
+    let done = client.receive(mut engine, sent) { event, call =>
+        assert !event.has_user()
+        let .ServiceSent(id) = event.effect() else { return HandlerResult.Failed }
+        assert id == "r1"
+        if call is .Event(n) { order.push(n) }
+        .Continue
+    }?
+    assert done.report.expired == [EndedWait { ticket: pending, accepted: true }]
+    assert done.report.failures == 0 && order == [1, 2, 3]
+    assert (try deliver_sample(mut client, mut engine, sent)) is .Err(.UnknownItem)
+    let _ = client.finish(mut engine)?
+    let fresh = engine.start_dispatch(r.session)?
+    let new_source = fresh.receiver()
+    let start = deliver_sample(mut fresh, mut engine, delivery_input(new_source, SERVICE_REQUEST, 0))?
+    let .Service(other) = start.event.effect() else { fail LocalError.InvalidItem }
+    fresh.service_accepted(engine, other, SERVICE_ACCEPTED)?
+    assert (try deliver_sample(mut fresh, mut engine, sent)) is .Err(.InvalidReceiver)
+    let _ = deliver_sample(mut fresh, mut engine, delivery_input(new_source, SERVICE_SENT, 1))?
+    let _ = fresh.finish(mut engine)?
+}
+
+test "routed contact request retains the reviewed invitation without registering a chat" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let text = transfer_frame("receivedContactRequest", REQUEST_FIELDS)
+    let input = delivery_input(r, text, 3)
+    let unauthorized = transfer_frame("receivedContactRequest", "$REQUEST_FIELDS,\"chat_\":{\"chatInfo\":{\"type\":\"direct\",\"contact\":{\"contactId\":49}}}")
+    assert (try deliver_sample(mut client, mut engine, delivery_input(r, unauthorized, 3))) is .Err(.Unauthorized)
+    client.register(Handler { id: 1, route: .Event("receivedContactRequest") })?
+    let report = client.receive(mut engine, input) { _, _ => .Failed }?
+    assert report.report.failures == 1
+    let .ContactRequest(review) = report.event.effect() else { fail LocalError.InvalidRequest }
+    assert review.request_id == 33 && review.contact_id == .Some(49)
+    assert (try engine.chat_metadata(LocalChat { session: r.session, target: .Direct(49) })) is .Err(.Unauthorized)
+    let replay = deliver_sample(mut client, mut engine, input)?
+    let .ContactRequest(same) = replay.event.effect() else { fail LocalError.InvalidRequest }
+    assert review == same
+    let conflict = delivery_input(r, text.replace("synthetic", "replaced"), 4)
+    assert (try deliver_sample(mut client, mut engine, conflict)) is .Err(.InvalidItem)
+    let _ = engine.decide_contact(review, .Accept)?
+    assert (try engine.decide_contact(same, .Reject)) is .Err(.AlreadyExists)
+    let _ = client.finish(mut engine)?
+    assert (try engine.decide_contact(same, .Accept)) is .Err(.InvalidReceiver)
+}
+
+test "routed events recheck profile binding before dispatch and dequeue and reject a reused contact profile" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let old = engine.decode_event(r, CONNECTED_EVENT)?
+    let sub = client.subscribe(engine, .None, 1)?
+    let _ = client.dispatch(engine, old, 1) { _, _ => .Continue }?
+    let user = profile_user(SIMPLE_PROFILE)
+    let _ = engine.record_active_user(engine.prepare_user_read()?, active_result(user))?
+    assert (try client.next_delivery(engine, sub)) is .Err(.StaleSession)
+    assert client.unsubscribe(sub)? == 1
+    assert (try client.dispatch(engine, old, 2, { _, _ => .Continue })) is .Err(.StaleSession)
+    let basic = r#"{"userId":7,"activeUser":true}"#
+    let connected = CONNECTED_EVENT.replace(basic, user)
+    let stale = connected.replace("\"agentUserId\":17", "\"agentUserId\":18")
+    assert (try deliver_sample(mut client, mut engine, delivery_input(r, stale, 2))) is .Err(.InvalidProfile)
+    let chat = text_chat(r.session)
+    let info = direct_info_frame(metadata_direct(30, "")).replace(basic, user)
+    record_initial(mut engine, chat, info)?
+    let wrong = connected.replace("\"contactId\":42", "\"contactId\":42,\"profile\":{\"profileId\":6}")
+    assert (try engine.decode_event(r, wrong)) is .Err(.WrongTarget)
+    let item = item_batch(received_entry("demo")).replace(basic, user)
+    let changed = item.replace("\"contactId\":42", "\"contactId\":42,\"profile\":{\"profileId\":6}")
+    assert (try engine.decode_event(r, changed)) is .Err(.WrongTarget)
+    let _ = deliver_sample(mut client, mut engine, delivery_input(r, connected, 2))?
+    let _ = client.finish(mut engine)?
+}
+
+test "routed member failure requires an explicit attempt and cannot be reused or silently retried" {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let r = client.receiver()
+    let roster = sample_roster(r.session)
+    let attempt = client.begin_member_contact(engine, roster, 17, 42)?
+    let text = transfer_frame("chatInfoUpdated", "\"chatInfo\":$DIRECT")
+    let input = delivery_input(r, text, 10)
+    assert (try deliver_sample(mut client, mut engine, input)) is .Err(.InvalidRequest)
+    input.member_contact = .Some(attempt.clone())
+    input.envelope = CONNECTED_EVENT
+    assert (try deliver_sample(mut client, mut engine, input)) is .Err(.InvalidRequest)
+    input.envelope = text.replace("42", "43")
+    assert (try deliver_sample(mut client, mut engine, input)) is .Err(.Unauthorized)
+    input.envelope = text
+    client.register(Handler { id: 8, route: .Event("chatInfoUpdated") })?
+    client.pause(true)
+    assert (try deliver_sample(mut client, mut engine, input)) is .Err(.PendingWork)
+    client.pause(false)
+    assert attempt.command(client, engine, roster)? == "/_accept member contact @42"
+    let result = client.receive(mut engine, input) { _, _ => .Failed }?
+    let .MemberRefresh(saved) = result.event.effect() else { fail LocalError.InvalidRequest }
+    assert result.report.failures == 1 && saved == attempt
+    assert result.event.targets() == [ChatRef.Group(42), ChatRef.Direct(42)]
+    assert (try deliver_sample(mut client, mut engine, input)) is .Err(.UnknownItem)
+    assert (try attempt.command(client, engine, roster)) is .Err(.UnknownItem)
+    assert (try client.begin_member_contact(engine, roster, 17, 42)) is .Err(.AlreadyExists)
+    let _ = client.finish(mut engine)?
+}

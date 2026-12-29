@@ -1,0 +1,70 @@
+namespace vena_core
+
+priv fn link_error_detail(engine: LocalEngine, pending: PendingGroupLink, error: std.json.DocNode)
+    -> Option<GroupLinkError> fails { LocalError } {
+    if contact_string(error, "type")? != "errorStore" {
+        if error.get("errorType") is .Some(reason) && reason.get("groupInfo") is .Some(_) {
+            match_link_group(engine, pending, reason)?
+        }
+        return .None
+    }
+    let .Some(store) = error.get("storeError") else { fail .InvalidItem }
+    let detail: GroupLinkError = match contact_string(store, "type")? {
+        "groupLinkNotFound" => .Missing
+        "duplicateGroupLink" => .Duplicate
+        _ => {
+            if store.get("groupInfo") is .Some(_) { match_link_group(engine, pending, store)? }
+            return .None
+        }
+    }
+    if error.len() != 2 || store.len() != 2 { fail .InvalidItem }
+    match_link_group(engine, pending, store)?
+    if detail == .Duplicate && !(pending.action is .Create(_)) { fail .InvalidItem }
+    .Some(detail)
+}
+
+/// The caller submitted a mutation but received no usable answer. Retain
+/// the prior identity for comparison, revoke old commands and require an
+/// inspection. Never infer success, absence or permission to retry.
+pub fn LocalEngine.mark_group_link_uncertain(mut engine: LocalEngine, pending: PendingGroupLink)
+    -> MetadataResult fails { LocalError } {
+    if pending.action == .Inspect { fail .InvalidRequest }
+    let _ = pending.read.command(engine)?
+    let links = link_proposal(pending)?
+    links.phase = .Refresh
+    commit_group_links(mut engine, pending, move links)?
+}
+
+pub fn LocalStore.mark_group_link_uncertain(mut store: LocalStore, pending: PendingGroupLink)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_group_link_uncertain(pending) }?
+}
+
+priv fn link_failure(mut engine: LocalEngine, pending: PendingGroupLink, root: std.json.DocNode,
+    source: GroupLinkFailure) -> GroupLinkResult fails { LocalError } {
+    let detail = if source is .Command(_) {
+        let .Some(result) = root.get("result") else { fail .InvalidItem }
+        only_fields(result, ["type", "user", "chatError"])?
+        if result.get("user") is .Some(_) {
+            let _ = group_writer_result(engine, pending.read.chat.session, result)?
+        }
+        let .Some(error) = result.get("chatError") else { fail .InvalidItem }
+        link_error_detail(engine, pending, error)?
+    } else {
+        let .Some(error) = root.get("error") else { fail .InvalidItem }
+        link_error_detail(engine, pending, error)?
+    }
+    let links = link_proposal(pending)?
+    // A failed mutation does not prove absence. Only a scoped lookup can
+    // retire an invitation, including after an ambiguous delete receipt.
+    if pending.action == .Inspect && detail == .Some(.Missing) {
+        retire_link(mut links)?
+        links.phase = .Reviewed
+        let change = commit_group_links(mut engine, pending, move links)?
+        return .Missing { change, source }
+    }
+    let _ = pending.command(engine)?
+    if links.phase != .ConfirmDeletion { links.phase = .Refresh }
+    let _ = commit_group_links(mut engine, pending, move links)?
+    .Failed { source, detail }
+}

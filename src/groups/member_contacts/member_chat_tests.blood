@@ -1,0 +1,160 @@
+namespace vena_core
+
+priv const MEMBER_DM: str = r#"{"displayName":"Room","fullName":"","groupPreferences":{"directMessages":{"enable":"on","role":"author"}}}"#
+
+priv fn chat_peer(mapped: bool) -> str {
+    let fields = r#""memberContactProfileId":19,"localDisplayName":"local","activeConn":{"connId":18,"connType":"member","connStatus":{"type":"ready"},"connLevel":1,"connChatVersion":9,"peerChatVRange":{"minVersion":1,"maxVersion":9},"entityId":17}"#
+    let profile = r#""profileId":19,"localAlias":"alias","displayName":"test""#
+    let row = roster_row(17).replace("\"profileId\":19", profile).replace("\"groupId\":42", "\"groupId\":42,$fields")
+    if mapped { row.replace("\"groupId\":42", "\"groupId\":42,\"memberContactId\":42") } else { row }
+}
+
+priv fn peer_list(info: str, row: str) -> str {
+    profile_frame("groupMembers", SIMPLE_PROFILE, ",\"group\":{\"groupInfo\":$info,\"members\":[$row]}")
+}
+
+priv fn peer_setup(mut e: LocalEngine, info: str, row: str) -> LocalChat fails { LocalError } {
+    let s = profile_setup(mut e)?
+    let group = roster_room(s)
+    e.register(group, .None)?
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, row))?
+    group
+}
+
+priv fn peer_direct(incognito: bool, sent: bool) -> str {
+    let identity = if incognito { ",\"customUserProfileId\":98" } else { "" }
+    let conn = r#""connId":11,"connLevel":1,"connChatVersion":9,"peerChatVRange":{"minVersion":1,"maxVersion":9},"viaGroupLink":false,"contactConnInitiated":true"#
+    let fields = ",\"contactGroupMemberId\":17,\"contactUsed\":true,\"contactGrpInvSent\":$sent"
+    metadata_direct(30, fields).replace("\"connId\":11", "$conn$identity")
+        .replace("\"profileId\":5", "\"profileId\":19").replace("\"ready\"", "\"new\"")
+        .replace("00:00:00Z", "00:00:01Z")
+}
+
+priv fn peer_received(started: bool) -> str {
+    let inv = "\"groupDirectInv\":{\"groupDirectInvLink\":\"simplex:/synthetic-inv\",\"fromGroupId_\":42,\"fromGroupMemberId_\":17,\"fromGroupMemberConnId_\":18,\"groupDirectInvStartedConnection\":$started}"
+    peer_direct(false, false).replace("\"contactGroupMemberId\":17", inv)
+        .replace("\"contactConnInitiated\":true", "\"contactConnInitiated\":false")
+        .replace("\"new\"", if started { "\"sndReady\"" } else { "\"prepared\"" })
+}
+
+priv fn peer_frame(tag: str, info: str, row: str, direct: str) -> str {
+    profile_frame(tag, SIMPLE_PROFILE, ",\"contact\":$direct,\"groupInfo\":$info,\"member\":$row")
+}
+
+priv fn peer_info(direct: str) -> str {
+    profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$direct")
+}
+
+priv fn peer_review(mut e: LocalEngine, group: LocalChat, direct: str) -> MemberChatReport fails { LocalError } {
+    let read = e.begin_member_chat(group, 17, .Inspect(text_chat(group.session)))?
+    let .Success(report) = e.apply_member_chat(read, peer_info(direct))? else { fail LocalError.InvalidItem }
+    report
+}
+
+priv fn peer_invite(s: HistorySession, message: MemberMessage) -> MemberContactAction {
+    .Invite { contact: text_chat(s), message: message.clone() }
+}
+
+priv fn peer_creation(info: str, hidden: bool) -> str {
+    peer_frame("newMemberContact", info, chat_peer(false), peer_direct(hidden, false))
+}
+
+test "member chat creates one scoped contact and confirms a send after a fresh list and contact inspection" {
+    for hidden in [false, true] {
+        let e = LocalEngine.new()
+        let info = owned_group(MEMBER_DM, "Room", hidden)?
+        let group = peer_setup(mut e, info, chat_peer(false))?
+        let chat = text_chat(group.session)
+        let action = peer_invite(group.session, .Text("Hi 👋"))
+        let create = e.begin_member_chat(group, 17, .Create)?
+        assert create.command(e)? == "/_create member contact #42 17"
+        assert (try e.begin_member_chat(group, 17, .Create)) is .Err(.AlreadyExists)
+        let frame = peer_creation(info, hidden)
+        let .Success(made) = e.apply_member_chat(create, frame)? else { fail LocalError.InvalidItem }
+        assert made.registered && made.refresh_roster && made.phase == .Created && made.contact.chat == chat
+        assert made.contact == e.saved_contact(chat)?
+        assert (try e.apply_member_chat(create, frame)) is .Err(.StaleSession)
+        assert (try e.begin_member_chat(group, 17, action)) is .Err(.StaleSession)
+        let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, chat_peer(true)))?
+        assert (try e.begin_member_chat(group, 17, action)) is .Err(.StaleSession)
+        let direct = peer_direct(hidden, false)
+        let review = peer_review(mut e, group, direct)?
+        assert !review.registered && review.phase == .Created && !review.refresh_roster
+        let send = e.begin_member_chat(group, 17, action)?
+        assert send.command(e)? == "/_invite member contact @42 text Hi 👋"
+        assert (try e.begin_member_chat(group, 17, action)) is .Err(.PendingWork)
+        let answer = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(hidden, true))
+        let .Success(report) = e.apply_member_chat(send, answer)? else { fail LocalError.InvalidItem }
+        assert !report.registered && !report.refresh_roster && report.phase == .Sent
+        assert report.record.get("contactGrpInvSent")?.as_bool() == .Some(true)
+        assert (try e.apply_member_chat(send, answer)) is .Err(.StaleSession)
+        assert (try e.begin_member_chat(group, 17, action)) is .Err(.PendingWork)
+        assert (try peer_review(mut e, group, direct)) is .Err(.StaleSession)
+        let saved = std.json.encode(e.state)
+        assert !saved.contains("Hi ") && !saved.contains("demo-token-17")
+        assert e.state.chats.len() == 2 && e.state.chats[1].rows.is_empty()
+    }
+}
+
+test "member chat refuses missing policy, insufficient role, stale member and incompatible connection" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let row = chat_peer(false)
+    for problem in [owned_group(GROUP_SIMPLE, "Room", false)?, info.replace("\"owner\"", "\"observer\""),
+        info.replace("\"blockedByAdmin\":false", "\"blockedByAdmin\":true"),
+        info.replace("\"memberContactProfileId\":37", "\"memberContactProfileId\":99")] {
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, problem, row)?
+        let before = e.state.clone()
+        assert (try e.begin_member_chat(group, 17, .Create)) is .Err(_)
+        assert e.state == before
+    }
+    for bad in [row.replace("ready", "failed"), row.replace("connected", "removed"),
+        row.replace("\"member\"", "\"relay\"").replace("\"connType\":\"relay\"", "\"connType\":\"member\""),
+        row.replace("\"maxVersion\":9", "\"maxVersion\":8"), row.replace("\"blockedByAdmin\":false", "\"blockedByAdmin\":true"),
+        chat_peer(true), roster_row(17)] {
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, bad)?
+        assert (try e.begin_member_chat(group, 17, .Create)) is .Err(_)
+        assert e.member_chat_state(group, 17)? is .None
+    }
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, row)?
+    assert (try e.begin_member_chat(private_thread(group.session), 17, .Create)) is .Err(.Unauthorized)
+    let pending = e.begin_member_chat(group, 17, .Create)?
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, row.replace("ready", "failed")))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_member_chat(pending, peer_creation(info, false))) is .Err(.StaleSession)
+}
+
+test "member chat creation and send reject wrong actors and swapped replies without partial registration" {
+    let e = LocalEngine.new()
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let group = peer_setup(mut e, info, chat_peer(false))?
+    let pending = e.begin_member_chat(group, 17, .Create)?
+    let answer = peer_creation(info, false)
+    let before = e.state.clone()
+    for bad in [answer.replace("\"userId\":7", "\"userId\":8"), answer.replace("demo-creator", "wrong"),
+        answer.replace("demo-token-17", "wrong"), answer.replace("\"groupId\":42", "\"groupId\":41"),
+        answer.replace("\"contactGroupMemberId\":17", "\"contactGroupMemberId\":91"),
+        answer.replace("\"entityId\":42", "\"entityId\":41"), answer.replace("\"connId\":11", "\"connId\":18"),
+        answer.replace("newMemberContact", "newMemberContactSentInv"), answer.replace("\"new\"", "\"ready\""),
+        answer.replace("\"contactUsed\":true", "\"contactUsed\":false"), answer.replace("\"contact\":", "\"extra\":1,\"contact\":"),
+        answer.replace("\"contactGrpInvSent\":false", "\"contactGrpInvSent\":true"),
+        answer.replace("\"memberContactProfileId\":19", "\"memberContactProfileId\":29"),
+        answer.replace("\"connId\":11", "\"customUserProfileId\":37,\"connId\":11")] {
+        assert bad != answer && (try e.apply_member_chat(pending, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let _ = e.apply_member_chat(pending, answer)?
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, chat_peer(true)))?
+    let _ = peer_review(mut e, group, peer_direct(false, false))?
+    let request = e.begin_member_chat(group, 17, peer_invite(group.session, .None))?
+    assert request.command(e)? == "/_invite member contact @42"
+    let sent = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(false, true))
+    for bad in [sent.replace("\"contactId\":42", "\"contactId\":41"), sent.replace("demo-token-17", "other"),
+        sent.replace("\"contactGrpInvSent\":true", "\"contactGrpInvSent\":false"), sent.replace("\"connId\":11", "\"connId\":77"),
+        sent.replace("\"memberContactId\":42", "\"memberContactId\":17"), sent.replace("test", "another")] {
+        assert bad != sent && (try e.apply_member_chat(request, bad)) is .Err(_)
+    }
+    let _ = e.apply_member_chat(request, sent)?
+}

@@ -1,0 +1,146 @@
+namespace vena_core
+
+pub struct MemberChatReport {
+    pub contact: ContactRecord
+    pub phase: MemberChatPhase
+    pub registered: bool
+    pub refresh_roster: bool
+    /// The helper returns this private contact record. Do not log it.
+    pub record: std.json.Value
+}
+
+priv fn member_chat_reply(engine: LocalEngine, pending: PendingMemberContact, result: std.json.DocNode,
+    node: std.json.DocNode, identity: UserIdentity) fails { LocalError } {
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let .Some(member) = result.get("member") else { fail .InvalidItem }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    if result.len() != 5 || contact_id_field(actor, "memberContactId")? != identity.user_contact_id {
+        fail .InvalidItem
+    }
+    match_group_info(pending.group, info)?
+    let returned = match_via_member(engine, pending.group, member)?
+    if returned != pending.member || contact_id_field(member, "memberContactProfileId")? != returned.profile_id {
+        fail .Unauthorized
+    }
+    if pending.operation == .Create {
+        // Creation returns the member from before the database updated it.
+        let .Some(profile) = member.get("memberProfile") else { fail .InvalidItem }
+        let .Some(direct) = node.get("profile") else { fail .InvalidItem }
+        if contact_string(member, "localDisplayName")? != contact_string(node, "localDisplayName")? ||
+            !same_fields(profile.to_value(), direct.to_value()) { fail .Unauthorized }
+        let .Some(peer) = member.get("activeConn") else { fail .InvalidItem }
+        let .Some(conn) = node.get("activeConn") else { fail .InvalidItem }
+        for field in ["connLevel", "connChatVersion"] {
+            if contact_id_field(peer, field)? != contact_id_field(conn, field)? { fail .InvalidItem }
+        }
+        let .Some(range) = peer.get("peerChatVRange") else { fail .InvalidItem }
+        let .Some(observed) = conn.get("peerChatVRange") else { fail .InvalidItem }
+        if !same_fields(range.to_value(), observed.to_value()) { fail .InvalidItem }
+    }
+}
+
+priv fn member_chat_invitation(pending: PendingMemberContact, node: std.json.DocNode,
+    status: ContactConnectionStatus) -> (MemberChatPhase, Option<str>) fails { LocalError } {
+    let member = pending.member
+    let sent = contact_flag(node, "contactGrpInvSent")?
+    let outgoing = optional_contact_id(node, "contactGroupMemberId")?
+    if node.get("groupDirectInv") is .Some(inv) {
+        if outgoing is .Some(_) || sent || pending.operation is .Create | .Invite { fail .Unauthorized }
+        only_fields(inv, ["groupDirectInvLink", "fromGroupId_", "fromGroupMemberId_", "fromGroupMemberConnId_",
+            "groupDirectInvStartedConnection"])?
+        if contact_id_field(inv, "fromGroupId_")? != member.group_id ||
+            contact_id_field(inv, "fromGroupMemberId_")? != member.member_id ||
+            member.connection_id != .Some(contact_id_field(inv, "fromGroupMemberConnId_")?) { fail .Unauthorized }
+        let link = contact_string(inv, "groupDirectInvLink")?
+        check_full_link(link) catch { _ => fail .InvalidItem }
+        let digest = file_digest(link)
+        let started = contact_flag(inv, "groupDirectInvStartedConnection")?
+        if started && !(status is .Joined | .Requested | .Accepted | .SendReady | .Ready) { fail .InvalidItem }
+        if !started && pending.operation == .Accept { fail .InvalidItem }
+        let phase = if started { MemberChatPhase.Started } else { MemberChatPhase.Received }
+        if pending.entry is .Some(entry) {
+            let .Some(previous) = entry.direct else { fail .Unauthorized }
+            if previous.invitation != .Some(digest.clone()) { fail .Unauthorized }
+            if !started && entry.phase == .Started { fail .StaleSession }
+            if !started && entry.phase == .Accepting { phase = .Accepting }
+        }
+        if phase == .Received {
+            if status != .Prepared { fail .InvalidItem }
+            let .Some(data) = pending.group.reviewed else { fail .Unavailable }
+            let .Some(.Group { direct_messages: .Some(minimum), .. }) = data.invitation else { fail .Unauthorized }
+            if rank(member.role) < rank(minimum) { fail .Unauthorized }
+        }
+        return (phase, .Some(move digest))
+    }
+    // The confirmation handler clears contactGroupMemberId and the sent
+    // flag. Only the same saved connection, now ready, can establish this.
+    if outgoing is .None && !sent && status == .Ready && pending.operation == .Inspect &&
+        pending.entry is .Some(prior) && prior.phase is .Sent | .Sending | .Connected {
+        return (.Connected, .None)
+    }
+    if outgoing != .Some(member.member_id) || pending.operation == .Accept { fail .Unauthorized }
+    if pending.operation == .Create && sent { fail .InvalidItem }
+    if pending.operation == .Invite && !sent { fail .InvalidItem }
+    if !sent && status != .New { fail .InvalidItem }
+    let phase = if sent { MemberChatPhase.Sent } else { MemberChatPhase.Created }
+    if pending.entry is .Some(entry) {
+        if entry.phase == .Connected { fail .StaleSession }
+        if entry.direct is .Some(binding) && binding.invitation is .Some(_) { fail .Unauthorized }
+        if !sent && entry.phase == .Sent { fail .StaleSession }
+        // The core sends first, then sets the flag. False cannot exclude a send.
+        if !sent && entry.phase == .Sending { phase = .Sending }
+    }
+    (phase, .None)
+}
+
+priv fn member_chat_observation(pending: PendingMemberContact, node: std.json.DocNode, chat: LocalChat)
+    -> (ChatMetadata, MemberContactEntry) fails { LocalError } {
+    let .Some(group) = pending.group.reviewed else { fail .Unavailable }
+    let .Group(actor) = group.subject else { fail .Unauthorized }
+    let .Some(.Group { contact_profile_id, .. }) = group.invitation else { fail .Unavailable }
+    let .Some(conn) = node.get("activeConn") else { fail .InvalidItem }
+    let .Some(member_connection) = pending.member.connection_id else { fail .Unavailable }
+    let .Direct(id) = chat.target else { fail .Unauthorized }
+    let data = direct_metadata(chat, node)?
+    if pending.before is .Some(prior) {
+        reconcile_metadata(mut data, prior)?
+        if prior != data {
+            if pending.operation == .Invite { fail .StaleSession }
+            data.revision = next_epoch(prior.revision)?
+        }
+    }
+    validate_metadata(chat.target, data)?
+    let .Direct(person) = data.subject else { fail .Unauthorized }
+    let .Some(status) = person.connection_status else { fail .InvalidItem }
+    let .Some(connection_id) = person.connection_id else { fail .InvalidItem }
+    if status is .Failed | .Deleted || connection_id == member_connection || person.profile_id != pending.member.profile_id ||
+        person.status != .Active || person.chat_deleted || !contact_flag(node, "contactUsed")? ||
+        node.get("preparedContact") is .Some(_) || person.request_id is .Some(_) ||
+        contact_id_field(conn, "entityId")? != id || data.updated_at < data.created_at { fail .Unauthorized }
+    let custom = optional_contact_id(conn, "customUserProfileId")?
+    if actor.profile_id == contact_profile_id {
+        if custom is .Some(_) { fail .Unauthorized }
+    } else if custom != .Some(actor.profile_id) { fail .Unauthorized }
+    let (phase, invitation) = member_chat_invitation(pending, node, status)?
+    if contact_flag(conn, "contactConnInitiated")? != (invitation is .None) { fail .InvalidItem }
+    if pending.operation == .Create {
+        if data.created_at != data.updated_at || data.custom_data is .Some(_) || contact_flag(conn, "viaGroupLink")? ||
+            conn.get("viaContact") is .Some(_) || conn.get("viaUserContactLink") is .Some(_) { fail .InvalidItem }
+    }
+    let revision: u64 = 1
+    if pending.entry is .Some(old) {
+        revision = next_epoch(old.revision)?
+        if old.direct is .Some(link) && (link.contact_id != id || link.connection_id != connection_id ||
+            link.created_at != data.created_at) { fail .Unauthorized }
+    }
+    let direct = MemberChatBinding { contact_id: id, connection_id, created_at: data.created_at,
+        metadata_revision: data.revision, invitation }
+    if pending.origin is .Some(review) && (review.binding != direct || (review.started && phase != .Started)) {
+        fail .Unauthorized
+    }
+    let row = pending.member
+    let entry = MemberContactEntry { user_id: chat.session.user_id, group_id: row.group_id,
+        member_id: row.member_id, profile_id: row.profile_id, fingerprint: row.fingerprint.clone(), member_connection,
+        revision, generation: chat.session.generation, roster_epoch: pending.group.roster_epoch, phase, direct: .Some(move direct) }
+    (move data, move entry)
+}

@@ -1,0 +1,322 @@
+namespace vena_core
+
+priv fn missing_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(profile_setup(mut e)?)
+    e.register(chat, .None)?
+    let card = metadata_direct(30, "")
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    chat
+}
+
+priv fn missing_card(event: str) -> str {
+    let card = metadata_direct(30, "")
+    let user = profile_user(SIMPLE_PROFILE)
+    event.replace(DIRECT, "{\"type\":\"direct\",\"contact\":$card}")
+        .replace(r#""user":{"userId":7,"activeUser":true}"#, "\"user\":$user")
+}
+
+priv fn missing_update(body: str) -> str { missing_card(direct_update(body)) }
+
+priv fn first_missing_version() -> str { version_entry(10, "first", "2026-01-01T00:00:00Z") }
+
+priv fn missing_detail() -> str { missing_card(info_response(received_edited("first"), first_missing_version())) }
+
+test "missing direct edit reads one real stamped body without inventing the original" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let event = missing_update("first")
+    let response = missing_detail()
+    let old = e.state.clone()
+    assert (try e.review_received_text(lease, chat, 8, 0)) is .Err(.UnknownItem)
+    let input = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+    assert input.item_id() == 8 && input.chat() == chat
+    let raw = e.local_commands(lease)?
+    let command = "/_get item info @42 8"
+    let read = raw.prepare_missing_direct_edit(e, chat, 0, event, command)?
+    assert input.command_at(e, 0)? == command && read.command_at(e, 0)? == command
+    for bad in ["/_get item info #42 8", "/_get item info @42 9", "/_get item info @42 08", "/_get item info @42 8 extra"] {
+        assert (try raw.prepare_missing_direct_edit(e, chat, 0, event, bad)) is .Err(_)
+    }
+    assert e.record_missing_direct_edit(read, 0, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.record_missing_direct_edit(read, 0, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert e.state == old
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(read, 0, response)? else { fail LocalError.InvalidItem }
+    assert row.original_unseen && row.unread && row.edit_revision == 1 && row.text == "first"
+    assert row.shared_msg_id == .Some("fake-8") && e.item(chat, 8)? == row
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 1 && history[0].revision == 1 && history[0].text == "first"
+    assert history[0].stamp == .Some(VersionStamp { version_id: 10, item_version_ts: row.item_ts, created_at: 123 })
+    let before = e.state.clone()
+    let info = e.prepare_item_info(chat, 8)?
+    assert e.record_item_info(info, response)? is .Versions(_)
+    assert (try e.record_item_info(info, response.replace("VersionId\":10", "VersionId\":11"))) is .Err(.InvalidItem)
+    assert e.record_missing_direct_edit(input, 1, response)? is .Success(.Replay(_))
+    assert e.state == before
+    let forged = row.clone()
+    forged.item_id = 18
+    assert (try e.append(chat, forged)) is .Err(.InvalidRequest)
+    validate_state(e.state)?
+}
+
+test "missing direct edit preserves its first observed version through subsequent ordered and delayed changes" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, missing_update("first"))?
+    let _ = e.record_missing_direct_edit(pending, 0, missing_detail())?
+    let review = e.review_received_text(lease, chat, 8, 0)?
+    let next = missing_update("second")
+    let check = e.prepare_received_edit_check(review, 1, next)?
+    let detail = missing_card(direct_sequence("second"))
+    assert (try e.record_received_edit_check(check, 1, detail.replace("VersionId\":10", "VersionId\":11"))) is .Err(_)
+    assert e.record_received_edit_check(check, 1, detail)? is .Success(.Updated(_))
+    assert e.item(chat, 8)?.edit_revision == 2
+    let known = e.review_received_text(lease, chat, 8, 2)?
+    let _ = e.apply_received_edit(known, 2, missing_update("third"))?
+    validate_state(e.state)?
+    let info = e.prepare_item_info(chat, 8)?
+    let all = missing_card(direct_sequence("third"))
+    assert e.record_item_info(info, all)? is .Versions(_)
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 3 && history[0].revision == 3 && history[2].revision == 1
+    assert history[0].text == "third" && history[1].text == "second" && history[2].text == "first"
+    for prior in history { assert prior.stamp is .Some(_) }
+    let current = e.review_received_text(lease, chat, 8, 3)?
+    let late = e.prepare_received_edit_check(current, 3, next)?
+    assert e.record_received_edit_check(late, 3, all)? is .Success(.Superseded(_))
+    assert (try e.record_missing_direct_edit(pending, 4, missing_detail())) is .Err(.AlreadyExists)
+    assert e.text_versions(chat, 8)? == history
+    validate_state(e.state)?
+}
+
+test "missing direct edit rejects unbound users contacts live messages and mismatched item reads" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let before = e.state.clone()
+    let event = missing_update("first")
+    let reply = missing_detail()
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+    for bad in [
+        direct_update("first"), event.replace("chatItemUpdated", "chatItemNotChanged"),
+        event.replace("agentUserId\":17", "agentUserId\":18"), event.replace("activeUser\":true", "activeUser\":false"),
+        event.replace("userId\":7", "userId\":8"), event.replace("contactId\":42", "contactId\":43"),
+        event.replace("profileId\":5", "profileId\":6"), event.replace("connId\":11", "connId\":12"),
+        event.replace("entityId\":42", "entityId\":43"), event.replace("\"ready\"", "\"joined\""),
+        event.replace("chatDeleted\":false", "chatDeleted\":true"), event.replace("\"active\"", "\"deleted\""),
+        event.replace("itemSharedMsgId", "otherShared"), event.replace("itemEdited\":true", "itemEdited\":false"),
+        event.replace("hasLink\":false", "hasLink\":false,\"itemLive\":true"),
+        event.replace("hasLink\":false", "hasLink\":false,\"editable\":true"),
+        event.replace("directRcv", "directSnd"), event.replace("rcvMsgContent", "sndMsgContent"),
+        event.replace("rcvNew", "sndNew"), event.replace("mentions\":{}", "mentions\":{\"name\":{}}"),
+        event.replace("hasLink\":false", "hasLink\":false,\"itemForwarded\":{\"type\":\"unknown\"}")
+    ] {
+        assert bad != event && (try e.prepare_missing_direct_edit(lease, chat, 0, bad)) is .Err(_)
+    }
+    let other = missing_update("second")
+    let one = first_missing_version()
+    let invalid = missing_card(info_response(received_edited("first"), "$one,$one"))
+    for bad in [
+        event, other, invalid, reply.replace("chatItemInfo\":{", "chatItemInfo\":{\"forwardedFromChatItem\":{},"),
+        reply.replace("agentUserId\":17", "agentUserId\":18"), reply.replace("profileId\":5", "profileId\":6"),
+        reply.replace("connId\":11", "connId\":12"), reply.replace("fake-8", "another"),
+        reply.replace("itemId\":8", "itemId\":9"), reply.replace("rcvNew", "rcvRead"),
+        reply.replace("hasLink\":false", "hasLink\":true"), reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"example\"]"),
+        reply.replace("itemVersionTs\":\"2026-01-01", "itemVersionTs\":\"2026-01-02"),
+        reply.replace(one, ""), reply.replace(one, version_entry(10, "another", "2026-01-01T00:00:00Z")),
+        reply.replace("chatItemVersionId\":10", "chatItemVersionId\":10,\"itemId\":9")
+    ] {
+        assert bad != reply && (try e.record_missing_direct_edit(pending, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+}
+
+test "missing direct edit requires descending version IDs and rejects empty or adjacent repeated bodies" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, missing_update("third"))?
+    let all = missing_card(direct_sequence("third"))
+    let old = e.state.clone()
+    for bad in [
+        all.replace("VersionId\":12", "VersionId\":14"), all.replace("VersionId\":12", "VersionId\":9"),
+        all.replace("second", "first"), all.replace("second", "third"), all.replace("second", ""),
+        all.replace("msgContent\":{\"type\":\"text\",\"text\":\"second", "msgContent\":{\"type\":\"file\",\"text\":\"second")
+    ] {
+        assert bad != all && (try e.record_missing_direct_edit(pending, 1, bad)) is .Err(_)
+    }
+    assert old == e.state
+    assert e.record_missing_direct_edit(pending, 1, all)? is .Success(.Inserted(_))
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 3 && history[0].text == "third" && history[2].revision == 1
+    let saved = e.state.clone()
+    assert (try e.record_missing_direct_edit(pending, 1, all.replace("second", "new"))) is .Err(.InvalidItem)
+    assert e.state == saved
+    validate_state(e.state)?
+}
+
+test "missing direct edit stops if the original arrives or a shared identity is already present" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let event = missing_update("first")
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+    let duplicate = received_source()
+    duplicate.shared_msg_id = .Some("fake-8")
+    for direction in [HistoryDirection.DirectReceived, .DirectSent] {
+        let other = e.clone()
+        duplicate.direction = direction
+        duplicate.unread = false
+        assert other.append(chat, duplicate)?
+        assert (try pending.command_at(other, 1)) is .Err(.AlreadyExists)
+        assert (try other.record_missing_direct_edit(pending, 1, missing_detail())) is .Err(.AlreadyExists)
+    }
+    let initial = e.decode_event(lease, missing_card(item_batch(received_text(8, "initial"))))?
+    let _ = e.record_direct_text(chat, initial)?
+    let before = e.state.clone()
+    assert (try pending.command_at(e, 1)) is .Err(.AlreadyExists)
+    assert (try e.record_missing_direct_edit(pending, 1, missing_detail())) is .Err(.AlreadyExists)
+    assert (try e.prepare_missing_direct_edit(lease, chat, 1, event)) is .Err(.AlreadyExists)
+    assert before == e.state
+    let current = e.review_received_text(lease, chat, 8, 1)?
+    let check = e.prepare_received_edit_check(current, 1, event)?
+    let old = version_entry(9, "initial", "2026-01-01T00:00:00Z")
+    let reply = missing_detail().replace("],\"fileXftpServers\"", ",$old],\"fileXftpServers\"")
+    assert e.record_received_edit_check(check, 1, reply)? is .Success(.Updated(_))
+    assert !e.item(chat, 8)?.original_unseen && e.text_versions(chat, 8)?[1].text == "initial"
+}
+
+test "missing direct edit invalidates the pending read on contact change receiver rotation or loss of access" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, missing_update("first"))?
+    let other = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut other, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try pending.command_at(other, 0)) is .Err(.StaleSession)
+    assert (try other.record_missing_direct_edit(pending, 0, missing_detail())) is .Err(.StaleSession)
+    e.set_available(chat, false)?
+    assert (try e.record_missing_direct_edit(pending, 0, missing_detail())) is .Err(.Unavailable)
+    e.set_available(chat, true)?
+    e.end_receive(lease)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try pending.command_at(e, 0)) is .Err(.InvalidReceiver)
+    assert (try e.record_missing_direct_edit(pending, 0, missing_detail())) is .Err(.InvalidReceiver)
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+}
+
+priv fn missing_timer(value: str) -> str {
+    value.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+}
+
+priv fn renumber_missing(value: str) -> str { value.replace("itemId\":8", "itemId\":18") }
+
+test "missing direct edit preserves a running deadline and never restores expired shared messages" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let event = missing_timer(missing_update("first"))
+    let detail = missing_timer(missing_detail())
+    let pending = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+    let running = timed_entry(missing_update("first")).replace("rcvNew", "rcvRead")
+    let due = text_micros("2026-01-01T00:00:30Z")?
+    let active = e.prepare_missing_direct_edit(lease, chat, due - 1, running)?
+    assert (try e.prepare_missing_direct_edit(lease, chat, due, running)) is .Err(.Unauthorized)
+    assert (try active.command_at(e, due)) is .Err(.Unauthorized)
+    assert (try e.record_missing_direct_edit(active, due, timed_entry(missing_detail()).replace("rcvNew", "rcvRead"))) is .Err(.Unauthorized)
+    assert (try e.record_missing_direct_edit(pending, 1, missing_detail())) is .Err(.StaleSession)
+    let _ = e.record_missing_direct_edit(pending, 1, detail)?
+    assert e.mark_read_at(chat, [8], 100)? == 1
+    let saved = e.state.clone()
+    assert e.record_missing_direct_edit(pending, 30000099, detail)? is .Success(.Replay(_))
+    assert saved == e.state && e.next_direct_expiry(chat)? == .Some(30000100)
+    assert (try e.record_missing_direct_edit(pending, 30000100, detail)) is .Err(.Unauthorized)
+    assert e.expire_direct(chat, 30000100)? == [8]
+    assert (try e.prepare_missing_direct_edit(lease, chat, 30000101, event)) is .Err(.AlreadyExists)
+    assert (try e.prepare_missing_direct_edit(lease, chat, 30000101, renumber_missing(event))) is .Err(.AlreadyExists)
+    let late = e.decode_event(lease, missing_card(item_batch(renumber_missing(received_text(8, "old")))))?
+    assert (try e.record_direct_text(chat, late)) is .Err(.AlreadyExists)
+    assert e.state.chats[0].edits.is_empty() && !std.json.encode(e.state).contains("fake-8")
+    let fresh = renumber_missing(event).replace("fake-8", "fresh")
+    let _ = e.prepare_missing_direct_edit(lease, chat, 30000101, fresh)?
+    validate_state(e.state)?
+}
+
+test "missing direct edit cannot recover a removed or marked direct message with a new number" {
+    for mark in [true, false] {
+        let e = LocalEngine.new()
+        let chat = missing_setup(mut e)?
+        let lease = e.begin_receive(chat.session)?
+        let event = missing_update("first")
+        let review = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+        let _ = e.record_missing_direct_edit(review, 0, missing_detail())?
+        let received = e.review_received_text(lease, chat, 8, 0)?
+        let item = received_edited("first").replace("hasLink\":false", "hasLink\":false,\"editable\":false")
+        let removed = if mark { mark_entry(item) } else { remove_entry(item) }
+        assert e.apply_received_delete(received, 0, missing_card(peer_delete(removed)))? is .Applied(_)
+        assert e.state.chats[0].edits.is_empty()
+        let after = e.state.clone()
+        assert (try e.record_missing_direct_edit(review, 1, missing_detail())) is .Err(.AlreadyExists)
+        assert (try e.prepare_missing_direct_edit(lease, chat, 1, renumber_missing(event))) is .Err(.AlreadyExists)
+        assert after == e.state
+        validate_state(e.state)?
+    }
+}
+
+test "missing direct edit requires independent saved author evidence and preserves a supplied quote without lookup authority" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    let lease = e.begin_receive(s)?
+    let quoted = received_edited("first").replace(r#""mentions":{}"#, "\"mentions\":{},\"quotedItem\":$SOURCE_QUOTE")
+    let event = missing_card(edit_envelope("chatItemUpdated", quoted))
+    let detail = missing_card(info_response(quoted, first_missing_version()))
+    assert (try e.prepare_missing_direct_edit(lease, chat, 0, event)) is .Err(.Unauthorized)
+    e.register(chat, .None)?
+    assert (try e.prepare_missing_direct_edit(lease, chat, 0, event)) is .Err(.Unavailable)
+    let card = metadata_direct(30, "")
+    let waiting = card.replace("\"ready\"", "\"joined\"")
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$waiting"))?
+    assert (try e.prepare_missing_direct_edit(lease, chat, 0, event)) is .Err(.Unavailable)
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    let review = e.prepare_missing_direct_edit(lease, chat, 0, event)?
+    assert (try e.record_missing_direct_edit(review, 0, missing_detail())) is .Err(.StaleSession)
+    assert (try e.record_missing_direct_edit(review, 0, detail.replace("source", "changed"))) is .Err(.StaleSession)
+    assert e.record_missing_direct_edit(review, 0, detail)? is .Success(.Inserted(_))
+    let .Some(snapshot) = e.item(chat, 8)?.received_quote else { fail LocalError.InvalidItem }
+    assert snapshot.text == "source" && e.resolve_direct_quote(chat, 8)? is .None
+    assert e.append(chat, received_source())?
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7)
+    validate_state(e.state)?
+}
+
+test "missing direct edit accepts the bounded version list and refuses one more without losing the known history" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let body = "$MAX_HISTORY_COUNT"
+    let input = e.prepare_missing_direct_edit(lease, chat, 0, missing_update(body))?
+    let versions = ""
+    let n = MAX_HISTORY_COUNT
+    while n > 0 {
+        if !versions.is_empty() { versions.push(",") }
+        versions.push(version_entry(n.to_i64(), "$n", "2026-01-01T00:00:00Z"))
+        n -= 1
+    }
+    let extra = version_entry(0, "other", "2026-01-01T00:00:00Z")
+    let too_many = missing_card(info_response(received_edited(body), "$versions,$extra"))
+    assert (try e.record_missing_direct_edit(input, 1, too_many)) is .Err(.LimitExceeded)
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    let detail = missing_card(info_response(received_edited(body), versions))
+    assert e.record_missing_direct_edit(input, 1, detail)? is .Success(.Inserted(_))
+    let row = e.item(chat, 8)?
+    assert row.edit_revision == MAX_HISTORY_COUNT && e.text_versions(chat, 8)?.len() == MAX_HISTORY_COUNT
+    let read = e.prepare_item_info(chat, 8)?
+    assert e.decode_item_info(read, detail)? is .Versions(_)
+    let review = e.review_received_text(lease, chat, 8, 2)?
+    assert (try e.apply_received_edit(review, 2, missing_update("extra"))) is .Err(.LimitExceeded)
+    assert e.item(chat, 8)? == row
+    validate_state(e.state)?
+}

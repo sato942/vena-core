@@ -1,0 +1,158 @@
+namespace vena_core
+
+priv fn note_send_result() -> str {
+    let plain = text_entry(38, "note").replace("contactId\":42", "contactId\":43")
+    let copy = forwarded_entry(36, "before", 8, "snd")
+    item_batch("$plain,$copy")
+}
+
+test "note forward reopen preserves both histories and replays the uniquely matched subset without writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-note-forward-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 943, key, .Create)?
+        let written = item_batch(note_entry(23, "note"))
+        let short = item_batch(saved_note(21, "before", 8, "snd"))
+        let (old, old_request, old_access, old_forward) = {
+            errdefer LocalStore.release(move first)
+            let pair = first.transaction { mut e => try forward_fixture(mut e) }?
+            let a = direct_notes(first.engine, pair.source)?
+            let folder = a.destination
+            let r = first.transaction { mut e => try e.begin_receive(folder.session) }?
+            let create = first.engine.prepare_notes(folder, ["note"])?
+            assert first.apply_text(create, written)? == .Accepted([23])
+            let request = first.engine.prepare_forward(a, [7, 8], .None, 0)?
+            let before = std.sys.Fs.read(path)?
+            assert first.apply_forward(a, request, 0, short)? == .Incomplete { requested: 2, returned: 1 }
+            assert (try first.reconcile_forward(r, a, request, 0, short, [FILE_ERRORS])) is .Err(.InvalidItem)
+            assert before == std.sys.Fs.read(path)?
+            assert first.reconcile_forward(r, a, request, 0, short, [STORE_EVENT])? ==
+                .Applied { item_ids: [21], missing_indexes: [0], errors: [.Store] }
+            let b = first.engine.note_forward_access(folder, pair.destination, 6, true)?
+            let send = first.engine.prepare_forward(b, [23, 21], .None, 0)?
+            assert first.apply_forward(b, send, 0, note_send_result())? == .Accepted([38, 36])
+            first.end_receive(r)?
+            (create, request, b, send)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 943, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let session = opened.transaction { mut e => try startup(mut e) }?
+            let r = opened.transaction { mut e => try e.begin_receive(session) }?
+            let pair = fresh_forward_access(opened.engine, session)?
+            let a = direct_notes(opened.engine, pair.source)?
+            let folder = a.destination
+            let before = std.sys.Fs.read(path)?
+            assert (try opened.apply_text(old, written)) is .Err(.StaleSession)
+            assert (try opened.apply_forward(a, old_request, 0, short)) is .Err(.StaleSession)
+            assert (try opened.apply_forward(old_access, old_forward, 0, note_send_result())) is .Err(.StaleSession)
+            let create = opened.engine.prepare_notes(folder, ["note"])?
+            assert opened.apply_text(create, written)? == .Replay([23])
+            let request = opened.engine.prepare_forward(a, [7, 8], .None, 0)?
+            assert opened.reconcile_forward(r, a, request, 0, short, [STORE_EVENT])? is .Replay { .. }
+            let b = opened.engine.note_forward_access(folder, pair.destination, 6, true)?
+            let send = opened.engine.prepare_forward(b, [23, 21], .None, 0)?
+            assert opened.apply_forward(b, send, 0, note_send_result())? == .Replay([38, 36])
+            let read = opened.engine.prepare_forward_info(folder, 21, pair.source, 0)?
+            assert opened.engine.decode_forward_info(read, 0, original_note_info())? is .Details { .. }
+            assert opened.engine.item(folder, 23)?.editable
+            assert !opened.engine.item(folder, 21)?.editable
+            assert opened.engine.item(folder, 21)?.forward_anchor == opened.engine.item(pair.destination, 36)?.forward_anchor
+            assert opened.engine.item(pair.destination, 38)?.forwarded is .None
+            assert before == std.sys.Fs.read(path)?
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}
+
+priv fn publish_note_roundtrip(mut e: LocalEngine, pair: ForwardAccess, media: bool) fails { LocalError } {
+    let folder = note_folder(pair.source.session)
+    if media {
+        let files = file_access(folder)
+        let request = e.prepare_messages(files, mixed_inputs(), FILE_LIMIT, .None)?
+        let _ = e.apply_messages(files, request, as_stored_note(mixed_reply()))?
+        let a = media_pair(e, direct_notes(e, pair.source)?, [11], true)?
+        let store = approve_media(e, a, [11], forward_plan(1, "11"))?
+        let _ = e.apply_forward(a, store, 0, item_batch(saved_file_entry()))?
+        let send = send_saved_file(e, pair)?
+        let next = approve_media(e, send, [31], forward_plan(1, "31"))?
+        let _ = e.apply_forward(send, next, 0, sent_saved_file())?
+        return
+    }
+    let p = e.prepare_notes(folder, ["note"])?
+    let _ = e.apply_text(p, item_batch(note_entry(23, "note")))?
+    store_two_notes(mut e, pair)?
+    let b = e.note_forward_access(folder, pair.destination, 6, true)?
+    let send = e.prepare_forward(b, [23, 21], .None, 0)?
+    let _ = e.apply_forward(b, send, 0, note_send_result())?
+}
+
+test "note forward interruptions publish text or media and both forward directions together or leave all chats unchanged" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for media in [false, true] {
+            let uncertain: u64 = 0
+            let committed: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 943, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move first)
+                        let pair = if media { first.transaction { mut e => try save_file_source(mut e) }? }
+                            else { first.transaction { mut e => try forward_fixture(mut e) }? }
+                        let prior = first.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try first.transaction { mut e => try publish_note_roundtrip(mut e, pair, media) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == prior
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.transaction { mut e => try publish_note_roundtrip(mut e, pair, media) }) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 943, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let session = opened.transaction { mut e => try startup(mut e) }?
+                    let pair = fresh_forward_access(opened.engine, session)?
+                    let folder = note_folder(session)
+                    let notes = opened.engine.history(read_page(folder, .Last(10)))?
+                    let copies = opened.engine.history(read_page(pair.destination, .Last(5)))?
+                    if notes.items.is_empty() {
+                        assert copies.items.is_empty()
+                        assert opened.engine.file_jobs(folder)?.is_empty() && opened.engine.file_jobs(pair.destination)?.is_empty()
+                    } else if media {
+                        committed += 1
+                        assert notes.items.len() == 8 && ids(copies) == [41]
+                        assert opened.engine.file_jobs(folder)?.len() == 5 && opened.engine.file_jobs(pair.destination)?.len() == 1
+                        assert opened.engine.file_transfer(folder, 31)?.protocol == .Local
+                        assert opened.engine.file_transfer(pair.destination, 41)?.protocol == .Xftp
+                        let read = opened.engine.prepare_forward_info(folder, 31, pair.source, 0)?
+                        assert opened.engine.decode_forward_info(read, 0, saved_file_info())? is .Media { .. }
+                    } else {
+                        committed += 1
+                        assert ids(notes) == [21, 23, 24] && ids(copies) == [36, 38]
+                        assert opened.engine.item(folder, 23)?.editable && opened.engine.item(pair.destination, 38)?.forwarded is .None
+                        let read = opened.engine.prepare_forward_info(folder, 21, pair.source, 0)?
+                        assert opened.engine.decode_forward_info(read, 0, original_note_info())? is .Details { .. }
+                    }
+                    assert opened.engine.item(pair.source, 7)?.unread && opened.engine.item(pair.source, 8)?.text == "before"
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

@@ -1,0 +1,240 @@
+namespace vena_core
+
+@derive(Copy, Eq, std.Json)
+pub enum GroupRole { Relay, Observer, Author, Member, Moderator, Admin, Owner }
+
+pub fn GroupRole.observed(text: str) -> GroupRole fails { LocalError } {
+    match text {
+        "relay" => .Relay
+        "observer" => .Observer
+        "author" => .Author
+        "member" => .Member
+        "moderator" => .Moderator
+        "admin" => .Admin
+        "owner" => .Owner
+        _ => fail .Unsupported
+    }
+}
+
+pub fn GroupRole.argument(role: GroupRole) -> str fails { LocalError } {
+    match role {
+        .Owner => "owner"
+        .Admin => "admin"
+        .Moderator => "moderator"
+        .Member => "member"
+        .Observer => "observer"
+        .Relay | .Author => fail .Unsupported
+    }
+}
+
+priv fn rank(role: GroupRole) -> u8 {
+    match role {
+        .Owner => 6
+        .Admin => 5
+        .Moderator => 4
+        .Member => 3
+        .Author => 2
+        .Observer => 1
+        .Relay => 0
+    }
+}
+
+priv fn roster_role(role: GroupRole) -> bool {
+    role is .Member | .Moderator | .Admin
+}
+
+@derive(Copy, Eq)
+pub enum Membership { Current, Invited, PendingApproval, PendingReview, Inactive }
+
+@derive(Copy, Eq)
+pub struct GroupParticipant {
+    pub member_id: i64
+    pub role: GroupRole
+    pub state: Membership = .Current
+    pub can_approve: bool = false
+}
+
+/// Once the engine has observed the group, only its current saved projection
+/// can authorize an action. Otherwise the caller owns the trusted revision.
+@derive(Eq)
+pub struct GroupRoster {
+    pub chat: LocalChat
+    pub revision: u64
+    pub actor: GroupParticipant
+    pub members: Vec<GroupParticipant>
+    pub channel: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum GroupOperation {
+    Assign { role: GroupRole }
+    Block { blocked: bool }
+    Remove { with_messages: bool }
+    Moderate
+    Approve { role: GroupRole }
+    Invite { role: GroupRole }
+}
+
+pub struct GroupAction {
+    priv chat: LocalChat
+    priv authority: RosterAuthority
+    priv revision: u64
+    priv actor: GroupParticipant
+    priv channel: bool
+    priv operation: GroupOperation
+    priv invitation: Option<PendingGroupInvitation> = .None
+    priv ids: Vec<i64>
+    priv reviewed: Vec<[u8; 32]> = []
+}
+
+@derive(Copy, Eq)
+priv struct RosterAuthority {
+    revision: u64
+    identity: Option<UserIdentity>
+}
+
+priv fn roster_authority(engine: LocalEngine, chat: LocalChat) -> RosterAuthority fails { LocalError } {
+    let i = locate_chat(engine, chat)?
+    let stored = engine.state.chats[i]
+    if stored.roster is .Some(_) || stored.metadata is .Some(_) {
+        let _ = require_roster(engine, chat)?
+        let .Some(data) = stored.metadata else { fail .Unavailable }
+        let .Group(actor) = data.subject else { fail .Unauthorized }
+        if actor.blocked || !active_actor(actor.status) { fail .Unauthorized }
+    }
+    RosterAuthority { revision: roster_revision(stored), identity: roster_identity(engine.state, chat.session.user_id) }
+}
+
+priv fn check_roster(roster: GroupRoster, engine: LocalEngine) -> i64 fails { LocalError } {
+    let .Group(id) = roster.chat.target else { fail .Unauthorized }
+    let authority = roster_authority(engine, roster.chat)?
+    if roster.actor.member_id < 0 || roster.actor.state != .Current { fail .Unauthorized }
+    if roster.members.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    if authority.revision != 0 {
+        if roster != engine.saved_roster(roster.chat)? { fail .StaleSession }
+        return id
+    }
+    let ids: Vec<i64> = []
+    for member in roster.members {
+        if member.member_id < 0 || member.member_id == roster.actor.member_id { fail .InvalidItem }
+        ids.push(member.member_id)
+    }
+    ids.sort()
+    for i in 1..ids.len() { if ids[i] == ids[i-1] { fail .InvalidItem } }
+    id
+}
+
+priv fn participant(roster: GroupRoster, id: i64) -> GroupParticipant fails { LocalError } {
+    if id == roster.actor.member_id { fail .Unauthorized }
+    for m in roster.members { if m.member_id == id { return m } }
+    fail .UnknownItem
+}
+
+priv fn check_group_action(engine: LocalEngine, roster: GroupRoster, action: GroupAction, mut reviewed: Vec<[u8; 32]>) -> str fails { LocalError } {
+    if roster.chat != action.chat || roster.actor != action.actor || roster.revision != action.revision ||
+        roster.channel != action.channel { fail .StaleSession }
+    let group = check_roster(roster, engine)?
+    if action.authority != roster_authority(engine, roster.chat)? { fail .StaleSession }
+    let actor = roster.actor.role
+    if action.ids.is_empty() { fail .InvalidRequest }
+    if action.ids.len() > 128 { fail .LimitExceeded }
+    let many = action.ids.len() > 1
+    let selected: Vec<i64> = []
+    let ids = ""
+    for id in action.ids {
+        if id < 0 || selected.contains(id) { fail .InvalidRequest }
+        if !selected.is_empty() { ids.push(",") }
+        ids.push("$id")
+        selected.push(id)
+        if action.operation is .Invite(role) {
+            if many || roster.channel { fail .Unsupported }
+            if rank(actor) < rank(.Admin) || rank(actor) < rank(role) { fail .Unauthorized }
+            let contact = LocalChat { session: roster.chat.session, target: .Direct(id) }
+            let index = locate_chat(engine, contact)?
+            if action.invitation is .Some(pending) { return pending.command(engine)? }
+            if action.authority.revision != 0 || engine.state.chats[index].metadata is .Some(_) { fail .Unavailable }
+            continue
+        }
+        if action.operation is .Moderate {
+            let item = engine.item(roster.chat, id)?
+            let .GroupReceived(author) = item.direction else { fail .Unauthorized }
+            let m = participant(roster, author)?
+            if m.state != .Current || rank(actor) < rank(.Moderator) || rank(actor) <= rank(m.role) ||
+                m.role == .Relay { fail .Unauthorized }
+            // A read marker can change between review and submission.
+            // Reusing the same ID for another message invalidates the review.
+            item.viewed = false
+            item.unread = false
+            reviewed.push(std.crypto.sha256(std.json.encode(item)))
+            continue
+        }
+        let m = participant(roster, id)?
+        if m.role == .Relay || m.state == .Inactive { fail .Unsupported }
+        if action.operation is .Approve(role) {
+            if many || roster.channel { fail .Unsupported }
+            if m.state != .PendingReview && !(m.state == .PendingApproval && m.can_approve) { fail .Unauthorized }
+            let floor = if rank(role) <= rank(.Member) { GroupRole.Moderator } else { GroupRole.Admin }
+            if rank(actor) < rank(floor) || rank(actor) < rank(role) { fail .Unauthorized }
+            continue
+        }
+        if many && rank(m.role) >= rank(.Admin) { fail .InvalidRequest }
+        if rank(actor) < rank(m.role) { fail .Unauthorized }
+        if action.operation is .Remove(_) {
+            if rank(actor) < rank(.Admin) { fail .Unauthorized }
+            if roster.channel && roster_role(m.role) && actor != .Owner { fail .Unauthorized }
+            continue
+        }
+        if m.state is .PendingApproval | .PendingReview { fail .Unauthorized }
+        if action.operation is .Block(_) {
+            if rank(actor) < rank(.Moderator) { fail .Unauthorized }
+        } else if action.operation is .Assign(role) {
+            if rank(actor) < rank(.Admin) || rank(actor) < rank(role) { fail .Unauthorized }
+            if many && rank(role) >= rank(.Admin) { fail .InvalidRequest }
+            if roster.channel {
+                if role == .Owner { fail .Unsupported }
+                if (roster_role(m.role) || roster_role(role)) && actor != .Owner { fail .Unauthorized }
+            }
+        }
+    }
+    channel_roster_limit(roster, action)?
+    match action.operation {
+        .Assign(role) => "/_member role #$group $ids ${role.argument()?}"
+        .Block(blocked) => {
+            let flag = if blocked { "on" } else { "off" }
+            "/_block #$group $ids blocked=$flag"
+        }
+        .Remove(with_messages) => {
+            let suffix = if with_messages { " messages=on" } else { "" }
+            "/_remove #$group $ids$suffix"
+        }
+        .Moderate => "/_delete member item #$group $ids"
+        .Approve(role) => "/_accept member #$group $ids ${role.argument()?}"
+        .Invite(role) => "/_add #$group $ids ${role.argument()?}"
+    }
+}
+
+/// Preflight an entire batch. No partial command is issued on rejection.
+pub fn GroupRoster.prepare(roster: GroupRoster, engine: LocalEngine, operation: GroupOperation, ids: Vec<i64>) -> GroupAction fails { LocalError } {
+    if ids.len() > 128 { fail .LimitExceeded }
+    if !(roster.chat.target is .Group(_)) { fail .Unauthorized }
+    let action = GroupAction {
+        authority: roster_authority(engine, roster.chat)?
+        chat: roster.chat, revision: roster.revision, actor: roster.actor, channel: roster.channel
+        operation, ids: ids.clone()
+    }
+    if operation is .Invite(role) && ids.len() == 1 && action.authority.revision != 0 {
+        let contact = LocalChat { session: roster.chat.session, target: .Direct(ids[0]) }
+        action.invitation = .Some(engine.prepare_group_invitation(roster.chat, .Contact(contact), role)?)
+    }
+    let reviewed: Vec<[u8; 32]> = []
+    let _ = check_group_action(engine, roster, action, mut reviewed)?
+    action.reviewed = reviewed
+    action
+}
+
+pub fn GroupAction.command(action: GroupAction, engine: LocalEngine, current: GroupRoster) -> str fails { LocalError } {
+    let reviewed: Vec<[u8; 32]> = []
+    let command = check_group_action(engine, current, action, mut reviewed)?
+    if reviewed != action.reviewed { fail .StaleSession }
+    command
+}

@@ -1,0 +1,236 @@
+namespace vena_core
+
+/// A read request scoped to reviewed direct text, a link, a direct attachment or a note.
+pub struct PendingItemInfo {
+    priv chat: LocalChat
+    priv reviewed: LocalItem
+    priv users: Option<UserRead> = .None
+    priv file: Option<FileTransfer> = .None
+    priv contact_revision: Option<u64> = .None
+    priv link_versions: bool = false
+}
+
+@derive(Eq)
+pub struct DirectTextVersion {
+    pub version_id: i64
+    pub text: str
+    pub link_preview: Option<ReceivedLinkPreview> = .None
+    pub item_version_ts: i64
+    pub created_at: i64
+}
+
+@derive(Eq)
+pub enum DirectItemInfo {
+    Versions { newest_first: Vec<DirectTextVersion> }
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+pub fn LocalEngine.prepare_item_info(engine: LocalEngine, chat: LocalChat, id: i64) -> PendingItemInfo fails { LocalError } {
+    let reviewed = engine.item(chat, id)?
+    if !versioned_body(chat, reviewed) { fail .Unsupported }
+    if reviewed.deleted_at is .Some(_) { fail .InvalidItem }
+    let _ = version_count(reviewed)?
+    if chat.target is .Local(_) {
+        // A known original needs independent authorization via prepare_forward_info.
+        if reviewed.forwarded is .Some(.Contact { .. } | .Group { .. } | .PublicGroup { .. }) { fail .Unsupported }
+        let file = note_file(engine, chat, reviewed)?
+        return PendingItemInfo { chat, reviewed, file, users: .Some(engine.prepare_user_read()?) }
+    }
+    if direct_caption_item(reviewed) {
+        let index = locate_chat(engine, chat)?
+        let file = caption_transfer(engine, chat, reviewed)?
+        return PendingItemInfo { chat, reviewed, file, users: .Some(engine.prepare_user_read()?)
+            contact_revision: .Some(metadata_revision(engine.state.chats[index])) }
+    }
+    if has_link_versions(engine, chat, reviewed)? {
+        let revision: Option<u64> = .Some(metadata_revision(engine.state.chats[locate_chat(engine, chat)?]))
+        check_link_edit_scope(engine, chat, reviewed, revision)?
+        return PendingItemInfo { chat, reviewed, link_versions: true, users: .Some(engine.prepare_user_read()?)
+            contact_revision: revision }
+    }
+    PendingItemInfo { chat, reviewed }
+}
+
+priv fn check_info_request(engine: LocalEngine, pending: PendingItemInfo) fails { LocalError } {
+    if engine.item(pending.chat, pending.reviewed.item_id)? != pending.reviewed { fail .InvalidItem }
+    if pending.users is .Some(users) {
+        check_user_read(engine, users)?
+        if pending.link_versions {
+            check_link_edit_scope(engine, pending.chat, pending.reviewed, pending.contact_revision)?
+        } else if pending.chat.target is .Direct(_) {
+            check_caption_review(engine, pending.chat, pending.reviewed, pending.file, pending.contact_revision)?
+        } else if note_file(engine, pending.chat, pending.reviewed)? != pending.file { fail .StaleSession }
+    }
+}
+
+pub fn PendingItemInfo.command(pending: PendingItemInfo, engine: LocalEngine) -> str fails { LocalError } {
+    check_info_request(engine, pending)?
+    "/_get item info ${pending.chat.target.command_arg()} ${pending.reviewed.item_id}"
+}
+
+priv fn text_version(node: std.json.DocNode, pending: PendingItemInfo, strict: bool = false,
+    limits: Option<AttachmentLimits> = .None) -> DirectTextVersion fails { LocalError } {
+    let version_id = number(node, "chatItemVersionId") catch { _ => fail .InvalidItem }
+    let .Some(message) = node.get("msgContent") else { fail .InvalidItem }
+    if strict || pending.link_versions || pending.chat.target is .Local(_) | .Group(_) || pending.file is .Some(_) {
+        only_fields(node, ["chatItemVersionId", "msgContent", "itemVersionTs", "createdAt", "formattedText", "markdownBlocks"])?
+        for key in ["formattedText", "markdownBlocks"] {
+            if node.get(key) is .Some(list) {
+                if !list.is_array() || (key == "markdownBlocks" && list.len() == 0) { fail .InvalidItem }
+            }
+        }
+    }
+    let preview: Option<ReceivedLinkPreview> = .None
+    // The pinned writer stores MCText (msgContentText mc). The synthetic
+    // unedited fallback uses mc itself. Keep checking rich observations
+    // when a supplied SDK version actually carries them.
+    let text = if pending.reviewed.edit_revision > 0 && file_text(message, "type")? == "text" {
+        if message.len() != 2 { fail .InvalidItem }
+        let body = file_text(message, "text")?
+        if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        if pending.file is .Some(job) && job.kind == .Voice {
+            check_voice_display(body, job.duration)?
+        } else if pending.reviewed.caption_media is .Some(media) && media.kind == .Voice {
+            check_voice_display(body, media.duration)?
+        }
+        body
+    } else if pending.link_versions {
+        let kind = file_text(message, "type")?
+        if kind == "link" {
+            let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
+            check_size(0, allowed)?
+            let opaque = receiving(pending.reviewed.direction) || pending.reviewed.forwarded is .Some(_)
+            preview = .Some(read_link_preview(message, allowed, opaque)?)
+        } else if kind != "text" || message.len() != 2 { fail .InvalidItem }
+        let body = file_text(message, "text")?
+        if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+        body
+    } else {
+        if pending.reviewed.content == .Some(.Text) {
+            let kind = discriminator(message) catch { _ => fail .InvalidItem }
+            if kind != "text" { fail .Unsupported }
+        }
+        reviewed_body(message, pending.reviewed, pending.file)?
+    }
+    let sent = string_field(node, "itemVersionTs") catch { _ => fail .InvalidItem }
+    let created = string_field(node, "createdAt") catch { _ => fail .InvalidItem }
+    DirectTextVersion { version_id, text, link_preview: preview, item_version_ts: text_micros(sent)?, created_at: text_micros(created)? }
+}
+
+/// The core orders stored edits by decreasing version ID. An unedited
+/// message has one synthetic version using the original ID and timestamps.
+pub fn LocalEngine.decode_item_info(engine: LocalEngine, pending: PendingItemInfo, envelope: str) -> DirectItemInfo fails { LocalError } {
+    decode_versions(engine, pending, envelope, .None)?
+}
+
+priv fn decode_versions(engine: LocalEngine, pending: PendingItemInfo, envelope: str, origin: Option<PendingItemInfo>) -> DirectItemInfo fails { LocalError } {
+    check_info_request(engine, pending)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), pending.chat.session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, pending.chat.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, pending.chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let item = client_item(engine, pending.chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    if item.chat != pending.chat { fail .InvalidItem }
+    let record = item.item
+    let row = pending.reviewed
+    let rich_pair = origin is .Some(source) && (pending.link_versions || source.link_versions)
+    if pending.link_versions || rich_pair {
+        check_link_edit_record(engine, pending.chat, row, result, entry, item, true)?
+    } else if row.direct_caption_origin is .Some(_) {
+        let _ = group_writer_result(engine, pending.chat.session, result)?
+        check_caption_contact(engine, pending.chat, entry, row)?
+        if record.status != "rcvNew" && record.status != "rcvRead" { fail .InvalidItem }
+        let _ = supplied_caption(entry, record, row.clone(), pending.file, false)?
+    } else if pending.chat.target is .Local(_) || pending.file is .Some(_) {
+        check_stored_content(entry, record, row, pending.file)?
+    } else {
+        check_direct_record(record, row)?
+        let counts = reaction_counts(record.record)?
+        if !counts.is_empty() && counts != row.reactions { fail .InvalidItem }
+    }
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    if info.get("memberDeliveryStatuses") is .Some(_) { fail .Unsupported }
+    if pending.link_versions || rich_pair || pending.chat.target is .Local(_) || pending.file is .Some(_) || row.caption_media is .Some(_) {
+        only_fields(info, ["itemVersions", "fileXftpServers", "forwardedFromChatItem"])?
+    }
+    if origin is .Some(expected) {
+        let .Some(source) = info.get("forwardedFromChatItem") else { fail .InvalidItem }
+        let other = client_item(engine, expected.chat.session, source, .None) catch { _ => fail .InvalidItem }
+        if other.chat != expected.chat { fail .InvalidItem }
+        if expected.chat.target is .Group(_) {
+            let _ = group_writer_result(engine, expected.chat.session, result)?
+            check_original_mentions(row, check_group_read_entry(engine, expected, source)?)?
+            check_stored_content(source, other.item, expected.reviewed, .None)?
+        } else if rich_pair {
+            check_link_edit_record(engine, expected.chat, expected.reviewed, result, source, other, true)?
+        } else {
+            let original = other.item
+            check_direct_record(original, expected.reviewed)?
+            let reactions = reaction_counts(original.record)?
+            if !reactions.is_empty() && reactions != expected.reviewed.reactions { fail .InvalidItem }
+        }
+    } else if info.get("forwardedFromChatItem") is .Some(_) { fail .Unsupported }
+    if pending.file is .Some(_) {
+        let _ = read_server_count(info, pending.file)?
+    } else {
+        let .Some(servers) = info.get("fileXftpServers") else { fail .InvalidItem }
+        if !servers.is_array() || servers.len() != 0 { fail .Unsupported }
+    }
+    // An attributed direct copy cannot be edited. Its only version is
+    // the full synthetic body, even when the original has since changed.
+    if rich_pair { return .Versions(ordered_versions(pending, info, true)?) }
+    .Versions(checked_versions(engine, pending, info)?)
+}
+
+priv fn checked_versions(engine: LocalEngine, pending: PendingItemInfo, info: std.json.DocNode)
+    -> Vec<DirectTextVersion> fails { LocalError } {
+    let versions = ordered_versions(pending, info)?
+    check_version_history(engine, pending, versions, 0)?
+    versions
+}
+
+priv fn version_count(row: LocalItem) -> u64 fails { LocalError } {
+    if row.original_unseen {
+        if row.edit_revision == 0 { fail .InvalidItem }
+        if row.edit_revision > MAX_HISTORY_COUNT { fail .LimitExceeded }
+        return row.edit_revision
+    }
+    if row.edit_revision >= MAX_HISTORY_COUNT { fail .LimitExceeded }
+    row.edit_revision + 1
+}
+
+priv fn ordered_versions(pending: PendingItemInfo, info: std.json.DocNode, strict: bool = false, links: bool = true,
+    limits: Option<AttachmentLimits> = .None)
+    -> Vec<DirectTextVersion> fails { LocalError } {
+    let row = pending.reviewed
+    let .Some(versions) = info.get("itemVersions") else { fail .InvalidItem }
+    if !versions.is_array() || versions.len() != version_count(row)? { fail .InvalidItem }
+    let newest_first: Vec<DirectTextVersion> = []
+    let iterator = versions.elems()
+    while iterator.next(versions) is .Some(node) {
+        if !links { check_formatted_connections(false, node)? }
+        let version = text_version(node, pending, strict, limits)?
+        let n = newest_first.len()
+        if n == 0 {
+            if version.text != row.text { fail .InvalidItem }
+            if (row.edit_revision == 0 || version.link_preview is .Some(_)) &&
+                version.link_preview != row.link_preview { fail .InvalidItem }
+            if row.edit_revision == 0 && (version.version_id != row.item_id || version.created_at != row.created_at) {
+                fail .InvalidItem
+            }
+        } else if version.version_id >= newest_first[n - 1].version_id { fail .InvalidItem }
+        newest_first.push(move version)
+    }
+    if newest_first[newest_first.len() - 1].item_version_ts != row.item_ts { fail .InvalidItem }
+    newest_first
+}

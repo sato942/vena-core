@@ -1,0 +1,121 @@
+namespace vena_core
+
+// Note versions are captured from the first local edit. Media edits can
+// change the caption only, so the current job also identifies prior media.
+priv fn versioned_body(chat: LocalChat, row: LocalItem) -> bool {
+    if chat.target is .Direct(_) {
+        return row.content == .Some(.Text) || direct_caption_item(row) || (row.link_preview is .Some(_) && row.forwarded is .None)
+    }
+    chat.target is .Local(_) && (row.content == .Some(.Text) || row.forward_media is .Some(_))
+}
+
+priv fn check_note_body(chat: LocalChat, row: LocalItem) fails { LocalError } {
+    if !versioned_body(chat, row) || !(chat.target is .Local(_)) { fail .Unsupported }
+    if row.timer is .Some(_) || row.shared_msg_id is .Some(_) || row.user_mention { fail .Unsupported }
+}
+
+priv fn note_file(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> Option<FileTransfer> fails { LocalError } {
+    check_note_body(chat, row)?
+    if !(row.forward_media is .Some(.File(_))) { return .None }
+    let file = engine.file_transfer(chat, row.item_id)?
+    validate_transfer(file, row)?
+    .Some(move file)
+}
+
+// The stored form of a voice message includes the duration prefix. All
+// versions, including those supplied later, use that same representation.
+priv fn reviewed_body(message: std.json.DocNode, row: LocalItem, file: Option<FileTransfer>) -> str fails { LocalError } {
+    if file is .Some(job) { return job_message_body(message, job)? }
+    if row.caption_media is .Some(media) {
+        let (kind, preview, duration) = projected_content(message, AttachmentLimits { max_bytes: 0 })?
+        if kind != media.kind || preview != media.preview_hash || duration != media.duration { fail .InvalidItem }
+        return attachment_text(kind, file_text(message, "text")?, duration)?
+    }
+    if row.direction is .GroupSent | .GroupReceived(_) && row.link_preview is .Some(preview) {
+        let opaque = receiving(row.direction) || row.forwarded is .Some(_)
+        if file_text(message, "type")? != "link" ||
+            read_link_preview(message, AttachmentLimits { max_bytes: 0 }, opaque)? != preview { fail .InvalidItem }
+    } else if row.forward_media is .Some(.Preview(hash)) {
+        let (kind, preview, _) = projected_content(message, AttachmentLimits { max_bytes: 0 })?
+        if kind != .Image || preview != .Some(hash.clone()) { fail .InvalidItem }
+    } else if row.content != .Some(.Text) || message.len() != 2 || file_text(message, "type")? != "text" {
+        fail .InvalidItem
+    }
+    let text = file_text(message, "text")?
+    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    text
+}
+
+priv fn check_note_flags(item: HistoryItem, row: LocalItem) fails { LocalError } {
+    let sent = row.direction == .LocalSent
+    let expected = if sent { "sndNew" } else if row.unread { "rcvNew" } else { "rcvRead" }
+    if item.status != expected { fail .InvalidItem }
+    let .Some(meta) = item.record.get_view("meta") else { fail .InvalidItem }
+    if meta.get_view("editable") is .Some(flag) && flag.as_bool() != .Some(sent && row.forwarded is .None) { fail .InvalidItem }
+    if meta.get_view("deletable") is .Some(flag) && flag.as_bool() != .Some(sent) { fail .InvalidItem }
+    if meta.get_view("showGroupAsSender") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+    if meta.get_view("updatedAt") is .Some(_) {
+        let _ = text_micros(nested_label(meta, ["updatedAt"])?)?
+    }
+    for key in ["sentViaProxy", "forwardedByMember", "msgVerified", "itemSharedMsgId", "itemTimed"] {
+        if meta.get_view(key) is .Some(_) { fail .Unsupported }
+    }
+}
+
+priv fn editable_note(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> Option<FileTransfer> fails { LocalError } {
+    let file = note_file(engine, chat, row)?
+    if row.direction != .LocalSent || !row.editable || row.forwarded is .Some(_) { fail .Unauthorized }
+    if row.content == .Some(.Text) && row.text.is_empty() { fail .InvalidItem }
+    file
+}
+
+priv fn reviewed_edit(engine: LocalEngine, chat: LocalChat, move original: LocalItem, move file: Option<FileTransfer>,
+    text: str, move command_text: str) -> PendingTextEdit fails { LocalError } {
+    if text != original.text && original.edit_revision >= MAX_HISTORY_COUNT - 1 { fail .LimitExceeded }
+    if command_text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    PendingTextEdit { chat, original, text: text.clone(), command_text, file, users: .Some(engine.prepare_user_read()?) }
+}
+
+/// Update only the caption. The preview and duration supplied by the
+/// application must still match the note. No new file input is accepted.
+pub fn LocalEngine.prepare_note_caption(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
+    content: AttachmentContent) -> PendingTextEdit fails { LocalError } {
+    let row = engine.item(chat, id)?
+    let file = editable_note(engine, chat, row)?
+    caption_edit(engine, chat, move row, move file, caption, content, [])?
+}
+
+priv fn caption_edit(engine: LocalEngine, chat: LocalChat, move row: LocalItem, move file: Option<FileTransfer>,
+    caption: str, content: AttachmentContent, mentions: Vec<GroupMention>) -> PendingTextEdit fails { LocalError } {
+    let id = row.item_id
+    let out = std.bytes.Bytes.new()
+    out.push_str("/_update item ${chat.target.command_arg()} $id json {")
+    let (kind, body, duration, preview) = put_media_fields(mut out, content, caption, AttachmentLimits { max_bytes: 0 }, mentions)?
+    if file is .Some(job) {
+        if job.kind != kind || job.duration != duration || job.preview_hash != preview { fail .InvalidItem }
+    } else if row.forward_media is .Some(.Preview(hash)) {
+        if kind != .Image || preview != .Some(hash.clone()) { fail .InvalidItem }
+    } else { fail .Unsupported }
+    out.push_str("}")
+    let command = out.to_str() catch { _ => fail .InvalidRequest }
+    reviewed_edit(engine, chat, move row, move file, body, move command)?
+}
+
+priv fn check_edit_scope(engine: LocalEngine, edit: PendingTextEdit) fails { LocalError } {
+    if edit.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    if edit.users is .Some(users) {
+        check_user_read(engine, users)?
+        if edit.group is .Some(policy) {
+            check_group_binding(engine, edit.chat, policy)?
+            if edit.group_history is .Some(rev) && history_change(engine, edit.chat) != rev {
+                let _ = engine.item(edit.chat, edit.original.item_id)?
+                fail .StaleSession
+            }
+            if check_group_edit_origin(engine, edit.chat, edit.original)? != edit.file { fail .StaleSession }
+        } else if edit.direct_link {
+            check_link_edit_scope(engine, edit.chat, edit.original, edit.contact_revision)?
+        } else if edit.chat.target is .Direct(_) {
+            check_caption_review(engine, edit.chat, edit.original, edit.file, edit.contact_revision)?
+        } else if note_file(engine, edit.chat, edit.original)? != edit.file { fail .StaleSession }
+    }
+}

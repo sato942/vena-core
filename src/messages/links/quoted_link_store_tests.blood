@@ -1,0 +1,207 @@
+namespace vena_core
+
+priv fn saved_link_quote_result() -> str {
+    let entry = quoted_file_entry(media_entry(8, 91, "sndStored"), link_quote())
+    let text = text_entry(9, "other")
+    item_batch("$text,$entry")
+}
+
+priv fn prepare_saved_link_quote(e: LocalEngine, a: AttachmentAccess) -> PendingMessages fails { LocalError } {
+    e.prepare_messages(a, [mixed_text("other"), .Attachment(quoted_file_input(.File, 10))], FILE_LIMIT, .None)?
+}
+
+test "quoted link reopened replies retain independent previews and progress after source removal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-linked-quote-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = saved_link_quote_result()
+        let peer = item_batch(reply_observation(11, link_quote()))
+        let store = LocalStore.open(dir, 870, key, .Create)?
+        let (old, pending, original, rows) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try link_quote_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = prepare_saved_link_quote(store.engine, a)?
+            let event = store.engine.decode_event(r, peer)?
+            assert store.record_direct_text(chat, event)?.inserted == [11]
+            let saved = std.sys.Fs.read(path)?
+            assert (try store.apply_messages(a, p, frame.replace("Title", "other"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == saved
+            assert store.apply_messages(a, p, frame)? is .Accepted(_)
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, send_progress(5, 33)) }?
+            let encoded = std.json.encode(store.engine.state)
+            assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+            store.end_receive(r)?
+            (a, p, event, store.engine.history(read_page(chat, .Last(8)))?.items)
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 870, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+            let r = reopened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = prepare_saved_link_quote(reopened.engine, a)?
+            let saved = std.sys.Fs.read(path)?
+            assert (try reopened.apply_messages(old, pending, frame)) is .Err(.StaleSession)
+            assert (try reopened.record_direct_text(chat, original)) is .Err(.InvalidReceiver)
+            assert reopened.apply_messages(a, p, frame)? is .Replay(_)
+            let event = reopened.engine.decode_event(r, peer)?
+            assert reopened.record_direct_text(chat, event)?.replayed == [11]
+            let changed = reopened.engine.decode_event(r, peer.replace("Summary", "other"))?
+            assert (try reopened.record_direct_text(chat, changed)) is .Err(.AlreadyExists)
+            assert reopened.engine.history(read_page(chat, .Last(8)))?.items == rows && std.sys.Fs.read(path)? == saved
+            for id in [8i64, 11] { assert reopened.engine.resolve_direct_quote(chat, id)? == .Some(10) }
+            assert reopened.engine.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 5, total: 33 })
+            let _ = reopened.transaction { mut e => try e.delete_item(chat, 10) }?
+            reopened.end_receive(r)?
+        }
+        close_clean(move reopened)?
+        let last = LocalStore.open(dir, 870, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+            let .Some(sent) = last.engine.item(chat, 8)?.quote else { fail LocalError.InvalidItem }
+            let .Some(received) = last.engine.item(chat, 11)?.received_quote else { fail LocalError.InvalidItem }
+            let .Some(preview) = received.link_preview else { fail LocalError.InvalidItem }
+            assert sent.link_preview == received.link_preview && preview.matches_uri(SAMPLE_URI) && preview.has_image()
+            for id in [8i64, 11] { assert last.engine.resolve_direct_quote(chat, id)? is .None }
+            let done = quoted_file_entry(send_complete(), link_quote())
+            assert last.transaction { mut e => try e.observe_file(r, chat, 8, .Event, done) }?
+            assert last.engine.file_transfer(chat, 8)?.phase == .Completed
+            last.end_receive(r)?
+        }
+        close_clean(move last)?
+    }
+}
+
+test "quoted link schema 22 migration preserves earlier text and rejects mixed or malformed quote layouts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-quote-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(871)
+        let chat = link_quote_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let q = link_quote()
+        let reduced = q.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+        let event = e.decode_event(r, item_batch(reply_observation(11, reduced)))?
+        assert e.record_direct_text(chat, event)?.inserted == [11]
+        let input = sample_direct_link()
+        input.quoted_item_id = .Some(10)
+        let a = file_access(chat)
+        let p = e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)?
+        let frame = item_batch(quoted_file_entry(sent_link_entry(12), reduced))
+        assert e.apply_messages(a, p, frame)? is .Accepted(_)
+        let old = e.state.clone()
+        old.version = 22
+        let mixed = before_caption_media(std.json.encode(old))
+        let legacy = mixed.replace(r#""media":null,"link_preview":null"#, r#""media":null"#)
+        assert legacy != mixed && legacy.contains("uri_digest")
+        publish_snapshot(path, 871, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 871, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 871, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 871, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let migrated = LocalStore.open(dir, 871, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move migrated)
+            let active = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.state.version == LOCAL_SCHEMA && migrated.engine.item(active, 10)?.link_preview is .Some(_)
+            let .Some(sent) = migrated.engine.item(active, 12)?.quote else { fail LocalError.InvalidItem }
+            let .Some(received) = migrated.engine.item(active, 11)?.received_quote else { fail LocalError.InvalidItem }
+            assert sent.link_preview is .None && received.link_preview is .None
+            assert migrated.engine.resolve_direct_quote(active, 12)? == .Some(10)
+            assert migrated.engine.resolve_direct_quote(active, 11)? is .None
+            let next = migrated.engine.prepare_reply(active, 10, "reply")?
+            assert migrated.apply_text(next, item_batch(reply_entry(13, "reply", q)))? == .Accepted([13])
+            let _ = migrated.transaction { mut engine => try engine.delete_item(active, 10) }?
+            std.json.encode(migrated.engine.state)
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 871, key, .Existing)?
+        close_clean(move opened)?
+        let body = r#""media":null,"link_preview":{"#
+        let conflict = QuoteMedia { kind: .File, duration: .None, preview_hash: .None }
+        let media = std.json.encode(conflict)
+        for bad in [current.replace(body, "\"media\":$media,\"link_preview\":{"),
+            current.replace(body, r#""media":null,"wrong":{"#),
+            current.replace(r#""media":null,"link_preview":null"#, r#""media":null"#),
+            current.replace(body, r#""media":null,"link_preview":{"raw":"extra","#),
+            current.replace(body, r#""media":null,"extra":true,"link_preview":{"#),
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":22")] {
+            assert bad != current
+            publish_snapshot(path, 871, key.expose_bytes(), bad)?
+            let snapshot = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 871, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == snapshot
+        }
+    }
+}
+
+test "quoted link interrupted sends and received offers never separate the quote from the transfer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let sent = saved_link_quote_result()
+        let offer = quoted_offer("rcvInvitation").replace(SOURCE_QUOTE, link_quote())
+        let text = reply_observation(11, link_quote())
+        let incoming = item_batch("$offer,$text")
+        for receive in [true, false] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 872, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try link_quote_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let a = file_access(chat)
+                        let p = prepare_saved_link_quote(store.engine, a)?
+                        let event = store.engine.decode_event(r, incoming)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        if receive { assert expected.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [8, 11] }
+                        else { assert expected.apply_messages(a, p, sent)? is .Accepted(_) }
+                        assert expected.resolve_direct_quote(chat, 8)? == .Some(10) && expected.file_jobs(chat)?.len() == 1
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if receive {
+                            let .Err(error) = try store.record_direct_messages(chat, event, FILE_LIMIT) else { fail LocalError.InvalidStore }
+                            error
+                        } else {
+                            let .Err(error) = try store.apply_messages(a, p, sent) else { fail LocalError.InvalidStore }
+                            error
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        if failure == LocalError.CommitUncertain {
+                            uncertain += 1
+                            assert (try store.apply_messages(a, p, sent)) is .Err(.CommitUncertain)
+                        } else { assert failure == LocalError.StoreFailure }
+                        store.end_receive(r)?
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let recovered = LocalStore.open(".", 872, key, .Existing)?
+                    defer LocalStore.release(move recovered)
+                    if recovered.engine.state.chats == next { committed += 1 }
+                    else { assert recovered.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

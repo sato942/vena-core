@@ -1,0 +1,231 @@
+namespace vena_core
+
+// Partial events can revoke a review. They cannot construct a new roster
+// or prove a role. The first group is the subject, never a via-group.
+priv fn roster_event(tag: str) -> bool {
+    match tag {
+        "userJoinedGroup" | "groupUpdated" | "joinedGroupMember" | "memberRole" |
+        "deletedMember" | "leftMember" | "deletedMemberUser" | "groupDeleted" |
+        "connectedToGroupMember" | "memberAcceptedByOther" | "memberBlockedForAll" |
+        "groupMemberUpdated" | "groupLinkDataUpdated" | "groupRelayUpdated" |
+        "joinedGroupMemberConnecting" | "newMemberContactReceivedInv" => true
+        _ => false
+    }
+}
+
+priv fn invalidate_roster(mut stored: StoredChat) fails { LocalError } {
+    let .Group(group_id) = stored.target else { fail .Unauthorized }
+    let next = next_epoch(roster_revision(stored))?
+    let changed = if stored.roster is .Some(old) { old.clone() }
+        else { StoredRoster { user_id: stored.user_id, group_id, revision: next, identity: .None, metadata_revision: 0 } }
+    changed.revision = next
+    changed.metadata_revision = 0
+    stored.roster = .Some(move changed)
+}
+
+priv fn add_event_scope(mut event: ClientEvent, engine: LocalEngine, target: ChatRef) -> u64 fails { HistoryError } {
+    let chat = LocalChat { session: event.owner.session, target }
+    let i = locate_chat(engine, chat) catch { _ => fail .WrongTarget }
+    if !event.targets.contains(target) { event.targets.push(target) }
+    i
+}
+
+priv fn event_contact(mut event: ClientEvent, engine: LocalEngine, contact: std.json.DocNode) -> i64 fails { HistoryError } {
+    let id = number(contact, "contactId")?
+    let index = add_event_scope(mut event, engine, .Direct(id))?
+    if contact.get("profile") is .Some(profile) {
+        let observed = number(profile, "profileId")?
+        if engine.state.chats[index].metadata is .Some(data) && data.subject is .Direct(saved) {
+            if saved.profile_id != observed { fail .WrongTarget }
+        }
+    }
+    id
+}
+
+// A reduced notification can revoke authority, never replace an identity.
+priv fn check_event_group(stored: StoredChat, info: std.json.DocNode, reduced: bool) fails { HistoryError } {
+    let .Some(data) = stored.metadata else { return }
+    let .Group(actor) = data.subject else { fail .WrongTarget }
+    if info.get("useRelays") is .Some(flag) && flag.as_bool() != .Some(actor.use_relays) { fail .WrongTarget }
+    if info.get("groupProfile") is .Some(profile) && profile.get("publicGroup") is .Some(public) {
+        let .Some(known) = data.public_group else { fail .WrongTarget }
+        let identity = public_group_identity(public) catch { _ => fail .Malformed }
+        let kind = if known.kind == .Channel { "channel" } else { "group" }
+        if identity != known.identity || string_field(public, "groupType")? != kind { fail .WrongTarget }
+        if !reduced {
+            let observed = group_metadata(info) catch { _ => fail .Malformed }
+            let .Some(current) = observed.public_group else { fail .WrongTarget }
+            if observed.subject != data.subject || observed.invitation != data.invitation ||
+                current.actor_contact != known.actor_contact || current.prepared != known.prepared ||
+                !known.same_link(current) { fail .WrongTarget }
+        }
+    } else if data.public_group is .Some(_) && !reduced { fail .WrongTarget }
+}
+
+priv fn event_group(mut event: ClientEvent, engine: LocalEngine, info: std.json.DocNode) -> i64 fails { HistoryError } {
+    let id = number(info, "groupId")?
+    let index = add_event_scope(mut event, engine, .Group(id))?
+    check_event_group(engine.state.chats[index], info, true)?
+    if info.get("membership") is .Some(member) {
+        let local = member_id(member, id)?
+        if member.get("memberCategory") is .Some(_) && string_field(member, "memberCategory")? != "user" {
+            fail .WrongTarget
+        }
+        if engine.state.chats[index].metadata is .Some(data) && data.subject is .Group(saved) {
+            if local != saved.member_id { fail .WrongTarget }
+            if member.get("memberId") is .Some(_) && file_digest(string_field(member, "memberId")?) != saved.member_fingerprint {
+                fail .WrongTarget
+            }
+            if member.get("memberProfile") is .Some(profile) && number(profile, "profileId")? != saved.profile_id {
+                fail .WrongTarget
+            }
+        }
+    }
+    id
+}
+
+priv fn event_role(node: std.json.DocNode, name: str) fails { HistoryError } {
+    let _ = GroupRole.observed(string_field(node, name)?) catch { _ => fail .Malformed }
+}
+
+priv fn event_member(node: std.json.DocNode, name: str, id: i64) -> i64 fails { HistoryError } {
+    member_id(required(node, name)?, id)?
+}
+
+priv fn group_deleted_items(result: std.json.DocNode) fails { HistoryError } {
+    event_flag(result, "byUser")?
+    let ids = event_list(result, "chatItemIDs")?
+    let list = ids.elems()
+    let seen: Map<i64, bool> = Map.new()
+    while list.next(ids) is .Some(field) {
+        let .Some(id) = field.as_i64() else { fail .Malformed }
+        if id < 0 || seen.contains(id) { fail .Malformed }
+        seen.insert(id, true)
+    }
+}
+
+priv fn relay_member(relay: std.json.DocNode) -> i64 fails { HistoryError } {
+    if relay.len() != 3 {
+        let summary = read_group_relay(relay) catch { _ => fail .Malformed }
+        return summary.member_id
+    }
+    let _ = number(relay, "groupRelayId")?
+    let _ = relay_status(relay, "relayStatus") catch { _ => fail .Malformed }
+    number(relay, "groupMemberId")?
+}
+
+priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.json.DocNode) fails { HistoryError } {
+    let tag = event.tag.clone()
+    let group_key = if tag == "groupUpdated" { "fromGroup" } else { "groupInfo" }
+    let info = required(result, group_key)?
+    if tag == "businessLinkConnecting" && (info.get("businessChat") is .Some(_) || info.get("membership") is .Some(_)) {
+        let review = connecting_business(engine, event.owner, result) catch {
+            LocalError.InvalidProfile => fail .WrongUser
+            LocalError.LimitExceeded => fail .LimitExceeded
+            LocalError.Unavailable | LocalError.Unauthorized | LocalError.StaleSession => fail .WrongTarget
+            _ => fail .Malformed
+        }
+        business_link_scope(engine, review) catch { _ => fail .WrongTarget }
+        let _ = add_event_scope(mut event, engine, review.source().target)?
+        event.effect = .BusinessLink(move review)
+        return
+    }
+    if tag == "acceptingBusinessRequest" && (info.get("businessChat") is .Some(_) || info.get("membership") is .Some(_)) {
+        let review = business_group(engine, event.owner, result) catch {
+            LocalError.InvalidProfile => fail .WrongUser
+            LocalError.LimitExceeded => fail .LimitExceeded
+            _ => fail .Malformed
+        }
+        business_scope(engine, review) catch { _ => fail .WrongTarget }
+        event.effect = .BusinessRequest(move review)
+        return
+    }
+    let id = event_group(mut event, engine, info)?
+    if result.get("member_") is .Some(member) { let _ = member_id(member, id)? }
+    if result.get("msgSigned") is .Some(_) {
+        match string_field(result, "msgSigned")? {
+            "verified" | "signedNoKey" => {}
+            _ => fail .Malformed
+        }
+    }
+    match tag {
+        "groupChatItemsDeleted" => group_deleted_items(result)?
+        "groupUpdated" => {
+            if event_group(mut event, engine, required(result, "toGroup")?)? != id { fail .WrongTarget }
+        }
+        "receivedGroupInvitation" | "receivedGroupInvitationViaGroup" => {
+            event_role(result, "fromMemberRole")?
+            event_role(result, "memberRole")?
+            if tag == "receivedGroupInvitation" {
+                let _ = event_contact(mut event, engine, required(result, "contact")?)?
+            } else {
+                let via = event_group(mut event, engine, required(result, "viaGroupInfo")?)?
+                let _ = event_member(result, "viaMember", via)?
+            }
+        }
+        "userJoinedGroup" | "groupLinkConnecting" | "businessLinkConnecting" | "joinedGroupMemberConnecting" => {
+            let _ = event_member(result, "hostMember", id)?
+            if tag == "businessLinkConnecting" {
+                let _ = event_contact(mut event, engine, required(result, "fromContact")?)?
+            }
+            if tag == "joinedGroupMemberConnecting" { let _ = event_member(result, "member", id)? }
+        }
+        "groupMemberUpdated" => {
+            let before = required(result, "fromMember")?
+            let after = required(result, "toMember")?
+            if member_id(before, id)? != member_id(after, id)? { fail .WrongTarget }
+            if before.get("memberId") is .Some(_) || after.get("memberId") is .Some(_) {
+                if string_field(before, "memberId")? != string_field(after, "memberId")? { fail .WrongTarget }
+            }
+        }
+        "deletedMember" => {
+            let _ = event_member(result, "byMember", id)?
+            let _ = event_member(result, "deletedMember", id)?
+            event_flag(result, "withMessages")?
+        }
+        "groupLinkDataUpdated" => {
+            let link = required(result, "groupLink")?
+            let _ = number(link, "userContactLinkId")?
+            event_text(link, "groupLinkId")?
+            event_role(link, "acceptMemberRole")?
+            // A full record is checked even when it announces a rotation.
+            // Neither full nor reduced events install an editable link.
+            if link.get("connLinkContact") is .Some(_) || link.get("shortLinkDataSet") is .Some(_) ||
+                link.get("shortLinkLargeDataSet") is .Some(_) {
+                let _ = read_group_link(link) catch { _ => fail .Malformed }
+            }
+            event_flag(result, "relaysChanged")?
+            let relays = event_list(result, "groupRelays")?
+            let list = relays.elems()
+            while list.next(relays) is .Some(relay) { let _ = relay_member(relay)? }
+        }
+        "acceptingBusinessRequest" => {}
+        _ => {
+            let member = event_member(result, "member", id)?
+            match tag {
+                "joinedGroupMember" | "leftMember" | "groupDeleted" => {}
+                "deletedMemberUser" => event_flag(result, "withMessages")?
+                "memberAcceptedByOther" => { let _ = event_member(result, "acceptingMember", id)? }
+                "memberRole" => {
+                    let _ = event_member(result, "byMember", id)?
+                    event_role(result, "fromRole")?
+                    event_role(result, "toRole")?
+                }
+                "memberBlockedForAll" => {
+                    let _ = event_member(result, "byMember", id)?
+                    event_flag(result, "blocked")?
+                }
+                "newMemberContactReceivedInv" => {
+                    let _ = event_contact(mut event, engine, required(result, "contact")?)?
+                }
+                "connectedToGroupMember" => {
+                    if result.get("memberContact") is .Some(contact) { let _ = event_contact(mut event, engine, contact)? }
+                }
+                "groupRelayUpdated" => {
+                    if relay_member(required(result, "groupRelay")?)? != member { fail .WrongTarget }
+                }
+                _ => fail .UnexpectedResult
+            }
+        }
+    }
+}

@@ -1,0 +1,83 @@
+namespace vena_core
+
+@derive(Copy, Eq, std.Json)
+pub enum TimingSource { Contact, User }
+
+/// The supplied merged preference distinguishes disabled timing from a
+/// permitted per-message override without a default.
+@derive(Copy, Eq, std.Json)
+pub struct DirectTiming {
+    pub source: TimingSource
+    pub for_user: bool
+    pub for_contact: bool
+    pub ttl_seconds: Option<i64>
+}
+
+pub fn DirectTiming.enabled(timing: DirectTiming) -> bool { timing.for_user && timing.for_contact }
+
+// Keep the destination's default out of the command. An observed policy
+// can also require the absence of a timer in every returned row.
+priv fn direct_send_timing(stored: StoredChat, ttl: Option<i64>) -> (Option<i64>, bool) fails { LocalError } {
+    if stored.metadata is .Some(data) && data.subject is .Direct(contact) {
+        if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+        if contact.timing is .Some(timing) {
+            if ttl is .Some(_) && !timing.enabled() { fail .Unauthorized }
+            if ttl is .None && timing.enabled() { return (timing.ttl_seconds, true) }
+            return (ttl, true)
+        }
+    }
+    (ttl, ttl is .Some(_))
+}
+
+priv fn check_direct_media(engine: LocalEngine, chat: LocalChat, index: u64, voice: bool) fails { LocalError } {
+    if engine.state.chats[index].metadata is .Some(data) {
+        let .Direct(contact) = data.subject else { fail .Unauthorized }
+        if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+        if check_saved_feature(engine, chat, contact, "files")? == .Some(false) { fail .Unauthorized }
+        if voice && check_saved_feature(engine, chat, contact, "voice")? == .Some(false) { fail .Unauthorized }
+    }
+}
+
+priv fn read_direct_timing(contact: std.json.DocNode) -> Option<DirectTiming> fails { LocalError } {
+    let .Some(merged) = contact.get("mergedPreferences") else { return .None }
+    timing_fields(merged)?
+}
+
+priv fn timing_fields(merged: std.json.DocNode) -> Option<DirectTiming> fails { LocalError } {
+    if !merged.is_object() { fail .InvalidItem }
+    let .Some(timed) = merged.get("timedMessages") else { return .None }
+    let .Some(enabled) = timed.get("enabled") else { fail .InvalidItem }
+    let .Some(user) = timed.get("userPreference") else { fail .InvalidItem }
+    let source: TimingSource = match contact_string(user, "type")? {
+        "contact" => .Contact
+        "user" => .User
+        _ => fail .InvalidItem
+    }
+    let .Some(preference) = user.get("preference") else { fail .InvalidItem }
+    match contact_string(preference, "allow")? {
+        "always" | "yes" | "no" => {}
+        _ => fail .InvalidItem
+    }
+    let ttl_seconds = optional_contact_id(preference, "ttl")?
+    if ttl_seconds is .Some(ttl) { let _ = direct_deadline(DirectTimer { ttl_seconds: ttl }, 0)? }
+    .Some(DirectTiming {
+        source, for_user: contact_flag(enabled, "forUser")?, for_contact: contact_flag(enabled, "forContact")?, ttl_seconds
+    })
+}
+
+/// Use the supplied contact's default without adding it to command text.
+/// Explicit requests for disappearing messages must never silently downgrade.
+pub fn LocalEngine.prepare_contact_text(engine: LocalEngine, contact: ContactRecord, messages: Vec<DirectText>,
+    override_seconds: Option<i64>) -> PendingTextBatch fails { LocalError } {
+    let i = locate_chat(engine, contact.chat)?
+    check_contact_observation(engine.state.chats[i], contact)?
+    check_saved_timing(engine, contact.chat, engine.state.chats[i])?
+    if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+    let .Some(timing) = contact.timing else { fail .Unavailable }
+    if override_seconds is .Some(_) && !timing.enabled() { fail .Unauthorized }
+    let pending = compose_text(engine, contact.chat, messages, override_seconds)?
+    if override_seconds is .None && timing.enabled() { pending.ttl = timing.ttl_seconds }
+    pending.require_untimed = pending.ttl is .None
+    pending.contact_revision = .Some(metadata_revision(engine.state.chats[i]))
+    pending
+}

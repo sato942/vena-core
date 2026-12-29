@@ -1,0 +1,205 @@
+namespace vena_core
+
+priv const LINK_BADGE_INFO: str = r#"{"badgeType":"supporter","badgeExpiry":"2027-01-02T03:04:05.123456789Z","badgeExtra":"Ω"}"#
+
+priv fn demo_proof(info: str) -> str {
+    "{\"badgeKeyIdx\":7,\"presHeader\":\"demo-header\",\"proof\":\"demo-presentation\",\"badgeInfo\":$info}"
+}
+
+priv fn demo_local_badge(info: str, status: str) -> str {
+    "{\"badge\":$info,\"status\":\"$status\"}"
+}
+
+priv fn badge_plan(kind: str, info: str, status: str, business: bool) -> str {
+    let presentation = demo_proof(info)
+    let profile = LINK_PROFILE.replace("\"fullName\":", "\"badge\":$presentation,\"fullName\":")
+    let shown = demo_local_badge(info, status)
+    let extra = if status.is_empty() { "" } else { ",\"localBadge\":$shown" }
+    contact_plan(kind, profile, business, extra)
+}
+
+priv fn badge_page(info: str, status: str, mode: str) -> str {
+    let shown = demo_local_badge(info, status)
+    let profile = LINK_PROFILE.replace("\"fullName\":", "\"localBadge\":$shown,\"fullName\":")
+    contact_page(profile, mode, "", false)
+}
+
+test "link badge checks the command and separates a plan from the later direct contact observation" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let input = badge_plan("contactAddress", LINK_BADGE_INFO, "active", false)
+    let .Observed(plan) = e.decode_connection_plan(request, input)? else { fail LocalError.InvalidItem }
+    let .Some(advertised) = plan.link_badge else { fail LocalError.InvalidItem }
+    assert advertised.key_index == 7 && advertised.status == .Some(.Active)
+    assert advertised.info.kind == .Supporter && advertised.info.extra == "Ω"
+    let pending = e.prepare_link_chat(request, input, .None)?
+    let command = r#"/_prepare contact 7 simplex:/example short {"profile": {"displayName": "demo", "badge": {"badgeKeyIdx": 7, "presHeader": "demo-header", "proof": "demo-presentation", "badgeInfo": {"badgeType": "supporter", "badgeExpiry": "2027-01-02T03:04:05.123456789Z", "badgeExtra": "\u03a9"}}, "fullName": "\u03a9"}, "business": false, "localBadge": {"badge": {"badgeType": "supporter", "badgeExpiry": "2027-01-02T03:04:05.123456789Z", "badgeExtra": "\u03a9"}, "status": "active"}}"#
+    assert pending.command(e)? == command
+    let before = e.state.clone()
+    let equivalent = LINK_BADGE_INFO.replace("03:04:05.123456789Z", "04:04:05.123456789+01:00")
+    let result = badge_page(equivalent, "expired", "CON")
+    let .Success(details) = e.decode_prepared_chat_details(pending, result)? else { fail LocalError.InvalidItem }
+    assert details.link_badge == plan.link_badge && details.page.target == .Direct(49)
+    let .Some(shown) = details.contact_badge else { fail LocalError.InvalidItem }
+    assert shown.info == advertised.info && shown.status == .Expired
+    assert e.decode_prepared_chat(pending, result)? is .Success(_)
+    assert e.decode_prepared_chat_details(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_prepared_chat_details(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try locate_chat(e, LocalChat { session: s, target: .Direct(49) })) is .Err(.Unauthorized)
+    assert e.state == before
+}
+
+test "link badge keeps three types and five reported states distinct across invitation preparation" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let kinds: Vec<(str, BadgeKind)> = [("supporter", .Supporter), ("legend", .Legend), ("investor", .Investor)]
+    let statuses: Vec<(str, ReportedBadgeStatus)> = [("active", .Active), ("expired", .Expired),
+        ("expiredOld", .ExpiredOld), ("failed", .Failed), ("unknownKey", .UnknownKey)]
+    for (name, kind) in kinds {
+        let info = LINK_BADGE_INFO.replace("supporter", name)
+        for (value, status) in statuses {
+            let input = badge_plan("invitationLink", info, value, false)
+            let pending = e.prepare_link_chat(request, input, .None)?
+            let good = badge_page(info, value, "INV")
+            let .Success(result) = e.decode_prepared_chat_details(pending, good)? else { fail LocalError.InvalidItem }
+            let .Some(shown) = result.contact_badge else { fail LocalError.InvalidItem }
+            assert shown.info.kind == kind && shown.status == status
+            for (candidate, next) in statuses {
+                let allowed = status == next || (status == .Active && (next == .Expired || next == .ExpiredOld)) ||
+                    (status == .Expired && next == .ExpiredOld)
+                let reply = badge_page(info, candidate, "INV")
+                if allowed { assert e.decode_prepared_chat(pending, reply)? is .Success(_) }
+                else { assert (try e.decode_prepared_chat(pending, reply)) is .Err(.InvalidItem) }
+            }
+        }
+    }
+}
+
+test "link badge missing display status and business groups cannot invent a local badge" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let undisplayed = badge_plan("contactAddress", LINK_BADGE_INFO, "", false)
+    let pending = e.prepare_link_chat(request, undisplayed, .None)?
+    let plain = contact_page(LINK_PROFILE, "CON", "", false)
+    let .Success(result) = e.decode_prepared_chat_details(pending, plain)? else { fail LocalError.InvalidItem }
+    let .Some(advertised) = result.link_badge else { fail LocalError.InvalidItem }
+    assert advertised.status is .None && result.contact_badge is .None
+    let shown = badge_page(LINK_BADGE_INFO, "active", "CON")
+    assert (try e.decode_prepared_chat(pending, shown)) is .Err(.InvalidItem)
+    let no_proof = e.prepare_link_chat(request, contact_plan("contactAddress", LINK_PROFILE, false, ""), .None)?
+    assert (try e.decode_prepared_chat(no_proof, shown)) is .Err(.InvalidItem)
+    let plan = badge_plan("contactAddress", LINK_BADGE_INFO, "active", true)
+    let with_message = plan.replace("\"business\":true", "\"business\":true,\"message\":$WELCOME_VIDEO")
+    let group = e.prepare_link_chat(request, with_message, .None)?
+    let frame = welcome_page(WELCOME_VIDEO, "business", "test", false)
+    let .Success(page) = e.decode_prepared_chat_details(group, frame)? else { fail LocalError.InvalidItem }
+    assert page.link_badge is .Some(_) && page.contact_badge is .None && page.page.target == .Group(49)
+    let badge = demo_local_badge(LINK_BADGE_INFO, "active")
+    for bad in [frame.replace("groupProfile\":{", "groupProfile\":{\"localBadge\":$badge,"),
+        frame.replace("membership\":", "localBadge\":$badge,\"membership\":"), frame.replace("memberId\":\"shop", "memberId\":\"other")] {
+        assert frame != bad && (try e.decode_prepared_chat_details(group, bad)) is .Err(_)
+    }
+}
+
+test "link badge binds all disclosed fields and fails closed on misplaced proofs or credentials" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "simplex:/example", .Unknown)?
+    let input = badge_plan("contactAddress", LINK_BADGE_INFO, "active", false)
+    let pending = e.prepare_link_chat(request, input, .None)?
+    let good = badge_page(LINK_BADGE_INFO, "active", "CON")
+    let display = demo_local_badge(LINK_BADGE_INFO, "active")
+    let proof = demo_proof(LINK_BADGE_INFO)
+    for altered in [LINK_BADGE_INFO.replace("123456789", "123456788"), LINK_BADGE_INFO.replace("supporter", "legend"),
+        LINK_BADGE_INFO.replace("Ω", ""), LINK_BADGE_INFO.replace("2027-01-02", "invalid"), LINK_BADGE_INFO.replace("badgeExtra", "extra")] {
+        let changed = input.replace(display, demo_local_badge(altered, "active"))
+        assert changed != input && (try e.decode_connection_plan(request, changed)) is .Err(_)
+        assert (try e.decode_prepared_chat(pending, good.replace(LINK_BADGE_INFO, altered))) is .Err(_)
+    }
+    for bad in [input.replace(",\"connShortLink\":\"short\"", ""), input.replace("\"badge\":$proof,", ""),
+        input.replace("badgeKeyIdx\":7", "badgeKeyIdx\":-1"), input.replace("badgeKeyIdx\":7", "badgeKeyIdx\":1.5"),
+        input.replace("badgeKeyIdx\":", "badgeKeyIdx\":7,\"badgeKeyIdx\":"), input.replace("demo-header", ""),
+        input.replace("demo-presentation", "bad token"), input.replace("proof\":", "masterKey\":\"demo\",\"proof\":"),
+        input.replace("status\":", "signature\":\"demo\",\"status\":"), input.replace("active\"", "expired_old\""),
+        input.replace("supporter", "other"), input.replace("localBadge\":", "badge\":")] {
+        assert bad != input && (try e.prepare_link_chat(request, bad, .None)) is .Err(_)
+    }
+    for bad in [contact_page(LINK_PROFILE, "CON", "", false), good.replace("badgeExtra\":", "proof\":{},\"badgeExtra\":"),
+        good.replace("localBadge\":", "badge\":$proof,\"localBadge\":"), good.replace("demo\"", "other\""),
+        good.replace("localBadge\":", "contactDomainVerified\":true,\"localBadge\":"), good.replace("CON", "INV")] {
+        assert bad != good && (try e.decode_prepared_chat(pending, bad)) is .Err(_)
+    }
+    let local = direct_document("{\"displayName\":\"demo\",\"fullName\":\"\",\"localBadge\":$display}")?
+    assert (try profile_fields(local.root(), true)) is .Err(.Unsupported)
+}
+
+test "link badge reports on a named plan without enabling preparation or surviving user changes" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let request = e.prepare_name_plan(s, "@shop.invalid", .Unknown)?
+    let input = badge_plan("contactAddress", LINK_BADGE_INFO, "unknownKey", false)
+        .replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+    let domain = input.replace("\"profile\":{\"displayName\":\"demo\"",
+        "\"profile\":{\"contactDomain\":{\"domain\":\"shop.invalid\"},\"displayName\":\"demo\"")
+    let named = named_plan(domain, SHOP_NAME, "")
+    let .Reported { plan, .. } = e.decode_name_plan(request, named)? else { fail LocalError.InvalidItem }
+    let .Some(badge) = plan.link_badge else { fail LocalError.InvalidItem }
+    assert badge.status == .Some(.UnknownKey)
+    let literal = e.prepare_connection_plan(s, "short", .Unknown)?
+    assert (try e.prepare_link_chat(literal, named, .None)) is .Err(_)
+    let work = e.prepare_link_chat(literal, input, .None)?
+    let result = badge_page(LINK_BADGE_INFO, "unknownKey", "CON").replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+    assert e.decode_prepared_chat_details(work, result)? is .Success(_)
+    let swapped = result.replace("profileId\":37", "profileId\":38")
+    assert (try e.decode_prepared_chat_details(work, swapped)) is .Err(.InvalidProfile)
+    let update = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    assert e.apply_profile(update, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))? is .Applied(_)
+    assert (try e.decode_name_plan(request, named)) is .Err(.StaleSession)
+    assert (try work.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_prepared_chat_details(work, result)) is .Err(.StaleSession)
+}
+
+test "link badge preview leaves the protected store unchanged through replay and requires new work after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-badge-preview-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let plan = badge_plan("invitationLink", LINK_BADGE_INFO, "failed", false).replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+        let result = badge_page(LINK_BADGE_INFO, "failed", "INV").replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+        let first = LocalStore.open(dir, 795, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let saved = std.sys.Fs.read(path)?
+            let before = first.engine.state.clone()
+            let request = first.engine.prepare_connection_plan(s, "short", .Unknown)?
+            let work = first.engine.prepare_link_chat(request, plan, .None)?
+            assert first.engine.decode_prepared_chat_details(work, result)? is .Success(_)
+            assert first.engine.decode_prepared_chat_details(work, result)? is .Success(_)
+            assert saved == std.sys.Fs.read(path)? && before == first.engine.state
+            work
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 795, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try old.command(next.engine)) is .Err(.StaleSession)
+            assert (try next.engine.decode_prepared_chat_details(old, result)) is .Err(.StaleSession)
+            let request = next.engine.prepare_connection_plan(s, "short", .Unknown)?
+            let fresh = next.engine.prepare_link_chat(request, plan, .None)?
+            let .Success(details) = next.engine.decode_prepared_chat_details(fresh, result)? else { fail LocalError.InvalidItem }
+            assert details.contact_badge is .Some(ReportedBadge { status: .Failed, .. })
+            assert (try locate_chat(next.engine, LocalChat { session: s, target: .Direct(49) })) is .Err(.Unauthorized)
+            assert saved == std.sys.Fs.read(path)?
+        }
+        close_clean(move next)?
+    }
+}

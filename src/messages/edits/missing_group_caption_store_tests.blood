@@ -1,0 +1,158 @@
+namespace vena_core
+
+test "missing group caption reopens without inventing a file and requires fresh authority for the separate offer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let image = caption_without_file(mention_offer(info, .Image), 12)
+        let voice = unseen_caption(info, .Voice, "second", true)
+        let first = recreated_detail(image, "@Old")
+        let second = profile_observation(displayed_captions(voice, .Voice, "second"))
+        let store = LocalStore.open(dir, 882, key, .Create)?
+        let (previous, row, versions, job) = {
+            errdefer LocalStore.release(move store)
+            let (group, r) = store.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let a = store.engine.decode_event(r, group_change(image))?
+            let b = store.engine.decode_event(r, group_change(voice))?
+            let read = store.engine.prepare_missing_group_edit(group, 12, a)?
+            let offer = store.engine.prepare_missing_group_edit(group, 14, b, .Some(FILE_LIMIT))?
+            assert store.record_missing_group_edit(read, first)? is .Success(.Inserted(_))
+            let saved = std.sys.Fs.read(path)?
+            assert (try store.record_missing_group_edit(offer, second.replace("demo.bin", "other.bin"))) is .Err(_)
+            assert saved == std.sys.Fs.read(path)?
+            assert store.record_missing_group_edit(offer, second)? is .Success(.Inserted(_))
+            let _ = store.transaction { mut e => try e.mark_read(group, [12]) }?
+            store.end_receive(r)?
+            (offer, store.engine.item(group, 12)?, store.engine.text_versions(group, 14)?, store.engine.file_transfer(group, 14)?)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 882, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let r = opened.transaction { mut e => try e.begin_receive(s) }?
+            assert (try opened.record_missing_group_edit(previous, second)) is .Err(.InvalidReceiver)
+            assert (try check_receipt(opened.engine, r, group, 14, .Approve)) is .Err(.Unavailable)
+            let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let before = std.sys.Fs.read(path)?
+            let image_event = opened.engine.decode_event(r, group_change(image))?
+            let voice_event = opened.engine.decode_event(r, group_change(voice))?
+            let a = opened.engine.prepare_missing_group_edit(group, 12, image_event)?
+            let b = opened.engine.prepare_missing_group_edit(group, 14, voice_event, .Some(FILE_LIMIT))?
+            assert opened.record_missing_group_edit(a, first)? is .Success(.Replay(_))
+            assert opened.record_missing_group_edit(b, second)? is .Success(.Replay(_))
+            assert before == std.sys.Fs.read(path)?
+            assert opened.engine.item(group, 12)? == row && row.viewed && row.caption_media is .Some(_)
+            assert opened.engine.file_jobs(group)? == [job.clone()] && job.phase == .Offered
+            assert opened.engine.text_versions(group, 14)? == versions
+            let _ = check_receipt(opened.engine, r, group, 14, .Approve)?
+            let next = group_change(unseen_caption(info, .Image, "next")).replace("rcvNew", "rcvRead")
+            let edit = opened.engine.decode_event(r, next)?
+            assert opened.record_group_edit(group, 12, edit)? is .Updated(_)
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 882, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = last.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let history = last.engine.text_versions(group, 12)?
+            assert history.len() == 2 && history[0].text == "next" && history[1].text == "@Old"
+            assert last.engine.item(group, 12)?.caption_media == row.caption_media
+            assert last.engine.file_jobs(group)? == [job.clone()]
+        }
+        close_clean(move last)?
+    }
+}
+
+test "missing group caption migration accepts the schema 25 text and invitation layouts without adding new evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-old-captions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let e = LocalEngine.with_owner(883)
+        let (group, r) = missing_group_setup(mut e, info)?
+        let text = e.decode_event(r, incoming_group_update(info, "first"))?
+        let read = e.prepare_missing_group_edit(group, 7, text)?
+        let _ = e.record_missing_group_edit(read, missing_group_reply(info))?
+        let batch = e.decode_event(r, support_batch(group_edit_offer(info, .Video, "caption")))?
+        let _ = e.record_group_messages(group, batch, FILE_LIMIT)?
+        let old = e.state.clone()
+        old.version = 25
+        let mixed = before_direct_caption_origin(std.json.encode(old))
+        let legacy = before_caption_media(mixed)
+        assert mixed != legacy
+        publish_snapshot(path, 883, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 883, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 883, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 883, key, .Existing)? == LocalError.MigrationRequired
+        assert saved == std.sys.Fs.read(path)?
+        let opened = LocalStore.open(dir, 883, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut x => try startup(mut x) }?
+            let chat = roster_room(s)
+            let _ = opened.transaction { mut x => try refresh_support(mut x, s, info, mention_roster("New")) }?
+            assert opened.engine.state.version == LOCAL_SCHEMA
+            assert opened.engine.item(chat, 13)? == e.item(group, 13)?
+            assert opened.engine.item(chat, 7)? == e.item(group, 7)?
+            assert opened.engine.file_jobs(chat)? == e.file_jobs(group)?
+            assert opened.engine.text_versions(chat, 7)? == e.text_versions(group, 7)?
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "missing group caption refuses damaged media fingerprints forged jobs and incomplete version history" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let entry = unseen_caption(info, .Video, "second")
+    let update = e.decode_event(r, group_change(entry))?
+    let read = e.prepare_missing_group_edit(group, 13, update)?
+    let response = profile_observation(displayed_captions(entry, .Video, "second"))
+    let _ = e.record_missing_group_edit(read, response)?
+    let i = locate_chat(e, group)?
+    let missing = e.state.clone()
+    missing.chats[i].rows[0].caption_media = .None
+    let changed = e.state.clone()
+    changed.chats[i].rows[0].caption_media = .Some(QuoteMedia {
+        kind: .Video, duration: .Some(20), preview_hash: .Some(file_digest("other"))
+    })
+    let unbound = e.state.clone()
+    unbound.chats[i].rows[0].original_unseen = false
+    let forged = e.state.clone()
+    forged.chats[i].files.push(FileTransfer {
+        item_id: 13, file_id: 103, name: "test.bin", size: 33, protocol: .Xftp, kind: .Video,
+        duration: .Some(20), preview_hash: .Some(file_digest(PREVIEW)), phase: .Offered
+    })
+    for bad in [missing, changed, unbound, forged] {
+        assert (try validate_state(bad)) is .Err(.InvalidStore)
+    }
+    let file = unseen_caption(info, .File, "second", true)
+    let event = e.decode_event(r, group_change(file))?
+    let offer = e.prepare_missing_group_edit(group, 11, event, .Some(FILE_LIMIT))?
+    let _ = e.record_missing_group_edit(offer, profile_observation(displayed_captions(file, .File, "second")))?
+    let broken = e.state.clone()
+    broken.chats[i].edits[1].prior.clear()
+    let j = find_row(broken.chats[i], 11)?
+    broken.chats[i].rows[j].edit_revision = 1
+    broken.chats[i].edits[1].current_stamp = .Some(VersionStamp {
+        version_id: 19, item_version_ts: broken.chats[i].rows[j].item_ts, created_at: 123
+    })
+    assert (try validate_state(broken)) is .Err(.InvalidStore)
+    validate_state(e.state)?
+}

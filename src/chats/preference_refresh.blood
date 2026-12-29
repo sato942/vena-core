@@ -1,0 +1,174 @@
+namespace vena_core
+
+/// An inherited permission that disagrees with the current profile.
+/// These are the seven feature fields of ContactUserPreferences.
+@derive(Copy, Eq)
+pub enum ContactFeature { TimedMessages, FullDelete, Reactions, Voice, Files, Calls, Sessions }
+
+pub struct PendingPreferenceRefresh {
+    priv read: MetadataRead
+    priv changed: Vec<ContactFeature>
+    priv raw_owner: Option<Receiver> = .None
+}
+
+pub fn PendingPreferenceRefresh.chat(pending: PendingPreferenceRefresh) -> LocalChat { pending.read.chat }
+
+pub fn PendingPreferenceRefresh.features(pending: PendingPreferenceRefresh) -> Vec<ContactFeature> {
+    pending.changed.clone()
+}
+
+priv fn inherited_changes(saved: ChatMetadata, full: std.json.DocNode) -> Vec<ContactFeature> fails { LocalError } {
+    let .Direct(contact) = saved.subject else { fail .Unsupported }
+    if contact.status != .Active || contact.chat_deleted ||
+        saved.invitation is .Some(.Direct { incognito: true, .. }) { return [] }
+    let merged = direct_document(contact.merged_preferences)?
+    let changes: Vec<ContactFeature> = []
+    for (key, kind) in [("timedMessages", ContactFeature.TimedMessages), ("fullDelete", .FullDelete),
+        ("reactions", .Reactions), ("voice", .Voice), ("files", .Files), ("calls", .Calls), ("sessions", .Sessions)] {
+        let .Some(feature) = merged.root().get(key) else { continue }
+        let .Some(user) = feature.get("userPreference") else { fail .InvalidItem }
+        if inherited_differs(user, full, key)? { changes.push(kind) }
+    }
+    changes
+}
+
+/// In registration order, bounded by the 512 stored chats. Recompute
+/// after profile changes or restart, independently of changedContacts.
+pub fn LocalEngine.inherited_contact_reads(engine: LocalEngine, session: HistorySession)
+    -> Vec<PendingPreferenceRefresh> fails { LocalError } {
+    check_running(engine, session)?
+    let .Some(snapshot) = engine.profile_snapshot(session)? else { fail .Unavailable }
+    let full = direct_document(snapshot.effective_preferences()?)?
+    let users = engine.prepare_user_read()?
+    let reads: Vec<PendingPreferenceRefresh> = []
+    for stored in engine.state.chats {
+        if !stored.available || stored.user_id != session.user_id || !(stored.target is .Direct(_)) { continue }
+        let .Some(data) = stored.metadata else { continue }
+        let changed = inherited_changes(data, full.root())?
+        if changed.is_empty() { continue }
+        let read = MetadataRead {
+            chat: LocalChat { session, target: stored.target }, users: users.clone()
+            reviewed: .Some(data.clone()), roster_epoch: roster_revision(stored)
+        }
+        reads.push(PendingPreferenceRefresh { read, changed })
+    }
+    reads
+}
+
+pub fn LocalEngine.prepare_preference_refresh(engine: LocalEngine, chat: LocalChat)
+    -> PendingPreferenceRefresh fails { LocalError } {
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Some(snapshot) = engine.profile_snapshot(chat.session)? else { fail .Unavailable }
+    let full = direct_document(snapshot.effective_preferences()?)?
+    let changed = inherited_changes(data, full.root())?
+    if changed.is_empty() { fail .Unavailable }
+    PendingPreferenceRefresh { read, changed }
+}
+
+pub fn PendingPreferenceRefresh.command(pending: PendingPreferenceRefresh, engine: LocalEngine)
+    -> str fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    pending.read.command(engine)?
+}
+
+pub fn LocalCommands.prepare_preference_refresh(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str) -> PendingPreferenceRefresh fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    if chat.session != commands.owner.session { fail .StaleSession }
+    if text.len() > 128 { fail .LimitExceeded }
+    let pending = engine.prepare_preference_refresh(chat)?
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending.raw_owner = .Some(commands.owner)
+    pending
+}
+
+// A local profile change can alter inherited choices and their derived
+// enabled flags. Changes on the peer side need a separate observation.
+priv fn check_inherited_result(old: DirectMetadata, fresh: DirectMetadata, full: std.json.DocNode, contact: std.json.DocNode)
+    fails { LocalError } {
+    let before = direct_document(old.merged_preferences)?
+    let after = direct_document(fresh.merged_preferences)?
+    check_peer_settings(contact, after.root())?
+    if before.root().len() != after.root().len() { fail .InvalidItem }
+    let entries = before.root().fields()
+    while entries.next(before.root()) is .Some(field) {
+        let key = field.key_str()
+        let .Some(value) = after.root().get(key) else { fail .InvalidItem }
+        if key == "commands" {
+            if !same_fields(field.value.to_value(), value.to_value()) { fail .Unauthorized }
+            continue
+        }
+        if !same_preference_entry(field.value, value, "contactPreference") { fail .Unauthorized }
+        let .Some(prior) = field.value.get("userPreference") else { fail .InvalidItem }
+        let .Some(current) = value.get("userPreference") else { fail .InvalidItem }
+        if !same_preference_entry(prior, current, "type") { fail .Unauthorized }
+        if inherited_differs(current, full, key)? { fail .StaleSession }
+        if !inherited_differs(prior, full, key)? && !same_fields(field.value.to_value(), value.to_value()) {
+            fail .Unauthorized
+        }
+    }
+}
+
+priv fn refreshed_contact(read: MetadataRead, profile: ProfileSnapshot, result: std.json.DocNode)
+    -> ChatMetadata fails { LocalError } {
+    only_fields(result, ["type", "user", "contact", "connectionStats_"])?
+    let .Some(user) = result.get("user") else { fail .InvalidProfile }
+    let observed = observed_profile(user, user_record(user)?)?
+    validate_profile_snapshot(observed)?
+    if observed.user.identity != profile.user.identity || !equal_settings(observed.profile, profile.profile)? {
+        fail .StaleSession
+    }
+    if result.get("connectionStats_") is .Some(stats) && !stats.is_object() { fail .InvalidItem }
+    let .Some(node) = result.get("contact") else { fail .InvalidItem }
+    if node.get("activeConn") is .Some(conn) && conn.get("customUserProfileId") is .Some(_) { fail .Unauthorized }
+    let .Some(saved) = read.reviewed else { fail .Unavailable }
+    let .Direct(old) = saved.subject else { fail .Unsupported }
+    let after = direct_metadata(read.chat, node)?
+    reconcile_metadata(mut after, saved)?
+    let .Direct(fresh) = after.subject else { fail .Unauthorized }
+    let expected = saved.clone()
+    let contact = old.clone()
+    contact.merged_preferences = fresh.merged_preferences.clone()
+    contact.timing = fresh.timing
+    expected.subject = .Direct(contact)
+    expected.updated_at = after.updated_at
+    if expected != after { fail .Unauthorized }
+    let full = direct_document(profile.effective_preferences()?)?
+    check_inherited_result(old, fresh, full.root(), node)?
+    after
+}
+
+/// Record one contact at a time. A refusal leaves other completed
+/// refreshes untouched and the affected chat eligible for a new read.
+pub fn LocalEngine.record_preference_refresh(mut engine: LocalEngine, pending: PendingPreferenceRefresh,
+    envelope: str) -> MetadataResult fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    let read = pending.read
+    let i = metadata_index(engine, read)?
+    let session = read.chat.session
+    let .Some(profile) = engine.profile_snapshot(session)? else { fail .Unavailable }
+    let current = engine.state.chats[i].metadata == read.reviewed
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "contactInfo") catch {
+        DirectFailure.Command(kind) => {
+            if !current { fail .StaleSession }
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if !current { fail .StaleSession }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let after = refreshed_contact(read, profile, result)?
+    commit_metadata(mut engine.state.chats[i], read, move after)?
+}
+
+pub fn LocalStore.record_preference_refresh(mut store: LocalStore, pending: PendingPreferenceRefresh,
+    envelope: str) -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_preference_refresh(pending, envelope) }?
+}

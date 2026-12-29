@@ -1,0 +1,99 @@
+namespace vena_core
+
+test "contact refresh reopens the new settings and leaves exact replay and stale notifications out of the snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-update-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 793, key, .Create)?
+        let frame = updated_contact_frame(peer_time(30), peer_time(60))
+        let (old, saved) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try contact_change_setup(mut e) }?
+            let event = first.engine.decode_event(r, frame)?
+            assert first.record_contact_update(chat, event)? == .Applied
+            let before = std.sys.Fs.read(path)?
+            assert first.record_contact_update(chat, event)? == .Replay
+            assert before == std.sys.Fs.read(path)?
+            first.end_receive(r)?
+            (event, first.engine.chat_metadata(chat)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 793, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let before = std.sys.Fs.read(path)?
+            assert second.engine.chat_metadata(chat)? == saved
+            assert (try second.record_contact_update(chat, old)) is .Err(.InvalidReceiver)
+            let stale = second.engine.decode_event(r, frame)?
+            assert (try second.record_contact_update(chat, stale)) is .Err(.StaleSession)
+            let current = second.engine.decode_event(r, updated_contact_frame(peer_time(60), peer_time(60)))?
+            assert second.record_contact_update(chat, current)? == .Unchanged
+            assert before == std.sys.Fs.read(path)?
+            let next = second.engine.decode_event(r, updated_contact_frame(peer_time(60), peer_time(90)))?
+            assert second.record_contact_update(chat, next)? == .Applied
+            assert second.engine.saved_contact(chat)?.timing is .Some(DirectTiming { ttl_seconds: .Some(90), .. })
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "contact refresh publication cuts retain one complete contact revision and the running deadline" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = updated_contact_frame(peer_time(30), peer_time(60))
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 794, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move first)
+                    let (chat, r) = first.transaction { mut e => try contact_change_setup(mut e) }?
+                    let batch = first.engine.decode_event(r, item_batch(received_timed(8)))?
+                    let _ = first.record_direct_text(chat, batch)?
+                    let _ = first.transaction { mut e => try e.mark_read_at(chat, [8], 0) }?
+                    let event = first.engine.decode_event(r, frame)?
+                    let expected = first.engine.clone()
+                    assert expected.record_contact_update(chat, event)? == .Applied
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.record_contact_update(chat, event)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.record_contact_update(chat, event)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 794, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                assert opened.engine.next_direct_expiry(chat)? == .Some(30000000)
+                let .Some(timing) = opened.engine.saved_contact(chat)?.timing else { fail LocalError.InvalidStore }
+                if opened.engine.state.chats == next {
+                    committed += 1
+                    assert timing.ttl_seconds == .Some(60)
+                } else {
+                    assert opened.engine.state.chats == prior && timing.ttl_seconds == .Some(30)
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

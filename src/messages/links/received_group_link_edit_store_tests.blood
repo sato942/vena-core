@@ -1,0 +1,122 @@
+namespace vena_core
+
+test "received group link edit reopens a projected gap preserves replay and accepts a fresh conversion after review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-preview-receive-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let entry = revised_preview(info, "Next", GROUP_UNKNOWN_PREVIEW)
+        let frame = group_change(entry)
+        let detail = preview_sequence(entry, displayed_version(14))
+        let first = LocalStore.open(dir, 931, key, .Create)?
+        let (old, pending, saved) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try received_preview_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let check = first.engine.prepare_group_edit_check(chat, 10, event)?
+            assert first.record_group_edit_check(check, detail)? is .Success(.Updated(_))
+            let versions = first.engine.text_versions(chat, 10)?
+            assert versions.len() == 3 && versions[1].display_only && versions[0].link_preview != versions[2].link_preview
+            first.end_receive(r)?
+            (event, check, versions)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 931, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            let early = second.engine.decode_event(r, frame)?
+            assert (try second.record_group_edit(chat, 10, old)) is .Err(.InvalidReceiver)
+            assert (try second.record_group_edit_check(pending, detail)) is .Err(.InvalidReceiver)
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.record_group_edit(chat, 10, early)) is .Err(.Unavailable)
+            assert second.engine.text_versions(chat, 10)? == saved
+            let same = second.engine.decode_event(r, frame)?
+            let prior = std.sys.Fs.read(path)?
+            assert second.record_group_edit(chat, 10, same)? is .Replay(_)
+            let read = second.engine.prepare_group_edit_check(chat, 10, same)?
+            assert second.record_group_edit_check(read, detail)? is .Success(.Confirmed(_))
+            assert std.sys.Fs.read(path)? == prior
+            let next = second.engine.decode_event(r, group_change(received_plain(info, "plain")))?
+            assert second.record_group_edit(chat, 10, next)? is .Updated(_)
+            assert second.transaction { mut e => try e.mark_read(chat, [10]) }? == 1
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 931, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let _ = third.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let row = third.engine.item(chat, 10)?
+            assert row.viewed && !row.unread && row.has_link && row.link_preview is .None
+            let history = third.engine.text_versions(chat, 10)?
+            assert history.len() == 4 && history[1] == saved[0] && history[2] == saved[1] && history[3] == saved[2]
+            let _ = third.transaction { mut e => try refresh_support(mut e, s, info, "") }?
+            assert (try third.engine.text_versions(chat, 10)) is .Err(_)
+            assert third.engine.item(chat, 10)? == row
+        }
+        close_clean(move third)?
+        let last = LocalStore.open(dir, 931, key, .Existing)?
+        close_clean(move last)?
+    }
+}
+
+test "received group link edit rejects changes to the logged preview projection sender and mention without replacing the snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-preview-history-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let first = LocalStore.open(dir, 932, key, .Create)?
+        let (saved, row, log) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try received_preview_setup(mut e, info) }?
+            let entry = edited_note(addressed_preview(info)).replace("Title", "Changed")
+            let event = first.engine.decode_event(r, group_change(entry))?
+            let read = first.engine.prepare_group_edit_check(chat, 10, event)?
+            let a = displayed_version(12)
+            let b = displayed_version(14, "unseen")
+            let c = displayed_version(18, "See @Old!")
+            let detail = profile_observation(info_response(entry, "$c,$b,$a"))
+            assert first.record_group_edit_check(read, detail)? is .Success(.Updated(_))
+            first.end_receive(r)?
+            let state = first.engine.state
+            let stored = state.chats[locate_chat(first.engine, chat)?]
+            (std.json.encode(state), first.engine.item(chat, 10)?, stored.edits[0].clone())
+        }
+        close_clean(move first)?
+        let .Some(origin) = row.group_edit_origin else { fail LocalError.InvalidItem }
+        let .Some(proof) = row.group_preview_origin else { fail LocalError.InvalidItem }
+        let .Some(refs) = row.forward_mentions else { fail LocalError.InvalidItem }
+        let wrong = row.clone()
+        wrong.direction = .GroupReceived(18)
+        let projected = log.clone()
+        projected.prior[1].display_only = false
+        let lost = log.clone()
+        lost.prior[0].link_preview = .None
+        let original = std.json.encode(log)
+        for bad in [saved.replace("Title", "Other"), saved.replace("Changed", "Other"),
+            saved.replace(origin, file_digest("other")), saved.replace(proof, file_digest("wrong")),
+            saved.replace("fake-10", "other"), saved.replace("has_link\":true", "has_link\":false"),
+            saved.replace("user_mention\":false", "user_mention\":true"), saved.replace(refs.source, file_digest("other")),
+            saved.replace(std.json.encode(row), std.json.encode(wrong)), saved.replace(original, std.json.encode(projected)),
+            saved.replace(original, std.json.encode(lost)), saved.replace(original, "")] {
+            assert bad != saved
+            publish_snapshot(path, 932, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 932, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

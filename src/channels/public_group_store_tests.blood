@@ -1,0 +1,106 @@
+namespace vena_core
+
+test "public group creation store publishes only metadata and discards the replay digest on restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-group-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let response = public_created(true)?
+        let store = LocalStore.open(dir, 925, key, .Create)?
+        let pending = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let ids: Vec<i64> = [11, 9007199254740993]
+            let request = store.engine.prepare_public_group_creation(s, GroupProfile.parse(GROUP_SIMPLE)?, true, ids)?
+            let first = relay_attempt_record(11, RELAY_ERROR)
+            let second = relay_attempt_record(9007199254740993, "")
+            let failed = relay_failed("publicGroupCreationFailed", "$first,$second")
+            let original = std.sys.Fs.read(path)?
+            assert store.apply_public_group_creation(request, failed)? is .Failed(_)
+            assert std.sys.Fs.read(path)? == original && store.engine.state.chats.is_empty()
+            assert store.apply_public_group_creation(request, response)? is .Created { .. }
+            let written = std.sys.Fs.read(path)?
+            assert store.apply_public_group_creation(request, response)? is .Created { .. }
+            assert written == std.sys.Fs.read(path)? && written != original
+            let saved = std.json.encode(store.engine.state)
+            for hidden in ["simplex:/exampleA", "demo-channel-link", "sample-address-", GROUP_KEY_A,
+                PUBLIC_ID_A, "demo-creator", file_digest(response)] {
+                assert !saved.contains(hidden)
+            }
+            request
+        }
+        close_clean(move store)?
+        let restored = LocalStore.open(dir, 925, key, .Existing)?
+        {
+            errdefer LocalStore.release(move restored)
+            let s = restored.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert restored.engine.last_public_creation is .None
+            assert (try restored.apply_public_group_creation(pending, response)) is .Err(.StaleSession)
+            assert restored.engine.state.chats.len() == 1
+            assert (try restored.engine.saved_roster(room)) is .Err(.Unavailable)
+            let .Some(meta) = restored.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+            assert meta.public_group is .Some(PublicGroupMetadata { kind: .Channel, .. })
+            let read = restored.engine.prepare_roster(room)?
+            let info = public_created_info(true)?
+            let members = channel_peer(19, "relay")
+            assert (try restored.record_roster(read, peer_list(info.replace(PUBLIC_ID_A, PUBLIC_ID_B), members))) is .Err(.Unauthorized)
+            assert restored.record_roster(read, peer_list(info, members))? == .Applied
+            assert restored.engine.public_group_view(room)?.editor
+            assert restored.engine.group_link_state(room)? == .Unknown
+        }
+        close_clean(move restored)?
+    }
+}
+
+test "public group creation interruption never publishes a partial chat or surviving authority" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let answer = public_created(false)?
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 926, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try profile_setup(mut e) }?
+                    let profile = GroupProfile.parse(GROUP_SIMPLE)?
+                    let pending = store.engine.prepare_public_group_creation(s, profile, false, [11, 9007199254740993])?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.apply_public_group_creation(pending, answer)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state.chats.is_empty() && store.engine.last_public_creation is .None
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.apply_public_group_creation(pending, answer)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 926, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let s = restored.transaction { mut e => try startup(mut e) }?
+                if restored.engine.state.chats.is_empty() { continue }
+                let room = roster_room(s)
+                assert restored.engine.state.chats.len() == 1
+                let .Some(data) = restored.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+                let .Some(public) = data.public_group else { fail LocalError.InvalidItem }
+                assert data.revision == 1 && public.identity == file_digest(PUBLIC_ID_A)
+                assert public.link_digest == file_digest("demo-channel-link")
+                assert (try restored.engine.public_group_view(room)) is .Err(.Unavailable)
+                committed += 1
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

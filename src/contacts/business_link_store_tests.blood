@@ -1,0 +1,118 @@
+namespace vena_core
+
+priv fn saved_business_link(e: LocalEngine, s: HistorySession, original: StoredChat) fails { LocalError } {
+    let room = roster_room(s)
+    let card = original.clone()
+    card.available = false
+    assert e.state.chats.len() == 2 && e.state.chats[0] == card
+    assert (try e.item(business_source(s), 7)) is .Err(.Unavailable)
+    let .Some(data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    let .Group(actor) = data.subject else { fail LocalError.InvalidItem }
+    assert actor.status == "connected" && actor.role == .Member && actor.profile_id == 37
+    let .Some(roster) = e.state.chats[1].roster else { fail LocalError.InvalidItem }
+    assert roster.members.len() == 1 && roster.metadata_revision == 0 && e.state.chats[1].rows.is_empty()
+    let host = roster.members[0]
+    assert host.member_id == 8 && host.fingerprint == file_digest("demo-token-8")
+    assert host.connection_id == .Some(11) && host.connection_status == .Some(.Ready)
+    assert (try e.saved_member(room, 8)) is .Err(.StaleSession)
+    let saved = std.json.encode(e.state)
+    for value in ["demo-creator", "demo-token-8", "demo-agent", "demo-address", "demo-via", "businessLinkConnecting"] {
+        assert !saved.contains(value)
+    }
+}
+
+test "business link store saves the host and card together and drops reviews on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let (progress, joined) = business_pair(false)?
+        let first = LocalStore.open(dir, 347, key, .Create)?
+        let (old, original) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try business_source_setup(mut e, false) }?
+            let client = first.transaction { mut e => try e.start_dispatch(s) }?
+            let original = first.engine.state.chats[0].clone()
+            let prior = std.sys.Fs.read(path)?
+            let input = delivery_input(client.receiver(), progress, 1)
+            let received = first.receive_event(mut client, input) { _, _ => .Continue }?
+            let .BusinessLink(review) = received.event.effect() else { fail LocalError.InvalidItem }
+            let bad = joined.replace("demo-agent", "another")
+            assert (try first.register_business_link(review, review.source(), review.chat(), bad)) is .Err(.Unauthorized)
+            assert prior == std.sys.Fs.read(path)?
+            first.register_business_link(review, review.source(), review.chat(), joined)?
+            saved_business_link(first.engine, s, original)?
+            first.end_receive(client.receiver())?
+            (review, move original)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 347, key, .Existing)?
+        defer LocalStore.release(move next)
+        let s = next.transaction { mut e => try startup(mut e) }?
+        let lease = next.transaction { mut e => try e.begin_receive(s) }?
+        saved_business_link(next.engine, s, original)?
+        assert (try next.register_business_link(old, old.source(), old.chat(), joined)) is .Err(.InvalidReceiver)
+        assert (try next.engine.review_business_link(lease, progress)) is .Err(.Unavailable)
+        next.transaction { mut e => try e.set_available(business_source(s), true) }?
+        assert next.engine.item(business_source(s), 7)? == received_source()
+        let other = progress.replace("groupId\":42", "groupId\":43")
+            .replace("\"localDisplayName\":\"Room_2\",\"groupProfile\"", "\"localDisplayName\":\"Room_3\",\"groupProfile\"")
+            .replace("demo-token-8", "another-host").replace("demo-creator", "another-customer")
+            .replace("groupMemberId\":3", "groupMemberId\":4").replace("groupMemberId\":8", "groupMemberId\":9")
+            .replace("entityId\":8", "entityId\":9").replace("invitedByGroupMemberId\":8", "invitedByGroupMemberId\":9")
+        assert (try next.engine.review_business_link(lease, other)) is .Err(.AlreadyExists)
+    }
+}
+
+test "business link publication cuts recover either the accessible card or the joined group with preserved history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let (progress, joined) = business_pair(false)?
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 348, key, .Create)?
+                let original = {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try business_source_setup(mut e, false) }?
+                    let lease = store.transaction { mut e => try e.begin_receive(s) }?
+                    let original = store.engine.state.chats[0].clone()
+                    let review = store.engine.review_business_link(lease, progress)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.register_business_link(review, review.source(), review.chat(), joined)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.register_business_link(review, review.source(), review.chat(), joined)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    assert store.engine.state.chats.len() == 1 && store.engine.state.chats[0] == original
+                    original
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 348, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let s = restored.transaction { mut e => try startup(mut e) }?
+                if restored.engine.state.chats.len() == 1 {
+                    assert restored.engine.state.chats[0] == original
+                    assert restored.engine.item(business_source(s), 7)? == received_source()
+                } else {
+                    saved_business_link(restored.engine, s, original)?
+                    committed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && committed > 0 && committed < 10
+    }
+}

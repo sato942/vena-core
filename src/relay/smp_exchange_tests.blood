@@ -1,0 +1,153 @@
+namespace vena_core
+
+priv fn synthetic_tls(signing: std.crypto.Secret<[u8; 32]>) -> SmpTlsInputs {
+    SmpTlsInputs {
+        alpn: .Smp1, finished: std.crypto.sha256("test session")
+        chain: [[5, 6], [3, 4]]
+        verification_key: signing.ed25519_public()
+    }
+}
+
+priv fn synthetic_endpoint() -> SmpEndpoint {
+    let fingerprint = std.crypto.sha256([3, 4])
+    SmpEndpoint { host: "relay.invalid", port: 5223, fingerprint: fingerprint.to_vec(), alpn: .Smp1 }
+}
+
+// The public key wrapper is specified independently from Vena's SMP encoder.
+priv fn signed_exchange_fixture(signing: std.crypto.Secret<[u8; 32]>, public: [u8; 32], include_sequence: bool) -> Vec<u8> {
+    let object = std.bytes.Bytes.new()
+    object.push_bytes([0x30, 0x2c, 0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x6e, 3, 0x21, 0])
+    object.push_bytes(public)
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes([0x30, 0x78])
+    signed.push_bytes(object.view_of())
+    signed.push_bytes([0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x41, 0])
+    let start: u64 = if include_sequence { 0 } else { 2 }
+    let signature = signing.ed25519_sign_bytes(object.view_range(start, 46))
+    signed.push_bytes(signature)
+    signed.into_vec()
+}
+
+priv fn exchange_fixture(tls: SmpTlsInputs, signed: Vec<u8>) -> Vec<u8> {
+    let block = std.bytes.Bytes.new()
+    block.push_u16_be(0)
+    block.push_u16_be(15)
+    block.push_u16_be(22)
+    block.push_byte(32)
+    block.push_bytes(tls.finished)
+    block.push_byte(2)
+    for cert in tls.chain {
+        block.push_u16_be(cert.len().to_u16())
+        block.push_bytes(cert)
+    }
+    block.push_u16_be(signed.len().to_u16())
+    block.push_bytes(signed)
+    block.push_byte('0')
+    block.put_u16_be(0, (block.len() - 2).to_u16())
+    block.resize(16384, '#')
+    block.into_vec()
+}
+
+test "SMP Ed25519 verification covers the exact nested X25519 object and rejects altered encodings" {
+    provide { std.sys.Random.Live } {
+        let signer = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move signer)
+        let other = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move other)
+        let verifier = signer.ed25519_public()
+        let public = std.crypto.sha256("public field")
+        let der = signed_exchange_fixture(signer, public, true)
+        assert std.crypto.ct_eq(relay_exchange_key(der, verifier)?, public)
+        let bare = signed_exchange_fixture(signer, public, false)
+        assert (try relay_exchange_key(bare, verifier)) is .Err(.InvalidSignature)
+        assert (try relay_exchange_key(der, other.ed25519_public())) is .Err(.InvalidSignature)
+        for i in 0..der.len() {
+            assert (try relay_exchange_key(der[0..i], verifier)) is .Err(.Malformed)
+            let corrupted = der.clone()
+            corrupted[i] = corrupted[i] ^ 1
+            assert (try relay_exchange_key(corrupted, verifier)) is .Err(_)
+        }
+        der.push(0)
+        assert (try relay_exchange_key(der, verifier)) is .Err(.Malformed)
+    }
+}
+
+priv fn must_reject_exchange(block: [u8], endpoint: SmpEndpoint, tls: SmpTlsInputs) -> SmpError
+    needs { std.sys.Random } fails { SmpError } {
+    let candidate = smp_exchange(block, endpoint, tls) catch { reason => return reason }
+    wipe_exchange(move candidate)
+    fail .UnexpectedAuth
+}
+
+test "SMP exchange rejects substituted TLS inputs and a signed unusable key" {
+    provide { std.sys.Random.Live } {
+        let signer = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move signer)
+        let tls = synthetic_tls(signer)
+        let endpoint = synthetic_endpoint()
+        let unusable = signed_exchange_fixture(signer, [0u8; 32], true)
+        let block = exchange_fixture(tls, unusable)
+        assert must_reject_exchange(block, endpoint, tls)? == SmpError.InvalidExchangeKey
+        let different = tls.clone()
+        different.alpn = .Http11
+        assert must_reject_exchange(block, endpoint, different)? == SmpError.InvalidBinding
+        different = tls.clone()
+        different.chain[0][1] = 7
+        assert must_reject_exchange(block, endpoint, different)? == SmpError.InvalidChain
+        different = tls.clone()
+        different.finished[2] = different.finished[2] ^ 1
+        assert must_reject_exchange(block, endpoint, different)? == SmpError.SessionChanged
+        endpoint.fingerprint[0] = endpoint.fingerprint[0] ^ 1
+        assert must_reject_exchange(block, endpoint, tls)? == SmpError.IdentityChanged
+    }
+}
+
+test "SMP X25519 and SHA512 session keys match the relay direction and advance independently" {
+    provide { std.sys.Random.Live } {
+        let signer = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move signer)
+        let secret = std.sys.Random.bytes(32)?
+        defer std.crypto.Wipe.wipe_in_place(mut secret)
+        let server = [0u8; 32]
+        defer std.mem.volatile_zero(mut server)
+        let _ = std.slice.copy_bytes(mut server, secret)
+        let tls = synthetic_tls(signer)
+        let signed = signed_exchange_fixture(signer, std.crypto.x25519_public(server), true)
+        let block = exchange_fixture(tls, signed)
+        let exchange = smp_exchange(block, synthetic_endpoint(), tls)?
+        let SmpExchange { version, client_hello, information, send, receive } = move exchange
+        let outbound = {
+            errdefer std.crypto.Secret.wipe(move receive)
+            advance_smp_chain(move send)?
+        }
+        defer wipe_step(move outbound)
+        let inbound = advance_smp_chain(move receive)?
+        defer wipe_step(move inbound)
+        assert version == 22 && client_hello[3] == 22
+        assert information is .Absent
+        let client = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut client, client_hello[50..82])
+        let shared = std.crypto.x25519_shared(server, client)?
+        defer std.mem.volatile_zero(mut shared)
+        let root = std.crypto.hkdf_sha512_extract(tls.finished, shared)
+        defer std.mem.volatile_zero(mut root)
+        let chains = std.crypto.hkdf_sha512_expand(root, "SimpleXSbChainInit", 64)?
+        defer std.crypto.Wipe.wipe_in_place(mut chains)
+        for i in 0..2 {
+            let prk = std.crypto.hkdf_sha512_extract([], chains[i*32..i*32+32])
+            defer std.mem.volatile_zero(mut prk)
+            let expected = std.crypto.hkdf_sha512_expand(prk, "SimpleXSbChain", 88)?
+            defer std.crypto.Wipe.wipe_in_place(mut expected)
+            if i == 0 {
+                assert std.crypto.ct_eq(inbound.next.expose_bytes(), expected[0..32])
+                assert std.crypto.ct_eq(inbound.key.expose_bytes(), expected[32..64])
+                assert std.crypto.ct_eq(inbound.nonce.expose_bytes(), expected[64..88])
+            } else {
+                assert std.crypto.ct_eq(outbound.next.expose_bytes(), expected[0..32])
+                assert std.crypto.ct_eq(outbound.key.expose_bytes(), expected[32..64])
+                assert std.crypto.ct_eq(outbound.nonce.expose_bytes(), expected[64..88])
+            }
+        }
+        assert !std.crypto.ct_eq(inbound.key.expose_bytes(), outbound.key.expose_bytes())
+    }
+}

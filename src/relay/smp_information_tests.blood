@@ -1,0 +1,104 @@
+namespace vena_core
+
+// These offers end in the absent marker, followed by padding. Preserve
+// everything before the marker, including the channel, chain and signature.
+priv fn with_information(block: [u8], text: [u8]) -> Vec<u8> {
+    let size = block[0].to_u64() * 256 + block[1].to_u64()
+    let updated = std.bytes.Bytes.new()
+    updated.push_bytes(block[0..size+1])
+    updated.push_byte('1')
+    updated.push_u16_be(text.len.to_u16())
+    updated.push_bytes(text)
+    updated.put_u16_be(0, (updated.len() - 2).to_u16())
+    updated.resize(SMP_BLOCK_BYTES, '#')
+    updated.into_vec()
+}
+
+test "SMP handshake preserves nested public details without treating them as transport settings" {
+    let body = r#"{
+        "sourceCode":"example",
+        "usageConditions":{"conditions":"terms","amendments":"extra"},
+        "operator":{"name":"Operator \u03b1","country":"AA"},
+        "website":"example.invalid",
+        "adminContacts":{"simplex":"opaque","email":"example.invalid","pgp":{"pkURI":"key","pkFingerprint":"label"}},
+        "complaintsContacts":{"email":"other.invalid"},
+        "hosting":{"name":"Host","country":null},
+        "hostingType":"colocation","serverCountry":"BB",
+        "config":{"newQueuesAllowed":true,"basicAuthEnabled":false}
+    }"#
+    let block = with_information(example_offer(15, 23, 2, false), body)
+    let hello = read_offer(block)?
+    let .Present(info) = hello.information() else { fail SmpError.MissingField }
+    assert info.source_code == "example" && info.website == .Some("example.invalid")
+    assert info.usage_conditions == .Some(SmpConditions { conditions: "terms", amendments: .Some("extra") })
+    assert info.operator == .Some(SmpEntity { name: "Operator α", country: .Some("AA") })
+    assert info.hosting == .Some(SmpEntity { name: "Host", country: .None })
+    assert info.hosting_type == .Some(.Colocation) && info.server_country == .Some("BB")
+    let .Some(admin) = info.admin_contacts else { fail SmpError.MissingField }
+    assert admin.simplex == .Some("opaque") && admin.email == .Some("example.invalid")
+    assert admin.pgp == .Some(SmpPgpKey { uri: "key", fingerprint: "label" })
+    assert info.complaints_contacts == .Some(SmpContacts { simplex: .None, email: .Some("other.invalid"), pgp: .None })
+}
+
+test "SMP separates absent optional metadata, required source and all four hosting modes" {
+    assert read_offer(example_offer(15, 20, 2, false))?.information() is .Absent
+    assert read_offer(example_offer(15, 21, 2, false))?.information() is .Absent
+    let minimal = decode_smp_information(r#"{"sourceCode":"","operator":null,"hostingType":null,"adminContacts":{}}"#)?
+    assert minimal.source_code.is_empty() && minimal.operator is .None && minimal.hosting_type is .None
+    assert minimal.admin_contacts == .Some(SmpContacts { simplex: .None, email: .None, pgp: .None })
+    let names = ["virtual", "dedicated", "colocation", "owned"]
+    let kinds: Vec<SmpHosting> = [.Virtual, .Dedicated, .Colocation, .Owned]
+    for i in 0..names.len() {
+        let source = r#"{"sourceCode":"test","hostingType":"TYPE"}"#.replace("TYPE", names[i])
+        assert decode_smp_information(source)?.hosting_type == .Some(kinds[i])
+    }
+}
+
+test "SMP malformed advertisements remain distinct from omitted information and handshake failure" {
+    let block = example_offer(15, 21, 2, false)
+    let invalid: Vec<str> = [
+        "", "null", "[]", "{}", r#"{"sourceCode":null}"#, r#"{"sourceCode":1}"#,
+        r#"{"sourceCode":"x","source\u0043ode":"y"}"#,
+        r#"{"sourceCode":"x","operator":{}}"#,
+        r#"{"sourceCode":"x","operator":{"name":"a","name":"b"}}"#,
+        r#"{"sourceCode":"x","website":true}"#,
+        r#"{"sourceCode":"x","usageConditions":{"amendments":"extra"}}"#,
+        r#"{"sourceCode":"x","hostingType":"Virtual"}"#,
+        r#"{"sourceCode":"x","hosting":{"name":"host","country":1}}"#,
+        r#"{"sourceCode":"x","adminContacts":[]}"#,
+        r#"{"sourceCode":"x","complaintsContacts":{"pgp":{"pkURI":"x"}}}"#,
+        r#"{"sourceCode":"x","adminContacts":{"pgp":{"pkFingerprint":"label"}}}"#,
+        r#"{"sourceCode":"x","unknown":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"#
+    ]
+    for raw in invalid {
+        let hello = read_offer(with_information(block, raw))?
+        assert hello.common.high == 21 && hello.information() is .Invalid(_)
+    }
+    assert read_offer(with_information(block, [255]))?.information() is .Invalid(.Malformed)
+    let ambiguous = r#"{"sourceCode":"a","source\u0043ode":"b"}"#
+    assert read_offer(with_information(block, ambiguous))?.information() is .Invalid(.DuplicateField)
+    let large = std.bytes.Bytes.new()
+    large.resize(SMP_BLOCK_BYTES, ' ')
+    assert (try decode_smp_information(large.view_of())) is .Err(.LimitExceeded)
+}
+
+test "SMP signed key exchange carries independent metadata results" {
+    provide { std.sys.Random.Live } {
+        let signer = std.crypto.Secret.ed25519_keygen()?
+        defer std.crypto.Secret.wipe(move signer)
+        let tls = synthetic_tls(signer)
+        let public = std.crypto.x25519_public(std.crypto.sha256("synthetic input"))
+        let block = exchange_fixture(tls, signed_exchange_fixture(signer, public, true))
+        for valid in [true, false] {
+            let body = if valid { r#"{"sourceCode":"test"}"# } else { "{}" }
+            let hello = with_information(block, body)
+            let exchange = smp_exchange(hello, synthetic_endpoint(), tls)?
+            defer wipe_exchange(move exchange)
+            assert exchange.version == 22
+            if valid {
+                let .Present(info) = exchange.information else { fail SmpError.MissingField }
+                assert info.source_code == "test"
+            } else { assert exchange.information is .Invalid(.MissingField) }
+        }
+    }
+}

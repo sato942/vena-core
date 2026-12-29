@@ -1,0 +1,114 @@
+namespace vena_core
+
+priv fn ordinary_info(info: str) -> str {
+    "{\"type\":\"group\",\"groupInfo\":$info}"
+}
+
+priv fn ordinary_reply(info: str, reply: str) -> str {
+    reply.replace(DIRECT, ordinary_info(info)).replace("directSnd", "groupSnd")
+        .replace("\"itemStatus\":", "\"showGroupAsSender\":false,\"itemStatus\":")
+        .replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+}
+
+priv fn send_profile(fields: str) -> str {
+    "{\"displayName\":\"Room\",\"fullName\":\"\",\"groupPreferences\":{$fields}}"
+}
+
+test "group send checks author threshold and independent voice and file role limits for every entry" {
+    let profile = send_profile(r#""files":{"enable":"on","role":"moderator"},"voice":{"enable":"on","role":"member"}"#)
+    for role in ["observer", "author", "member", "moderator", "admin", "owner"] {
+        let e = LocalEngine.new()
+        let chat = peer_setup(mut e, support_actor(role, profile)?, roster_row(17))?
+        let a = file_access(chat)
+        let text = try e.prepare_group_text(chat, ["test"])
+        let voice = try e.prepare_attachments(a, [media_input(.Voice(65))], FILE_LIMIT)
+        let file = try e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)
+        let mixed = try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)
+        let level = rank(GroupRole.observed(role)?)
+        assert (text is .Ok(_)) == (level >= rank(.Author))
+        assert (voice is .Ok(_)) == (level >= rank(.Member))
+        assert (file is .Ok(_)) == (level >= rank(.Moderator))
+        assert (mixed is .Ok(_)) == (level >= rank(.Moderator))
+    }
+    let e = LocalEngine.new()
+    let chat = peer_setup(mut e, support_actor("owner", send_profile(r#""files":{"enable":"off"}"#))?, "")?
+    let a = file_access(chat)
+    let _ = e.prepare_attachments(a, [media_input(.Voice(65))], FILE_LIMIT)?
+    for input in [media_input(.File), media_input(.Image(PREVIEW)), media_input(.Video { preview: PREVIEW, seconds: 20 })] {
+        assert (try e.prepare_attachments(a, [media_input(.Voice(65)), input.clone()], FILE_LIMIT)) is .Err(.Unauthorized)
+    }
+    let info = support_actor("owner", send_profile(r#""voice":{"enable":"off"}"#))?
+    let _ = refresh_support(mut e, chat.session, info, "")?
+    let _ = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)) is .Err(.Unauthorized)
+}
+
+test "group send requires full actor evidence and withholds timers signatures and possible restricted links" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = roster_room(s)
+    e.register(chat, .None)?
+    let a = file_access(chat)
+    assert (try e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)) is .Err(.Unavailable)
+    let info = support_actor("author", GROUP_SIMPLE)?
+    for bad in [info.replace("connected", "pending_review"), info.replace("connected", "pending_approval"),
+        info.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), info.replace("memberContactId\":27", "memberContactId\":29")] {
+        let _ = refresh_support(mut e, s, bad, "")?
+        assert (try e.prepare_group_text(chat, ["a"])) is .Err(_)
+        assert (try e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)) is .Err(_)
+    }
+    for field in [r#""timedMessages":{"enable":"on","ttl":10}"#, r#""signMessages":{"enable":"on"}"#] {
+        let _ = refresh_support(mut e, s, support_actor("author", send_profile(field))?, "")?
+        assert (try e.prepare_group_text(chat, ["a"])) is .Err(.Unsupported)
+    }
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let _ = refresh_support(mut e, s, support_actor("author", limited)?, "")?
+    let _ = e.prepare_group_text(chat, ["meet at 10:30"])?
+    for body in ["simplex:/", "s i m p l e x :/", "h\u{a0}tt ps://invalid.example/invitation#demo"] {
+        assert (try e.prepare_group_text(chat, ["ordinary", body.clone()])) is .Err(.Unauthorized)
+        let voice = media_input(.Voice(65))
+        voice.text = body.clone()
+        assert (try e.prepare_attachments(a, [voice], FILE_LIMIT)) is .Err(.Unauthorized)
+    }
+    let _ = refresh_support(mut e, s, support_actor("admin", limited)?, "")?
+    let _ = e.prepare_group_text(chat, ["https://invalid.example"])?
+}
+
+test "group send text checks every returned actor and scope and binds raw commands to their owner" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let s = support_setup(mut e, info, support_mod(21, "moderator", 15))?
+    let chat = roster_room(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_group_text(chat, ["one", "two"])?
+    let command = p.command(e)?
+    assert command == r#"/_send #42 json [{"msgContent": {"type": "text", "text": "one"}, "mentions": {}}, {"msgContent": {"type": "text", "text": "two"}, "mentions": {}}]"#
+    let parsed = raw.prepare_group_text(e, chat, command)?
+    assert (try e.prepare_group_text(own_thread(s), ["one"])) is .Err(.Unauthorized)
+    assert (try e.prepare_support_text(chat, ["one"])) is .Err(.Unauthorized)
+    for bad in [command.replace("#42", "#42(_support)"), command.replace("#42", "@42"),
+        command.replace(" json ", " sign=on json "), command.replace(" json ", " ttl=3 json "), "$command "] {
+        assert (try raw.prepare_group_text(e, chat, bad)) is .Err(_)
+    }
+    let first = ordinary_reply(info, text_entry(1, "one"))
+    let last = ordinary_reply(info, text_entry(2, "two"))
+    let answer = support_batch("$first,$last")
+    let before = e.state.clone()
+    assert e.apply_text(p, support_batch(first))? is .Incomplete { .. }
+    for bad in [support_batch("$last,$first"), answer.replace(last, last.replace(ordinary_info(info), support_info(info, .None))),
+        answer.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        answer.replace("\"itemStatus\":", "\"forwardedByMember\":17,\"itemStatus\":"),
+        answer.replace(last, last.replace("demo-creator", "changed")), answer.replace("author", "observer"),
+        answer.replace("memberContactId\":27", "memberContactId\":29"), answer.replace("agentUserId", "other"),
+        timed_entry(answer), answer.replace("groupSnd", "directSnd"), answer.replace("itemId\":2", "itemId\":1")] {
+        assert bad != answer && (try e.apply_text(p, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.apply_text(parsed, answer)? == .Accepted([1, 2])
+    assert e.apply_text(p, answer)? == .Replay([1, 2])
+    assert e.item(chat, 2)?.direction == .GroupSent && !e.item(chat, 2)?.editable
+    assert e.history(read_page(own_thread(s), .Last(2)))?.items.is_empty()
+    e.end_receive(r)?
+    assert (try parsed.command(e)) is .Err(.InvalidReceiver)
+}

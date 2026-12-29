@@ -1,0 +1,131 @@
+namespace vena_core
+
+priv const PLAN_ROOT: str = r#"{"ownerSig":"demo-signature","chatBinding":"demo-binding"}"#
+priv const PLAN_MEMBER: str = r#"{"ownerId":"demo-member","chatBinding":"demo-binding","ownerSig":"demo-signature"}"#
+priv const OWNER_VERIFIED: str = r#","ownerVerification":{"type":"verified"}"#
+priv const OWNER_FAILED: str = r#","ownerVerification":{"type":"failed","reason":"unknown owner"}"#
+
+test "plan signature keeps the supplied order separates absence and failure and never authorizes preparation" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let plain = e.prepare_connection_plan(s, "short", .AllGroups)?
+    let signed = plain.with_owner_signature(e, PLAN_ROOT)?
+    assert plain.command(e)? == "/_connect plan 7 short resolve=allGroups"
+    assert signed.command(e)? == r#"/_connect plan 7 short resolve=allGroups sig={"ownerSig": "demo-signature", "chatBinding": "demo-binding"}"#
+    let before = e.state.clone()
+    let details = ",\"contactSLinkData_\":{\"profile\":$LINK_PROFILE,\"business\":false}"
+    let verified = plan_variant("contactAddress", "ok", "$details$OWNER_VERIFIED")
+    let .Observed(plan) = e.decode_connection_plan(signed, verified)? else { fail LocalError.InvalidItem }
+    assert plan.owner_report == .Some(.ReportedVerified)
+    let missing = plan_variant("contactAddress", "ownLink", "")
+    let .Observed(cached) = e.decode_connection_plan(signed, missing)? else { fail LocalError.InvalidItem }
+    assert cached.owner_report is .None
+    let absent = plan_variant("contactAddress", "ok", details)
+    assert (try e.prepare_link_chat(signed, verified, .None)) is .Err(.Unsupported)
+    assert (try e.prepare_link_chat(signed, absent, .None)) is .Err(.Unsupported)
+    assert (try e.decode_connection_plan(plain, verified)) is .Err(.InvalidItem)
+    for bad in [verified.replace("verified", "pending"), verified.replace("verified", "failed"),
+        verified.replace("verified\"", "verified\",\"reason\":\"extra\""), verified.replace("ownerVerification", "ownerStatus"),
+        plan_variant("contactAddress", "ownLink", OWNER_VERIFIED), plan_variant("groupLink", "updateRequired", OWNER_FAILED),
+        plan_variant("invitationLink", "ok", ",\"groupSLinkData_\":{}"), verified.replace("contactSLinkData_", "groupSLinkData_")] {
+        assert (try e.decode_connection_plan(signed, bad)) is .Err(_)
+    }
+    let named = e.prepare_name_plan(s, "@Shop.invalid", .Unknown)?.with_owner_signature(e, PLAN_MEMBER)?
+    assert named.command(e)? == r#"/_connect plan 7 @Shop.invalid sig={"ownerId": "demo-member", "chatBinding": "demo-binding", "ownerSig": "demo-signature"}"#
+    let failed = named_plan(named_contact("shop.invalid").replace("\"type\":\"ok\"", "\"type\":\"ok\"$OWNER_FAILED"), SHOP_NAME, "")
+    let .Reported { plan: report, .. } = e.decode_name_plan(named, failed)? else { fail LocalError.InvalidItem }
+    assert report.owner_report == .Some(.ReportedFailure { reason: "unknown owner" })
+    assert (try e.decode_name_plan(named, failed.replace("unknown owner", ""))) is .Err(.InvalidItem)
+    assert e.state == before
+}
+
+test "plan signature scopes a known group owner list and distinguishes the invitation root" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let lookup = e.prepare_connection_plan(s, "short", .AllGroups)?
+    let member = lookup.with_owner_signature(e, PLAN_MEMBER)?
+    let owner = r#"{"memberId":"demo-member","memberKey":"demo-key"}"#
+    let known = ",\"groupInfo\":{\"groupId\":49},\"groupUpdated\":false,\"linkOwners\":[$owner]"
+    let result = plan_variant("groupLink", "known", "$known$OWNER_VERIFIED")
+    let .Observed(plan) = e.decode_connection_plan(member, result)? else { fail LocalError.InvalidItem }
+    assert plan.owner_report == .Some(.ReportedVerified) && plan.target == .Some(.Group(49))
+    for bad in [result.replace(owner, "$owner,$owner"), result.replace("demo-member", "other"), result.replace(owner, ""),
+        result.replace("memberKey", "secret"), result.replace("demo-key", ""), result.replace("demo-member", "bad id")] {
+        assert bad != result && (try e.decode_connection_plan(member, bad)) is .Err(_)
+    }
+    let failure = result.replace(owner, "").replace(OWNER_VERIFIED, OWNER_FAILED)
+    let .Observed(rejected) = e.decode_connection_plan(member, failure)? else { fail LocalError.InvalidItem }
+    assert rejected.owner_report == .Some(.ReportedFailure { reason: "unknown owner" })
+    let local = e.prepare_connection_plan(s, "short", .Never)?
+    let root = local.with_owner_signature(e, PLAN_ROOT)?
+    let invitation = plan_variant("invitationLink", "ok", OWNER_VERIFIED)
+    assert e.decode_connection_plan(root, invitation)? is .Observed(_)
+    assert (try e.decode_connection_plan(member, invitation)) is .Err(.InvalidItem)
+    assert (try e.decode_connection_plan(root, result)) is .Err(.InvalidItem)
+    assert (try locate_chat(e, LocalChat { session: s, target: .Group(49) })) is .Err(.Unauthorized)
+}
+
+test "plan signature rejects malformed fields replacement and stale user revisions" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let full = e.prepare_connection_plan(s, "simplex:/example", .Unknown)?
+    for bad in ["null", "{}", PLAN_MEMBER.replace("demo-member", ""), PLAN_ROOT.replace("demo-binding", "bad token"),
+        PLAN_ROOT.replace("ownerSig", "signature"), PLAN_ROOT.replace("chatBinding", "ownerSig"),
+        PLAN_ROOT.replace("\"demo-signature\"", "false"), PLAN_ROOT.replace("demo-signature", "extra\\ncommand")] {
+        assert (try full.with_owner_signature(e, bad)) is .Err(_)
+    }
+    let signed = full.with_owner_signature(e, PLAN_ROOT)?
+    assert (try signed.with_owner_signature(e, PLAN_MEMBER)) is .Err(.InvalidRequest)
+    let input = plan_variant("invitationLink", "ok", OWNER_VERIFIED).replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+    assert (try e.decode_connection_plan(signed, input.replace(",\"connShortLink\":\"short\"", ""))) is .Err(.InvalidItem)
+    let named = e.prepare_name_plan(s, "#room", .Unknown)?.with_owner_signature(e, PLAN_ROOT)?
+    let update = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    assert e.apply_profile(update, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))? is .Applied(_)
+    assert (try full.with_owner_signature(e, PLAN_ROOT)) is .Err(.StaleSession)
+    assert (try signed.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_connection_plan(signed, input)) is .Err(.StaleSession)
+    assert (try named.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_name_plan(named, MUTATION_API_ERROR)) is .Err(.StaleSession)
+}
+
+test "plan signature and name reports leave snapshots untouched and expire on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-name-review-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let literal = plan_variant("invitationLink", "ok", OWNER_VERIFIED).replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+        let named = named_plan(named_contact("shop.invalid").replace("\"type\":\"ok\"", "\"type\":\"ok\"$OWNER_VERIFIED"),
+            SHOP_NAME, CHANNEL_NAME).replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+        let first = LocalStore.open(dir, 797, key, .Create)?
+        let (old, prior) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let before = std.sys.Fs.read(path)?
+            let link = first.engine.prepare_connection_plan(s, "short", .Unknown)?.with_owner_signature(first.engine, PLAN_ROOT)?
+            let domain = first.engine.prepare_name_plan(s, "shop.invalid", .Unknown)?.with_owner_signature(first.engine, PLAN_MEMBER)?
+            assert first.engine.decode_connection_plan(link, literal)? is .Observed(_)
+            assert first.engine.decode_name_plan(domain, named)? is .Reported { .. }
+            assert first.engine.decode_name_plan(domain, named)? is .Reported { .. }
+            assert before == std.sys.Fs.read(path)?
+            (link, domain)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 797, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try old.command(next.engine)) is .Err(.StaleSession)
+            assert (try prior.command(next.engine)) is .Err(.StaleSession)
+            assert (try next.engine.decode_connection_plan(old, literal)) is .Err(.StaleSession)
+            assert (try next.engine.decode_name_plan(prior, named)) is .Err(.StaleSession)
+            let fresh = next.engine.prepare_name_plan(s, "shop.invalid", .Unknown)?.with_owner_signature(next.engine, PLAN_MEMBER)?
+            assert next.engine.decode_name_plan(fresh, named)? is .Reported { .. }
+            assert saved == std.sys.Fs.read(path)?
+        }
+        close_clean(move next)?
+    }
+}

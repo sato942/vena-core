@@ -1,0 +1,132 @@
+namespace vena_core
+
+priv fn mixed_store_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let _ = e.append(chat, received_source())?
+    chat
+}
+
+priv fn check_saved_trio(engine: LocalEngine, chat: LocalChat, partial: bool) fails { LocalError } {
+    assert engine.item(chat, 10)?.text == "caption"
+    assert engine.item(chat, 8)?.content == .Some(.File) && engine.resolve_direct_quote(chat, 8)? == .Some(7)
+    assert engine.file_jobs(chat)?.len() == 1 && engine.file_transfer(chat, 8)?.file_id == 91
+    if partial { assert (try engine.item(chat, 11)) is .Err(.UnknownItem) }
+    else { assert engine.item(chat, 11)?.text == "end" }
+}
+
+test "mixed send full and partial batches reopen with their file quote and reject orphan jobs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for partial in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-mixed-send-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let frame = mixed_quote_reply(partial)
+            let store = LocalStore.open(dir, 940, key, .Create)?
+            let (old, request) = {
+                errdefer LocalStore.release(move store)
+                let chat = store.transaction { mut e => try mixed_store_setup(mut e) }?
+                let a = file_access(chat)
+                let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                let p = prepare_mixed_quote(store.engine, a)?
+                let saved = std.sys.Fs.read(path)?
+                assert (try store.apply_messages(a, p, frame.replace("source", "changed"))) is .Err(.InvalidItem)
+                assert store.apply_messages(a, p, mixed_quote_reply(true))? == .Incomplete { requested: 3, returned: 2 }
+                assert saved == std.sys.Fs.read(path)?
+                if partial { assert store.reconcile_messages(r, a, p, frame, STORE_EVENT)? is .Applied { .. } }
+                else { assert store.apply_messages(a, p, frame)? is .Accepted(_) }
+                let event = send_progress(10, 33)
+                assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, event) }?
+                store.end_receive(r)?
+                (a, p)
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 940, key, .Existing)?
+            let orphan = {
+                errdefer LocalStore.release(move opened)
+                let session = opened.transaction { mut e => try startup(mut e) }?
+                let chat = text_chat(session)
+                let a = file_access(chat)
+                let r = opened.transaction { mut e => try e.begin_receive(session) }?
+                check_saved_trio(opened.engine, chat, partial)?
+                let p = prepare_mixed_quote(opened.engine, a)?
+                let saved = std.sys.Fs.read(path)?
+                assert (try opened.apply_messages(old, request, frame)) is .Err(.StaleSession)
+                if partial { assert opened.reconcile_messages(r, a, p, frame, STORE_EVENT)? is .Replay { .. } }
+                else { assert opened.apply_messages(a, p, frame)? is .Replay(_) }
+                assert saved == std.sys.Fs.read(path)?
+                assert opened.engine.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 10, total: 33 })
+                let _ = opened.transaction { mut e => try e.delete_item(chat, 7) }?
+                assert opened.engine.resolve_direct_quote(chat, 8)? is .None
+                let .Some(quote) = opened.engine.item(chat, 8)?.quote else { fail LocalError.InvalidItem }
+                assert quote.text == "source"
+                let modified = opened.engine.state.clone()
+                modified.chats[locate_chat(opened.engine, chat)?].files.clear()
+                opened.end_receive(r)?
+                std.json.encode(modified)
+            }
+            close_clean(move opened)?
+            publish_snapshot(path, 940, key.expose_bytes(), orphan)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 940, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "mixed send interrupted complete and reconciled results never separate the quote text and transfer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for partial in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            let frame = mixed_quote_reply(partial)
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 940, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move first)
+                        let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                        let a = file_access(chat)
+                        let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = prepare_mixed_quote(first.engine, a)?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let fault = if partial {
+                            let .Err(error) = try first.reconcile_messages(r, a, p, frame, STORE_EVENT) else { fail LocalError.InvalidStore }
+                            error
+                        } else {
+                            let .Err(error) = try first.apply_messages(a, p, frame) else { fail LocalError.InvalidStore }
+                            error
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.file_jobs(chat)?.is_empty() && (try first.engine.item(chat, 10)) is .Err(.UnknownItem)
+                        if fault == LocalError.CommitUncertain {
+                            uncertain += 1
+                            assert (try first.apply_messages(a, p, frame)) is .Err(.CommitUncertain)
+                        } else { assert fault == LocalError.StoreFailure }
+                        first.end_receive(r)?
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let recovered = LocalStore.open(".", 940, key, .Existing)?
+                    defer LocalStore.release(move recovered)
+                    let chat = text_chat(recovered.transaction { mut e => try startup(mut e) }?)
+                    let page = recovered.engine.history(read_page(chat, .Last(5)))?
+                    if page.items.len() == 1 {
+                        assert ids(page) == [7] && recovered.engine.file_jobs(chat)?.is_empty()
+                    } else {
+                        committed += 1
+                        let count: u64 = if partial { 3 } else { 4 }
+                        assert page.items.len() == count
+                        check_saved_trio(recovered.engine, chat, partial)?
+                    }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

@@ -1,0 +1,261 @@
+namespace vena_core
+
+// The contact becomes the host connection. Only the type, entity and
+// connection status change in this projection. Never save the agent ID.
+@derive(Eq)
+priv struct BusinessConnection {
+    id: i64
+    agent: str
+    created_at: i64
+    custom_profile: Option<i64>
+    external: Option<str>
+}
+
+priv struct BusinessLinkGroup {
+    target: LocalChat
+    data: ChatMetadata
+    profile: str
+    host: MemberRecord
+    member_updated: i64
+    link: Option<str>
+}
+
+/// The card remains available throughout review. Only the customer can
+/// observe both ends of this conversion in the connecting event.
+pub struct BusinessLinkReview {
+    priv receiver: Receiver
+    priv origin: MetadataRead
+    priv connection: BusinessConnection
+    priv group: BusinessLinkGroup
+}
+
+pub fn BusinessLinkReview.source(review: BusinessLinkReview) -> LocalChat { review.origin.chat }
+pub fn BusinessLinkReview.chat(review: BusinessLinkReview) -> LocalChat { review.group.target }
+pub fn BusinessLinkReview.host_id(review: BusinessLinkReview) -> i64 { review.group.host.member_id }
+pub fn BusinessLinkReview.profile_json(review: BusinessLinkReview) -> str { review.group.profile.clone() }
+
+priv fn business_connection(node: std.json.DocNode, entity: i64, status: ContactConnectionStatus)
+    -> BusinessConnection fails { LocalError } {
+    let .Some(conn) = node.get("activeConn") else { fail .InvalidItem }
+    if contact_id_field(conn, "entityId")? != entity || decode_contact_status(conn, "connStatus")? != status ||
+        contact_id_field(conn, "connLevel")? != 0 || !contact_flag(conn, "contactConnInitiated")? ||
+        contact_flag(conn, "viaGroupLink")? { fail .Unauthorized }
+    for key in ["viaContact", "viaUserContactLink", "groupLinkId"] {
+        if conn.get(key) is .Some(_) { fail .Unauthorized }
+    }
+    let external: Option<str> = .None
+    if conn.get("xContactId") is .Some(_) { external = .Some(file_digest(public_token(conn, "xContactId")?)) }
+    BusinessConnection {
+        id: contact_id_field(conn, "connId")?, agent: file_digest(public_token(conn, "agentConnId")?)
+        created_at: text_micros(contact_string(conn, "createdAt")?)?
+        custom_profile: optional_contact_id(conn, "customUserProfileId")?, external
+    }
+}
+
+priv fn business_card(engine: LocalEngine, session: HistorySession, card: std.json.DocNode)
+    -> (MetadataRead, BusinessConnection) fails { LocalError } {
+    let id = contact_id_field(card, "contactId")?
+    let chat = LocalChat { session, target: .Direct(id) }
+    let read = engine.prepare_metadata(chat)?
+    let .Some(prior) = read.reviewed else { fail .Unavailable }
+    let .Direct(contact) = prior.subject else { fail .Unauthorized }
+    let identity = group_writer(engine, session)?
+    if id == identity.user_contact_id || contact.profile_id == identity.profile_id { fail .Unauthorized }
+    if contact.status != .Active || contact.chat_deleted || contact.request_id is .Some(_) ||
+        !(contact.connection_status is .Some(.Prepared | .Joined | .Requested)) { fail .Unauthorized }
+    for key in ["groupDirectInv", "contactGroupMemberId", "contactRequest", "contactRequestId"] {
+        if card.get(key) is .Some(_) { fail .Unauthorized }
+    }
+    let .Some(profile) = card.get("profile") else { fail .InvalidItem }
+    let _ = profile_fields(profile, true)?
+    let .Some(settings) = card.get("mergedPreferences") else { fail .InvalidItem }
+    check_peer_settings(card, settings)?
+    let conn = business_connection(card, id, .Requested)?
+    if conn.custom_profile == .Some(contact.profile_id) { fail .Unauthorized }
+    let data = direct_metadata(chat, card)?
+    reconcile_metadata(mut data, prior)?
+    let expected = prior.clone()
+    let direct = contact.clone()
+    direct.connection_status = .Some(.Requested)
+    expected.subject = .Direct(move direct)
+    expected.updated_at = data.updated_at
+    if data != expected || data.invitation is .None { fail .StaleSession }
+    (move read, move conn)
+}
+
+// The card can predate the invitation. Use the name and business settings
+// supplied in the invitation, independently of the old contact profile.
+priv fn business_invitation_profile(info: std.json.DocNode) -> str fails { LocalError } {
+    let .Some(profile) = info.get("groupProfile") else { fail .InvalidItem }
+    only_fields(profile, ["displayName", "fullName", "shortDescr", "description", "image", "chatLayout", "groupPreferences"])?
+    let plain = std.json.object()
+    for key in ["displayName", "fullName", "shortDescr", "description", "image", "chatLayout"] {
+        if profile.get(key) is .Some(value) { plain.push(key, value.to_value()) }
+    }
+    let _ = GroupProfile.parse(plain.finish().encode())?
+    let .Some(prefs) = profile.get("groupPreferences") else { fail .InvalidItem }
+    let .Some(full) = info.get("fullGroupPreferences") else { fail .InvalidItem }
+    // Only the default path (no business preferences) permits a role.
+    let defaults = business_settings(profile)?
+    if !same_fields(defaults, prefs.to_value()) {
+        group_preferences(prefs)?
+        let base = direct_document(defaults.encode())?
+        if prefs.get("timedMessages") is .None { fail .InvalidItem }
+        for name in ["fullDelete", "reactions", "voice", "files", "sessions"] {
+            let .Some(value) = prefs.get(name) else { fail .InvalidItem }
+            only_fields(value, ["enable"])?
+        }
+        for name in ["directMessages", "simplexLinks", "reports", "history", "support", "comments", "signMessages"] {
+            if !same_preference_entry(base.root(), prefs, name) { fail .InvalidItem }
+        }
+    }
+    if !same_fields(merged_group_settings(profile)?, full.to_value()) { fail .InvalidItem }
+    check_group_profile_size(profile)?
+    settings_json(profile)?
+}
+
+priv fn business_link_group(engine: LocalEngine, session: HistorySession, result: std.json.DocNode,
+    connection: BusinessConnection, joined: bool) -> BusinessLinkGroup fails { LocalError } {
+    let identity = group_writer_result(engine, session, result)?
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    for key in ["preparedGroup", "relayOwnStatus", "groupDomainVerified", "rosterVersion"] {
+        if info.get(key) is .Some(_) { fail .Unsupported }
+    }
+    let link: Option<str> = .None
+    if info.get("viaGroupLinkUri") is .Some(_) { link = .Some(file_digest(public_token(info, "viaGroupLinkUri")?)) }
+    let .Some(chat) = info.get("businessChat") else { fail .InvalidItem }
+    only_fields(chat, ["chatType", "businessId", "customerId"])?
+    let .Some(member) = info.get("membership") else { fail .InvalidItem }
+    let .Some(node) = result.get("hostMember") else { fail .InvalidItem }
+    let business = public_token(chat, "businessId")?
+    let customer = public_token(chat, "customerId")?
+    if contact_string(chat, "chatType")? != "business" || business == customer ||
+        public_token(member, "memberId")? != customer || public_token(node, "memberId")? != business {
+        fail .Unauthorized
+    }
+    let id = contact_id_field(info, "groupId")?
+    let target = LocalChat { session, target: .Group(id) }
+    let profile = business_invitation_profile(info)?
+    let data = group_metadata(info)?
+    validate_metadata(target.target, data)?
+    local_group_name(data.display_name, data.local_name)?
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let host = member_record(id, node)?
+    let member_updated = text_micros(contact_string(member, "updatedAt")?)?
+    if text_micros(contact_string(member, "createdAt")?)? != data.created_at || member_updated < data.created_at {
+        fail .Unauthorized
+    }
+    let status = if joined { "connected" } else { "accepted" }
+    let state = if joined { ContactConnectionStatus.Ready } else { ContactConnectionStatus.Requested }
+    if business_connection(node, host.member_id, state)? != connection || connection.created_at > data.created_at ||
+        host.created_at != data.created_at || host.updated_at < host.created_at || data.updated_at < data.created_at {
+        fail .Unauthorized
+    }
+    for row in [member, node] {
+        if row.get("relayLink") is .Some(_) { fail .Unsupported }
+        let .Some(by) = row.get("invitedBy") else { fail .InvalidItem }
+        if by.len() != 1 || contact_string(by, "type")? != "unknown" { fail .Unauthorized }
+    }
+    if actor.role != .Member || actor.status != status || actor.blocked || actor.use_relays ||
+        member.get("activeConn") is .Some(_) || contact_id_field(member, "invitedByGroupMemberId")? != host.member_id ||
+        contact_id_field(member, "memberContactId")? != identity.user_contact_id ||
+        contact_id_field(member, "memberContactProfileId")? != identity.profile_id ||
+        connection.custom_profile == .Some(identity.profile_id) ||
+        actor.profile_id != connection.custom_profile.unwrap_or(identity.profile_id) { fail .Unauthorized }
+    let .Some(owner) = node.get("memberProfile") else { fail .InvalidItem }
+    if host.member_id == actor.member_id || host.category != "host" || host.role != .Owner || host.status != status ||
+        host.blocked || host.contact_id is .Some(_) || node.get("invitedByGroupMemberId") is .Some(_) ||
+        host.profile_id == identity.profile_id || host.profile_id == actor.profile_id ||
+        host.profile_id != contact_id_field(node, "memberContactProfileId")? ||
+        contact_string(owner, "displayName")? != data.display_name || !contact_string(owner, "fullName")?.is_empty() {
+        fail .Unauthorized
+    }
+    BusinessLinkGroup { target, data: move data, profile: move profile, host: move host, member_updated, link: move link }
+}
+
+priv fn business_link_scope(engine: LocalEngine, review: BusinessLinkReview) fails { LocalError } {
+    local_scope(engine, review.receiver)?
+    let _ = review.origin.command(engine)?
+    let group = review.group
+    business_destination(engine, group.target, group.data, group.host.fingerprint, .Some(review.source().target))?
+    let .Group(actor) = group.data.subject else { fail .InvalidItem }
+    for saved in engine.state.chats {
+        if saved.user_id != group.target.session.user_id || saved.target == review.source().target { continue }
+        if saved.metadata is .Some(prior) {
+            if prior.subject is .Direct(other) && other.connection_id == group.host.connection_id { fail .AlreadyExists }
+            if prior.subject is .Group(local) && local.member_id == group.host.member_id { fail .AlreadyExists }
+        }
+        if saved.roster is .Some(roster) {
+            for old in roster.retired {
+                if old.member_id == actor.member_id || old.member_id == group.host.member_id ||
+                    old.fingerprint == actor.member_fingerprint || old.fingerprint == group.host.fingerprint { fail .AlreadyExists }
+            }
+            for row in roster.members {
+                if row.member_id == actor.member_id || row.member_id == group.host.member_id ||
+                    row.connection_id == group.host.connection_id || row.fingerprint == actor.member_fingerprint ||
+                    row.fingerprint == group.host.fingerprint { fail .AlreadyExists }
+            }
+        }
+    }
+}
+
+priv fn connecting_business(engine: LocalEngine, receiver: Receiver, result: std.json.DocNode)
+    -> BusinessLinkReview fails { LocalError } {
+    only_fields(result, ["type", "user", "groupInfo", "hostMember", "fromContact"])?
+    let .Some(card) = result.get("fromContact") else { fail .InvalidItem }
+    let (origin, connection) = business_card(engine, receiver.session, card)?
+    let group = business_link_group(engine, receiver.session, result, connection, false)?
+    BusinessLinkReview { receiver, origin: move origin, connection: move connection, group: move group }
+}
+
+pub fn LocalEngine.review_business_link(engine: LocalEngine, receiver: Receiver, event: str)
+    -> BusinessLinkReview fails { LocalError } {
+    local_scope(engine, receiver)?
+    let doc = direct_document(event)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = scoped_result(doc.root(), receiver.session, "businessLinkConnecting")?
+    let review = connecting_business(engine, receiver, result)?
+    business_link_scope(engine, review)?
+    review
+}
+
+/// A matching join and approval of both targets are required. Disable
+/// the old card without erasing its history or moving rows into the group.
+pub fn LocalEngine.register_business_link(mut engine: LocalEngine, review: BusinessLinkReview,
+    source: LocalChat, approved: LocalChat, joined: str) fails { LocalError } {
+    if source != review.source() || approved != review.chat() { fail .Unauthorized }
+    business_link_scope(engine, review)?
+    let index = locate_chat(engine, source)?
+    require_idle_chat(engine.state.chats[index])?
+    let doc = direct_document(joined)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = scoped_result(doc.root(), approved.session, "userJoinedGroup")?
+    only_fields(result, ["type", "user", "groupInfo", "hostMember"])?
+    let next = business_link_group(engine, approved.session, result, review.connection, true)?
+    let prior = review.group
+    if next.target != approved || next.link != prior.link || !equal_settings(next.profile, prior.profile)? {
+        fail .Unauthorized
+    }
+    let host = prior.host.clone()
+    if next.host.updated_at < host.updated_at || next.member_updated < prior.member_updated { fail .StaleSession }
+    host.status = "connected"
+    host.connection_status = .Some(.Ready)
+    host.updated_at = next.host.updated_at
+    if host != next.host { fail .Unauthorized }
+    let data = next.data.clone()
+    reconcile_metadata(mut data, prior.data)?
+    let expected = prior.data.clone()
+    let .Group(old) = prior.data.subject else { fail .InvalidItem }
+    let actor = old.clone()
+    actor.status = "connected"
+    expected.subject = .Group(move actor)
+    expected.updated_at = data.updated_at
+    if data != expected { fail .StaleSession }
+    register_business_group(mut engine, review.receiver, approved, move data, move host)?
+    engine.state.chats[index].available = false
+}
+
+pub fn LocalStore.register_business_link(mut store: LocalStore, review: BusinessLinkReview,
+    source: LocalChat, approved: LocalChat, joined: str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.register_business_link(review, source, approved, joined) }?
+}

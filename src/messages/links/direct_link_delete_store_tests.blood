@@ -1,0 +1,132 @@
+namespace vena_core
+
+test "direct link deletion reopens marked and retired links with stable quotes and rejects stale reviews" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-link-deletion-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 875, key, .Create)?
+        let local = deletion_response(link_mark(reaction_link_entry(true)))
+        let incoming = peer_delete(remove_entry(reaction_link_entry(false)))
+        let (previous, prior, expected, saved, state) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try reacted_link_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = store.engine.prepare_reply(chat, 10, "reply")?
+            let frame = item_batch(reply_entry(15, "reply", link_quote()))
+            assert store.apply_text(p, frame)? == .Accepted([15])
+            let reply = store.engine.item(chat, 15)?
+            let mark = store.engine.prepare_delete(chat, [8], .InternalMark, 0)?
+            let peer = store.engine.review_received_delete(r, chat, 10, 0)?
+            assert store.apply_delete(mark, local)? is .Applied(_)
+            let first = std.sys.Fs.read(path)?
+            assert store.apply_delete(mark, local)? is .Replay { .. }
+            assert first == std.sys.Fs.read(path)?
+            assert store.apply_received_delete(peer, 0, incoming)? == .Applied([.Removed(10)])
+            let second = std.sys.Fs.read(path)?
+            assert store.apply_received_delete(peer, 0, incoming)? is .Replay { .. }
+            assert second == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            (mark, peer, store.engine.item(chat, 8)?, reply, std.json.encode(store.engine.state))
+        }
+        close_clean(move store)?
+        assert !state.contains(PREVIEW) && !state.contains(SAMPLE_URI)
+        let opened = LocalStore.open(dir, 875, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let row = opened.engine.item(chat, 8)?
+            assert row == expected && row.deleted_at is .Some(_) && !row.editable && row.reaction_revision == 1
+            assert row.reactions == [DirectReactionCount { reaction: .Check, user_reacted: true, total: 1 }]
+            assert row.link_preview is .Some(_) && row.quote == .Some(text_snapshot(received_source()))
+            assert opened.engine.item(chat, 15)? == saved && opened.engine.resolve_direct_quote(chat, 15)? is .None
+            assert (try opened.engine.item(chat, 10)) is .Err(.UnknownItem)
+            let snapshot = std.sys.Fs.read(path)?
+            assert (try opened.apply_delete(previous, local)) is .Err(.StaleSession)
+            assert (try opened.apply_received_delete(prior, 0, incoming)) is .Err(.InvalidReceiver)
+            let again = reaction_link_entry(false).replace("itemId\":10", "itemId\":19")
+            let reused = opened.engine.decode_event(r, item_batch(again))?
+            assert (try opened.record_direct_messages(chat, reused, FILE_LIMIT)) is .Err(.AlreadyExists)
+            assert snapshot == std.sys.Fs.read(path)?
+            let remove = opened.engine.prepare_delete(chat, [8], .Internal, 0)?
+            let frame = deletion_response(remove_entry(marked_link(reaction_link_entry(true))))
+            assert opened.apply_delete(remove, frame)? == .Applied([.Removed(8)])
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let final_store = LocalStore.open(dir, 875, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+            let stored = final_store.engine.state.chats[locate_chat(final_store.engine, chat)?]
+            assert stored.retired_ids == [10, 8] && stored.retired_files.is_empty()
+            assert final_store.engine.item(chat, 15)? == saved
+        }
+        close_clean(move final_store)?
+        let bad = state.replace("editable\":false,\"edit_revision\":0,\"deleted_at\":1767225601000000",
+            "editable\":true,\"edit_revision\":0,\"deleted_at\":1767225601000000")
+        assert state != bad
+        publish_snapshot(path, 875, key.expose_bytes(), bad)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 875, key, .Existing)? == LocalError.InvalidStore
+        assert before == std.sys.Fs.read(path)?
+    }
+}
+
+test "direct link deletion interruptions recover the previous history or all marks and retirements" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let sent = link_mark(reaction_link_entry(true))
+        let received = link_mark(reaction_link_entry(false))
+        let local = deletion_response("$sent,$received")
+        let peer = peer_delete(remove_entry(reaction_link_entry(false)))
+        for receive in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 876, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try reacted_link_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = store.engine.prepare_delete(chat, [8, 10], .InternalMark, 0)?
+                        let change = store.engine.review_received_delete(r, chat, 10, 0)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        if receive { assert expected.apply_received_delete(change, 0, peer)? == .Applied([.Removed(10)]) }
+                        else { assert expected.apply_delete(p, local)? is .Applied(_) }
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = if receive { try store.apply_received_delete(change, 0, peer) }
+                            else { try store.apply_delete(p, local) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && old == store.engine.state
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.apply_delete(p, local)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let recovered = LocalStore.open(".", 876, key, .Existing)?
+                    defer LocalStore.release(move recovered)
+                    if recovered.engine.state.chats == next { committed += 1 }
+                    else { assert recovered.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

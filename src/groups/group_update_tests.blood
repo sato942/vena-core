@@ -1,0 +1,108 @@
+namespace vena_core
+
+priv fn group_update_frame(from: str, to: str, signed: bool) -> str {
+    profile_frame("groupUpdated", SIMPLE_PROFILE, ",\"fromGroup\":$from,\"toGroup\":$to,\"msgSigned\":$signed")
+}
+
+test "group profile update changes the name and permissions at the same timestamp, handles replay and leaves history alone" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    let before = owned_group(GROUP_SIMPLE, "Room", false)?
+    own_group(mut e, s, before)?
+    let _ = e.append(room, local_row(7, .GroupReceived(81), true))?
+    let profile = GroupProfile.parse(GROUP_RICH)?
+    let pending = e.prepare_group_profile(room, profile)?
+    assert pending.command(e)? == "/_group_profile #42 ${profile.json()}"
+    let after = owned_group(GROUP_RICH, "مجموعة ٢_1", false)?
+    let frame = group_update_frame(before, after, true)
+    let snapshot = e.state.clone()
+    for bad in [frame.replace("\"msgSigned\":true", "\"msgSigned\":\"verified\""),
+        frame.replace("\"msgSigned\":true", "\"msgSigned\":true,\"member_\":{}"),
+        frame.replace("\"Room\"", "\"Wrong\""), frame.replace("Study", "changed"),
+        frame.replace("مجموعة ٢_1", "other"), frame.replace("\"agentUserId\":17", "\"agentUserId\":10"),
+        group_update_frame(before, after.replace("groupId\":42", "groupId\":43"), true),
+        group_update_frame(before, after.replace("\"owner\"", "\"admin\""), true),
+        group_update_frame(before, after.replace("\"demo-creator\"", "\"test-creator\""), true),
+        group_update_frame(before, after.replace("\"favorite\":false", "\"favorite\":true"), true),
+        group_update_frame(before, after.replace("\"localAlias\":\"\"", "\"localAlias\":\"new\""), true),
+        group_update_frame(before, after.replace("\"author\"", "\"observer\""), true)] {
+        assert bad != frame && (try e.apply_group_profile(pending, bad)) is .Err(_)
+    }
+    assert snapshot == e.state
+    let .Success(updated) = e.apply_group_profile(pending, frame)? else { fail LocalError.InvalidItem }
+    assert updated.signed == .Some(true) && updated.change == .Applied && updated.metadata.revision == 2
+    assert updated.metadata.group_profile == .Some(profile.clone())
+    assert updated.metadata.invitation is .Some(.Group { direct_messages: .Some(.Author), .. })
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    let .Success(repeated) = e.apply_group_profile(pending, frame)? else { fail LocalError.InvalidItem }
+    assert repeated.change == .Replay && repeated.metadata == updated.metadata
+    assert e.item(room, 7)?.direction == .GroupReceived(81)
+    assert e.record_roster(e.prepare_roster(room)?, owned_roster_frame(after))? == .Applied
+    assert (try e.apply_group_profile(pending, frame)) is .Err(.StaleSession)
+    let next = e.prepare_group_profile(room, profile)?
+    let .Success(same) = e.apply_group_profile(next, group_update_frame(after, after, false))? else { fail LocalError.InvalidItem }
+    assert same.change == .Unchanged && same.signed == .Some(false)
+    assert e.saved_roster(room)?.actor.role == .Owner
+}
+
+test "group profile update handles every error channel, stale authority, reordered fields and the separate event shape" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    let before = owned_group(GROUP_SIMPLE, "Room", false)?
+    own_group(mut e, s, before)?
+    let profile = GroupProfile.named("Room", "Changed")?
+    let after = owned_group(r#"{"fullName":"Changed","displayName":"Room"}"#, "Room", false)?
+    let frame = group_update_frame(before, after, false)
+    for failure in [MUTATION_COMMAND_ERROR, NO_ACTIVE_USER] {
+        let pending = e.prepare_group_profile(room, profile)?
+        let response = e.apply_group_profile(pending, failure)?
+        if failure == NO_ACTIVE_USER { assert response is .ApiError(_) } else { assert response is .CommandError(.Store) }
+        assert (try e.prepare_group_profile(room, profile)) is .Err(.StaleSession)
+        assert (try e.apply_group_profile(pending, frame)) is .Err(.StaleSession)
+        assert e.record_roster(e.prepare_roster(room)?, owned_roster_frame(before))? == .Applied
+    }
+    let prior = e.prepare_group_profile(room, profile)?
+    let client = e.start_dispatch(s)?
+    let event = frame.replace("\"msgSigned\":false", "\"msgSigned\":\"verified\"")
+    assert (try e.decode_event(client.receiver(), frame)) is .Err(_)
+    let input = delivery_input(client.receiver(), event, 1)
+    let observed = deliver_sample(mut client, mut e, input)?
+    assert observed.event.effect() is .RosterRefresh(target) && target == room
+    assert (try prior.command(e)) is .Err(.StaleSession)
+    let .Some(unchanged) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert unchanged.revision == 1 && unchanged.group_profile == .Some(GroupProfile.parse(GROUP_SIMPLE)?)
+    let _ = client.finish(mut e)?
+    assert e.record_roster(e.prepare_roster(room)?, owned_roster_frame(before))? == .Applied
+    let change = e.prepare_group_profile(room, profile)?
+    let .Success(report) = e.apply_group_profile(change, frame)? else { fail LocalError.InvalidItem }
+    assert report.change == .Applied && report.metadata.revision == 2
+    let refresh = e.prepare_roster(room)?
+    let reordered = after.replace(r#"{"fullName":"Changed","displayName":"Room"}"#, profile.json())
+    assert e.record_roster(refresh, owned_roster_frame(reordered))? == .Applied
+    let .Some(observed_data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert observed_data == report.metadata
+}
+
+test "group profile update requires an active owner, a complete profile and an ordinary public scope" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    let before = owned_group(GROUP_SIMPLE, "Room", false)?
+    own_group(mut e, s, before)?
+    let profile = GroupProfile.named("Room", "Changed")?
+    let pending = e.prepare_group_profile(room, profile)?
+    for bad in [before.replace("owner", "admin"), before.replace("\"creator\"", "\"accepted\""),
+        before.replace("blockedByAdmin\":false", "blockedByAdmin\":true"),
+        before.replace("memberContactProfileId\":37", "memberContactProfileId\":11")] {
+        assert e.record_roster(e.prepare_roster(room)?, owned_roster_frame(bad))? == .Applied
+        assert (try e.prepare_group_profile(room, profile)) is .Err(_)
+        assert (try pending.command(e)) is .Err(.StaleSession)
+    }
+    let reduced = before.replace(GROUP_SIMPLE, r#"{"displayName":"Room"}"#)
+    assert (try e.record_roster(e.prepare_roster(room)?, owned_roster_frame(reduced))) is .Err(.Unavailable)
+    let support = private_thread(s)
+    e.register(support, .None)?
+    assert (try e.prepare_group_profile(support, profile)) is .Err(_)
+}

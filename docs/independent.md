@@ -238,7 +238,7 @@ The [Blood implementation](../src/messages/direct/text_batch.blood) covers direc
 
 1. Call `LocalEngine.prepare_text(chat, messages)` with a registered direct chat and 1–128 nonempty strings. Each body can use up to 65,536 UTF-8 bytes. The encoded command and supplied response each have a separate 1 MiB limit. These are Vena limits.
 2. The returned `PendingTextBatch` owns copies of the texts. `batch.command(engine)` rechecks availability, owner, profile and generation before exposing sensitive controller text. It uses the default JSON spacing and ASCII escapes, including surrogate pairs. Use [timed text](#timed-direct-messages) for a positive TTL override. Live mode and signing are unavailable. Preparation writes nothing to history or either queue.
-3. Pair the request with its own synchronous envelope. Use `engine.apply_text(batch, envelope)` for memory or `store.apply_text(batch, envelope)` for a transaction. The latter publishes all rows together before returning success. On `CommitUncertain`, reopen the store before retrying. The [example](../README.md#prepare-and-apply-direct-text) and [native tests](../src/messages/direct/text_batch_tests.blood) cover both paths.
+3. Pair the request with its own synchronous envelope. Use `engine.apply_text(batch, envelope)` for memory or `store.apply_text(batch, envelope)` for a transaction. The latter publishes all rows together before returning success. On `CommitUncertain`, reopen the store before retrying. The [example](guide.md#prepare-and-apply-direct-text) and [native tests](../src/messages/direct/text_batch_tests.blood) cover both paths.
 
 | `TextBatchResult` | Meaning |
 | --- | --- |
@@ -1244,7 +1244,23 @@ Tag and network snapshots are in memory. Unobserved tags and network settings re
 
 [Stage 10](../PLAN.md#10-release-assessment) · [Measurement plan](../PLAN.md#performance)
 
-The table preserves an earlier measurement run. The current [audit](compatibility.md#implementation-audit) reran correctness checks. It did not refresh the timings.
+### Compiler comparison on 2026-12-30
+
+The [upgrade audit](compatibility.md#implementation-audit) used two copies of the same 428 Blood files from `80268a8` on Windows x64. Each used its own compiler and matching regex lock. The native release runs used the order 0.0.25, 0.0.26, 0.0.26, 0.0.25, with verdict caching disabled. Each result below gives the two medians in microseconds for a 100,000-row history, with three warmups and 31 measured queries per run.
+
+| Page | Blood 0.0.25 | Blood 0.0.26 | Median allocations per query on both |
+| --- | ---: | ---: | ---: |
+| Last | 23.2 / 22.0 | 26.6 / 25.6 | 12 |
+| Before | 51.5 / 68.5 | 69.6 / 60.6 | 12 |
+| After | 51.3 / 56.3 | 69.6 / 60.0 | 8 |
+| Around | 158.4 / 160.3 | 212.5 / 167.4 | 11 |
+| Initial | 204.4 / 204.5 | 198.7 / 249.9 | 11 |
+
+All page checks passed at both 1,000 and 100,000 rows. Median allocation counts and bytes matched across the two toolchains for every mode. Process peaks at 100,000 rows were about 200–201 MB on both. Several queries had higher medians on 0.0.26. Initial-page p95 varied from 211.9 to 1,608.3 µs on 0.0.26 and from 221.4 to 223.3 µs on 0.0.25. These two pairs do not establish a cause or a stable slowdown.
+
+### Earlier baseline on 2026-12-28
+
+The following table preserves an earlier SDK revision. Use the paired results above for the compiler comparison.
 
 The [history load test](../src/engine/history_load_tests.blood) covers the direct in-memory history path. It excludes relay work, insertion, disk, encryption, startup and end-to-end delivery. The test creates ordered synthetic text rows with half unread, validates the state and checks the scope, all item IDs, text content type, unread flags, counts and navigation after each query. Last, before and after return 20 items. Around and initial take ten either side of the pivot and return 21. No filters were enabled.
 
@@ -1267,7 +1283,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.25, uses [one locked Blood dependency](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.
+The manifest pins Blood 0.0.26, uses [one locked Blood dependency](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.
 
 ### Verification on 2026-12-28
 
@@ -1286,4 +1302,4 @@ The table records the cumulative native development suite from an isolated copy 
 
 A fresh local clone of `28fba3d6c82370e61c2f927f186e8329a9bd1d50` contained only Blood source, project documents, the reference JSON and Git metadata. Using separate fresh compiler caches with verdict caching disabled, `blood test --engine native --release` passed 58 of 58 on Windows x64 and Debian x64 under WSL. Both used Blood 0.0.25, store vintage `e480e909`. Both passed `blood check` and `blood lint` with zero findings. The clone remained clean. This establishes independence from the Stage 4 worktree and an in-tree official engine. The installed SDK was never invoked.
 
-At an earlier combined checkpoint, 96 root tests passed with the held files present. The [current audit](compatibility.md#implementation-audit) supersedes those counts. The root and the latest isolated copy both use schema 22. The isolated copy excludes relay state. Keep test snapshots for those builds separate. The five opt-in probes belong to a different package.
+At an earlier combined checkpoint, 96 root tests passed with the held files present. The [current audit](compatibility.md#implementation-audit) supersedes those counts. The root and the latest isolated copy both use [schema 28](local-engine.md#conversion-to-schema-28). The isolated copy excludes relay state. Keep test snapshots for those builds separate. The five opt-in probes belong to a different package.

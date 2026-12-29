@@ -1,20 +1,20 @@
 # Vena Core handover
 
-29 December 2026 · Branch `main`
+30 December 2026 · Branch `main`
 
 **Direct chats can now forward rich links into ordinary groups. The store writes schema 28.** Live Stage 4 remains on hold.
 
 ## Start here
 
-1. Read [AGENTS.md](AGENTS.md) and repeat the [Blood release and capability check](AGENTS.md#start-every-development-cycle-with-blood). At handover [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) was the latest published release. Keep the [0.0.25 pin](package.blood) and [lockfile](package.lock) unchanged unless an upgrade is requested.
-2. Run `git status -sb --untracked-files=all`. The [source tree](README.md#project-layout) now holds 182 implementation files and 246 sibling test files. Use `git rev-parse HEAD` to identify the checkout and preserve any local changes. The [lockfile](package.lock) belongs beside the root manifest.
+1. Follow [the latest-release policy](AGENTS.md#start-every-development-cycle-with-blood) before continuing development. The [SDK](package.blood) and [probes](probes/package.blood) now pin [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), with a matching [regex lock](package.lock). Verify the current release live, upgrade both packages if behind and test on Windows and Debian even if already current.
+2. Run `git status -sb --untracked-files=all`. The [source tree](docs/guide.md#project-layout) now holds 182 implementation files and 246 sibling test files. Use `git rev-parse HEAD` to identify the checkout and preserve any local changes. The [lockfile](package.lock) belongs beside the root manifest.
 3. Follow [Blood only](AGENTS.md#blood-only) for all code and temporary work. Use synthetic data and disposable stores. Leave personal profiles, bot databases and live relays alone.
 
-Use the [source and test map](AGENTS.md#source-and-test-map) to find each operation. Run the normal Blood commands at the repository root. The separate [probe package](probes/package.blood) remains opt-in.
+Check [milestone status](PROGRESS.md) and follow the [tracker maintenance rules](AGENTS.md#maintain-the-progress-tracker) before closing work. Use the [source and test map](AGENTS.md#source-and-test-map) to find each operation. Run the normal Blood commands at the repository root. The separate [probe package](probes/package.blood) remains opt-in.
 
 ## What was verified
 
-The [audit](docs/compatibility.md#implementation-audit) covers [schema 28](docs/local-engine.md#conversion-to-schema-28). Blood 0.0.25 on Windows x64 and Debian x64 under WSL passed 861 full-tree tests and 823 tests without the held relay implementation, each in native development and release. All four root runs completed in one invocation each. The isolated Windows development build used four disjoint selections after earlier runner startup errors. The selections passed 206, 206, 206 and 205 cases. Check and lint passed for both builds on both platforms with zero lint findings. The opt-in probes were not rerun. No official peer delivery was demonstrated.
+The [audit](docs/compatibility.md#implementation-audit) covers [schema 28](docs/local-engine.md#conversion-to-schema-28). On Blood 0.0.26, Windows x64 and Debian x64 under WSL each passed 861 full-tree tests, 823 tests without the held relay implementation and five separate probes in native development and release. Check and lint passed with zero findings. A disposable group forward written on 0.0.25 reopened and replayed on 0.0.26, then reopened again on 0.0.25. No official peer delivery was demonstrated.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

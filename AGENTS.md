@@ -1,24 +1,24 @@
 # Working on Vena Core
 
-[Start here](#start-every-development-cycle-with-blood) · [Blood only](#blood-only) · [Documents](#document-map) · [Source and tests](#source-and-test-map) · [Verification](#demonstrate-and-document) · [Public changes](#public-changes)
+[Start here](#start-every-development-cycle-with-blood) · [Blood only](#blood-only) · [Progress](#maintain-the-progress-tracker) · [Documents](#document-map) · [Source and tests](#source-and-test-map) · [Verification](#demonstrate-and-document) · [Public changes](#public-changes)
 
-**In Vena Core, Blood is the new general-purpose programming language developed at [anomalyco/blood](https://github.com/anomalyco/blood).** We write this SDK in `.blood` files and use the `blood` compiler. The language is in early pre-alpha, so verify syntax and APIs against the version pinned in [package.blood](package.blood).
+**In Vena Core, Blood is the new general-purpose programming language developed at [anomalyco/blood](https://github.com/anomalyco/blood).** We write this SDK in `.blood` files and use the `blood` compiler. The language is in early pre-alpha, so keep [package.blood](package.blood) aligned with the latest release and verify syntax and APIs on that compiler.
 
 Vena Core is an independent SimpleX Chat SDK. Match the [pinned SDK and core](docs/sdk-7.1.3/README.md#source-identity) and record what can be demonstrated locally. **Stage 4 live integration is on hold.** Use synthetic envelopes and disposable data. Keep UI, bot policy, servers and hosting administration outside this repository.
 
-The [root package](package.blood) covers [src/](src), including its sibling test files. Run Blood commands from the root unless you are explicitly running the separate [probe package](probes/package.blood). The [README](README.md#project-layout) maps the feature directories. Use the [implementation audit](docs/compatibility.md#implementation-audit) for test results and the [plan](PLAN.md#remaining-work-independent-of-stage-4) for current priorities.
+The [root package](package.blood) covers [src/](src), including its sibling test files. Run Blood commands from the root unless you are explicitly running the separate [probe package](probes/package.blood). The [SDK guide](docs/guide.md#project-layout) maps the feature directories. Read the [progress tracker](PROGRESS.md) and follow its [maintenance rules](#maintain-the-progress-tracker). Use the [implementation audit](docs/compatibility.md#implementation-audit) for test results and the [plan](PLAN.md#remaining-work-independent-of-stage-4) for current priorities.
 
 ## Start every development cycle with Blood
 
-**Check Blood upstream before planning, coding, debugging or choosing a dependency.** Repeat this at the start of each new task and whenever resuming a development cycle. Never rely on a previous session's version check.
+**Upgrade to the latest published Blood release and test it before continuing development.** Do this at the start of each new development task and whenever work resumes. A previous release check, a matching pin or a successful install alone cannot establish compatibility.
 
-1. **Check upstream live.** Open the [latest official release](https://github.com/anomalyco/blood/releases/latest) and the [release history](https://github.com/anomalyco/blood/releases). Identify the latest published version and date. Distinguish prereleases and unreleased development work from features available in a release.
-2. **Compare versions.** Read the toolchain pin in [package.blood](package.blood) and run `blood version` from the repository root. Record the actual compiler separately from the pin and upstream. On Windows, if needed, use `.tools\blood-<pin>\bin\blood.exe` with the pinned version in place of `<pin>`. Keep the compiler outside version control.
-3. **Check capabilities for the task, even when the versions match.** Read the relevant tagged documentation, bundled Blood skill and release notes, including intervening releases, API changes and migration notes. Look for new Blood features or packages, fixes, breaking changes, platform limits and security warnings that affect the work. Revisit previous blockers before building a workaround.
-4. **Verify locally.** Use `blood guide`, `blood map --sig` or `blood show` to check the selected toolchain. If behavior is uncertain, use a small isolated Blood example. Distinguish documented support from behavior demonstrated on the target platform. Apply the [Blood-only rule](#blood-only) to every candidate.
-5. **Report briefly.** In the first update after checking, give the check date, upstream release link, pin, active compiler and any finding that changes the approach. If upstream is unreachable, report the latest version as unverified, continue work supported by local evidence and retry before relying on a newer capability.
+1. **Identify the release.** Check the [official latest release](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) live. Record the published version and date. Exclude prereleases and unreleased changes. Read the tagged guide, bundled Blood skill, API diff, migration instructions and intervening release notes. Review platform limits, security warnings and changes relevant to the task.
+2. **Compare both packages.** Run `git status -sb --untracked-files=all` and preserve existing work. Check [the SDK pin](package.blood), [the probe pin](probes/package.blood), [the lockfile](package.lock) and the actual `blood version` from each package on Windows and Debian under WSL. Report the check date, release link, pins, active compilers and any material changes in the first update.
+3. **Upgrade when behind.** Install the official builds outside version control and verify their published checksums. Keep the prior compiler available for comparison. Follow the release-specific migration order, preview rewrites and review the changes before applying them. Update both manifests and refresh first-party dependencies with `blood pkg update` under the new compiler. Inspect the resulting lock and dependency tree against [Blood only](#blood-only). Preserve production capability limits. Resolve incompatibilities before feature work.
+4. **Verify on the latest compiler even when already current.** Confirm `blood version` without an override in both packages. Run `blood pkg fetch` at the root, then `blood check`, `blood lint` and `blood test --engine native` at the root and separately in [probes](docs/feasibility.md#run-the-probes) on both platforms. The probes use disposable storage and local loopback only. Compare discovered and executed tests. Use `blood guide`, `blood map --sig` or `blood show` to confirm APIs.
+5. **After a version change**, repeat the native suites with `--release`. Check the [isolated build](docs/compatibility.md#implementation-audit) without the held relay code, the [SDK guide examples](docs/guide.md#examples), and recovery of disposable stores from the previous compiler. Review silent behavior changes even if compilation succeeds. Refresh [setup instructions](README.md#build-and-test), [dependency notes](docs/feasibility.md), [test evidence](docs/compatibility.md#implementation-audit) and [handover](handover.md) with the observed results.
 
-The check is read-only. Keep builds on the project pin unless an upgrade is in scope. If an upgrade would help, explain the benefit, migration impact and required checks. Never update the compiler, dependencies or pin as a side effect of this check.
+If the release cannot be verified or a required run fails, investigate the upgrade and report exactly what remains unverified. Resume feature work only after the latest release passes. Never skip tests, weaken checks or change languages to make a release pass. This policy leaves Stage 4 on hold and does not authorize publication.
 
 ## Daily Stage 4 check
 
@@ -34,6 +34,16 @@ Run **one combined check per Dubai calendar day**. The scheduled check runs at 0
 
 Update the existing tracker in place. Report only new information that affects a dependency or calls for a response. Skip repeated summaries and unchanged reminders. The development-cycle release check above does not trigger another issue review. Tracking never authorizes GitHub replies, upgrades or live relay tests.
 
+## Maintain the progress tracker
+
+**Keep [PROGRESS.md](PROGRESS.md) and the [README summary](README.md#project-progress) current in the same change as the work.** Read the relevant stage before starting. Before finishing any task, check whether new evidence, a regression, a changed plan or a new blocker affects a milestone.
+
+1. Treat the checkboxes in [PROGRESS.md](PROGRESS.md) as the source of truth. Use one item per distinct outcome in the [build order](PLAN.md#build-order). Check an item only when its entire claim has been demonstrated. Link each checked item to its test or [recorded evidence](docs/compatibility.md#how-to-record-a-result). Reopen it if that evidence no longer holds. Record partial work in the audit and leave the item unchecked.
+2. Keep local, peer and restart evidence separate. A supplied response, an upstream issue closure or a passing test count cannot establish peer delivery. Include blocked and on-hold work in the denominator. Preserve the separate [daily dependency check](#daily-stage-4-check).
+3. Recount checked and total items in each stage. Calculate `100 × checked / total` per stage and again from the pooled counts for the whole project. Round once to the nearest whole percent, halves up. Reserve 100% for a fully checked scope. Never average rounded percentages or assign partial credit.
+4. Update stage counts, percentages, overall totals, date and next task in both documents whenever they change. Match the next task to the [independent queue](PLAN.md#remaining-work-independent-of-stage-4). If scope changes, explain the denominator change in the tracker and update the plan. Avoid counting one outcome twice or splitting milestones just to gain points.
+5. Verify the two summaries against the checkboxes, confirm the evidence links resolve, and report any change to the overall count. Keep the [release criteria](PLAN.md#what-counts-as-complete) separate. When nothing changed, leave the figures and date alone.
+
 ## Document map
 
 Start with the [implementation audit](docs/compatibility.md#implementation-audit) for current evidence and the [independent work queue](PLAN.md#remaining-work-independent-of-stage-4) for the next task. Check the working tree before using an older test count or store format. Distinguish the full offline suite, the temporary build without relay code and the opt-in probes. Check the source and lockfile at the revision you are reporting.
@@ -44,7 +54,9 @@ Start with the [implementation audit](docs/compatibility.md#implementation-audit
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Begin with the [Blood version and capability check](#start-every-development-cycle-with-blood), then follow the [Blood-only rule](#blood-only), [design rules](#design-rules) and [verification instructions](#demonstrate-and-document). |
 | [handover.md](handover.md) | When resuming in a new conversation, check the [verified baseline](handover.md#what-was-verified) and [next independent task](handover.md#next-independent-task) before continuing. |
-| [README.md](README.md) | Check what works today, [build and test](README.md#build-and-test) the library or try the [chat reference](README.md#address-a-conversation), [offline history](README.md#request-and-decode-history), [direct text](README.md#prepare-and-apply-direct-text) and [event dispatch](README.md#dispatch-a-supplied-event) examples. |
+| [README.md](README.md) | [Build and test](README.md#build-and-test) the library and check the [stage summary](README.md#project-progress). Keep this page short. |
+| [PROGRESS.md](PROGRESS.md) | Review checked milestones, outstanding work and [how percentages are calculated](PROGRESS.md#how-to-read-the-percentages). Follow the [maintenance rules](#maintain-the-progress-tracker). |
+| [SDK guide](docs/guide.md) | Find the [directory map](docs/guide.md#project-layout), [examples](docs/guide.md#examples), [direct text](docs/guide.md#prepare-and-apply-direct-text) and [event dispatch](docs/guide.md#dispatch-a-supplied-event). |
 | [PLAN.md](PLAN.md) | Check the [current position](PLAN.md#current-position), [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies), [architecture](PLAN.md#architecture), [stage status](PLAN.md#build-order), [peer demonstration](PLAN.md#first-peer-demonstration), [benchmarks](PLAN.md#performance) and [completion criteria](PLAN.md#what-counts-as-complete). |
 | [docs/compatibility.md](docs/compatibility.md) | Review [verified behavior](docs/compatibility.md#verified-behavior), [command coverage](docs/compatibility.md#capability-map), [open dependencies](docs/compatibility.md#open-dependencies) and [protocol sources](docs/compatibility.md#protocol-references). Use the [evidence format](docs/compatibility.md#how-to-record-a-result) for new results. |
 | [docs/python-sdk-7.1.3.json](docs/python-sdk-7.1.3.json) | Look up the pinned Python SDK and core versions, command names, response and event tags, and async helpers. This inventory describes the reference SDK. |
@@ -94,7 +106,7 @@ When adding, renaming, moving or removing a document or reference inventory, upd
 
 ### Source and test map
 
-Follow the [project layout](README.md#project-layout) when adding files. Keep the root package manifest and lockfile at the repository root. Put SDK code under [src](src) in the relevant feature directory, with sibling tests in the same `vena_core` namespace. The [opt-in probes](probes) have their own manifest. [Channel relay management](src/channels) belongs to the offline client. [Stage 4 transport](src/relay) stays on hold.
+Follow the [project layout](docs/guide.md#project-layout) when adding files. Keep the root package manifest and lockfile at the repository root. Put SDK code under [src](src) in the relevant feature directory, with sibling tests in the same `vena_core` namespace. The [opt-in probes](probes) have their own manifest. [Channel relay management](src/channels) belongs to the offline client. [Stage 4 transport](src/relay) stays on hold.
 
 [Engine and profiles](#engine-and-profiles) · [Sending and receiving](#sending-and-receiving) · [Notes and forwarding](#notes-and-forwarding) · [Group messages and media](#group-messages-and-media) · [Direct changes and timing](#direct-changes-and-timing) · [Connections and contacts](#connections-and-contacts) · [Client and events](#client-and-events) · [Groups and member contacts](#groups-and-member-contacts) · [Channels and public groups](#channels-and-public-groups) · [Support and invitations](#support-and-invitations) · [Files, commands and probes](#files-commands-and-probes)
 
@@ -268,7 +280,7 @@ Follow the [project layout](README.md#project-layout) when adding files. Keep th
 
 ## Demonstrate and document
 
-On a fresh compiler cache, use `blood pkg fetch` to verify the first-party [regex dependency](package.lock) before checking the library. Leave the lock and [toolchain pin](package.blood) unchanged unless the work calls for a dependency change.
+On a fresh compiler cache, use `blood pkg fetch` to verify the first-party [regex dependency](package.lock) before checking the library. Keep [both toolchain pins](#start-every-development-cycle-with-blood) and the lockfile in sync. Leave unrelated dependencies alone.
 
 For source changes build the behavior, demonstrate it with focused Blood tests and run these commands from the root. Put tests beside their source in `*_tests.blood`. Select a file by its repository-relative path, for example `blood test --engine native src/engine/chat_ref_tests.blood`.
 
@@ -278,11 +290,11 @@ blood check
 blood lint
 ```
 
-Run only relevant checks for documentation edits. Verify paths, anchors, examples and factual claims. Default tests are offline. Keep network exercises opt-in and separate from unit tests. If the same attempt fails twice, explain the blocker and choose a simpler way to establish the behavior.
+For documentation-only edits, verify the affected material. Any toolchain change still requires the full [upgrade checks](#start-every-development-cycle-with-blood). Verify paths, anchors, examples and factual claims. Default tests are offline. Run the local probes separately during compiler verification. Keep external network exercises opt-in. If the same attempt fails twice, explain the blocker and choose a simpler way to establish the behavior.
 
 Report exactly what was observed. Keep declared, locally exercised, peer-confirmed and restart-confirmed behavior distinct. Compare performance on identical inputs with equivalent durability and security. Follow the [measurement plan](PLAN.md#performance).
 
-Update the README when the public surface changes, the plan when the design changes and the evidence record when a claim changes. Keep this file for stable instructions. When moving files, update the [directory guide](README.md#project-layout), the source map above and all relative paths in affected documents. Compare test discovery before and after a move.
+Update the [SDK guide](docs/guide.md) when the public surface changes, the plan when the design changes and the evidence record when a claim changes. Keep this file for stable instructions. When moving files, update the [directory guide](docs/guide.md#project-layout), the source map above and all relative paths in affected documents. Compare test discovery before and after a move.
 
 ## Public changes
 

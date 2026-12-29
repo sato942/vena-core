@@ -1,6 +1,6 @@
 # Vena Core implementation plan
 
-[Public API](README.md) · [Project layout](README.md#project-layout) · [Blood-only rules](AGENTS.md#blood-only) · [Compatibility record](docs/compatibility.md) · [SDK source map](docs/sdk-7.1.3/README.md) · [Reference names](docs/python-sdk-7.1.3.json)
+[Project](README.md) · [Milestones](PROGRESS.md) · [Project layout](docs/guide.md#project-layout) · [Blood-only rules](AGENTS.md#blood-only) · [Compatibility record](docs/compatibility.md) · [SDK source map](docs/sdk-7.1.3/README.md) · [Reference names](docs/python-sdk-7.1.3.json)
 
 ## Goal
 
@@ -8,7 +8,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**The offline library works. Live Stage 4 is on hold.** The [audit](docs/compatibility.md#implementation-audit) separates the current working tree, an isolated build without the relay implementation and the opt-in probes. The [client guide](docs/independent.md) identifies the operations that are projections, command builders or in-memory trackers.
+**The offline library works. Live Stage 4 is on hold.** The SDK and probes use [Blood 0.0.26](docs/feasibility.md). Follow the [upgrade and test instructions](AGENTS.md#start-every-development-cycle-with-blood) before continuing development. The [audit](docs/compatibility.md#implementation-audit) separates the current working tree, an isolated build without the relay implementation and the opt-in probes. The [client guide](docs/independent.md) identifies the operations that are projections, command builders or in-memory trackers.
 
 The strongest path is history. The same five targets and five page modes run through [request and response checks](src/engine/history_tests.blood), [local queries](src/engine/local_history_tests.blood) and [raw execution](src/commands/raw_commands_tests.blood). [Protected store tests](src/engine/local_store_tests.blood) cover reopen and simulated interruptions. [Load measurements](docs/independent.md#local-load-evidence) cover in-memory reads only. No official peer has verified delivery.
 
@@ -166,7 +166,7 @@ As each family lands, update the [capability map](docs/compatibility.md#capabili
 
 **Live integration remains on hold.** The first three threads cover complementary parts of relay authentication. One Blood API could satisfy several of them. A closed issue or merged PR alone cannot unlock the stage. Use the [live prerequisites](docs/relay.md#live-prerequisites) and [provider decisions](docs/feasibility.md#provider-decisions) to assess any candidate.
 
-**Last attempt (Asia/Dubai)** 2026-12-29 · complete, seven threads checked. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) is the latest published release checked. The project pin and local compiler are 0.0.25.
+**Last attempt (Asia/Dubai)** 2026-12-29 · complete, seven threads checked. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) is the latest published release checked. The pin and local compiler were 0.0.25 at that check. The [subsequent compiler upgrade](docs/feasibility.md#blood-capabilities-and-provider-gaps) is separate from the daily issue review.
 
 | Blood issue and contribution | Status | Required for | Evidence needed in Blood |
 | --- | --- | --- | --- |
@@ -209,7 +209,7 @@ Keep controller text separate from protocol bytes. A local ID belongs to its own
 
 ## Build order
 
-Stage numbers correspond to the [capability map](docs/compatibility.md#capability-map). They describe feature families. Use the [independent queue](#remaining-work-independent-of-stage-4) for execution order while Stage 4 is on hold.
+Stage numbers correspond to the [capability map](docs/compatibility.md#capability-map). They describe feature families. The [progress tracker](PROGRESS.md) records the evidence for each stage. Use the [independent queue](#remaining-work-independent-of-stage-4) for execution order while Stage 4 is on hold.
 
 ### 1. Offline history
 
@@ -253,7 +253,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ## Feasibility checks
 
-Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.25) remains a production blocker.
+Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.26) remains a production blocker.
 
 ## First peer demonstration
 

@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [55 of 83 milestones verified (66%)](PROGRESS.md) · Stage 4 live integration on hold.** [Recovery of live group previews](docs/independent.md#recovering-live-group-previews) uses a separate item read and preserves the first observed version. Next is [live group attachment captions](#next-change).
+**30 December 2026 · [55 of 83 milestones verified (66%)](PROGRESS.md) · Stage 4 live integration on hold.** [Sent live group captions](docs/independent.md#sending-live-group-captions) retain the original transfer through caption changes and start a timed deadline on finalization. Next is [received live group captions](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,600 | 1,600 |
-| Isolated SDK without relay code or sender/recipient state | 1,562 | 1,562 |
+| Offline SDK including relay files | 1,605 | 1,605 |
+| Isolated SDK without relay code or sender/recipient state | 1,567 | 1,567 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Send and edit live attachment captions in ordinary groups.** Start with [single live attachments](src/messages/message_batch.blood), [group edits](src/messages/edits/group_edit.blood), the [file journal](src/files/file_journal.blood) and [live group timing](src/messages/groups/live_group.blood).
+**Receive live attachment captions in ordinary groups.** Start with [group intake](src/messages/groups/incoming_group_messages.blood), [attachment checks](src/files/attachment_content.blood), [received changes](src/messages/edits/received_group_edit.blood) and [live history](src/messages/direct/live_text.blood).
 
-1. Bind one approved file and its caption to the ordinary group author, roster, permissions, original media and lifetime.
-2. Check typing, replacement mentions and finalization against the current transfer. Keep file consent separate from changing the caption.
-3. Compare typed and raw commands and exercise stale results, restart and interrupted publication.
+1. Match an incoming live caption and the offered file to the receiver, sender, group and original media. Keep acceptance separate.
+2. Check changed captions, mentions, transfer transitions, delayed versions, first-read expiry and finalization.
+3. Exercise restart and interrupted writes. Handle an update without a local original separately.
 
 ### Later local work
 
@@ -43,7 +43,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
-| 4 · Stage 8 | Cover live group captions, channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
+| 4 · Stage 8 | Cover received live group captions, channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
@@ -178,7 +178,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Complete transfer checks](src/files/transfer_records_tests.blood) bind nested descriptions to the saved job and check optional item records, progress and errors. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata. [File status reads](docs/independent.md#checking-xftp-file-status) check the active user, chat, item and destination before updating a transfer after restart. [Group first reads](docs/independent.md#received-group-timers) preserve the original deadline through replay and protect active transfers from expiry. [Restricted link checks](docs/independent.md#restricted-group-links) include formatted targets and split labels on receipt, edit and forwarding. [Web links in forwards and posts](docs/independent.md#web-links-in-forwards-and-public-posts) need matching display and destination evidence under the restricted policy. [Received web edits](docs/independent.md#web-links-in-received-edits) preserve the original link flag and check newly supplied versions separately. [Sent live text](docs/independent.md#sending-live-group-text) starts expiry on finalization. [Received live text](docs/independent.md#receiving-live-group-text) uses the first read, including when the sender is still typing.
 
-Open local cases include ambiguous invitation resets and cancellations without an identifiable actor, live group captions, channel media variants, redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
+Open local cases include ambiguous invitation resets and cancellations without an identifiable actor, received live group captions, channel media variants, redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
 
 ### 9. Raw operations, remote control and platforms
 
@@ -322,7 +322,7 @@ The [direct text path](docs/independent.md#direct-text-batches) connects a typed
 
 [Received group reports](docs/independent.md#received-group-attribution) now survive intake and later copies. [Tests](src/messages/forwarding/remote_origin_tests.blood) distinguish a link, a withheld name and a group reference without a local original. [Schema 18](docs/local-engine.md#conversion-to-schema-18) keeps only the reported name, optional kind and relevant digests. [Recovery tests](src/messages/forwarding/remote_origin_store_tests.blood) cover explicit migration, damaged input and replay. Incoming reports with a local item ID remain unsupported. A report cannot authorize access, establish identity or trigger a connection.
 
-[Ordinary group edits](docs/independent.md#ordinary-group-edits) now cover non-live [outgoing text](src/messages/edits/group_edit_tests.blood) and [attachment captions](src/messages/edits/group_caption_tests.blood). The typed and raw paths recheck the author, item, mentions and any transfer. [Schema 19](docs/local-engine.md#conversion-to-schema-19) retains the original identity and history. [Store checks](src/messages/edits/group_edit_store_tests.blood) and [twenty simulated interruptions](src/messages/groups/group_send_store_tests.blood) cover migration, reopen and atomic publication.
+[Ordinary group edits](docs/independent.md#ordinary-group-edits) now cover non-live [outgoing text](src/messages/edits/group_edit_tests.blood) and [attachment captions](src/messages/edits/group_caption_tests.blood). The typed and raw paths recheck the author, item, mentions and any transfer. [Schema 19](docs/local-engine.md#conversion-to-schema-19) retains the original identity and history. [Store checks](src/messages/edits/group_edit_store_tests.blood) and [twenty simulated interruptions](src/messages/groups/group_send_store_tests.blood) cover migration, reopen and atomic publication. [Live captions](docs/independent.md#sending-live-group-captions) use one approved file. [Five cases](src/messages/edits/live_group_caption_tests.blood) cover all four media kinds, current transfers, interrupted finalization and recovery of a staged send.
 
 [Received group edits](docs/independent.md#received-group-edits) now cover original text and captions. [Event tests](src/messages/edits/received_group_edit_tests.blood) check the author and shared ID, competing revisions, mention substitutions, replay and file consent. [Recovery tests](src/messages/edits/group_edit_store_tests.blood) retain earlier bodies after reopen and check retired identities. [Twenty additional interruptions](src/messages/groups/group_send_store_tests.blood) exercised text and voice updates. The event carries no edit sequence number.
 

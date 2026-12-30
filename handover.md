@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Recovery of live group previews](docs/independent.md#recovering-live-group-previews) uses a separate item read and preserves the first observed version.** Next is [live group attachment captions](#next-independent-task). Stage 4 live integration remains on hold.
+**[Sent live group captions](docs/independent.md#sending-live-group-captions) retain the original transfer through caption changes and start a timed deadline on finalization.** Next is [received live group captions](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 257 implementation files and 443 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 257 implementation files and 444 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,600 | 1,600 |
-| Isolated SDK without relay code and sender or recipient state | 1,562 | 1,562 |
+| Full offline SDK including relay files | 1,605 | 1,605 |
+| Isolated SDK without relay code and sender or recipient state | 1,567 | 1,567 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Sent live group captions](src/messages/edits/live_group_caption_tests.blood) bind one file, image, video or voice attachment. Voice history uses the recorded duration. Restart covers a staged send, empty caption and final deadline. Ten cuts cover the caption and transfer together.
 - [Recovered live previews](src/messages/links/missing_live_group_link_tests.blood) require both the active and edited flags. Match the full original event to an independent result. [Interrupted recovery](src/messages/groups/missing_live_group_tests.blood) covered ten cuts each for text and previews.
 - [Received live group previews](src/messages/links/received_live_group_link_tests.blood) require a single original. Check a delayed event against the full version before accepting its preview. Restart preserves first-read expiry. Ten interrupted writes cover a delayed preview and finalization together.
 - [Sent live group previews](src/messages/links/live_group_link_tests.blood) cover conversions, changed references, display-only histories, original lifetime, restart and ten interrupted finalizations.
@@ -118,13 +119,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Send and edit live attachment captions in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Receive live attachment captions in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [single live attachments](src/messages/message_batch.blood), [group edits](src/messages/edits/group_edit.blood), the [file journal](src/files/file_journal.blood) and [live group timing](src/messages/groups/live_group.blood).
+Start with [group intake](src/messages/groups/incoming_group_messages.blood), [attachment checks](src/files/attachment_content.blood), [received changes](src/messages/edits/received_group_edit.blood) and [live history](src/messages/direct/live_text.blood).
 
-1. Bind one approved file and its caption to the ordinary group author, roster, permissions, original media and lifetime.
-2. Check typing, replacement mentions and finalization against the current transfer. Keep file consent separate from changing the caption.
-3. Compare typed and raw commands and exercise stale results, restart and interrupted publication.
+1. Match an incoming live caption and the offered file to the receiver, sender, group and original media. Keep acceptance separate.
+2. Check changed captions, mentions, transfer transitions, delayed versions, first-read expiry and finalization.
+3. Exercise restart and interrupted writes. Handle an update without a local original separately.
 
 ## Keep Stage 4 separate
 

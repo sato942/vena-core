@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**History and event reads check inline and quoted chat cards.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [quote identity and timing](#next-independent-task). Stage 4 live integration remains on hold.
+**Quote identity and timing are checked during history and event decoding.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [item metadata](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 218 implementation files and 354 sibling test files. Card decoding follows earlier reaction checks in `3b1c96d`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 218 implementation files and 355 sibling test files. Quote validation follows shared card decoding in `635224d`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,202 | 1,202 |
-| Isolated SDK without relay code and sender or recipient state | 1,164 | 1,164 |
+| Full offline SDK including relay files | 1,204 | 1,204 |
+| Isolated SDK without relay code and sender or recipient state | 1,166 | 1,166 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Quote checks](docs/independent.md#quote-identity-in-history-and-events) bind any supplied direction to the conversation and require a send time. A missing group sender can appear as `channelRcv` on a quote, including inside support. The [tests](src/engine/item_quote_tests.blood) preserve absent optional fields and distinguish local source lookup.
 - [History and event reads](docs/independent.md#chat-cards-in-history-and-events) now reject malformed cards before returning a batch. [Decoder tests](src/engine/item_card_tests.blood) cover direct, group and local history and supplied client events. Local intake still applies caller limits.
 - [Earlier card reactions](docs/independent.md#reactions-on-earlier-chat-cards) use `.SavedCard` with full local history. The paired response must confirm the current body and every stamp before counts can change. [Reopen checks](src/messages/links/reaction_card_history_store_tests.blood) keep a plain-text replacement and its original card distinct.
 - [Missing card edits](docs/independent.md#recovering-direct-card-edits) require an active ready contact, explicit limits and an independent item-info result. The [restart check](src/messages/links/missing_card_edit_store_tests.blood) follows replay, expiry and a renumbered attempt after removal.
@@ -46,13 +47,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Validate quote identity and timing in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check item timestamps and metadata fields in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with the [item decoder](src/engine/history.blood), [quote capture](src/messages/links/quoted_link.blood) and [CIQuote](docs/sdk-7.1.3/records.md#ciquote).
+Start with the [item decoder](src/engine/history.blood), [metadata fields](docs/sdk-7.1.3/records.md#cimeta) and [timer fields](docs/sdk-7.1.3/records.md#citimed).
 
-1. Check the required send time and optional identifiers and direction.
-2. Preserve detached quotes and require the correct group identity when supplied.
-3. Exercise the history and event paths with valid and malformed mixed batches.
+1. Validate the timestamp, supplied flags, IDs, other dates and timer records.
+2. Document where a partial projection can omit fields from a full record.
+3. Check history and events together, including mixed batches and different scopes.
 
 ## Keep Stage 4 separate
 

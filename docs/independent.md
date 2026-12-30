@@ -1231,6 +1231,14 @@ The [format reader](../src/engine/item_format.blood) checks the SDK's [inline fo
 
 These checks validate the supplied structure. They do not rerender Markdown, open links, check host ownership or grant membership from a formatted mention. Unknown formatting tags are rejected for this pinned version.
 
+### Quote identity in history and events
+
+The [shared decoder](../src/engine/history.blood) requires a valid send time on each [CIQuote](sdk-7.1.3/records.md#ciquote). Vena accepts RFC 3339 timestamps with an offset or UTC and preserves the supplied string. The local item ID, shared ID and direction can each be absent. A supplied item ID must be a nonnegative integer distinct from the reply. A supplied shared ID must be a nonempty string within the local text limit.
+
+The [native quote type](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L609-L617) allows an unknown item number and older messages without a shared ID. Its [direction mapping](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L665-L691) excludes local notes. For ordinary groups and private support threads, a supplied group member must belong to the target group. A quote can use `channelRcv` for an unidentified member. The outer item’s direction and private scope are still checked independently.
+
+[History and event tests](../src/engine/item_quote_tests.blood) cover detached snapshots, clock offsets, large IDs, malformed fields, self-reference and scope errors. A [local source lookup](../src/messages/direct/direct_quotes_tests.blood) still compares the current identity and body. A valid quote alone cannot establish a source or prove that it still exists.
+
 ### Chat cards in history and events
 
 The [item decoder](../src/engine/history.blood) checks [chat content](sdk-7.1.3/records.md#msgcontent_chat) both in the item and in a [quote](sdk-7.1.3/records.md#ciquote). The [pinned protocol](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L752-L766) distinguishes contact, invitation and group cards. Vena checks the corresponding link field, contact business flag, nested profile and any [owner fields](sdk-7.1.3/records.md#linkownersig) with the [same reader](../src/messages/links/received_chat_link.blood) used for local intake.

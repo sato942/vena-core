@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Inline and quoted chat cards](docs/independent.md#chat-cards-in-history-and-events) are now checked before a history page or event is returned. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+[Quoted messages](docs/independent.md#quote-identity-in-history-and-events) now retain detached snapshots while rejecting mismatched directions, invalid IDs and bad timestamps. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
 
-**Next up** · [Validate quote identity and timing in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check item timestamps and metadata fields in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

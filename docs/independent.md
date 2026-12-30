@@ -654,7 +654,7 @@ Record the active text through [group intake](#receiving-ordinary-group-messages
 
 For ordered updates use [`record_group_edit`](../src/messages/edits/received_group_edit.blood). Changing only the mention map or finishing the message can leave the body revision untouched. A stale event cannot replace the new references. The final event must report `itemLive: false`. Changing the text later sets `itemEdited`. The [read deadline](#received-group-timers) begins with the first read, even while the author is typing. Finalization preserves it.
 
-For delayed input, [pair the event with a current-item read](#checking-delayed-group-edits). The [live history check](../src/messages/direct/live_text.blood) can fill a missing middle version or confirm a later final body. A version records text and timestamps without proving the earlier mention map. [Tests](../src/messages/groups/received_live_group_tests.blood) cover competing observations, restricted links, replay, an expired sender ID, restart and interrupted publication. This path requires a known original.
+For delayed input, [pair the event with a current-item read](#checking-delayed-group-edits). The [live history check](../src/messages/direct/live_text.blood) can fill a missing middle version or confirm a later final body. A version records text and timestamps without proving the earlier mention map. [Tests](../src/messages/groups/received_live_group_tests.blood) cover competing observations, restricted links, replay, an expired sender ID, restart and interrupted publication. If the original is absent, use [live group recovery](#recovering-live-group-text).
 
 ### Received group edits
 
@@ -705,6 +705,12 @@ The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/976469
 `Inserted` saves the row and supplied versions together. The earliest observed body starts at revision one with a required stamp. `original_unseen` stays true through subsequent [ordered changes](#received-group-edits) and [delayed updates](#checking-delayed-group-edits). Only the current version has a mention map. An exact `Replay` preserves a later local read. A changed stamp or earlier body fails. See the [identity and history cases](../src/messages/edits/missing_group_edit_tests.blood) and [reopen and interruption cases](../src/messages/edits/missing_group_edit_store_tests.blood).
 
 This path accepts non-live ordinary group text, [rich links](#recovering-group-link-edits) and [attachment captions](#recovering-group-captions). It rejects deleted items, quotes, forwards, signed observations, public posts and private threads. [Timed edits](../src/messages/groups/received_timer_tests.blood) need matching lifetimes in both observations. Expiry retires the local ID and the received message’s author and shared identity. Local history maintenance cancels outstanding recovery in that chat. A fresh event and matching read after maintenance can insert a row again, subject to the saved item, message and file retirements. Neither supplied record proves delivery or the original wording.
+
+### Recovering live group text
+
+A [recreated live item](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2329-L2341) has both `itemLive` and `itemEdited` set. Use [`prepare_missing_live_group_text(chat, id, event)`](../src/messages/edits/missing_group_edit.blood) on the engine. The raw form takes `engine, chat, event, text` on the current receiver's commands. Pair the result with `record_missing_group_edit(pending, reply)`. Both observations must show the active edited text and agree on the original sender, mentions, shared ID and read state.
+
+The first supplied stamp stays at revision one. Later [live changes](#receiving-live-group-text) keep `itemEdited` true through finalization. [Recovery tests](../src/messages/groups/missing_live_group_tests.blood) check stale reads, later versions, current mentions, a running timer after reopen, replay under a different item number and ten simulated interruptions. A late copy of the missing original cannot replace the recovered item.
 
 ### Recovering group link edits
 

@@ -1,0 +1,251 @@
+namespace vena_core
+
+priv fn unseen_live_group(info: str, body: str) -> str {
+    live_entry(received_edit_entry(info, body), true)
+}
+
+test "missing live group text requires an active edited event and a separate stamped read of that sender" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let entry = unseen_live_group(info, "first")
+    let event = e.decode_event(r, group_change(entry))?
+    let read = e.prepare_missing_live_group_text(chat, 7, event)?
+    let line = read.command(e)?
+    assert line == "/_get item info #42 7"
+    let raw = e.local_commands(r)?
+    let paired = raw.prepare_missing_live_group_text(e, chat, event, line)?
+    assert (try raw.prepare_missing_live_group_text(e, chat, event, "$line ")) is .Err(_)
+    assert (try raw.prepare_missing_live_group_text(e, chat, event, line.replace("42", "43"))) is .Err(_)
+    assert (try e.prepare_missing_group_edit(chat, 7, event)) is .Err(_)
+    let before = e.state.clone()
+    for bad in [received_edit_entry(info, "first"), peer_live_entry(info, "first", true),
+        entry.replace("itemLive\":true", "itemLive\":false"), entry.replace("itemSharedMsgId", "absent"),
+        entry.replace("demo-token-17", "other"), entry.replace("showGroupAsSender\":false", "showGroupAsSender\":true"),
+        live_entry(unseen_caption(info, .File, "first", true), true)] {
+        let invalid = e.decode_event(r, group_change(bad))?
+        assert bad != entry && (try e.prepare_missing_live_group_text(chat, 7, invalid)) is .Err(_)
+    }
+    let reply = live_entry(missing_group_reply(info), true)
+    assert e.record_missing_group_edit(read, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    for bad in [missing_group_reply(info), reply.replace("itemLive\":true", "itemLive\":false"),
+        reply.replace("itemEdited\":true", "itemEdited\":false"), reply.replace("file-7", "file-8"),
+        reply.replace("demo-token-17", "different"), reply.replace("first", "another"),
+        reply.replace(first_missing_version(), ""), reply.replace("itemVersionTs\":\"2026", "itemVersionTs\":\"2025")] {
+        assert bad != reply && (try e.record_missing_group_edit(paired, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let .Success(.Inserted(saved)) = e.record_missing_group_edit(paired, reply)? else { fail LocalError.InvalidItem }
+    assert saved.original_unseen && saved.is_live() && saved.item_edited() && saved.edit_revision == 1
+    assert saved.unread && saved.direction == .GroupReceived(17) && !saved.editable
+    assert e.mark_read(chat, [7])? == 1
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+    assert e.item(chat, 7)?.viewed
+    let history = e.text_versions(chat, 7)?
+    assert history.len() == 1 && history[0].stamp is .Some(VersionStamp { version_id: 10, .. })
+    let late = e.decode_event(r, support_batch(peer_live_entry(info, "first", true)))?
+    assert (try e.record_group_messages(chat, late, FILE_LIMIT)) is .Err(_)
+    e.end_receive(r)?
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "missing live group text keeps the first stamp and edited flag through finalization and a later change" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, group_change(unseen_live_group(info, "first")))?
+    let review = e.prepare_missing_live_group_text(chat, 7, event)?
+    let reply = live_entry(missing_group_reply(info), true)
+    assert e.record_missing_group_edit(review, reply)? is .Success(.Inserted(_))
+    let original = e.text_versions(chat, 7)?[0]
+    assert (try e.record_missing_group_edit(review, reply.replace("VersionId\":10", "VersionId\":12"))) is .Err(_)
+    let wrong = e.decode_event(r, group_change(peer_live_entry(info, "second", true)))?
+    assert (try e.record_group_edit(chat, 7, wrong)) is .Err(_)
+    let change = e.decode_event(r, group_change(unseen_live_group(info, "second")))?
+    assert e.record_group_edit(chat, 7, change)? is .Updated(_)
+    assert (try e.record_missing_group_edit(review, reply)) is .Err(.AlreadyExists)
+    let finish = e.decode_event(r, live_entry(incoming_group_update(info, "second"), false))?
+    let .Updated(row) = e.record_group_edit(chat, 7, finish)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(2)) && row.item_edited() && row.original_unseen
+    assert e.record_group_edit(chat, 7, finish)? is .Replay(_)
+    let edit = e.decode_event(r, live_entry(incoming_group_update(info, "third"), false))?
+    assert e.record_group_edit(chat, 7, edit)? is .Updated(_)
+    let versions = e.text_versions(chat, 7)?
+    assert versions.len() == 3 && versions[2] == original && versions[1].text == "second"
+    assert e.item(chat, 7)?.live_text == .Some(.Finalized(2))
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn recovered_group_sequence(info: str, live: bool) -> str {
+    let second = version_entry(12, "second", "2026-01-01T00:00:02Z")
+    let third = version_entry(13, "third", "2026-01-01T00:00:01Z")
+    let entry = live_entry(received_edit_entry(info, "third"), live)
+    profile_observation(info_response(entry, "$third,$second,${first_missing_version()}"))
+}
+
+test "missing live group text checks the independent history and a delayed update without fabricating a revision zero" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, group_change(unseen_live_group(info, "third")))?
+    let review = e.prepare_missing_live_group_text(chat, 7, event)?
+    let reply = recovered_group_sequence(info, true)
+    let before = e.state.clone()
+    for bad in [reply.replace("VersionId\":12", "VersionId\":13"), reply.replace("second", "third"),
+        reply.replace("itemVersionTs\":\"2026-01-01T00:00:00Z", "itemVersionTs\":\"2026-01-01T00:00:01Z")] {
+        assert bad != reply && (try e.record_missing_group_edit(review, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.record_missing_group_edit(review, reply)? is .Success(.Inserted(_))
+    let late = e.decode_event(r, group_change(unseen_live_group(info, "second")))?
+    assert (try e.record_group_edit(chat, 7, late)) is .Err(.PendingWork)
+    let versions = e.text_versions(chat, 7)?
+    assert versions.len() == 3 && versions[2].revision == 1 && versions[2].text == "first"
+    let pair = e.prepare_group_edit_check(chat, 7, late)?
+    assert (try e.record_group_edit_check(pair, reply.replace("VersionId\":10", "VersionId\":11"))) is .Err(_)
+    assert e.record_group_edit_check(pair, reply)? is .Success(.Superseded(_))
+    assert e.record_group_edit_check(pair, recovered_group_sequence(info, false))? is .Success(.Recovered(_))
+    let row = e.item(chat, 7)?
+    assert row.live_text == .Some(.Finalized(3)) && row.item_edited() && e.text_versions(chat, 7)? == versions
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing live group text binds current mentions and rejects stale absence even for the same shared ID" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let frame = live_entry(received_group_mention(info, 18), true)
+    let reply = live_entry(missing_mention_reply(info, 18), true)
+    let event = e.decode_event(r, frame)?
+    let pending = e.prepare_missing_live_group_text(chat, 7, event)?
+    assert (try e.record_missing_group_edit(pending, live_entry(missing_mention_reply(info, 19), true))) is .Err(_)
+    let unresolved = frame.replace(mention_key("New", 18, "New"), r#""New":{"memberId":"unknown"}"#)
+    let bad = e.decode_event(r, unresolved)?
+    assert (try e.prepare_missing_live_group_text(chat, 7, bad)) is .Err(.Unavailable)
+    let other = e.clone()
+    let arrival = other.decode_event(r, support_batch(peer_live_entry(info, "real", true)))?
+    let _ = other.record_group_messages(chat, arrival, FILE_LIMIT)?
+    assert (try other.record_missing_group_edit(pending, reply)) is .Err(.AlreadyExists)
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("Other"))?
+    assert (try e.record_missing_group_edit(pending, reply)) is .Err(.StaleSession)
+    assert (try e.prepare_missing_live_group_text(chat, 7, event)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("New"))?
+    let fresh = e.decode_event(r, frame)?
+    let read = e.prepare_missing_live_group_text(chat, 7, fresh)?
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let saved = e.item(chat, 7)?
+    assert saved.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing live group text keeps the running timer after reopen and rejects retired shared identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missing-live-group-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let frame = group_change(incoming_group_timer(unseen_live_group(info, "first")))
+        let reply = incoming_group_timer(live_entry(missing_group_reply(info), true))
+        let first = LocalStore.open(dir, 901, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let pending = first.engine.prepare_missing_live_group_text(chat, 7, event)?
+            assert first.record_missing_group_edit(pending, reply)? is .Success(.Inserted(_))
+            assert first.transaction { mut e => try e.mark_read_at(chat, [7], LIVE_NOW) }? == 1
+            assert first.record_missing_group_edit(pending, reply)? is .Success(.Replay(_))
+            first.end_receive(r)?
+            pending
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 901, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let _ = second.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try second.record_missing_group_edit(old, reply)) is .Err(.InvalidReceiver)
+            let event = second.engine.decode_event(r, frame)?
+            let pending = second.engine.prepare_missing_live_group_text(chat, 7, event)?
+            assert second.record_missing_group_edit(pending, reply)? is .Success(.Replay(_))
+            let final = already_read_timer(live_entry(incoming_group_update(info, "first"), false))
+            let update = second.engine.decode_event(r, final)?
+            let .Updated(row) = second.record_group_edit(chat, 7, update)? else { fail LocalError.InvalidItem }
+            assert row.live_text == .Some(.Finalized(1)) && row.item_edited() && row.viewed
+            assert second.engine.next_group_expiry(chat)? == .Some(GROUP_DUE)
+            assert second.expire_group(chat, GROUP_DUE)? == [7]
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let final = LocalStore.open(dir, 901, key, .Existing)?
+        defer LocalStore.release(move final)
+        let chat = roster_room(final.transaction { mut e => try startup(mut e) }?)
+        let _ = final.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+        let r = final.transaction { mut e => try e.begin_receive(chat.session) }?
+        let replay = final.engine.decode_event(r, frame.replace("itemId\":7", "itemId\":17"))?
+        assert (try final.engine.prepare_missing_live_group_text(chat, 17, replay)) is .Err(.AlreadyExists)
+        final.end_receive(r)?
+    }
+}
+
+test "missing live group text publishes the sender all versions and the live phase atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = group_change(unseen_live_group(info, "third"))
+        let reply = recovered_group_sequence(info, true)
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 902, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let (chat, r) = store.transaction { mut e => try missing_group_setup(mut e, info) }?
+                    let event = store.engine.decode_event(r, frame)?
+                    let pending = store.engine.prepare_missing_live_group_text(chat, 7, event)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.record_missing_group_edit(pending, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    match outcome {
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.record_missing_group_edit(pending, reply)) is .Err(.CommitUncertain)
+                        }
+                        .Err(.StoreFailure) => {}
+                        _ => fail LocalError.InvalidStore
+                    }
+                    store.end_receive(r)?
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 902, key, .Existing)?
+                defer LocalStore.release(move next)
+                let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let _ = next.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+                let stored = next.engine.state.chats[locate_chat(next.engine, chat)?]
+                if stored.rows.is_empty() { assert stored.edits.is_empty() }
+                else {
+                    advanced += 1
+                    let row = next.engine.item(chat, 7)?
+                    assert row.is_live() && row.original_unseen && row.edit_revision == 3 && row.direction == .GroupReceived(17)
+                    let versions = next.engine.text_versions(chat, 7)?
+                    assert versions.len() == 3 && versions[2].revision == 1
+                    assert versions[2].stamp is .Some(VersionStamp { version_id: 10, .. })
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

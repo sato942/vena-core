@@ -1,0 +1,97 @@
+namespace vena_core
+
+/// A reviewed replacement. Keep the original in memory for a single
+/// reverse operation, scoped to the observation that accepted the change.
+pub struct PendingNetworkChange {
+    priv owner: Receiver
+    priv revision: u64
+    priv prior: str
+    priv desired: str
+}
+
+pub enum NetworkChangeResult {
+    Confirmed { rollback: PendingNetworkChange }
+    RefreshRequired
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn network_json(node: std.json.DocNode) -> str fails { LocalError } {
+    validate_network(node)?
+    let text = settings_json(node)?
+    if text.len() + 10 > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    text
+}
+
+pub fn LocalCommands.prepare_network_change(commands: LocalCommands, engine: LocalEngine, config_json: str)
+    -> PendingNetworkChange fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    let .Some(current) = commands.network else { fail .Unavailable }
+    let before = direct_document(current.encode())?
+    let after = direct_document(config_json)?
+    let prior = network_json(before.root())?
+    let desired = network_json(after.root())?
+    if equal_settings(prior, desired)? { fail .AlreadyExists }
+    PendingNetworkChange { owner: commands.owner, revision: commands.network_revision, prior, desired }
+}
+
+pub fn PendingNetworkChange.command(change: PendingNetworkChange, commands: LocalCommands, engine: LocalEngine)
+    -> str fails { LocalError } {
+    local_scope(engine, change.owner)?
+    if commands.owner != change.owner { fail .InvalidReceiver }
+    if commands.network_revision != change.revision { fail .StaleSession }
+    let .Some(current) = commands.network else { fail .Unavailable }
+    if !equal_settings(change.prior, current.encode())? { fail .StaleSession }
+    "/_network ${change.desired}"
+}
+
+pub fn LocalCommands.review_network_command(commands: LocalCommands, engine: LocalEngine, text: str)
+    -> PendingNetworkChange fails { LocalError } {
+    if text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
+    let body = text.strip_prefix("/_network ") catch { _ => fail .InvalidRequest }
+    let change = commands.prepare_network_change(engine, body)?
+    if change.command(commands, engine)? != text { fail .InvalidRequest }
+    change
+}
+
+pub fn LocalCommands.mark_network_uncertain(mut commands: LocalCommands, engine: LocalEngine, change: PendingNetworkChange)
+    fails { LocalError } {
+    let _ = change.command(commands, engine)?
+    commands.network_revision = next_epoch(commands.network_revision)?
+    commands.network = .None
+}
+
+/// The pinned setter returns an unscoped cmdOk. Never install the proposed
+/// settings from that reply. Require a separate matching configuration read.
+pub fn LocalCommands.apply_network_change(mut commands: LocalCommands, engine: LocalEngine, change: PendingNetworkChange,
+    envelope: str, follow_up: Option<str>) -> NetworkChangeResult fails { LocalError } {
+    let _ = change.command(commands, engine)?
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = client_envelope(root) catch {
+        HistoryError.ApiError(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let tag = contact_string(result, "type")?
+    if tag == "chatCmdError" {
+        check_command_refusal(engine, change.owner.session, root)?
+        let .Some(error) = result.get("chatError") else { fail .InvalidItem }
+        let kind = error_kind(error) catch { _ => fail .InvalidItem }
+        return .CommandError(kind)
+    }
+    if tag != "cmdOk" || result.len() != 1 { fail .InvalidItem }
+    let next = next_epoch(commands.network_revision)?
+    if follow_up is .Some(read) && (try observed_network(read)) is .Ok(value) &&
+        (try equal_settings(change.desired, value.encode())) is .Ok(true) {
+        let rollback = PendingNetworkChange {
+            owner: change.owner, revision: next, prior: change.desired.clone(), desired: change.prior.clone()
+        }
+        commands.network_revision = next
+        commands.network = .Some(value.clone())
+        return .Confirmed(move rollback)
+    }
+    commands.network_revision = next
+    commands.network = .None
+    .RefreshRequired
+}

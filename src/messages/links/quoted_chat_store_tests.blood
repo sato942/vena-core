@@ -1,0 +1,159 @@
+namespace vena_core
+
+test "a stored chat quote preserves progress on replay and survives deletion of the original card" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quoted-card-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = full_card_file_result()
+        let peer = item_batch(reply_observation(11, address_quote()))
+        let first = LocalStore.open(dir, 699, key, .Create)?
+        let (old, pending, original, rows) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try chat_quote_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = full_card_file(first.engine, a)?
+            let event = first.engine.decode_event(r, peer)?
+            assert first.record_direct_text(chat, event)?.inserted == [11]
+            assert first.apply_messages(a, p, frame)? is .Accepted(_)
+            assert first.transaction { mut e => try e.observe_file(r, chat, 8, .Event, send_progress(5, 33)) }?
+            first.end_receive(r)?
+            (a, p, event, first.engine.history(read_page(chat, .Last(8)))?.items)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 699, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = full_card_file(second.engine, a)?
+            let saved = std.sys.Fs.read(path)?
+            assert (try second.apply_messages(old, pending, frame)) is .Err(.StaleSession)
+            assert (try second.record_direct_text(chat, original)) is .Err(.InvalidReceiver)
+            assert second.apply_messages(a, p, frame)? is .Replay(_)
+            assert (try second.apply_messages(a, p, frame.replace("opaque-owner", "other"))) is .Err(.InvalidItem)
+            let event = second.engine.decode_event(r, peer)?
+            assert second.record_direct_text(chat, event)?.replayed == [11]
+            let changed = second.engine.decode_event(r, peer.replace("proof-header", "other"))?
+            assert (try second.record_direct_text(chat, changed)) is .Err(.AlreadyExists)
+            assert second.engine.history(read_page(chat, .Last(8)))?.items == rows && std.sys.Fs.read(path)? == saved
+            for id in [8i64, 11] { assert second.engine.resolve_direct_quote(chat, id)? == .Some(10) }
+            assert second.engine.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 5, total: 33 })
+            second.transaction { mut e => try e.delete_item(chat, 10) }?
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 699, key, .Existing)?
+        let current = {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+            let .Some(sent) = last.engine.item(chat, 8)?.quote else { fail LocalError.InvalidItem }
+            let .Some(received) = last.engine.item(chat, 11)?.received_quote else { fail LocalError.InvalidItem }
+            let .Some(card) = received.chat_link else { fail LocalError.InvalidItem }
+            assert sent.chat_link == received.chat_link && card.matches_link("private-address")
+            for id in [8i64, 11] { assert last.engine.resolve_direct_quote(chat, id)? is .None }
+            let done = quoted_file_entry(send_complete(), address_quote())
+            assert last.transaction { mut e => try e.observe_file(r, chat, 8, .Event, done) }?
+            assert last.engine.file_transfer(chat, 8)?.phase == .Completed
+            last.end_receive(r)?
+            std.json.encode(last.engine.state)
+        }
+        close_clean(move last)?
+        let nested = r#""media":null,"link_preview":null,"chat_link":{"#
+        for bad in [current.replace(nested, r#""media":null,"link_preview":null,"missing":{"#),
+            current.replace(nested, r#""media":null,"link_preview":null,"chat_link":{"unexpected":false,"#),
+            current.replace("Dana Lee", "Other"),
+            current.replace(file_digest("private-address"), file_digest("changed")),
+            current.replace(file_digest("opaque-owner"), file_digest("other")),
+            current.replace("fake-10", "fake-12"), current.replace("display\"", "changed\""),
+            before_reaction_batch(current).replace("\"version\":$LOCAL_SCHEMA", "\"version\":32")] {
+            assert bad != current
+            publish_snapshot(path, 699, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 699, key, .Migrate)? == .InvalidStore
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "schema 32 quotes preserve the exact earlier card and recovered caption fingerprints without inventing full quotes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quoted-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(700)
+        let (chat, r) = missing_caption_setup(mut e)?
+        let voice = quoted_file_entry(direct_update_media(.Voice, "second", true), link_quote())
+        let request = e.prepare_missing_direct_edit(r, chat, 0, caption_update_event(voice), .Some(FILE_LIMIT))?
+        let result = caption_envelope(displayed_captions(voice, .Voice, "second"))
+        assert e.record_missing_direct_edit(request, 0, result)? is .Success(.Inserted(_))
+        let card = quoted_file_entry(shared_entry(10, shared_address(), SHARED_OWNER), SOURCE_QUOTE)
+        let rendered = quoted_file_entry(shared_entry(11, SHARED_INVITE), rendered_chat_quote())
+        let frame = caption_envelope(item_batch("$card,$rendered"))
+        let event = e.decode_event(r, frame)?
+        assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10, 11]
+        assert e.resolve_direct_quote(chat, 11)? == .Some(10)
+        let prior_text = received_source()
+        assert e.append(chat, prior_text)?
+        let prior_reply = LocalItem {
+            item_id: 8, created_at: 10, item_ts: 1234568, direction: .DirectSent, content: .Some(.Text)
+            text: "older", viewed: true, quote: .Some(text_snapshot(prior_text))
+        }
+        assert e.append(chat, prior_reply)?
+        let original = e.history(read_page(chat, .Last(8)))?.items
+        let old = e.state.clone()
+        old.version = 32
+        let mixed = before_reaction_batch(std.json.encode(old))
+        let sent = std.json.encode(prior_reply.quote)
+        let legacy = mixed.replace(sent, sent.replace(r#","chat_link":null"#, ""))
+        for id in [10i64, 11, 14] {
+            let row = e.item(chat, id)?
+            let encoded = std.json.encode(row.received_quote)
+            let prior = encoded.replace(r#","chat_link":null"#, "")
+            assert prior != encoded && prior == stable_received_quote(row.received_quote)
+            legacy = legacy.replace(encoded, prior)
+        }
+        assert legacy != mixed
+        publish_snapshot(path, 700, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 700, key, .Migrate)? == .InvalidStore
+        publish_snapshot(path, 700, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 700, key, .Existing)? == .MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let migrated = LocalStore.open(dir, 700, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let active = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.state.version == LOCAL_SCHEMA && migrated.engine.history(read_page(active, .Last(8)))?.items == original
+            let .Some(quote) = migrated.engine.item(active, 11)?.received_quote else { fail LocalError.InvalidItem }
+            assert quote.chat_link is .None && migrated.engine.resolve_direct_quote(active, 11)? == .Some(10)
+            assert migrated.engine.resolve_direct_quote(active, 8)? == .Some(7)
+            let lease = migrated.transaction { mut engine => try engine.begin_receive(active.session) }?
+            let repeat = migrated.engine.decode_event(lease, frame)?
+            assert migrated.record_direct_messages(active, repeat, FILE_LIMIT)?.replayed == [10, 11]
+            let fresh = migrated.engine.prepare_missing_direct_edit(lease, active, 0, caption_update_event(voice), .Some(FILE_LIMIT))?
+            assert migrated.record_missing_direct_edit(fresh, 0, result)? is .Success(.Replay(_))
+            let full = migrated.engine.decode_event(lease, caption_envelope(item_batch(reply_observation(15, address_quote()))))?
+            assert migrated.record_direct_text(active, full)?.inserted == [15]
+            migrated.end_receive(lease)?
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 700, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let active = text_chat(opened.transaction { mut engine => try startup(mut engine) }?)
+            assert opened.engine.resolve_direct_quote(active, 15)? == .Some(10)
+            assert opened.engine.item(active, 14)?.direct_caption_origin is .Some(_)
+        }
+        close_clean(move opened)?
+    }
+}

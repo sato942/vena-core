@@ -1,0 +1,115 @@
+namespace vena_core
+
+priv fn run_blocked_receive(started: std.sync.WaitFlag, stop: std.tasks.CancelToken, visiting: bool)
+    -> bool needs { std.tasks.Tasks } fails { LocalError } {
+    let engine = LocalEngine.new()
+    let client = routed_fixture(mut engine)?
+    let sub = client.subscribe(engine, .None, 1)?
+    client.register(Handler { id: 1, route: .Event("contactConnected") })?
+    let count: u64 = 0
+    let calls: u64 = 0
+    let notices: u64 = 0
+    let result = client.serve(mut engine, stop, { source, wait, token =>
+        count += 1
+        if count > 1 { ReceivePoll.End }
+        else if visiting { ReceivePoll.Input(delivery_input(source, CONNECTED_EVENT, 1)) }
+        else {
+            started.notify_all()
+            let _ = token.wait_timeout(wait * 1000)
+            ReceivePoll.Timeout(1)
+        }
+    }, { notice =>
+        if notice is .Dispatched(_) { notices += 1 }
+    }) { _, _ =>
+        calls += 1
+        started.notify_all()
+        let _ = stop.wait_timeout(5000000000)
+        .Continue
+    }?
+    let read = client.next_delivery(engine, sub)?
+    let cursor = client.events(engine)?
+    let stopped = cursor.next(mut client, mut engine, stop, end_poll, no_notice, normal_visit)?
+    let report = client.finish_report(mut engine)?
+    engine.stop()?
+    let expected: u64 = if visiting { 1 } else { 0 }
+    result is .Cancelled && stopped is .Cancelled &&
+        count == 1 && calls == expected && notices == expected && (read is .Some(_)) == visiting &&
+        report.undispatched_bytes == 0 && report.discarded_events == 0
+}
+
+@timeout(ms: 15000)
+test "native receive cancels in a parked poll and lets a slow visitor finish without polling ahead" {
+    provide { std.tasks.PoolTasks } {
+        for visiting in [false, true] {
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let started = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move started)
+            let result = scope {
+                let worker = fork { try run_blocked_receive(started, stop.token(), visiting) }
+                let ready = started.wait_timeout(5000000000)
+                let pending = !std.tasks.Task.is_finished(worker)
+                stop.cancel()
+                let joined = std.tasks.Task.join_ok(move worker)
+                ready && pending && joined is .Ok(true)
+            }
+            assert result
+        }
+    }
+}
+
+test "event cancellation concurrent with acquisition retains the input on its lease and rejects stale consumers" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let client = routed_fixture(mut engine)?
+        let r = client.receiver()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let cursor = client.events(engine)?
+        let result = cursor.next(mut client, mut engine, stop.token(), { source, _, token =>
+            token.cancel()
+            .Input(delivery_input(source, CONNECTED_EVENT, 2))
+        }, no_notice, normal_visit)?
+        assert result is .Cancelled && client.clock == 0
+        let fresh = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move fresh)
+        let next = client.events(engine)?
+        let received = next.next(mut client, mut engine, fresh.token(), end_poll, no_notice, normal_visit)?
+        assert received is .Delivered(_) && client.clock == 2
+        let _ = client.finish_report(mut engine)?
+        let other = engine.start_dispatch(r.session)?
+        let live = other.events(engine)?
+        assert (try next.next(mut other, mut engine, fresh.token(), end_poll, no_notice, normal_visit)) is .Err(.InvalidReceiver)
+        let stale = try live.next(mut other, mut engine, fresh.token(), { _, _, _ =>
+            .Input(delivery_input(r, CONNECTED_EVENT, 3))
+        }, no_notice, normal_visit)
+        assert stale is .Err(.InvalidReceiver) && other.clock == 0
+        let active = other.events(engine)?
+        assert active.next(mut other, mut engine, fresh.token(), end_poll, no_notice, normal_visit)? is .End
+        let _ = other.finish_report(mut engine)?
+    }
+}
+
+test "receive shutdown distinguishes a blocked input from the unread subscriber backlog" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let client = routed_fixture(mut engine)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let _ = client.subscribe(engine, .None, 1)?
+        let blocked = item_batch(received_entry("waiting"))
+        let original = delivery_input(client.receiver(), CONNECTED_EVENT, 1)
+        let _ = deliver_sample(mut client, mut engine, original)?
+        let ended = client.serve(mut engine, stop.token(), { r, _, _ =>
+            .Input(delivery_input(r, blocked, 2))
+        }, no_notice, normal_visit)?
+        assert ended is .Pressure
+        let report = client.finish_report(mut engine)?
+        assert report.undispatched_bytes == blocked.len() && report.discarded_events == 1
+        assert report.discarded_bytes == CONNECTED_EVENT.len() && client.held is .None
+        let next = engine.start_dispatch(report.source.session)?
+        assert next.serve(mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .End
+        assert next.clock == 0
+        let _ = next.finish_report(mut engine)?
+    }
+}

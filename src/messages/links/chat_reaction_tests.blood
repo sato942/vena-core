@@ -1,0 +1,122 @@
+namespace vena_core
+
+test "a direct share retains counts through typed and raw reactions and a repeated send receipt" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let pending = e.prepare_share_send(chat, share)?
+    let entry = timed_entry(sent_share_entry(8, "sample-short", share.content(e, chat)?))
+    let frame = missing_card(item_batch(entry))
+    assert e.apply_share_send(pending, frame)? == .Accepted([8])
+    let original = e.item(chat, 8)?
+    let a = ReactionAccess { chat, enabled: true }
+    let deadline: i64 = 1767225630000000
+    assert (try e.prepare_reaction(a, 8, .Heart, true)) is .Err(.InvalidRequest)
+    let p = e.prepare_reaction_at(a, 8, .Heart, true, 0)?
+    let line = p.command_at(e, a, 0)?
+    assert line == r#"/_reaction @42 8 on {"type": "emoji", "emoji": "\u2764"}"#
+    let raw = e.local_commands(r)?
+    assert (try raw.prepare_reaction_at(e, a, line, deadline)) is .Err(.Unauthorized)
+    let from_text = raw.prepare_reaction_at(e, a, line, 0)?
+    let reply = missing_card(reaction_response(entry, "❤", true, reaction_count("❤", true, 1)))
+    let before = e.state.clone()
+    for bad in [reply.replace("demo-binding", "other"), reply.replace("demo-signature", "other"),
+        reply.replace("connId\":11", "connId\":12"), reply.replace("share-8", "other"),
+        reply.replace("sample-short", "other"), reply.replace("ttl\":30", "ttl\":31"),
+        reply.replace("1970-01-01T00:00:01Z", "2026-01-01T00:00:30Z")] {
+        assert bad != reply && (try e.apply_reaction(a, p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_reaction(a, from_text, reply)? is .Applied { .. }
+    assert e.apply_reaction(a, p, reply)? is .Replay { .. }
+    let received = e.review_received_reaction(r, chat, 8, 0)?
+    let peer = missing_card(peer_reaction(entry, "❤", true, reaction_count("❤", true, 2)))
+    assert (try e.apply_received_reaction(received, deadline, peer)) is .Err(.Unauthorized)
+    assert e.apply_received_reaction(received, 0, peer)? is .Applied { .. }
+    assert e.apply_received_reaction(received, 0, peer)? is .Replay { .. }
+    assert e.apply_share_send(pending, frame)? == .Replay([8])
+    let both = e.item(chat, 8)?
+    assert both.reaction_revision == 2 && both.chat_link == original.chat_link && both.timer == original.timer
+    assert both.reactions == [DirectReactionCount { reaction: .Heart, user_reacted: true, total: 2 }]
+    assert e.next_direct_expiry(chat)? == .Some(deadline)
+    assert e.expire_direct(chat, deadline)? == [8]
+    assert (try e.apply_share_send(pending, frame)) is .Err(_)
+    assert (try e.apply_received_reaction(received, 0, peer)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a reaction on an incoming card checks the entire profile, owner, quoted item and read state" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let entry = quoted_file_entry(shared_entry(10, shared_address(), SHARED_OWNER), SOURCE_QUOTE)
+    let event = e.decode_event(r, item_batch(entry))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    let a = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(a, 10, .Check, true)?
+    let incoming = e.review_received_reaction(r, chat, 10, 0)?
+    let mine = reaction_count("✅", true, 1)
+    let theirs = reaction_count("✅", false, 1)
+    let original = e.item(chat, 10)?
+    let prior = e.state.clone()
+    for bad in [entry.replace("private-address", "changed"), entry.replace("Dana Lee", "Dana"),
+        entry.replace("business\":true", "business\":false"), entry.replace("proof-header", "other"),
+        entry.replace(PREVIEW, "data:image/jpg;base64,/9j/"), entry.replace("opaque-owner", "other"),
+        entry.replace("opaque-binding", "other"), entry.replace("opaque-signature", "other"),
+        entry.replace(SHARED_OWNER, ""), entry.replace("original", "other"), entry.replace("display\"", "changed\""),
+        entry.replace("contactId\":42", "contactId\":43"), entry.replace("hasLink\":false", "hasLink\":true"),
+        entry.replace("rcvNew", "rcvRead"), entry.replace("fake-10", "fake-11"),
+        entry.replace("mentions\":", "file\":{},\"mentions\":"), entry.replace("chatLink\":", "extra\":1,\"chatLink\":")] {
+        assert bad != entry
+        assert (try e.apply_reaction(a, p, reaction_response(bad, "✅", true, mine))) is .Err(_)
+        assert (try e.apply_received_reaction(incoming, 0, peer_reaction(bad, "✅", true, theirs))) is .Err(_)
+        assert e.state == prior
+    }
+    let reply = peer_reaction(entry, "✅", true, theirs)
+    assert e.apply_received_reaction(incoming, 0, reply)? is .Applied { .. }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [10]
+    assert e.item(chat, 10)?.reactions == [DirectReactionCount { reaction: .Check, user_reacted: false, total: 1 }]
+    let undo = e.review_received_reaction(r, chat, 10, 0)?
+    assert e.apply_received_reaction(undo, 0, peer_reaction(entry, "✅", false, ""))? is .Applied { .. }
+    original.reaction_revision = 2
+    original.last_reaction_at = .Some(1000000)
+    assert e.item(chat, 10)? == original && e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "reactions cannot follow a reinserted card or a replaced receiver" {
+    for card in [SHARED_INVITE, SHARED_ROOM, shared_channel()] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        record_quoted_source(mut e, chat, r, card)?
+        let a = ReactionAccess { chat, enabled: true }
+        let p = e.prepare_reaction(a, 10, .Smile, true)?
+        let change = e.review_received_reaction(r, chat, 10, 0)?
+        let entry = shared_entry(10, card)
+        let peer = peer_reaction(entry, "😀", true, reaction_count("😀", false, 1))
+        let reply = reaction_response(entry, "😀", true, reaction_count("😀", true, 1))
+        e.delete_item(chat, 10)?
+        record_quoted_source(mut e, chat, r, card)?
+        assert (try p.command(e, a)) is .Err(.StaleSession)
+        assert (try e.apply_reaction(a, p, reply)) is .Err(.StaleSession)
+        assert (try e.apply_received_reaction(change, 0, peer)) is .Err(.StaleSession)
+        let fresh = e.prepare_reaction(a, 10, .Smile, true)?
+        let raw = e.local_commands(r)?.prepare_reaction(e, a, fresh.command(e, a)?)?
+        let received = e.review_received_reaction(r, chat, 10, 0)?
+        e.end_receive(r)?
+        let next = e.begin_receive(chat.session)?
+        assert (try e.apply_reaction(a, raw, reply)) is .Err(.InvalidReceiver)
+        assert (try e.apply_received_reaction(received, 0, peer)) is .Err(.InvalidReceiver)
+        assert e.apply_reaction(a, fresh, reply)? is .Applied { .. }
+        let off = e.prepare_reaction(a, 10, .Smile, false)?
+        assert e.apply_reaction(a, off, reaction_response(entry, "😀", false, ""))? is .Applied { .. }
+        assert e.item(chat, 10)?.reactions.is_empty()
+        e.end_receive(next)?
+        validate_state(e.state)?
+    }
+}

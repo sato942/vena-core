@@ -1,0 +1,183 @@
+namespace vena_core
+
+priv const CTRL_APP: str = r#""ctrlAppInfo":{"appVersionRange":{"minVersion":"7.1","maxVersion":"7.2"},"deviceName":"Desk","compression":true},"appVersion":"7.1.3""#
+priv const CTRL_INFO: str = r#""remoteCtrlId":82,"ctrlDeviceName":"Desk""#
+priv const CTRL_CODE: str = r#""sessionCode":"1234 9876""#
+priv const CTRL_SESSION: str = r#"{"type":"connected","sessionCode":"1234 9876"}"#
+
+priv fn connecting_frame(known: bool) -> str {
+    let prior = if known { ",\"remoteCtrl_\":{$CTRL_INFO,\"sessionState\":{\"type\":\"connecting\"}}" } else { "" }
+    lease_frame("remoteCtrlConnecting", "$CTRL_APP$prior")
+}
+
+priv fn controller_code(known: bool) -> str {
+    let prior = if known {
+        ",\"remoteCtrl_\":{$CTRL_INFO,\"sessionState\":{\"type\":\"pendingConfirmation\",$CTRL_CODE}}"
+    } else { "" }
+    lease_frame("remoteCtrlSessionCode", "$CTRL_CODE$prior")
+}
+
+priv fn connected_frame() -> str {
+    lease_frame("remoteCtrlConnected", "\"remoteCtrl\":{$CTRL_INFO,\"sessionState\":$CTRL_SESSION},\"compression\":true")
+}
+
+priv fn stopped_frame(state: str, reason: str) -> str {
+    lease_frame("remoteCtrlStopped", "\"rcsState\":$state,\"rcStopReason\":$reason")
+}
+
+priv fn controller_setup(mut engine: LocalEngine) -> Receiver fails { LocalError } {
+    let s = engine.create_profile(7)?
+    let _ = engine.start(s, StartOptions {})?
+    engine.begin_receive(s)?
+}
+
+test "controller pairing models first and known devices with independent approval and local revocation" {
+    for known in [false, true] {
+        let e = LocalEngine.new()
+        let lease = controller_setup(mut e)?
+        let prior = e.state.clone()
+        let raw = e.local_commands(lease)?
+        let (attempt, command) = e.begin_remote_pairing(lease, "example-only", 10, 20)?
+        assert command == "/crc example-only"
+        assert (try raw.execute(mut e, command)) is .Err(.Unsupported)
+        let connect = e.apply_remote_response(attempt, connecting_frame(known), 11)?
+        assert connect.phase == .Connecting && connect.device_name == .Some("Desk")
+        if known { assert connect.controller_id == .Some(82) } else { assert connect.controller_id is .None }
+        let code = e.decode_event(lease, controller_code(known))?
+        assert e.apply_remote_event(attempt, code, 12)?.phase == .PendingConfirmation
+        assert (try e.apply_remote_event(attempt, code, 12)) is .Err(.StaleSession)
+        assert (try e.apply_remote_response(attempt, connected_frame(), 13)) is .Err(.StaleSession)
+        assert (try e.decide_remote(attempt, .Approve("wrong"), 13)) is .Err(.Unauthorized)
+        let .Some(verify) = e.decide_remote(attempt, .Approve("1234 9876"), 14)? else { fail LocalError.InvalidItem }
+        assert verify == "/verify remote ctrl 1234 9876"
+        assert (try raw.execute(mut e, verify)) is .Err(.Unsupported)
+        assert (try e.decide_remote(attempt, .Approve("1234 9876"), 15)) is .Err(.StaleSession)
+        let report = e.apply_remote_response(attempt, connected_frame(), 16)?
+        assert report.phase == .ReportedConnected && report.controller_id == .Some(82) && report.compression == .Some(true)
+        assert e.remote_status(attempt, 30)? == report
+        assert (try e.begin_remote_pairing(lease, "other", 30, 1)) is .Err(.PendingWork)
+        assert e.decide_remote(attempt, .Revoke, 31)? is .None
+        let revoked = e.remote_status(attempt, 32)?
+        assert revoked.phase == .Revoked && revoked.compression is .None
+        assert (try e.apply_remote_response(attempt, connected_frame(), 33)) is .Err(.StaleSession)
+        assert (try e.decode_event(lease, controller_code(false).replace("\"result\":", "\"remoteHostId\":82,\"result\":"))) is .Err(.RemoteHost)
+        assert e.state == prior
+        e.end_receive(lease)?
+        assert e.remote_review is .None
+    }
+}
+
+test "controller denial and timeout reject late approval and confirmation at every pending phase" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let start: u64 = 0
+    for step in 0..4 {
+        for deny in [true, false] {
+            start += 100
+            let (a, _) = e.begin_remote_pairing(r, "example", start, 10)?
+            if step > 0 { let _ = e.apply_remote_response(a, connecting_frame(false), start + 1)? }
+            let code = e.decode_event(r, controller_code(false))?
+            if step > 1 { let _ = e.apply_remote_event(a, code, start + 2)? }
+            if step > 2 { let _ = e.decide_remote(a, .Approve("1234 9876"), start + 3)? }
+            assert (try e.begin_remote_pairing(r, "another", start + 4, 1)) is .Err(.PendingWork)
+            assert (try e.remote_status(a, start - 1)) is .Err(.InvalidRequest)
+            if deny { assert e.decide_remote(a, .Deny, start + 9)? is .None }
+            let response = if step == 0 { connecting_frame(false) } else { connected_frame() }
+            assert (try e.apply_remote_response(a, response, start + 10)) is .Err(.StaleSession)
+            assert (try e.apply_remote_event(a, code, start + 10)) is .Err(.StaleSession)
+            assert (try e.decide_remote(a, .Approve("1234 9876"), start + 10)) is .Err(.StaleSession)
+            let status = e.remote_status(a, start + 11)?
+            if deny { assert status.phase == .Denied } else { assert status.phase == .TimedOut }
+            let .Some(review) = e.remote_review else { fail LocalError.InvalidItem }
+            assert review.code is .None
+        }
+    }
+    assert (try e.begin_remote_pairing(r, "example", 999, 0)) is .Err(.InvalidRequest)
+    assert (try e.begin_remote_pairing(r, "example", std.u64.MAX, 1)) is .Err(.LimitExceeded)
+    assert (try e.begin_remote_pairing(r, "example\n/stop", 1000, 1)) is .Err(.InvalidRequest)
+}
+
+test "controller events are bound at decode to one receiver, phase and attempt" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let early = e.decode_event(r, controller_code(false))?
+    let (a, _) = e.begin_remote_pairing(r, "one", 0, 50)?
+    let before = e.decode_event(r, controller_code(false))?
+    let _ = e.apply_remote_response(a, connecting_frame(false), 1)?
+    assert (try e.apply_remote_event(a, early, 2)) is .Err(.StaleSession)
+    assert (try e.apply_remote_event(a, before, 2)) is .Err(.StaleSession)
+    let stale = e.decode_event(r, controller_code(false))?
+    let _ = e.decide_remote(a, .Deny, 3)?
+    let (b, _) = e.begin_remote_pairing(r, "two", 4, 50)?
+    assert (try e.apply_remote_response(a, connecting_frame(false), 5)) is .Err(.StaleSession)
+    let _ = e.apply_remote_response(b, connecting_frame(false), 6)?
+    assert (try e.apply_remote_event(b, stale, 7)) is .Err(.StaleSession)
+    let old = e.decode_event(r, controller_code(false))?
+    e.end_receive(r)?
+    let next = e.begin_receive(r.session)?
+    let (c, _) = e.begin_remote_pairing(next, "three", 8, 50)?
+    let _ = e.apply_remote_response(c, connecting_frame(false), 9)?
+    assert (try e.remote_status(b, 10)) is .Err(.InvalidReceiver)
+    assert (try e.apply_remote_event(c, old, 11)) is .Err(.InvalidReceiver)
+    let current = e.decode_event(next, controller_code(false))?
+    assert e.apply_remote_event(c, current, 12)?.phase == .PendingConfirmation
+}
+
+test "controller setup rejects identity substitution, malformed states, mixed envelopes and unoffered compression" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let (a, _) = e.begin_remote_pairing(r, "example", 0, 50)?
+    let connect = connecting_frame(true)
+    for bad in [connect.replace("\"7.1\"", "true"), connect.replace("Desk", ""), connect.replace("connecting", "connected"),
+        connect.replace("\"result\":", "\"remoteHostId\":42,\"result\":"), connect.replace("\"compression\":true", "\"compression\":0")] {
+        assert bad != connect && (try e.apply_remote_response(a, bad, 1)) is .Err(_)
+    }
+    let _ = e.apply_remote_response(a, connect.replace("true", "false"), 2)?
+    let frame = controller_code(true)
+    for bad in [controller_code(false), frame.replace("82", "81"), frame.replace("Desk", "Other"),
+        frame.replace("1234 9876", "1234\\n9876"), frame.replace("pendingConfirmation", "connected"),
+        frame.replace("pendingConfirmation\",$CTRL_CODE", "pendingConfirmation\",\"sessionCode\":\"other\"")] {
+        assert bad != frame
+        let event = e.decode_event(r, bad)?
+        assert (try e.apply_remote_event(a, event, 3)) is .Err(_)
+    }
+    let code = e.decode_event(r, frame)?
+    let _ = e.apply_remote_event(a, code, 4)?
+    let _ = e.decide_remote(a, .Approve("1234 9876"), 5)?
+    let good = connected_frame().replace("true", "false")
+    for bad in [connected_frame(), good.replace("Desk", "Other"), good.replace("82", "81"),
+        good.replace("1234", "1111"), good.replace("connected", "pendingConfirmation"),
+        good.replace("\"result\":", "\"error\":{},\"result\":")] {
+        assert bad != good && (try e.apply_remote_response(a, bad, 6)) is .Err(_)
+        assert e.remote_status(a, 6)?.phase == .Verifying
+    }
+    assert e.apply_remote_response(a, good, 8)?.compression == .Some(false)
+}
+
+test "controller reports distinguish command refusal, setup failure and a matching disconnect" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let (a, _) = e.begin_remote_pairing(r, "example", 0, 50)?
+    assert e.apply_remote_response(a, MUTATION_COMMAND_ERROR, 1)?.phase == .Refused
+    let (b, _) = e.begin_remote_pairing(r, "example", 2, 50)?
+    let _ = e.apply_remote_response(b, connecting_frame(false), 3)?
+    let code = e.decode_event(r, controller_code(false))?
+    let _ = e.apply_remote_event(b, code, 4)?
+    let failure = r#"{"type":"setupFailed","chatError":{"type":"errorStore","storeError":{"type":"duplicateName"}}}"#
+    let stop = e.decode_event(r, stopped_frame(CTRL_SESSION.replace("connected", "pendingConfirmation"), failure))?
+    let failed = e.apply_remote_event(b, stop, 5)?
+    assert failed.phase == .Stopped && failed.stop_reason == .Some("setupFailed")
+    let (c, _) = e.begin_remote_pairing(r, "example", 6, 50)?
+    let _ = e.apply_remote_response(c, connecting_frame(false), 7)?
+    let next = e.decode_event(r, controller_code(false))?
+    let _ = e.apply_remote_event(c, next, 8)?
+    let _ = e.decide_remote(c, .Approve("1234 9876"), 9)?
+    let _ = e.apply_remote_response(c, connected_frame(), 10)?
+    let end = stopped_frame(CTRL_SESSION, r#"{"type":"disconnected"}"#)
+    let wrong = e.decode_event(r, end.replace("9876", "8888"))?
+    assert (try e.apply_remote_event(c, wrong, 11)) is .Err(.StaleSession)
+    assert e.remote_status(c, 12)?.phase == .ReportedConnected
+    let valid = e.decode_event(r, end)?
+    let status = e.apply_remote_event(c, valid, 13)?
+    assert status.phase == .Stopped && status.stop_reason == .Some("disconnected")
+}

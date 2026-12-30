@@ -1,0 +1,98 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+priv enum ServiceWrite { Stage, Accept, Notice, Abandon }
+
+priv fn publish_service_step(mut store: LocalStore, mut client: ClientDispatch, step: ServiceWrite,
+    request: ServiceRequest, command: str, mut calls: u64) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let r = client.receiver()
+    if step == .Stage {
+        let _ = store.stage_service_reply(mut client, request, SERVICE_BODY)?
+    } else if step == .Notice {
+        let input = delivery_input(r, SERVICE_SENT, 5)
+        let _ = store.receive_event(mut client, input, { _, _ =>
+            calls += 1
+            .Continue
+        })?
+    } else {
+        let review = store.service_reply(r, "r1")?
+        if step == .Accept {
+            let _ = store.reconcile_service_reply(mut client, review, command, stored_acceptance("c1"))?
+        } else { store.abandon_service_reply(mut client, review)? }
+    }
+}
+
+test "stored service interruptions preserve the slot, prior status and callback boundary until publication succeeds" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for step in [ServiceWrite.Stage, .Accept, .Notice, .Abandon] {
+            let uncertain: u64 = 0
+            let advanced: u64 = 0
+            let target: ServicePhase = match step {
+                .Stage => ServicePhase.AwaitingResult
+                .Accept => .Accepted
+                .Notice => .SentNotice
+                .Abandon => .Abandoned
+            }
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 666, key, .Create)?
+                    let prior = {
+                        errdefer LocalStore.release(move store)
+                        let client = store.transaction { mut e => try stored_service_client(mut e) }?
+                        let r = client.receiver()
+                        let request = client.service_request(store.engine, stored_service_request("r1"))?
+                        let command = if step == .Stage { "" } else {
+                            let (review, text) = store.stage_service_reply(mut client, request, SERVICE_BODY)?
+                            if step is .Notice | .Abandon {
+                                let _ = store.reconcile_service_reply(mut client, review, text, stored_acceptance("c1"))?
+                            }
+                            text
+                        }
+                        let old = store.engine.state.clone()
+                        let sub = client.subscribe(store.engine, .Some("serviceReplySent"), 1)?
+                        client.register(Handler { id: 1, route: .Event("serviceReplySent") })?
+                        let ticket = client.wait_for(store.engine, .Connection, 3)?
+                        client.accepted(store.engine, ticket, 2)?
+                        let calls: u64 = 0
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try publish_service_step(mut store, mut client, step, request, command, mut calls)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.service_replies(r)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        assert calls == 0 && client.next_delivery(store.engine, sub)? is .None
+                        assert client.clock == 2 && client.cancel(ticket)?.accepted
+                        assert client.services.len() == 1 && client.services[0].staged == (step != .Stage)
+                        assert (client.services[0].connection is .Some(_)) == (step is .Notice | .Abandon)
+                        assert store.finish_dispatch(mut client)?.services.len() == 1
+                        old.service_replies.clone()
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 666, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let client = opened.transaction { mut e => try stored_service_client(mut e) }?
+                    let r = client.receiver()
+                    if opened.engine.state.service_replies != prior {
+                        advanced += 1
+                        let reviews = opened.service_replies(r)?
+                        assert reviews.len() == 1 && reviews[0].phase() == target && !reviews[0].original_receiver()
+                        assert reviews[0].matches_connection("c1") == (target != .AwaitingResult)
+                    }
+                    assert (try client.service_sent(opened.engine, r, SERVICE_SENT)) is .Err(.UnknownItem)
+                    assert opened.finish_dispatch(mut client)?.services.is_empty()
+                }
+            }
+            assert uncertain > 0 && advanced > 0 && advanced < 10
+        }
+    }
+}

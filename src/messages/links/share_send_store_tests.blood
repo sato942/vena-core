@@ -1,0 +1,132 @@
+namespace vena_core
+
+test "direct share restart preserves the exact sent item, rejects expired reviews and retires both IDs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-share-send-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let response = channel_share_reply(info, PUBLIC_SIG)?
+        let first = LocalStore.open(dir, 696, key, .Create)?
+        let (old, frame, row) = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try share_setup(mut e, info) }?
+            let chat = text_chat(room.session)
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let share = reviewed_share(first.engine, r, .PublicGroup(room), response)?
+            let send = first.engine.prepare_share_send(chat, share)?
+            let good = share_receipt(8, "demo-channel-link", share.content(first.engine, chat)?)
+            let before = std.sys.Fs.read(path)?
+            assert first.apply_share_send(send, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            assert (try first.apply_share_send(send, good.replace("demo-binding", "changed"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            assert first.apply_share_send(send, good)? == .Accepted([8])
+            let observed = first.engine.item(chat, 8)?
+            assert observed.chat_link is .Some(link) && link.matches_link("demo-channel-link")
+            first.end_receive(r)?
+            (send, good, observed)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 696, key, .Existing)?
+        let saved = {
+            errdefer LocalStore.release(move second)
+            let session = second.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(session)
+            let room = roster_room(session)
+            let r = second.transaction { mut e => try e.begin_receive(session) }?
+            assert second.engine.item(chat, 8)? == row && second.engine.file_jobs(chat)?.is_empty()
+            assert (try second.apply_share_send(old, frame)) is .Err(.InvalidReceiver)
+            let _ = second.record_roster(second.engine.prepare_roster(room)?, peer_list(info, channel_rows()))?
+            let stable = std.sys.Fs.read(path)?
+            let share = reviewed_share(second.engine, r, .PublicGroup(room), response)?
+            let send = second.engine.prepare_share_send(chat, share)?
+            assert second.apply_share_send(send, frame)? == .Replay([8])
+            assert (try second.apply_share_send(send, frame.replace("share-8", "other"))) is .Err(.AlreadyExists)
+            assert std.sys.Fs.read(path)? == stable
+            let current = std.json.encode(second.engine.state)
+            assert second.expire_direct(chat, 1767225630000000)? == [8]
+            second.end_receive(r)?
+            current
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 696, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let session = third.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(session)
+            let room = roster_room(session)
+            let r = third.transaction { mut e => try e.begin_receive(session) }?
+            let _ = third.record_roster(third.engine.prepare_roster(room)?, peer_list(info, channel_rows()))?
+            let share = reviewed_share(third.engine, r, .PublicGroup(room), response)?
+            let send = third.engine.prepare_share_send(chat, share)?
+            let before = std.sys.Fs.read(path)?
+            assert (try third.apply_share_send(send, frame)) is .Err(.AlreadyExists)
+            assert (try third.apply_share_send(send, frame.replace("itemId\":8", "itemId\":9"))) is .Err(.AlreadyExists)
+            assert (try third.apply_share_send(send, frame.replace("share-8", "other"))) is .Err(.AlreadyExists)
+            assert third.engine.next_direct_expiry(chat)? is .None && std.sys.Fs.read(path)? == before
+            third.end_receive(r)?
+        }
+        close_clean(move third)?
+        for bad in [saved.replace("DirectSent", "DirectReceived").replace("editable\":true", "editable\":false"),
+            saved.replace("editable\":true", "editable\":false"), saved.replace("1767225630000000", "1767225631000000"),
+            saved.replace("demo-channel-link", "another-link"), saved.replace("share-8", "share-9"),
+            saved.replace(file_digest("demo-binding"), file_digest("other"))] {
+            assert bad != saved
+            publish_snapshot(path, 696, key.expose_bytes(), bad)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 696, key, .Existing)? == .InvalidStore
+            assert std.sys.Fs.read(path)? == prior
+        }
+    }
+}
+
+test "ten direct share publication cuts recover the prior chat or the complete address and deadline" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 697, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move store)
+                    let chat = store.transaction { mut e => try missing_setup(mut e) }?
+                    store.transaction { mut e => try default_address(mut e, chat.session) }?
+                    let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let share = reviewed_share(store.engine, r, .MyAddress, address_reply(ADDRESS_SIG))?
+                    let send = store.engine.prepare_share_send(chat, share)?
+                    let frame = share_receipt(8, "sample-short", share.content(store.engine, chat)?)
+                    let old = store.engine.state.clone()
+                    let expected = store.engine.clone()
+                    assert expected.apply_share_send(send, frame)? == .Accepted([8])
+                    assert expected.item(chat, 8)?.chat_link is .Some(_) && expected.next_direct_expiry(chat)? == .Some(1767225630000000)
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.apply_share_send(send, frame)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == old
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.apply_share_send(send, frame)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 697, key, .Existing)?
+                defer LocalStore.release(move opened)
+                if opened.engine.state.chats == next { committed += 1 }
+                else { assert opened.engine.state.chats == prior }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

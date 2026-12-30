@@ -1,0 +1,172 @@
+namespace vena_core
+
+/// A changed live body is a version even when the controller reports
+/// itemEdited=false. Finalizing an unchanged body adds no version.
+@derive(Copy, Eq, std.Json)
+pub enum LiveText {
+    Active
+    Finalized { revision: u64 }
+}
+
+pub fn LocalItem.is_live(row: LocalItem) -> bool { row.live_text == .Some(.Active) }
+
+priv fn incoming_live_text(entry: ClientItem) -> bool {
+    let .Some(meta) = entry.item.record.get_view("meta") else { return false }
+    let .Some(flag) = meta.get_view("itemLive") else { return false }
+    flag.as_bool() == .Some(true)
+}
+
+priv fn edited_after_live(phase: Option<LiveText>, revision: u64) -> bool {
+    match phase {
+        .None => revision > 0
+        .Some(.Active) => false
+        .Some(.Finalized(last)) => revision > last
+    }
+}
+
+// The subscriber marks a recreated item edited on its first observation.
+// That flag persists through later live updates and finalization.
+pub fn LocalItem.item_edited(row: LocalItem) -> bool {
+    row.original_unseen || edited_after_live(row.live_text, row.edit_revision)
+}
+
+priv fn check_live_flag(meta: std.json.Value, phase: Option<LiveText>) fails { LocalError } {
+    if meta.get_view("itemLive") is .Some(flag) {
+        if flag.as_bool() != .Some(phase == .Some(.Active)) { fail .Unsupported }
+    } else if phase is .Some(_) { fail .InvalidItem }
+}
+
+priv fn validate_live_text(target: ChatRef, row: LocalItem) fails { LocalError } {
+    let .Some(phase) = row.live_text else { return }
+    if !(target is .Direct(_)) || row.shared_msg_id is .None || row.forwarded is .Some(_) ||
+        row.forward_media is .Some(_) || row.user_mention { fail .InvalidItem }
+    let _ = version_count(row)?
+    if row.original_unseen && row.received_quote is .Some(_) { fail .InvalidItem }
+    if phase is .Finalized(last) && (last > row.edit_revision || (row.original_unseen && last == 0)) { fail .InvalidItem }
+    if direct_caption_item(row) {
+        if row.original_unseen != (row.caption_media is .Some(_)) { fail .InvalidItem }
+    } else if row.link_preview is .None && (row.content != .Some(.Text) || row.text.is_empty()) { fail .InvalidItem }
+    if row.direction == .DirectSent {
+        if !row.viewed || (!row.editable && row.deleted_at is .None) { fail .InvalidItem }
+        if row.timer is .Some(timer) {
+            if timer.delete_at is .Some(at) {
+                if row.is_live() || at < direct_deadline(timer, row.created_at)? { fail .InvalidItem }
+            } else if !row.is_live() { fail .InvalidItem }
+        }
+    } else if row.unread && row.timer is .Some(timer) && timer.delete_at is .Some(_) { fail .InvalidItem }
+}
+
+/// The core accepts exactly one live message. Keep an inherited TTL
+/// out of the command and check it on the returned item.
+pub fn LocalEngine.prepare_live_text(engine: LocalEngine, chat: LocalChat, message: DirectText,
+    ttl_seconds: Option<i64> = .None) -> PendingTextBatch fails { LocalError } {
+    let _ = locate_chat(engine, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    build_text(engine, chat, [message.clone()], ttl_seconds, .None, .None, true)?
+}
+
+/// Continue a live item. Use prepare_edit_at to finish it, including
+/// when the last visible text is already the desired final message.
+pub fn LocalEngine.prepare_live_edit(engine: LocalEngine, chat: LocalChat, id: i64, text: str, now_us: i64)
+    -> PendingTextEdit fails { LocalError } {
+    direct_link_edit(engine, chat, engine.item(chat, id)?, text, .None, now_us, true)?
+}
+
+priv fn live_change_result(engine: LocalEngine, chat: LocalChat, original: LocalItem, result: std.json.DocNode,
+    entry: std.json.DocNode, decoded: ClientItem, keep_live: bool) -> LocalItem fails { LocalError } {
+    if decoded.chat != chat || entry.len() != 2 { fail .InvalidItem }
+    metadata_user(engine, chat.session, result)?
+    let _ = edit_contact(engine, chat, entry, .None)?
+    let expected = original.clone()
+    let preview: Option<ReceivedLinkPreview> = if decoded.message_type == .Some("link") {
+        .Some(item_preview(entry, decoded.item, AttachmentLimits { max_bytes: 0 })?)
+    } else { .None }
+    if decoded.item.text != original.text || preview != original.link_preview {
+        if version_count(original)? >= MAX_HISTORY_COUNT { fail .LimitExceeded }
+        expected.edit_revision += 1
+        expected.text = decoded.item.text.clone()
+        expected.content = if preview is .Some(_) { .Some(.Link) } else { .Some(.Text) }
+        expected.link_preview = move preview
+    }
+    if !keep_live { expected.live_text = .Some(.Finalized(expected.edit_revision)) }
+    let incoming = original.direction == .DirectReceived
+    let mode: TextProjection = if incoming { .Receive } else { .Send }
+    let projected = project_direct_content(decoded, original.quote, .Some(expected.edit_revision), mode,
+        .None, expected.link_preview, expected.live_text, original.original_unseen)?
+    projected.viewed = original.viewed
+    projected.reaction_revision = original.reaction_revision
+    projected.last_reaction_at = original.last_reaction_at
+    projected.reaction_batch = original.reaction_batch.clone()
+    // An outgoing live timer is suspended until the controller finishes
+    // the item. Never move an already running received deadline.
+    if !incoming && !keep_live && original.timer is .Some(timer) {
+        let .Some(updated) = projected.timer else { fail .InvalidItem }
+        if updated.ttl_seconds != timer.ttl_seconds || updated.delete_at is .None { fail .InvalidItem }
+        expected.timer = .Some(updated)
+    }
+    if projected != expected { fail .InvalidItem }
+    validate_local_item(chat.target, expected)?
+    expected
+}
+
+priv fn same_live_body(left: LocalItem, right: LocalItem) -> bool {
+    left.text == right.text && left.link_preview == right.link_preview
+}
+
+// A rendered version does not identify a particular preview. Only a
+// complete supplied version or an already known body can match a link.
+priv fn check_live_sequence(row: LocalItem, log: EditHistory, candidate: LocalItem, earlier: bool) fails { LocalError } {
+    let rich = check_link_history(row, log)?
+    let occurrences: u64 = 0
+    for i in 0..log.prior.len() {
+        let version = log.prior[i]
+        if !rich {
+            let next = if i + 1 < log.prior.len() { log.prior[i + 1].text } else { row.text }
+            if (version.text.is_empty() && !direct_caption_item(row)) || version.text == next { fail .InvalidItem }
+        }
+        if !earlier || version.text != candidate.text { continue }
+        if version.display_only && candidate.link_preview is .Some(_) { fail .InvalidItem }
+        if version.link_preview == candidate.link_preview { occurrences += 1 }
+    }
+    if earlier && occurrences != 1 { fail .InvalidItem }
+}
+
+// Finalization can advance the phase with exactly the same version list.
+// A preview-only change still requires a new revision even when every
+// version is supplied as the same rendered text.
+priv fn reconcile_live_read(mut engine: LocalEngine, read: PendingItemInfo, candidate: LocalItem,
+    move observed: LocalItem, info: std.json.DocNode, newer: u64) -> EditCheckResult fails { LocalError } {
+    let row = read.reviewed
+    let earlier = !same_live_body(candidate, observed)
+    let same = same_live_body(row, observed)
+    if !candidate.is_live() && (observed.is_live() || earlier) { fail .InvalidItem }
+    if newer == 0 && !same { fail .InvalidItem }
+    observed.edit_revision = row.edit_revision + newer
+    if !observed.is_live() { observed.live_text = .Some(.Finalized(observed.edit_revision)) }
+    let pending = PendingItemInfo { chat: read.chat, reviewed: observed.clone(), file: read.file.clone()
+        link_versions: !direct_caption_item(row) }
+    let versions = ordered_versions(pending, info, true)?
+    let gap: Option<u64> = .None
+    if same && earlier && newer > 0 && (newer == 1 || (try check_version_history(engine, pending, versions, newer)) is .Err(_)) {
+        check_version_history(engine, pending, versions, newer, true)?
+        gap = .Some(check_edit_gap(versions, newer, candidate)?)
+    } else {
+        if same && newer == 1 { fail .InvalidItem }
+        check_version_history(engine, pending, versions, newer)?
+    }
+    let i = locate_chat(engine, read.chat)?
+    let j = find_row(engine.state.chats[i], row.item_id)?
+    validate_local_item(read.chat.target, observed)?
+    if versions.len() > 1 {
+        let log = merged_history(engine, pending, versions, gap)?
+        check_live_sequence(observed, log, candidate, earlier)?
+        install_edit_log(mut engine.state.chats[i], move log)
+    } else if earlier { fail .InvalidItem }
+    if row == observed {
+        if earlier { return .Superseded(observed) }
+        return .Confirmed(observed)
+    }
+    engine.state.chats[i].rows[j] = observed.clone()
+    if earlier { return .Recovered(observed) }
+    .Updated(observed)
+}

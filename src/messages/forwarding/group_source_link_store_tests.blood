@@ -1,0 +1,218 @@
+namespace vena_core
+
+priv fn mixed_room_source(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = group_media_source(mut e, info)?
+    let _ = refresh_support(mut e, group.session, info, mention_roster("New"))?
+    save_room_previews(mut e, group, addressed_preview(info))?
+    group
+}
+
+priv fn mixed_room_access(e: LocalEngine, group: LocalChat, info: str, same: bool = false) -> ForwardAccess fails { LocalError } {
+    let link = addressed_preview(info)
+    let text = origin_text(info, false)
+    let file = ordinary_reply(info, source_media_entry(11, .File))
+    let dest = if same { group } else { text_chat(group.session) }
+    e.group_forward_access(group, dest, 1, true, [11, 7, 10], support_batch("$link,$text,$file"))?
+}
+
+priv fn approved_room_source(e: LocalEngine, group: LocalChat, info: str, same: bool = false)
+    -> (ForwardAccess, PendingForward) fails { LocalError } {
+    let a = media_pair(e, mixed_room_access(e, group, info, same)?, [11], true)?
+    let p = approve_media(e, a, [11, 7, 10], group_link_copy_plan())?
+    (a, p)
+}
+
+priv fn mixed_room_copy(info: str) -> str {
+    addressed_copy(info, 25, "New").replace("chatItemId\":12", "chatItemId\":10")
+}
+
+priv fn mixed_room_result(partial: bool, info: str = "") -> str {
+    let file = origin_media_copy(11, .File)
+    let link = from_room_link(25, 10, false, "See @New!")
+    let text = if partial { "" } else { "${group_origin_text(22, false)}," }
+    if info.is_empty() { return support_batch("$file,$text$link") }
+    support_batch("${ordinary_reply(info, file)},${ordinary_reply(info, text)}${mixed_room_copy(info)}")
+}
+
+priv fn check_room_result(e: LocalEngine, chat: LocalChat, partial: bool) fails { LocalError } {
+    let copy = e.item(chat, 25)?
+    let group = roster_room(chat.session)
+    assert copy.text == "See @New!" && copy.link_preview == e.item(group, 10)?.link_preview
+    let .Some(proof) = copy.forward_mentions else { fail .InvalidItem }
+    assert copy.forward_anchor is .Some(_) && (proof.retained is .Some(_)) == (chat == group)
+    assert copy.forwarded is .Some(.Group { sent: false, item_id: 10, group_id: 42, .. })
+    assert !copy.user_mention && !copy.editable && copy.forward_media is .None
+    let jobs: u64 = if chat == group { 3 } else { 1 }
+    assert e.file_jobs(chat)?.len() == jobs && e.file_transfer(chat, 31)?.file_id == 201
+    if partial { assert (try e.item(chat, 22)) is .Err(.UnknownItem) }
+    else { assert e.item(chat, 22)?.text == "theirs" }
+}
+
+test "group source links require separate file approval and atomically publish a uniquely reconciled subset" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", GROUP_SIMPLE)?
+    let group = mixed_room_source(mut e, info)?
+    let base = mixed_room_access(e, group, info)?
+    let a = media_pair(e, base, [11], true)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let command = "/_forward @42 #42 11,7,10"
+    let plan = group_link_copy_plan()
+    let p = raw.prepare_forward_plan(e, a, "/_forward plan #42 11,7,10", 0)?
+    let answer = e.decode_forward_plan(a, p, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert confirmation is .None && items[0].disposition == .Attachment && items[1].disposition == .Text
+    assert items[2].disposition == .Link && items[2].file_id is .None && items[2].problem is .None
+    assert (try raw.prepare_forward(e, base, command, 0)) is .Err(.Unsupported)
+    assert (try raw.prepare_forward(e, a, command, 0)) is .Err(.Unauthorized)
+    let short = mixed_room_result(true)
+    assert (try e.apply_forward(a, p, 0, short)) is .Err(.Unauthorized)
+    let approved = raw.approve_file_forward(e, a, p, 0, plan, answer, command)?
+    let prior = e.state.clone()
+    for bad in [short.replace("Title", "other"), short.replace("New!", "Old!"), short.replace("fake-10", "other"),
+        short.replace("folder/", "other/"), short.replace("fileId\":201", "fileId\":101")] {
+        assert bad != short && (try e.reconcile_forward(r, a, approved, 0, bad, [STORE_EVENT])) is .Err(_)
+    }
+    assert e.apply_forward(a, approved, 0, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert e.state == prior
+    assert e.reconcile_forward(r, a, approved, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [31, 25], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, a, approved, 0, short, [STORE_EVENT])? is .Replay { .. }
+    assert (try e.apply_forward(a, approved, 0, mixed_room_result(false))) is .Err(.AlreadyExists)
+    check_room_result(e, a.destination, true)?
+    e.end_receive(r)?
+}
+
+test "group source links keep remote credit but require distinct previews to resolve partial matches" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let group = group_origin_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let one = room_preview(info, 10, "look")
+    let two = room_preview(info, 12, "look")
+    let three = room_preview(info, 13, "look").replace("Title", "Other")
+    let entries = "$one,$two,$three".replace("\"hasLink\":true", "\"hasLink\":true,\"itemForwarded\":$REPORTED_NAME")
+    save_room_previews(mut e, group, entries)?
+    let a = e.group_forward_access(group, chat, 1, true, [10, 12, 13], support_batch(entries))?
+    let r = e.begin_receive(group.session)?
+    let p = e.prepare_forward(a, [10, 12], .None, 0)?
+    let copy = sent_link_entry(21).replace("\"editable\":true", "\"editable\":false,\"itemForwarded\":$REPORTED_NAME")
+    let short = support_batch(copy)
+    assert e.reconcile_forward(r, a, p, 0, short, [STORE_EVENT])? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert (try e.item(chat, 21)) is .Err(.UnknownItem)
+    let unique = e.prepare_forward(a, [13, 10], .None, 0)?
+    assert e.reconcile_forward(r, a, unique, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [21], missing_indexes: [0], errors: [.Store] }
+    assert e.item(chat, 21)?.forwarded == .Some(.GroupName("Bulletin")) && e.item(chat, 21)?.forward_anchor is .None
+    assert (try e.prepare_forward_info(chat, 21, group, 0)) is .Err(.Unsupported)
+    e.end_receive(r)?
+}
+
+test "group source links reject impossible migrations and invalid direct bindings after the source is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-room-link-snapshot-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(750)
+        let info = mention_info()?
+        let group = peer_setup(mut e, info, mention_roster("New"))?
+        let chat = text_chat(group.session)
+        e.register(chat, .None)?
+        let entry = addressed_preview(info)
+        save_room_previews(mut e, group, entry)?
+        let a = e.group_forward_access(group, chat, 1, true, [10], support_batch(entry))?
+        let p = e.prepare_forward(a, [10], .None, 0)?
+        let copy = from_room_link(21, 10, false, "See @New!")
+        let _ = e.apply_forward(a, p, 0, support_batch(copy))?
+        e.delete_item(group, 10)?
+        let i = locate_chat(e, chat)?
+        let row = e.item(chat, 21)?
+        validate_state(e.state)?
+        assert (try validate_state(e.state, 27)) is .Err(.InvalidStore)
+        for mode in 0..4 {
+            let damaged = e.state.clone()
+            let changed = row.clone()
+            match mode {
+                0 => { changed.forward_anchor = .None }
+                1 => { changed.forward_mentions = .Some(ForwardMentions { source: file_digest("source"), retained: .Some(file_digest("member")) }) }
+                2 => { changed.editable = true }
+                _ => { damaged.version = 27 }
+            }
+            damaged.chats[i].rows[0] = move changed
+            let encoded = std.json.encode(damaged)
+            if mode == 3 { encoded = before_group_preview_origin(encoded) }
+            publish_snapshot(path, 750, key.expose_bytes(), encoded)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 750, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == prior
+        }
+        publish_snapshot(path, 750, key.expose_bytes(), std.json.encode(e.state))?
+        let store = LocalStore.open(dir, 750, key, .Existing)?
+        defer LocalStore.release(move store)
+        let s = store.transaction { mut engine => try startup(mut engine) }?
+        assert store.engine.item(text_chat(s), 21)? == row
+        let _ = store.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+        assert (try store.engine.prepare_forward_info(text_chat(s), 21, roster_room(s), 0)) is .Err(.UnknownItem)
+    }
+}
+
+test "group source links reopen complete and partial copies with new roster checks and read only replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("author", GROUP_SIMPLE)?
+        for (partial, same) in [(true, false), (false, false), (true, true), (false, true)] {
+            let temp = std.r#test.TempDir.with_prefix("vena-group-source-link-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let result = if same { mixed_room_result(partial, info) } else { mixed_room_result(partial) }
+            let first = LocalStore.open(dir, 749, key, .Create)?
+            let (old, send, read) = {
+                errdefer LocalStore.release(move first)
+                let group = first.transaction { mut e => try mixed_room_source(mut e, info) }?
+                let (a, p) = approved_room_source(first.engine, group, info, same)?
+                if partial {
+                    let r = first.transaction { mut e => try e.begin_receive(group.session) }?
+                    assert first.reconcile_forward(r, a, p, 0, result, [STORE_EVENT])? is .Applied { .. }
+                    first.end_receive(r)?
+                } else { assert first.apply_forward(a, p, 0, result)? == .Accepted([31, 22, 25]) }
+                (a, p, first.engine.prepare_forward_info(a.destination, 25, group, 0)?)
+            }
+            close_clean(move first)?
+            let second = LocalStore.open(dir, 749, key, .Existing)?
+            {
+                errdefer LocalStore.release(move second)
+                let s = second.transaction { mut e => try startup(mut e) }?
+                let group = roster_room(s)
+                let chat = if same { group } else { text_chat(s) }
+                check_room_result(second.engine, chat, partial)?
+                assert (try second.apply_forward(old, send, 0, result)) is .Err(.StaleSession)
+                assert (try read.command(second.engine, 0)) is .Err(.StaleSession)
+                assert (try second.engine.prepare_forward_info(chat, 25, group, 0)) is .Err(.Unavailable)
+                assert (try mixed_room_access(second.engine, group, info, same)) is .Err(.Unavailable)
+                let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+                let (a, p) = approved_room_source(second.engine, group, info, same)?
+                let r = second.transaction { mut e => try e.begin_receive(s) }?
+                let saved = std.sys.Fs.read(path)?
+                if partial {
+                    assert second.reconcile_forward(r, a, p, 0, result, [STORE_EVENT])? is .Replay { .. }
+                } else { assert second.apply_forward(a, p, 0, result)? == .Replay([31, 22, 25]) }
+                let current = second.engine.prepare_forward_info(chat, 25, group, 0)?
+                let v = link_version(25, "Title").replace("look", "See @New!")
+                let copy = if same { mixed_room_copy(info) } else { from_room_link(25, 10, false, "See @New!") }
+                let reply = link_forward_detail(copy, v, addressed_preview(info))
+                let decoded = second.engine.decode_forward_info(current, 0, profile_observation(reply))?
+                if same { assert decoded is .Group { .. } } else { assert decoded is .Details { .. } }
+                assert std.sys.Fs.read(path)? == saved
+                let state = std.json.encode(second.engine.state)
+                assert !state.contains("private-alias") && !state.contains("demo-token") && !state.contains(SAMPLE_URI) && !state.contains(PREVIEW)
+                second.end_receive(r)?
+            }
+            close_clean(move second)?
+        }
+    }
+}

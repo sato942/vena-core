@@ -1,0 +1,99 @@
+namespace vena_core
+
+priv const SERVER_ROLES: str = r#"{"storage":true,"proxy":false,"names":true}"#
+priv const SERVER_TERMS: str = r#"{"type":"accepted","acceptedAt":"2026-01-01T00:00:00Z","autoAccepted":false}"#
+
+priv fn server_config(id: i64, kind: str) -> str {
+    let flags = r#""preset":false,"enabled":true,"deleted":false,"roles":{"names":false}"#
+    "{\"serverId\":$id,\"server\":\"$kind://example-$id.invalid\",$flags}"
+}
+
+priv fn server_group() -> str {
+    let fields = r#""operatorId":19,"operatorTag":"flux","tradeName":"Example","serverDomains":["example.invalid"],"enabled":true"#
+    let details = "{$fields,\"smpRoles\":$SERVER_ROLES,\"xftpRoles\":$SERVER_ROLES,\"conditionsAcceptance\":$SERVER_TERMS}"
+    let first = server_config(5, "smp").replace("\"enabled\":true", "\"enabled\":false,\"tested\":false")
+    let second = server_config(4, "smp")
+    let third = server_config(6, "xftp")
+    let relay = relay_config(8)
+    "{\"operator\":$details,\"smpServers\":[$first,$second],\"xftpServers\":[$third],\"chatRelays\":[$relay]}"
+}
+
+priv fn server_frame(data: str) -> str {
+    profile_frame("userServers", SIMPLE_PROFILE, ",\"userServers\":[$data]")
+}
+
+test "server discovery keeps operator order, optional flags, protocol roles and chat relays scoped to the reviewed user" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let commands = e.local_commands(r)?
+    let read = commands.prepare_user_servers(e)?
+    assert read.command(e)? == "/_servers 7"
+    let raw = commands.review_server_command(e, "/_servers 7")?
+    for bad in ["/_servers 07", "/_servers 8", "/_servers 7 []", "/_servers 7\n/_network {}", "/_servers"] {
+        assert (try commands.review_server_command(e, bad)) is .Err(.InvalidRequest)
+    }
+    assert (try commands.execute(mut e, "/_servers 7")) is .Err(.Unsupported)
+    let custom = r#"{"smpServers":[],"xftpServers":[],"chatRelays":[]}"#
+    let managed = server_group()
+    let saved = e.state.clone()
+    for request in [read, raw] {
+        let .Success(groups) = request.decode(e, server_frame("$custom,$managed"))? else { fail LocalError.InvalidItem }
+        assert groups.len() == 2 && groups[0].operator_id is .None && groups[1].operator_id == .Some(19)
+        let servers = groups[1].smp_servers
+        assert servers.len() == 2 && servers[0].server_id == 5 && servers[1].server_id == 4
+        assert servers[0].tested == .Some(false) && !servers[0].enabled && servers[1].tested is .None
+        assert servers[1].roles.get("names")?.as_bool() == .Some(false)
+        assert groups[1].xftp_servers[0].server == "xftp://example-6.invalid"
+        assert groups[1].chat_relays[0].settings.chat_relay_id == 8 && groups[1].chat_relays[0].domains.is_empty()
+        let required = managed.replace(SERVER_TERMS, r#"{"type":"required","deadline":"2026-02-01T00:00:00Z"}"#)
+        assert request.decode(e, server_frame(required))? is .Success(_)
+        assert request.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert request.decode(e, NO_ACTIVE_USER)? is .ApiError(_)
+        let .Success(empty) = request.decode(e, server_frame(""))? else { fail LocalError.InvalidItem }
+        assert empty.is_empty()
+    }
+    assert e.state == saved
+}
+
+test "server discovery rejects substituted users, duplicate identities, malformed groups and expired reviews" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let c = e.local_commands(r)?
+    let read = c.prepare_user_servers(e)?
+    let managed = server_group()
+    let frame = server_frame(managed)
+    let custom = r#"{"smpServers":[],"xftpServers":[],"chatRelays":[]}"#
+    for bad in [server_frame("$managed,$managed"), server_frame("$custom,$custom"),
+        frame.replace("agentUserId\":17", "agentUserId\":18"), frame.replace("activeUser\":true", "activeUser\":false"),
+        frame.replace("userId\":7", "userId\":8"), frame.replace("serverId\":5", "serverId\":4"),
+        frame.replace("xftp://", "smp://"), frame.replace("smp://", "smp:// "),
+        frame.replace("names\":false", "names\":0"), frame.replace("flux", "other"),
+        frame.replace("2026-01-01T00:00:00Z", "yesterday"), frame.replace("autoAccepted", "extra"),
+        frame.replace("\"tested\":false", "\"tested\":1"), frame.replace("chatRelayId", "operatorId"),
+        frame.replace("displayName\":\"Example", "missing\":\"Example"), frame.replace("storage\":true", "storage\":0"),
+        frame.replace("\"result\":", "\"remoteHostId\":4,\"result\":")] {
+        assert bad != frame && (try read.decode(e, bad)) is .Err(_)
+    }
+    let duplicate = server_frame("$managed,${custom.replace("\"chatRelays\":[]", "\"chatRelays\":[${relay_config(8)}]")}")
+    assert (try read.decode(e, duplicate)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    let _ = e.begin_receive(s)?
+    assert (try read.command(e)) is .Err(.InvalidReceiver)
+    assert (try read.decode(e, frame)) is .Err(.InvalidReceiver)
+}
+
+test "server list reads require bound profile identity and limit the combined inventory before returning entries" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    assert (try e.local_commands(r)?.prepare_user_servers(e)) is .Err(.InvalidProfile)
+    let active = LocalEngine.new()
+    let s = profile_setup(mut active)?
+    let lease = active.begin_receive(s)?
+    let read = active.local_commands(lease)?.prepare_user_servers(active)?
+    let items = "{}"
+    for _ in 0..12 { items = "$items,$items" }
+    let frame = server_frame("{\"smpServers\":[$items],\"xftpServers\":[],\"chatRelays\":[]}")
+    assert (try read.decode(active, frame)) is .Err(.LimitExceeded)
+}

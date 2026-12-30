@@ -1,0 +1,115 @@
+namespace vena_core
+
+priv fn forward_reaction_setup(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let a = link_forward_pair(mut e)?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    let _ = e.apply_forward(a, p, 0, item_batch(forwarded_link(21, 8, "snd")))?
+    a
+}
+
+test "a forwarded text reaction reads both chats and updates only the attributed copy" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let p = e.prepare_forward(a, [8], .None, 0)?
+    let copy = linked_media(first_forward(), 21)
+    assert e.apply_forward(a, p, 0, item_batch(copy))? == .Accepted([21])
+    let r = e.begin_receive(a.destination.session)?
+    let raw = e.local_commands(r)?
+    let review = e.review_received_reaction(r, a.destination, 21, 0)?
+    let events = two_peer_events(copy)
+    assert (try e.prepare_received_reaction_batch(review, 0, events)) is .Err(.Unsupported)
+    assert (try e.prepare_forward_reaction_batch(review, a.destination, 0, events)) is .Err(.Unauthorized)
+    let read = e.prepare_forward_reaction_batch(review, a.source, 0, events)?
+    let cmd = read.command_at(e, 0)?
+    assert cmd == "/_get item info @43 21"
+    let parsed = raw.prepare_forward_reaction_batch(e, review, a.source, 0, events, cmd)?
+    for bad in ["/_get item info @42 21", "/_get item info @43 8", "/_get item info @43 21 "] {
+        assert (try raw.prepare_forward_reaction_batch(e, review, a.source, 0, events, bad)) is .Err(_)
+    }
+    let original = e.item(a.source, 8)?
+    let destination = e.item(a.destination, 21)?
+    let detail = source_info(old_entry()).replace(first_forward(), two_peer_counts(copy))
+    let state = e.state.clone()
+    assert e.record_received_reaction_check(read, 0, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.record_received_reaction_check(read, 0, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [detail.replace("forwardedFromChatItem", "absent"), detail.replace("sent-ref", "other"),
+        detail.replace("chatItemId\":8", "chatItemId\":21"), detail.replace("VersionId\":21", "VersionId\":8"),
+        detail.replace("file-21", "other"), detail.replace("alias", "other"), detail.replace("contactId\":42", "contactId\":99"),
+        detail.replace(old_entry(), two_peer_counts(old_entry())), detail.replace("itemVersions", "memberDeliveryStatuses")] {
+        assert bad != detail && (try e.record_received_reaction_check(parsed, 0, bad)) is .Err(_)
+    }
+    for bad in [copy.replace("file-21", "else"), copy.replace("alias", "other"), copy.replace("chatItemId\":8", "chatItemId\":9")] {
+        assert bad != copy && (try e.prepare_forward_reaction_batch(review, a.source, 0, two_peer_events(bad))) is .Err(_)
+    }
+    assert state == e.state
+    let .Success(.Updated(row)) = e.record_received_reaction_check(parsed, 0, detail)? else { fail LocalError.InvalidItem }
+    assert row.reaction_batch.len() == 2 && row.reaction_revision == 1 && row.last_reaction_at is .None
+    assert row.forwarded == destination.forwarded && row.forward_anchor == destination.forward_anchor
+    assert e.item(a.source, 8)? == original && (try read.command_at(e, 0)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "the original can change its preview after forwarding but only a fresh review can confirm the old copy" {
+    let e = LocalEngine.new()
+    let a = forward_reaction_setup(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let copy = forwarded_link(21, 8, "snd")
+    let events = two_peer_events(copy)
+    let review = e.review_received_reaction(r, a.destination, 21, 0)?
+    let read = e.prepare_forward_reaction_batch(review, a.source, 0, events)?
+    let version = link_version(21, "Title")
+    let old = link_forward_detail(two_peer_counts(copy), version, reaction_link_entry(true))
+    let edit = e.prepare_link_edit(a.source, 8, "look", changed_preview("New"), 0)?
+    let updated = changed_link(true, "New")
+    assert e.apply_edit(edit, live_response(updated))? is .Updated(_)
+    assert (try read.command_at(e, 0)) is .Err(.InvalidItem)
+    assert (try e.record_received_reaction_check(read, 0, old)) is .Err(.InvalidItem)
+    let fresh = e.prepare_forward_reaction_batch(review, a.source, 0, events)?
+    let detail = link_forward_detail(two_peer_counts(copy), version, updated)
+    let before = e.state.clone()
+    for bad in [old, detail.replace(version, version.replace("Title", "New")), detail.replace("Title", "New"),
+        detail.replace(updated, updated.replace(PREVIEW, "else")), detail.replace("original", "unknown"),
+        detail.replace("fake-8", "copy-21"), detail.replace(SAMPLE_URI, "other")] {
+        assert bad != detail && (try e.record_received_reaction_check(fresh, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let removed = e.clone()
+    removed.delete_item(a.source, 8)?
+    assert (try fresh.command_at(removed, 0)) is .Err(_)
+    assert (try removed.prepare_forward_reaction_batch(review, a.source, 0, events)) is .Err(.UnknownItem)
+    let .Success(.Updated(row)) = e.record_received_reaction_check(fresh, 0, detail)? else { fail LocalError.InvalidItem }
+    assert row.link_preview is .Some(saved) && saved.title == "Title"
+    assert e.item(a.source, 8)?.link_preview is .Some(now) && now.title == "New"
+    assert e.item(a.source, 8)?.reactions.is_empty() && e.file_jobs(a.destination)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "source and destination timers separately bound a pending forwarded reaction" {
+    let e = LocalEngine.new()
+    let a = forward_fixture(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let event = e.decode_event(r, item_batch(timed_link(10)))?
+    let _ = e.record_direct_messages(a.source, event, FILE_LIMIT)?
+    let read_at = LIVE_NOW + 1000000
+    assert e.mark_read_at(a.source, [10], read_at)? == 1
+    for timed in [true, false] {
+        let id: i64 = if timed { 22 } else { 21 }
+        let base = forwarded_link(id, 10, "rcv")
+        let entry = if timed { timed_link_copy(base) } else { base.clone() }
+        let ttl: Option<i64> = if timed { .Some(30) } else { .None }
+        let send = e.prepare_forward(a, [10], ttl, 0)?
+        let _ = e.apply_forward(a, send, 0, item_batch(entry))?
+        let change = e.review_received_reaction(r, a.destination, id, read_at)?
+        let events = two_peer_events(entry)
+        let read = e.prepare_forward_reaction_batch(change, a.source, read_at, events)?
+        let end = if timed { LIVE_NOW + 30000000 } else { read_at + 30000000 }
+        assert read.command_at(e, end - 1)? == "/_get item info @43 $id"
+        assert (try read.command_at(e, end)) is .Err(.Unauthorized)
+        assert (try e.record_received_reaction_check(read, end, MUTATION_COMMAND_ERROR)) is .Err(.Unauthorized)
+        assert e.item(a.destination, id)?.reactions.is_empty()
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

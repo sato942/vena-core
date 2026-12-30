@@ -1,0 +1,193 @@
+namespace vena_core
+
+/// Returned after reopening or when a staged command has no reliable
+/// outcome. Each review belongs to one store opening and one change.
+pub struct UserChangeReview {
+    priv read: UserRead
+    priv operation: UserChangeKind
+    priv subject: Option<i64>
+}
+
+pub fn UserChangeReview.kind(review: UserChangeReview) -> UserChangeKind { review.operation }
+pub fn UserChangeReview.target(review: UserChangeReview) -> Option<i64> { review.subject }
+
+/// A roster matching the old state alone cannot rule out a late
+/// submission. Use ConfirmUnchanged only after settling that uncertainty.
+@derive(Copy, Eq)
+pub enum UserChangeDecision { ConfirmChange, ConfirmUnchanged }
+
+priv fn stage_change(mut e: LocalEngine, move change: StoredUserChange) fails { LocalError } {
+    if e.state.user_change is .Some(_) { fail .PendingWork }
+    let generation = next_epoch(e.state.generation)?
+    let _ = next_epoch(generation)?
+    e.stop()?
+    e.state.generation = generation
+    e.state.user_change = .Some(move change)
+    validate_user_change(e.state)?
+}
+
+/// These opt-in paths publish the intent before returning sensitive
+/// command text. A publication error returns no command. Never resend
+/// after a crash on the strength of the stored intent.
+pub fn LocalStore.stage_user_creation(mut store: LocalStore, pending: PendingUserCreation)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let command = pending.command(store.engine)?
+    let change = StoredUserChange {
+        kind: .Create, active: pending.directory.read.active, target: .None
+        profile: pending.profile.clone(), before: pending.directory.markers.clone()
+    }
+    store.transaction { mut e => try stage_change(mut e, change.clone()) }?
+    command
+}
+
+pub fn LocalStore.stage_activation(mut store: LocalStore, pending: PendingActivation, password: Option<str>)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let command = pending.command(store.engine, password)?
+    let change = StoredUserChange {
+        kind: .Select, active: pending.read.active, target: .Some(pending.target.user_id)
+        profile: .None, before: pending.markers.clone()
+    }
+    store.transaction { mut e => try stage_change(mut e, change.clone()) }?
+    command
+}
+
+pub fn LocalStore.stage_user_removal(mut store: LocalStore, pending: PendingUserRemoval, password: Option<str>)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let command = pending.command(store.engine, password)?
+    let selection = pending.selection
+    let change = StoredUserChange {
+        kind: .Remove, active: selection.read.active, target: .Some(selection.target.user_id)
+        profile: .None, before: selection.markers.clone()
+    }
+    store.transaction { mut e => try stage_change(mut e, change.clone()) }?
+    command
+}
+
+pub fn LocalStore.pending_user_change(store: LocalStore) -> Option<UserChangeReview> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let .Some(change) = store.engine.state.user_change else { return .None }
+    .Some(UserChangeReview { read: user_read_snapshot(store.engine), operation: change.kind, subject: change.target })
+}
+
+priv fn verify_change_review(engine: LocalEngine, review: UserChangeReview) fails { LocalError } {
+    if engine.owner is .None || user_read_snapshot(engine) != review.read { fail .StaleSession }
+    let .Some(change) = engine.state.user_change else { fail .StaleSession }
+    if change.kind != review.operation || change.target != review.subject { fail .StaleSession }
+    if engine.running is .Some(_) || engine.receiver is .Some(_) { fail .PendingWork }
+}
+
+pub fn UserChangeReview.commands(review: UserChangeReview, store: LocalStore) -> (str, str) fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    verify_change_review(store.engine, review)?
+    ("/user", "/users")
+}
+
+// No automatic adoption of an unrelated roster change. At signed order
+// rollover the core rebases every survivor before setting the new order.
+priv fn check_survivors(change: StoredUserChange, directory: UserDirectory, applied: bool) -> i64 fails { LocalError } {
+    let highest = std.i64.MIN
+    for old in change.before { if old.order > highest { highest = old.order } }
+    let rebase = applied && change.kind != .Remove && highest == std.i64.MAX
+    for old in change.before {
+        let targeted = change.target == .Some(old.identity.user_id)
+        if applied && targeted && change.kind == .Remove { continue }
+        let matched = false
+        for fresh in directory.markers {
+            if fresh.identity != old.identity { continue }
+            if fresh.hidden != old.hidden { fail .InvalidProfile }
+            if !(applied && targeted && change.kind == .Select) {
+                if rebase && old.order < -1 { fail .LimitExceeded }
+                let order = if rebase { old.order - std.i64.MAX } else { old.order }
+                if fresh.order != order { fail .InvalidProfile }
+            }
+            matched = true
+        }
+        if !matched { fail .InvalidProfile }
+    }
+    if !applied || change.kind == .Remove || rebase { return 0 }
+    if change.before.is_empty() { 1 } else { highest + 1 }
+}
+
+// Verify the complete public profile and flags returned by both reads.
+// A hidden inactive entry never contributes a profile snapshot.
+priv fn paired_active(state: LocalState, user: UserRecord, active: str, roster: str) -> ProfileSnapshot fails { LocalError } {
+    let fresh = next_observation(state, user, active)?
+    let doc = direct_document(roster)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(entries) = result.get("users") else { fail .InvalidItem }
+    let it = entries.elems()
+    while it.next(entries) is .Some(entry) {
+        let .Some(node) = entry.get("user") else { fail .InvalidItem }
+        let other = user_record(node)?
+        if !other.active { continue }
+        if other != user { fail .InvalidProfile }
+        let from_list = observed_profile(node, other)?
+        keep_order(mut from_list, fresh)?
+        if from_list.profile != fresh.profile || from_list.full_preferences != fresh.full_preferences { fail .InvalidProfile }
+        return fresh
+    }
+    fail .InvalidProfile
+}
+
+priv fn resolve_change(mut e: LocalEngine, review: UserChangeReview, decision: UserChangeDecision,
+    active: str, roster: str) -> Option<HistorySession> fails { LocalError } {
+    verify_change_review(e, review)?
+    let .Some(change) = e.state.user_change else { fail .StaleSession }
+    let applied = decision == .ConfirmChange
+    let expected = review.read.clone()
+    let creating = applied && change.kind == .Create
+    let removing = applied && change.kind == .Remove
+    if applied && change.kind == .Select { expected.active = change.target }
+    if removing {
+        let .Some(id) = change.target else { fail .InvalidProfile }
+        removal_scope(e.state, change.before, id)?
+        expected.registered.retain { old => old != id }
+        if expected.active == .Some(id) { expected.active = .None }
+    }
+    let target: Option<i64> = if creating { .None } else { expected.active }
+    let observed = active_user_response(expected, target, !creating, active)?
+    let fresh: Option<ProfileSnapshot> = .None
+    if observed is .Active(user) {
+        if creating {
+            for old in change.before {
+                if identity_collision(old.identity, user.identity) { fail .InvalidProfile }
+            }
+            expected.active = .Some(user.identity.user_id)
+            expected.registered.push(user.identity.user_id)
+        }
+        fresh = .Some(paired_active(e.state, user, active, roster)?)
+    } else if !(observed is .Absent) || expected.active is .Some(_) || creating { fail .InvalidProfile }
+    let .Listed(directory) = read_directory(expected, roster)? else { fail .InvalidProfile }
+    let order = check_survivors(change, directory, applied)?
+    if applied && !removing {
+        let .Some(row) = fresh else { fail .InvalidProfile }
+        if row.user.active_order != order { fail .InvalidProfile }
+        if creating {
+            check_created_profile(row, change.profile)?
+            for entry in directory.entries {
+                if entry is .Visible { user, .. } && !user.active && user.display_name == row.user.display_name {
+                    fail .AlreadyExists
+                }
+            }
+        }
+    }
+    // Only the store's transaction candidate may leave the guarded state.
+    e.state.user_change = .None
+    if removing {
+        let .Some(id) = review.subject else { fail .InvalidProfile }
+        let _ = retire_user(mut e, id, directory)?
+    } else if !applied {
+        e.state.generation = next_epoch(e.state.generation)?
+    } else {
+        let .Some(id) = expected.active else { fail .InvalidProfile }
+        if creating { let _ = e.create_profile(id)? }
+        else { let _ = activate_reviewed(mut e, id)? }
+    }
+    if fresh is .Some(row) { save_observation(mut e.state, row.clone()) }
+    e.current()?
+}
+
+pub fn LocalStore.resolve_user_change(mut store: LocalStore, review: UserChangeReview, decision: UserChangeDecision,
+    active: str, roster: str) -> Option<HistorySession> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try resolve_change(mut e, review, decision, active, roster) }?
+}

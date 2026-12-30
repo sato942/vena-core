@@ -1,0 +1,103 @@
+namespace vena_core
+
+test "private intake reopens behind a new roster and replay preserves the pending cancellation and local read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-private-intake-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_case()?
+        let member = with_summary(roster_row(17))
+        let frame = private_frame(info, member)
+        let first = LocalStore.open(dir, 955, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try support_setup(mut e, info, member) }?
+            let chat = private_thread(s)
+            let lease = first.transaction { mut e => try e.begin_receive(s) }?
+            let event = first.engine.decode_event(lease, frame)?
+            assert first.record_support_messages(chat, event, FILE_LIMIT)?.inserted == [7, 8]
+            assert first.transaction { mut e => try e.mark_read(chat, [7]) }? == 1
+            assert first.transaction { mut e => try e.cancel_file(lease, chat, 8) }? == "/fcancel 91"
+            first.end_receive(lease)?
+            event
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 955, key, .Existing)?
+        defer LocalStore.release(move second)
+        let s = second.transaction { mut e => try startup(mut e) }?
+        let chat = private_thread(s)
+        let group = roster_room(s)
+        let lease = second.transaction { mut e => try e.begin_receive(s) }?
+        assert (try second.engine.item(chat, 7)) is .Err(_)
+        assert (try second.engine.decode_event(lease, frame)) is .Err(.WrongTarget)
+        let _ = second.record_roster(second.engine.prepare_roster(group)?, peer_list(info, member))?
+        let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+        assert (try second.record_support_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+        let event = second.engine.decode_event(lease, frame)?
+        let replay = second.record_support_messages(chat, event, FILE_LIMIT)?
+        assert replay.replayed == [7, 8] && replay.offers.is_empty()
+        assert second.engine.file_transfer(chat, 8)?.cancel_pending && second.engine.item(chat, 7)?.viewed
+        let changed = second.engine.decode_event(lease, frame.replace("private", "different"))?
+        assert (try second.record_support_messages(chat, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+        second.end_receive(lease)?
+    }
+}
+
+test "private intake interrupted at each publication edge restores both private rows and one offer or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_case()?
+        let row = with_summary(roster_row(17))
+        let frame = private_frame(info, row)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 956, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try support_setup(mut e, info, row) }?
+                    let chat = private_thread(s)
+                    let lease = store.transaction { mut e => try e.begin_receive(s) }?
+                    let event = store.engine.decode_event(lease, frame)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    match try store.record_support_messages(chat, event, FILE_LIMIT) {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.record_support_messages(chat, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.file_jobs(chat)?.is_empty()
+                    assert (try store.engine.item(chat, 7)) is .Err(.UnknownItem)
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 956, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let chat = private_thread(s)
+                let group = roster_room(s)
+                let _ = opened.record_roster(opened.engine.prepare_roster(group)?, peer_list(info, row))?
+                let rows = opened.engine.state.chats[locate_chat(opened.engine, chat)?].rows
+                if rows.is_empty() { assert opened.engine.file_jobs(chat)?.is_empty() }
+                else {
+                    committed += 1
+                    assert rows.len() == 2 && opened.engine.item(chat, 7)?.text == "private"
+                    assert opened.engine.item(chat, 8)?.unread && opened.engine.file_jobs(chat)?.len() == 1
+                    assert opened.engine.file_transfer(chat, 8)?.phase == .Offered
+                }
+                assert (try opened.engine.item(group, 7)) is .Err(.UnknownItem)
+                assert (try opened.engine.item(own_thread(s), 8)) is .Err(.UnknownItem)
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

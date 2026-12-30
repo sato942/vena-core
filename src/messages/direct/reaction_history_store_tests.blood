@@ -1,0 +1,136 @@
+namespace vena_core
+
+priv fn reaction_media_setup(mut e: LocalEngine, scope: ReactionBodyScope) -> LocalChat fails { LocalError } {
+    if scope == .SavedLive { return finished_preview_setup(mut e)? }
+    if scope == .SavedLink { return edited_preview_setup(mut e)? }
+    edited_image_setup(mut e)?
+}
+
+priv fn reaction_media_entries(scope: ReactionBodyScope) -> (str, str) {
+    if scope == .SavedLive {
+        return (live_link_timer(live_link_entry(true, "Title", true), false), live_link_timer(live_link_entry(true, "New", false), true))
+    }
+    if scope == .SavedLink { return (reaction_link_entry(true), changed_link(true, "New")) }
+    let current = direct_caption_entry(.Image, "latest", true)
+    let prior = if scope == .SavedCaption { direct_caption_entry(.Image, "caption", false) } else { current.clone() }
+    (prior, current)
+}
+
+test "reopening earlier preview, draft and caption reactions keeps the entire reviewed message and confirms without writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        for scope in [ReactionBodyScope.SavedLink, .SavedCaption, .SavedLive] {
+            let link = scope != .SavedCaption
+            let temp = std.r#test.TempDir.with_prefix("vena-prior-media-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+            defer std.crypto.Secret.wipe(move key)
+            let id: i64 = if link { 8 } else { 12 }
+            let (entry, current) = reaction_media_entries(scope)
+            let events = two_peer_events(entry)
+            let detail = if link { preview_history_page(two_peer_counts(current), false) }
+                else { displayed_captions(two_peer_counts(current), .Image, "latest") }
+            let store = LocalStore.open(dir, 713, key, .Create)?
+            let (saved, history, stale, jobs) = {
+                errdefer LocalStore.release(move store)
+                let chat = store.transaction { mut e => try reaction_media_setup(mut e, scope) }?
+                let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                let prior = store.engine.text_versions(chat, id)?
+                let original = store.engine.item(chat, id)?
+                let files = store.engine.file_jobs(chat)?
+                let review = store.engine.review_received_reaction(r, chat, id, LIVE_NOW)?
+                let read = store.engine.prepare_received_reaction_batch(review, LIVE_NOW, events, scope)?
+                let bytes = std.sys.Fs.read(path)?
+                let bad = if link { detail.replace("New", "wrong") } else { detail.replace("fileId\":102", "fileId\":101") }
+                assert bad != detail && (try store.record_received_reaction_check(read, LIVE_NOW, bad)) is .Err(_)
+                assert bytes == std.sys.Fs.read(path)?
+                let .Success(.Updated(row)) = store.record_received_reaction_check(read, LIVE_NOW, detail)? else { fail LocalError.InvalidItem }
+                assert row.reaction_batch.len() == 2 && row.reaction_revision == 1 && row.last_reaction_at is .None
+                assert row.text == original.text && row.link_preview == original.link_preview && row.quote == original.quote
+                let encoded = std.json.encode(store.engine.state)
+                assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI)
+                store.end_receive(r)?
+                (row, prior, read, files)
+            }
+            close_clean(move store)?
+            let next = LocalStore.open(dir, 713, key, .Existing)?
+            {
+                errdefer LocalStore.release(move next)
+                let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+                let bytes = std.sys.Fs.read(path)?
+                assert (try next.record_received_reaction_check(stale, LIVE_NOW + 1, detail)) is .Err(.InvalidReceiver)
+                assert next.engine.item(chat, id)? == saved && next.engine.text_versions(chat, id)? == history
+                assert next.engine.file_jobs(chat)? == jobs
+                if scope == .SavedLink { assert next.engine.resolve_direct_quote(chat, id)? == .Some(7) }
+                let review = next.engine.review_received_reaction(r, chat, id, LIVE_NOW + 1)?
+                let read = next.engine.prepare_received_reaction_batch(review, LIVE_NOW + 1, events, scope)?
+                if scope == .SavedLive {
+                    assert next.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+                    assert (try read.command_at(next.engine, LIVE_NOW + 30000000)) is .Err(.Unauthorized)
+                }
+                assert next.record_received_reaction_check(read, LIVE_NOW + 1, detail)? is .Success(.Confirmed(same)) && same == saved
+                assert bytes == std.sys.Fs.read(path)?
+                next.end_receive(r)?
+            }
+            close_clean(move next)?
+        }
+    }
+}
+
+test "saved text reactions survive restart without reapplying old events or rewriting any version" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-past-reactions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let events = two_peer_events(old_entry())
+        let detail = two_peer_counts(edited_info())
+        let first = LocalStore.open(dir, 712, key, .Create)?
+        let (history, old) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try saved_reaction_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let review = first.engine.review_received_reaction(r, chat, 8, 0)?
+            let p = first.engine.prepare_received_reaction_batch(review, 0, events, .SavedText)?
+            first.end_receive(r)?
+            (first.engine.text_versions(chat, 8)?, p)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 712, key, .Existing)?
+        let saved = {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try second.record_received_reaction_check(old, 0, detail)) is .Err(.InvalidReceiver)
+            let review = second.engine.review_received_reaction(r, chat, 8, 0)?
+            let p = second.engine.prepare_received_reaction_batch(review, 0, events, .SavedText)?
+            assert (try second.record_received_reaction_check(p, 0, detail.replace("before", "other"))) is .Err(.InvalidItem)
+            assert bytes == std.sys.Fs.read(path)?
+            let .Success(.Updated(item)) = second.record_received_reaction_check(p, 0, detail)? else { fail LocalError.InvalidItem }
+            assert item.text == "after" && item.edit_revision == 1 && item.reaction_revision == 1
+            assert item.reaction_batch.len() == 2 && item.last_reaction_at is .None
+            assert history == second.engine.text_versions(chat, 8)?
+            second.end_receive(r)?
+            item
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 712, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            let review = last.engine.review_received_reaction(r, chat, 8, 0)?
+            let p = last.engine.prepare_received_reaction_batch(review, 0, events, .SavedText)?
+            assert last.record_received_reaction_check(p, 0, detail)? is .Success(.Confirmed(row)) && row == saved
+            assert bytes == std.sys.Fs.read(path)? && last.engine.text_versions(chat, 8)? == history
+            last.end_receive(r)?
+        }
+        close_clean(move last)?
+    }
+}

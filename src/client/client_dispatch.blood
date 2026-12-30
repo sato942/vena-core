@@ -56,7 +56,7 @@ pub struct Handler {
 
 priv struct HandlerBinding {
     handler: Handler
-    pattern: Option<regex.Matcher>
+    pattern: Option<MessagePattern>
 }
 
 pub enum DispatchCall {
@@ -94,12 +94,40 @@ pub fn ClientEvent.item(event: ClientEvent, index: u64) -> ClientItem fails { Lo
     item
 }
 
-priv fn checked_pattern(filter: MessageFilter) -> Option<regex.Matcher> fails { LocalError } {
+priv struct MessagePattern {
+    matcher: regex.Matcher
+    final_lf: bool
+}
+
+// Python's terminal \Z is strict. Translate only an unescaped final
+// anchor. An even run of backslashes before Z spells a literal Z.
+priv fn strict_pattern_end(pattern: str) -> str {
+    let .Ok(prefix) = try pattern.strip_suffix(r"\Z") else { return pattern.clone() }
+    let escaped = false
+    for c in prefix.chars() { escaped = c == '\\' && !escaped }
+    if escaped { return pattern.clone() }
+    "$prefix\\z"
+}
+
+priv fn checked_pattern(filter: MessageFilter) -> Option<MessagePattern> fails { LocalError } {
     let .Some(pattern) = filter.text_pattern else { return .None }
     if filter.text is .Some(_) { fail .InvalidRequest }
     if pattern.len() > 4096 { fail .LimitExceeded }
-    let compiled = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true }) catch { _ => fail .InvalidRequest }
-    .Some(move compiled)
+    let source = strict_pattern_end(pattern)
+    let matcher = regex.Matcher.compile(source, regex.CompileOptions { ucp: true }) catch { _ => fail .InvalidRequest }
+    // A shorter input could make a strict end or a negative assertion
+    // succeed at a position where it failed in the actual message.
+    let final_lf = source.contains(r"$") && !source.contains(r"\z") && !source.contains("(?!")
+    .Some(MessagePattern { matcher: move matcher, final_lf })
+}
+
+priv fn pattern_search(pattern: MessagePattern, text: str) -> bool {
+    if regex.is_match(pattern.matcher, text) { return true }
+    if !pattern.final_lf || !text.ends_with("\n") { return false }
+    // '$' also matches immediately before one final LF. Use the same
+    // compiled matcher and a borrowed prefix, never trim the message.
+    let bytes: [u8] = text
+    regex.is_match_bytes(pattern.matcher, bytes[0..bytes.len() - 1])
 }
 
 priv fn check_filter(filter: MessageFilter) fails { LocalError } {
@@ -146,11 +174,11 @@ pub fn MessageFilter.matches(filter: MessageFilter, item: ClientItem) -> bool {
     matches_filter(filter, pattern, item)
 }
 
-priv fn matches_filter(filter: MessageFilter, pattern: Option<regex.Matcher>, item: ClientItem) -> bool {
+priv fn matches_filter(filter: MessageFilter, pattern: Option<MessagePattern>, item: ClientItem) -> bool {
     let .Some(content) = item.message_type else { return false }
     if filter.content_types is .Some(types) { if !types.contains(content) { return false } }
     if filter.text is .Some(_) && filter.text != item.message_text { return false }
-    if pattern is .Some(matcher) && !regex.is_match(matcher, item.message_text ?? "") { return false }
+    if pattern is .Some(matcher) && !pattern_search(matcher, item.message_text ?? "") { return false }
     let target = item.chat.target
     let kind = match target {
         .Direct(_) => ClientChatKind.Direct
@@ -186,6 +214,7 @@ priv fn eligible_handler(handler: Handler, command: Option<ParsedCommand>, comma
 /// Synchronous dispatch. The callback receives the complete event and an
 /// index for item calls. Failures are counted without retaining payloads.
 pub fn ClientDispatch.dispatch(mut client: ClientDispatch, engine: LocalEngine, event: ClientEvent, now_ms: u64, visit: (ClientEvent, DispatchCall) -> HandlerResult) -> DispatchReport fails { LocalError } {
+    manual_delivery(client)?
     check_delivery(client, engine, event.owner, now_ms)?
     if event.delivered || specialized_event(event.tag) || event.overlay is .Some(_) { fail .InvalidRequest }
     check_event_access(engine, event)?

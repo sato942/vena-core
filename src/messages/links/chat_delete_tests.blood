@@ -1,0 +1,126 @@
+namespace vena_core
+
+priv fn marked_card(entry: str, at: str = "2026-01-01T00:00:01Z") -> str {
+    marked_media(entry).replace("1970-01-01T00:00:01Z", at)
+}
+
+priv fn card_mark(entry: str) -> str { link_replacement(entry, marked_card(entry)) }
+
+priv fn address_entry() -> str { shared_entry(10, shared_address(), SHARED_OWNER) }
+
+priv fn reacted_card_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = chat_quote_setup(mut e)?
+    let a = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(a, 10, .Heart, true)?
+    let result = reaction_response(address_entry(), "❤", true, reaction_count("❤", true, 1))
+    assert e.apply_reaction(a, p, result)? is .Applied { .. }
+    let reply = e.prepare_reply(chat, 10, "reply")?
+    assert e.apply_text(reply, item_batch(reply_entry(8, "reply", address_quote())))? == .Accepted([8])
+    chat
+}
+
+test "a direct card can be marked and removed without changing the quoted snapshot or losing local reactions" {
+    let e = LocalEngine.new()
+    let chat = reacted_card_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let original = e.item(chat, 10)?
+    let saved = e.item(chat, 8)?
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    assert (try e.prepare_delete(chat, [10], .History, 0)) is .Err(.Unsupported)
+    assert (try e.prepare_delete(chat, [10], .Broadcast, 0)) is .Err(.Unauthorized)
+    let p = e.prepare_delete(chat, [10], .InternalMark, 0)?
+    assert p.command(e, 0)? == "/_delete item @42 10 internalMark"
+    let parsed = raw.prepare_delete(e, chat, p.command(e, 0)?, 0)?
+    let entry = address_entry()
+    let frame = deletion_response(card_mark(entry))
+    let at: i64 = 1767225601000000
+    assert e.apply_delete(parsed, frame)? == .Applied([.Marked { item_id: 10, deleted_at: at }])
+    assert e.apply_delete(p, frame)? is .Replay { .. }
+    let row = e.item(chat, 10)?
+    assert row.deleted_at == .Some(at) && row.unread && !row.editable && row.reaction_revision == 1
+    assert row.reactions == original.reactions && row.chat_link is .Some(card) && card.matches_link("private-address")
+    assert e.item(chat, 8)? == saved && e.resolve_direct_quote(chat, 8)? is .None
+    let a = ReactionAccess { chat, enabled: true }
+    assert (try e.prepare_reaction(a, 10, .Heart, false)) is .Err(.InvalidItem)
+    assert (try e.prepare_reply(chat, 10, "new")) is .Err(.InvalidItem)
+    assert (try e.review_received_delete(r, chat, 10, 0)) is .Err(.Unauthorized)
+    let event = e.decode_event(r, item_batch(entry))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [10]
+    assert e.item(chat, 10)? == row
+    let remove = raw.prepare_delete(e, chat, "/_delete item @42 10 internal", 0)?
+    let done = deletion_response(remove_entry(marked_card(entry)))
+    assert (try e.apply_delete(remove, deletion_response(remove_entry(entry)))) is .Err(.InvalidItem)
+    assert e.apply_delete(remove, done)? == .Applied([.Removed(10)])
+    assert e.apply_delete(remove, done)? is .Replay { .. }
+    let reused = e.decode_event(r, item_batch(entry.replace("itemId\":10", "itemId\":12")))?
+    assert (try e.record_direct_messages(chat, reused, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.item(chat, 8)? == saved && e.resolve_direct_quote(chat, 8)? is .None
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct card deletion validates both echoes and does not partly apply a rejected mixed result" {
+    let e = LocalEngine.new()
+    let chat = reacted_card_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = address_entry()
+    let old = with_counts(entry, reaction_count("❤", true, 1))
+    let p = e.prepare_delete(chat, [8, 10], .InternalMark, 0)?
+    let peer = e.review_received_delete(r, chat, 10, 0)?
+    let one = card_mark(reply_entry(8, "reply", address_quote()))
+    let prior = e.state.clone()
+    for bad in [old.replace("Dana Lee", "Dana"), old.replace("opaque-owner", "other"),
+        old.replace("private-address", "other"), old.replace("business\":true", "business\":false"),
+        old.replace("opaque-signature", "other"), old.replace("opaque-binding", "other"),
+        old.replace("proof-header", "other"), old.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        old.replace("fake-10", "new"), old.replace("display\"", "other\""), old.replace("rcvNew", "rcvRead"),
+        old.replace("contactId\":42", "contactId\":43"), old.replace("mentions\":", "file\":{},\"mentions\":"),
+        with_counts(entry, reaction_count("❤", false, 1)), entry] {
+        assert bad != old
+        for pair in [link_replacement(old, marked_card(bad)), link_replacement(bad, marked_card(old))] {
+            assert (try e.apply_delete(p, deletion_response("$one,$pair"))) is .Err(_)
+            assert (try e.apply_received_delete(peer, 0, peer_delete(pair))) is .Err(_)
+            assert e.state == prior
+        }
+    }
+    let partial = deletion_response(card_mark(old))
+    assert e.apply_delete(p, partial)? == .Partial {
+        changes: [.Marked { item_id: 10, deleted_at: 1767225601000000 }], missing: [8]
+    }
+    assert e.apply_delete(p, partial)? is .Replay { .. }
+    assert e.item(chat, 8)?.deleted_at is .None && e.item(chat, 10)?.reactions.len() == 1
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a received card rejects late broker marks, replaced history and altered contacts" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let stale = e.review_received_delete(r, chat, 10, 0)?
+    let local = e.prepare_delete(chat, [10], .Internal, 0)?
+    let entry = address_entry()
+    e.delete_item(chat, 10)?
+    record_quoted_source(mut e, chat, r, shared_address(), SHARED_OWNER)?
+    assert (try local.command(e, 0)) is .Err(.StaleSession)
+    assert (try e.apply_delete(local, deletion_response(remove_entry(entry)))) is .Err(.StaleSession)
+    assert (try e.apply_received_delete(stale, 0, peer_delete(remove_entry(entry)))) is .Err(.StaleSession)
+    let card = delete_preferences(true)
+    record_initial(mut e, chat, direct_info_frame(card))?
+    let review = e.review_received_delete(r, chat, 10, 0)?
+    let full = entry.replace(r#"{"contactId":42}"#, card)
+    let after = marked_card(full, "2026-01-04T06:00:00Z")
+    let before = marked_card(full, "2026-01-04T05:59:59.999999Z")
+    let observed = peer_delete(link_replacement(full, before))
+    let prior = e.state.clone()
+    assert (try e.apply_received_delete(review, 0, peer_delete(remove_entry(full)))) is .Err(.Unauthorized)
+    assert (try e.apply_received_delete(review, 0, peer_delete(link_replacement(full, after)))) is .Err(.Unauthorized)
+    assert (try e.apply_received_delete(review, 0, observed.replace("connId\":11", "connId\":12"))) is .Err(.StaleSession)
+    assert (try e.apply_received_delete(review, 0, observed.replace("byUser\":false", "byUser\":true"))) is .Err(.InvalidItem)
+    assert e.state == prior
+    assert e.apply_received_delete(review, 0, observed)? is .Applied(_)
+    assert e.apply_received_delete(review, 0, observed)? is .Replay { .. }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

@@ -1,0 +1,177 @@
+namespace vena_core
+
+priv fn reviewed_share(e: LocalEngine, r: Receiver, source: ChatShareSource, reply: str)
+    -> PreparedChatShare fails { LocalError } {
+    let request = e.prepare_chat_share(r, source, text_chat(r.session), FILE_LIMIT)?
+    let .Success(share) = e.decode_chat_share(request, reply)? else { fail LocalError.InvalidItem }
+    share
+}
+
+priv fn sent_share_entry(id: i64, token: str, body: str) -> str {
+    let original = "{\"type\":\"text\",\"text\":\"$token\"}"
+    text_entry(id, token).replace(original, body)
+        .replace("\"itemEdited\":", "\"editable\":true,\"itemSharedMsgId\":\"share-$id\",\"itemEdited\":")
+}
+
+priv fn share_receipt(id: i64, token: str, body: str) -> str {
+    missing_card(item_batch(timed_entry(sent_share_entry(id, token, body))))
+}
+
+test "typed and raw direct shares keep the reviewed body, timer and link filter independent" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let local = e.local_commands(r)?
+    let address = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let public = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let id: i64 = 7
+    for share in [address, public] {
+        id += 1
+        let before = e.state.clone()
+        let body = share.content(e, chat)?
+        let token = if id == 8 { "sample-short" } else { "demo-channel-link" }
+        let command = "/_send @42 json [{\"msgContent\": $body, \"mentions\": {}}]"
+        let pending = e.prepare_share_send(chat, share)?
+        assert pending.command(e)? == command
+        let raw = local.review_share_send(e, chat, share, command)?
+        assert raw.command(e)? == command && e.state == before
+        let frame = share_receipt(id, token, body)
+        if id == 9 { frame = frame.replace("hasLink\":false", "hasLink\":true") }
+        assert e.apply_share_send(pending, frame)? == .Accepted([id])
+        let row = e.item(chat, id)?
+        assert row.direction == .DirectSent && row.viewed && !row.unread && row.editable && row.edit_revision == 0
+        assert row.shared_msg_id == .Some("share-$id") && row.text == token && row.has_link == (id == 9)
+        assert row.link_preview is .None && row.quote is .None && row.received_quote is .None
+        let .Some(observed) = row.chat_link else { fail LocalError.InvalidItem }
+        assert observed.matches_link(token) && observed.same_profile(share.link(e)?)
+        assert observed.unverified_owner == share.link(e)?.unverified_owner
+        assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+        assert (try e.prepare_edit(chat, id, "rewrite")) is .Err(.Unsupported)
+        let reordered = frame.replace("\"type\": \"chat\", \"text\": \"$token\"", "\"text\":\"$token\",\"type\":\"chat\"")
+        assert frame != reordered && e.apply_share_send(raw, reordered)? == .Replay([id])
+        assert e.next_direct_expiry(chat)? == .Some(1767225630000000) && e.file_jobs(chat)?.is_empty()
+    }
+    let page = read_page(chat, .Last(10))
+    page.content = .Some(.Chat)
+    assert ids(e.history(page)?) == [8, 9]
+    page.content = .Some(.Link)
+    assert ids(e.history(page)?) == [9]
+    let state = std.json.encode(e.state)
+    for secret in ["demo-binding", "demo-signature", "demo-creator", "sample-proof", PUBLIC_ID_A] {
+        assert !state.contains(secret)
+    }
+    validate_state(e.state)?
+}
+
+test "raw send cannot create its own share or change the single direct command" {
+    let e = LocalEngine.new()
+    let room = share_setup(mut e, channel_info("owner")?)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let local = e.local_commands(r)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply())?
+    let command = e.prepare_share_send(chat, share)?.command(e)?
+    let access = AttachmentAccess { chat, allowed: true, revision: 1 }
+    let before = e.state.clone()
+    assert (try local.prepare_messages(e, access, command, [], FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try local.execute(mut e, command)) is .Err(.Unsupported)
+    for dest in [room, LocalChat { session: room.session, target: .Direct(43) }] {
+        assert (try e.prepare_share_send(dest, share)) is .Err(.Unauthorized)
+        assert (try local.review_share_send(e, dest, share, command)) is .Err(.Unauthorized)
+    }
+    for bad in [command.replace("@42", "@43"), command.replace("@42", "#42"), command.replace(" json", " live=on json"),
+        command.replace(" json", " sign=on json"), command.replace(" json", " ttl=30 json"), command.replace("sample-short", "other"),
+        command.replace("mentions\": {}", "mentions\": {\"a\": 4}"), command.replace("msgContent\":", "quotedItemId\": 7, \"msgContent\":"),
+        command.replace("}]", "}, {}]"), command.replace("msgContent\":", "fileSource\": {}, \"msgContent\":"),
+        command.replace("first", "other"), command.replace("json [", "json  ["), "$command\n"] {
+        assert bad != command && (try local.review_share_send(e, chat, share, bad)) is .Err(.InvalidRequest)
+    }
+    assert before == e.state
+}
+
+test "share refusals, empty responses and mismatched users or destinations never install a row" {
+    let e = LocalEngine.new()
+    let room = share_setup(mut e, channel_info("owner")?)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let pending = e.prepare_share_send(chat, share)?
+    let entry = timed_entry(sent_share_entry(8, "sample-short", share.content(e, chat)?))
+    let frame = missing_card(item_batch(entry))
+    let before = e.state.clone()
+    assert e.apply_share_send(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.apply_share_send(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let refusal = profile_frame("chatCmdError", SIMPLE_PROFILE, r#","chatError":{"type":"errorStore","storeError":{"type":"other"}}"#)
+    assert e.apply_share_send(pending, refusal)? is .CommandError(.Store)
+    assert e.apply_share_send(pending, missing_card(item_batch("")))? == .Incomplete { requested: 1, returned: 0 }
+    let partial = frame.replace(metadata_direct(30, ""), r#"{"contactId":42}"#)
+    for bad in [partial, item_batch(entry), missing_card(item_batch("$entry,$entry")), address_reply(),
+        refusal.replace("profileId\":37", "profileId\":99"), frame.replace("activeUser\":true", "activeUser\":false"),
+        frame.replace("userId\":7", "userId\":8"), frame.replace("agentUserId\":17", "agentUserId\":18"),
+        frame.replace("profileId\":37", "profileId\":99"), frame.replace("userContactId\":27", "userContactId\":28"),
+        frame.replace("contactId\":42", "contactId\":43"), frame.replace("connId\":11", "connId\":12"),
+        frame.replace("profileId\":5", "profileId\":6"), frame.replace("chatDeleted\":false", "chatDeleted\":true"),
+        frame.replace(metadata_direct(30, ""), metadata_direct(60, "")), frame.replace("result\":", "error\":{},\"result\":"),
+        frame.replace("chatItems\":", "chatError\":{},\"chatItems\":"), frame.replace("chatInfo\":", "extra\":{},\"chatInfo\":")] {
+        assert bad != frame && bad != refusal && (try e.apply_share_send(pending, bad)) is .Err(_)
+    }
+    assert e.state == before
+}
+
+test "share receipts compare every supplied field and reject file, quote, status and timer changes" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let pending = e.prepare_share_send(chat, share)?
+    let token = "demo-channel-link"
+    let body = share.content(e, chat)?
+    let entry = sent_share_entry(8, token, body)
+    let frame = share_receipt(8, token, body)
+    let prior = e.state.clone()
+    for bad in [frame.replace("demo-creator", "other"), frame.replace("demo-binding", "other"),
+        frame.replace("demo-signature", "changed"), frame.replace("ownerSig\": {", "signature\": {"),
+        frame.replace(PUBLIC_ID_A, PUBLIC_ID_B), frame.replace(token, "replacement"), frame.replace("Room", "Other"),
+        frame.replace("sample-proof", "replacement"), frame.replace("allowEmbedding\": false", "allowEmbedding\": true"),
+        frame.replace("text\": \"demo-channel-link", "text\": \"different"), frame.replace("itemText\":\"demo-", "itemText\":\"other-"),
+        frame.replace("itemSharedMsgId", "missing"), frame.replace("share-8", " "), frame.replace("share-8", ""),
+        frame.replace("sndNew", "sndSent"), frame.replace("directSnd", "directRcv"), frame.replace("sndMsgContent", "rcvMsgContent"),
+        frame.replace("itemEdited\":false", "itemEdited\":true"), frame.replace("itemEdited\":", "itemLive\":true,\"itemEdited\":"),
+        frame.replace("mentions\":{}", "mentions\":{\"x\":12}"), frame.replace("mentions\":", "file\":{},\"mentions\":"),
+        frame.replace("mentions\":", "quotedItem\":{},\"mentions\":"), frame.replace("deleteAt", "missing"),
+        frame.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":29"), missing_card(item_batch(entry))] {
+        assert bad != frame && (try e.apply_share_send(pending, bad)) is .Err(_)
+    }
+    assert e.state == prior && e.apply_share_send(pending, frame)? == .Accepted([8])
+}
+
+test "share replay rejects conflicting item and shared identities before and after timer expiry" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply())?
+    let pending = e.prepare_share_send(chat, share)?
+    let frame = share_receipt(8, "sample-short", share.content(e, chat)?)
+    let other = frame.replace("itemId\":8", "itemId\":9")
+    assert e.apply_share_send(pending, frame)? == .Accepted([8])
+    assert e.apply_share_send(pending, frame)? == .Replay([8])
+    for conflict in [other.clone(), frame.replace("share-8", "share-9"), frame.replace("00:00:30Z", "00:00:31Z"),
+        frame.replace("hasLink\":false", "hasLink\":true"), frame.replace("editable\":true", "editable\":false")] {
+        assert (try e.apply_share_send(pending, conflict)) is .Err(.AlreadyExists)
+    }
+    let forgotten = e.clone()
+    forgotten.delete_item(chat, 8)?
+    assert (try forgotten.apply_share_send(pending, frame)) is .Err(.StaleSession)
+    let due: i64 = 1767225630000000
+    assert e.expire_direct(chat, due - 1)?.is_empty() && e.expire_direct(chat, due)? == [8]
+    let fresh = e.prepare_share_send(chat, share)?
+    assert (try e.apply_share_send(pending, frame)) is .Err(.AlreadyExists)
+    assert (try e.apply_share_send(fresh, other)) is .Err(.AlreadyExists)
+    assert e.next_direct_expiry(chat)? is .None
+    assert e.apply_share_send(fresh, other.replace("share-8", "share-9"))? == .Accepted([9])
+}

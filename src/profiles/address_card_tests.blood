@@ -1,0 +1,152 @@
+namespace vena_core
+
+test "address, bot and raw reviews agree on the complete card and keep the proposed and saved replies separate" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    assert (try e.address_reply_card(s, FILE_LIMIT)) is .Err(.Unavailable)
+    default_address(mut e, s)?
+    assert e.address_reply_card(s, FILE_LIMIT)? is .None
+    let read = e.prepare_profile(s, .ShowAddress)?
+    assert (try read.reply_card(e, FILE_LIMIT)) is .Err(.InvalidRequest)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for message in [public_welcome("channel"), public_welcome("group"), reply_card(shared_address(), SHARED_OWNER),
+        claimed_invite(), reply_card(SHARED_ROOM), WELCOME_CHAT] {
+        let options = reply_options(message)
+        let original = e.address_reply_card(s, FILE_LIMIT)?
+        let .Some(next) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+        let typed = e.prepare_profile(s, reply_action(message))?
+        let line = next.command(e)?
+        assert line == typed.command(e)? && line.starts_with("/_address_settings 7 ")
+        let parsed = raw.prepare_address_settings(e, s, .None, line)?
+        let reviewed = raw.review_profile_command(e, s, reply_action(message), line)?
+        let .Some(card) = parsed.reply_card(e, FILE_LIMIT)? else { fail LocalError.InvalidItem }
+        assert typed.reply_card(e, FILE_LIMIT)? == .Some(card.clone())
+        assert next.reply_card(e, FILE_LIMIT)? == reviewed.reply_card(e, FILE_LIMIT)?
+        assert e.address_reply_card(s, FILE_LIMIT)? == original && original != .Some(card.clone())
+        let ack = reply_ack(message)
+        assert e.apply_profile(parsed, ack)? == .Applied(.None)
+        assert (try reviewed.reply_card(e, FILE_LIMIT)) is .Err(.StaleSession)
+        let saved = e.state.clone()
+        assert e.apply_profile(next, ack)? == .Replay(.None)
+        assert e.address_reply_card(s, FILE_LIMIT)? == .Some(card.clone())
+        assert e.next_bot_setup(s, options)? is .None && saved == e.state
+        let .Available(address) = profile_data(e, s)?.address else { fail LocalError.InvalidItem }
+        assert equal_settings(address.settings, reply_settings(message))? && address.link.short == .Some("sample-short")
+    }
+    let no_card = e.prepare_profile(s, reply_action(WELCOME_LINK))?
+    assert no_card.reply_card(e, FILE_LIMIT)? is .None
+    assert e.apply_profile(no_card, reply_ack(WELCOME_LINK))? == .Applied(.None)
+    assert e.address_reply_card(s, FILE_LIMIT)? is .None && e.state.chats.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "address settings and reads reject changed public cards, misplaced relay lists and replacement identities" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let message = public_welcome("channel")
+    let read = e.prepare_profile(s, .ShowAddress)?
+    let p = e.prepare_profile(s, reply_action(message))?
+    let before = e.state.clone()
+    let ack = reply_ack(message)
+    for changed in changed_public_cards(message) {
+        assert (try e.apply_profile(p, reply_ack(changed))) is .Err(.InvalidItem)
+    }
+    for malformed in malformed_public_cards(message) {
+        assert (try e.next_bot_setup(s, reply_options(malformed))) is .Err(_)
+        assert (try e.prepare_profile(s, reply_action(malformed))) is .Err(_)
+        let observed = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(malformed))
+        assert (try e.apply_profile(read, observed)) is .Err(_)
+        assert (try e.apply_profile(p, reply_ack(malformed))) is .Err(_)
+    }
+    for forged in [ack.replace("profileId\":37", "profileId\":38"), ack.replace("userContactId\":27", "userContactId\":28"),
+        ack.replace("agentUserId\":17", "agentUserId\":18"), ack.replace("userId\":7", "userId\":9"),
+        ack.replace("activeUser\":true", "activeUser\":false"), ack.replace("userContactLinkId\":12", "userContactLinkId\":13"),
+        ack.replace("addressSettings\":", "groupRelays\":$LINK_RELAYS,\"addressSettings\":"),
+        ack.replace("autoReply\":", "groupRelays\":$LINK_RELAYS,\"autoReply\":"),
+        ack.replace("connShortLink\":", "groupSLinkInfo_\":{},\"connShortLink\":")] {
+        assert forged != ack && (try e.apply_profile(p, forged)) is .Err(_)
+    }
+    assert e.state == before
+    let reordered = ack.replace(r#""domainWebPage":true,"allowEmbedding":false"#,
+        r#""allowEmbedding":false,"domainWebPage":true"#)
+    assert ack != reordered && e.apply_profile(p, reordered)? == .Applied(.None)
+    assert e.apply_profile(p, ack)? == .Replay(.None)
+    assert e.next_bot_setup(s, reply_options(message))? is .None
+    let observed = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(message))
+    assert e.apply_profile(e.prepare_profile(s, .ShowAddress)?, observed)? == .Unchanged(.None)
+    validate_state(e.state)?
+}
+
+test "bound owners, preview limits and read revisions protect the address reply at every review" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let msg = claimed_invite()
+    let typed = e.prepare_profile(s, reply_action(msg, .Some(true)))?
+    let line = typed.command(e)?
+    let p = raw.prepare_address_settings(e, s, .Some(true), line)?
+    let other = LocalEngine.new()
+    let bare = client_fixture(mut other)?
+    let address = BotAddress.Available { full: "demo", short: .Some("short"), settings: DEFAULT_SETTINGS }
+    assert (try other.bot_action(bare, reply_options(msg), address, SIMPLE_PROFILE)) is .Err(.InvalidProfile)
+    let tiny = AttachmentLimits { max_bytes: 1, max_preview_bytes: 1 }
+    assert (try p.reply_card(e, tiny)) is .Err(.LimitExceeded)
+    let old = e.state.clone()
+    for field in ["Dana", "demo-header", "demo-presentation", "supporter", "2027", "Ω", "dana.invalid", "private-invite",
+        "proof-header", "proof-signature", "opaque-signature", "opaque-owner", PREVIEW] {
+        let bad = msg.replace(field, "changed")
+        assert msg != bad && (try e.apply_profile(p, reply_ack(bad))) is .Err(_)
+    }
+    assert old == e.state
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert (try p.reply_card(e, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    let wanted = typed.reply_card(e, FILE_LIMIT)?
+    assert wanted is .Some(card) && card.kind == .Invitation
+    assert e.apply_profile(typed, reply_ack(msg))? == .Applied(.None)
+    assert e.address_reply_card(s, FILE_LIMIT)? == wanted
+    assert (try e.address_reply_card(s, tiny)) is .Err(.LimitExceeded)
+    let fake = HistorySession { user_id: s.user_id, generation: s.generation + 1 }
+    assert (try e.address_reply_card(fake, FILE_LIMIT)) is .Err(.StaleSession)
+    let fresh = e.prepare_profile(s, reply_action(public_welcome("group")))?
+    let refresh = e.prepare_profile(s, .ShowAddress)?
+    assert e.apply_profile(refresh, address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))? == .Applied(.None)
+    assert (try fresh.reply_card(e, FILE_LIMIT)) is .Err(.StaleSession)
+    assert (try e.apply_profile(fresh, reply_ack(public_welcome("group")))) is .Err(.StaleSession)
+    e.end_receive(next)?
+    validate_state(e.state)?
+}
+
+test "a nested public profile uses the same compact group size boundary for a plan, a reply and a read" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let plan = e.prepare_connection_plan(s, "short", .Unknown)?
+    let base = link_group_profile("channel", ",\"description\":\"\"", "")
+    let pad = std.text.repeat("a", GROUP_INFO_LIMIT - GROUP_INFO_OVERHEAD.len() - base.len())
+    let full = base.replace("description\":\"\"", "description\":\"$pad\"")
+    let link = "{\"type\":\"group\",\"connLink\":\"short\",\"groupProfile\":$full}"
+    let message = reply_card(link)
+    let too_big = message.replace(pad, "a$pad")
+    let observed = e.prepare_profile(s, .ShowAddress)?
+    let before = e.state.clone()
+    assert (try e.prepare_link_chat(plan, card_plan(too_big), .None)) is .Err(.LimitExceeded)
+    assert (try e.prepare_profile(s, reply_action(too_big))) is .Err(.LimitExceeded)
+    let bad = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(too_big))
+    assert (try e.apply_profile(observed, bad)) is .Err(.LimitExceeded)
+    assert before == e.state
+    let p = e.prepare_link_chat(plan, card_plan(message), .None)?
+    assert e.decode_prepared_chat(p, card_page(message))? is .Success(_)
+    let card = p.welcome_card(e, FILE_LIMIT)?
+    let typed = e.prepare_profile(s, reply_action(message))?
+    assert typed.reply_card(e, FILE_LIMIT)? == card
+    let exact = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(message))
+    assert e.apply_profile(observed, exact)? == .Applied(.None)
+    assert e.address_reply_card(s, FILE_LIMIT)? == card
+    validate_state(e.state)?
+}

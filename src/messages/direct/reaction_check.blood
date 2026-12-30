@@ -1,0 +1,141 @@
+namespace vena_core
+
+/// Check delayed contact reactions against one independent current item.
+/// Bind the named actions and contact to the review, including the exact
+/// history when the caller opts in to checking earlier bodies.
+pub struct PendingReceivedReactionCheck {
+    priv change: ReceivedReaction
+    priv actions: Vec<PeerReactionChange>
+    priv contact: Option<EditContact>
+    priv scope: ReactionBodyScope
+    priv versions: Vec<LocalTextVersion>
+    priv forward: Option<PendingForwardInfo>
+}
+
+@derive(Eq)
+pub enum ReactionCheckResult {
+    Updated { item: LocalItem }
+    Confirmed { item: LocalItem }
+    NotCurrent { item: LocalItem }
+}
+
+priv fn reaction_read(engine: LocalEngine, change: ReceivedReaction, now_us: i64, forward: Option<PendingForwardInfo>)
+    -> (PendingItemInfo, u64, u64) fails { LocalError } {
+    let chat = change.review.chat
+    let row = change.review.original
+    partial_lease(engine, change.receiver, chat)?
+    if change.history_revision != history_change(engine, chat) { fail .StaleSession }
+    reaction_time(row, .Some(now_us))?
+    let (i, j) = check_reaction_review(engine, change.review, false, true)?
+    let stored = engine.state.chats[i]
+    if stored.rows[j] != row { fail .InvalidItem }
+    if forward is .Some(pair) {
+        check_forward_info(engine, pair, now_us)?
+        if pair.original.item.chat.target is .Direct(_) {
+            let source = engine.state.chats[locate_chat(engine, pair.original.item.chat)?]
+            check_direct_shared(source, pair.original.item.reviewed)?
+            if source.metadata is .Some(data) {
+                let .Direct(peer) = data.subject else { fail .Unauthorized }
+                if peer.status != .Active || peer.chat_deleted { fail .Unavailable }
+            }
+        }
+        if pair.copy.item.chat != chat || pair.copy.item.reviewed != row || pair.copy.job != change.review.file {
+            fail .StaleSession
+        }
+        return (pair.copy.item.clone(), i, j)
+    }
+    // The independent read must still describe the current phase and body,
+    // even when the reaction came from a known earlier draft.
+    if row.forwarded is .Some(_) { fail .Unsupported }
+    let read = engine.prepare_item_info(chat, row.item_id)?
+    if read.file != change.review.file { fail .InvalidItem }
+    (read, i, j)
+}
+
+pub fn LocalEngine.prepare_received_reaction_check(engine: LocalEngine, change: ReceivedReaction, now_us: i64,
+    envelope: str) -> PendingReceivedReactionCheck fails { LocalError } {
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    engine.prepare_received_reaction_batch(change, now_us, [envelope.clone()])?
+}
+
+pub fn LocalCommands.prepare_received_reaction_check(commands: LocalCommands, engine: LocalEngine,
+    change: ReceivedReaction, now_us: i64, envelope: str, text: str) -> PendingReceivedReactionCheck fails { LocalError } {
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    commands.prepare_received_reaction_batch(engine, change, now_us, [envelope.clone()], text)?
+}
+
+pub fn PendingReceivedReactionCheck.command_at(pending: PendingReceivedReactionCheck, engine: LocalEngine,
+    now_us: i64) -> str fails { LocalError } {
+    let (read, _, _) = current_reaction_read(engine, pending, now_us)?
+    read.command(engine)?
+}
+
+pub fn LocalEngine.record_received_reaction_check(mut engine: LocalEngine, pending: PendingReceivedReactionCheck,
+    now_us: i64, envelope: str) -> ConnectionResult<ReactionCheckResult> fails { LocalError } {
+    let (read, i, j) = current_reaction_read(engine, pending, now_us)?
+    let chat = read.chat
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, chat.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    metadata_user(engine, chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    only_fields(entry, ["chatInfo", "chatItem"])?
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    let origin: Option<PendingItemInfo> = if pending.forward is .Some(pair) {
+        only_fields(info, ["itemVersions", "fileXftpServers", "forwardedFromChatItem"])?
+        .Some(pair.original.item.clone())
+    } else {
+        only_fields(info, ["itemVersions", "fileXftpServers"])?
+        .None
+    }
+    if supplied_direct_contact(engine, chat, entry)? is .Some(contact) {
+        check_reaction_permission(engine, chat, contact, false)?
+    }
+    let _ = direct_contact_identity(engine, chat, entry, pending.contact)?
+    let item = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    if item.chat != chat || (item.item.direction == .DirectReceived && read.reviewed.unread != (item.item.status == "rcvNew")) {
+        fail .InvalidItem
+    }
+    let counts = reaction_counts(item.item.record)?
+    let changed = counts != read.reviewed.reactions
+    if changed {
+        let delta = checked_peer_delta(read.reviewed.reactions, counts, pending.actions)?
+        read.reviewed.reactions = counts
+        read.reviewed.reaction_revision += 1
+        if delta.len() == 1 {
+            read.reviewed.last_reaction_at = .Some(delta[0].sent_at)
+            read.reviewed.reaction_batch = []
+        } else {
+            read.reviewed.last_reaction_at = .None
+            read.reviewed.reaction_batch = delta
+        }
+    }
+    // Compare the complete proposed row and its version history before the
+    // only write. The read cannot add version stamps or change a transfer.
+    let _ = item_info_body(engine, read, result, entry, item, origin, pending.scope != .Current || origin is .Some(_))?
+    let row = read.reviewed
+    if changed {
+        validate_local_item(chat.target, row)?
+        engine.state.chats[i].rows[j] = row.clone()
+        return .Success(.Updated(row.clone()))
+    }
+    for action in pending.actions {
+        if peer_reacted(row.reactions, action.reaction) != action.add {
+            return .Success(.NotCurrent(row.clone()))
+        }
+    }
+    .Success(.Confirmed(row.clone()))
+}
+
+pub fn LocalStore.record_received_reaction_check(mut store: LocalStore, pending: PendingReceivedReactionCheck,
+    now_us: i64, envelope: str) -> ConnectionResult<ReactionCheckResult> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_received_reaction_check(pending, now_us, envelope) }?
+}

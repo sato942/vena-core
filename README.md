@@ -8,7 +8,7 @@ An independent SimpleX Chat client SDK written in [Blood](https://github.com/ano
 
 ## Build and test
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native toolchain with Clang. Then clone the repository and run the offline suite.
+Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and a native toolchain with Clang. Then clone the repository and run the offline suite.
 
 ```text
 git clone https://github.com/sato942/vena-core.git
@@ -24,23 +24,23 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**51% overall · 42 of 83 milestones verified** · 30 December 2026
+**59% overall · 49 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
 | [1. Offline history](PROGRESS.md#1-offline-history) | 4/6 | 67% |
 | [2. Blood dependencies](PROGRESS.md#2-blood-dependencies) | 4/6 | 67% |
-| [3. Local engine and recovery](PROGRESS.md#3-local-engine-and-recovery) | 5/8 | 63% |
+| [3. Local engine and recovery](PROGRESS.md#3-local-engine-and-recovery) | 7/8 | 88% |
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
-| [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 7/11 | 64% |
-| [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 4/9 | 44% |
-| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 6/11 | 55% |
+| [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 8/11 | 73% |
+| [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 5/9 | 56% |
+| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 7/11 | 64% |
 | [8. Files and media](PROGRESS.md#8-files-and-media) | 4/9 | 44% |
-| [9. Raw operations, remote control and platforms](PROGRESS.md#9-raw-operations-remote-control-and-platforms) | 3/8 | 38% |
+| [9. Raw operations, remote control and platforms](PROGRESS.md#9-raw-operations-remote-control-and-platforms) | 5/8 | 63% |
 | [10. Release assessment](PROGRESS.md#10-release-assessment) | 3/8 | 38% |
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-**Next up** · [Forward rich links from ordinary groups into direct chats](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Reconcile group invitations with missing replies](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

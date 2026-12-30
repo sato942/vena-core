@@ -1,0 +1,227 @@
+namespace vena_core
+
+priv fn user_change_pair(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let _ = e.create_profile(9)?
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    s
+}
+
+priv fn current_change(store: LocalStore) -> UserChangeReview fails { LocalError } {
+    let .Some(review) = store.pending_user_change()? else { fail LocalError.UnknownItem }
+    review
+}
+
+test "ordinary removal can leave multiple hidden identities without authorizing any one of them" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(11)?
+    let _ = user_change_pair(mut e)?
+    let current = roster_entry(demo_user(7, true, 4), 0)
+    let one = roster_entry(hidden_demo_user(9, false, 2), 9)
+    let two = roster_entry(hidden_demo_user(11, false, 1), 3)
+    let .Listed(users) = e.decode_users(e.prepare_user_read()?, roster_result("$one,$two,$current"))?
+        else { fail LocalError.InvalidProfile }
+    let request = e.prepare_user_removal(users, 7, REMOVE_LOCAL)?
+    let .Verify(receipt) = e.decode_user_removal(request, USER_REMOVED_OK)? else { fail LocalError.InvalidProfile }
+    let before = e.state.clone()
+    let visible = roster_entry(demo_user(9, false, 2), 9)
+    assert (try e.apply_user_removal(receipt, roster_result("$two,$visible"))) is .Err(.InvalidProfile)
+    assert e.state == before
+    let list = roster_result("$two,$one")
+    assert e.apply_user_removal(receipt, list)? is .None
+    assert (try e.activate(11)) is .Err(.Unauthorized)
+    let .Listed(remaining) = e.decode_users(e.prepare_user_read()?, list)? else { fail LocalError.InvalidProfile }
+    assert remaining.entries(e)? == [.Hidden(11), .Hidden(9)]
+    let candidate = e.prepare_activation(remaining, 9)?
+    assert (try candidate.command(e, .None)) is .Err(.Unauthorized)
+    assert (try e.apply_activation(candidate, active_result(demo_user(9, true, 3)))) is .Err(.InvalidProfile)
+    let _ = e.apply_activation(candidate, active_result(hidden_demo_user(9, true, 3)))?
+    assert e.state.dormant.len() == 1 && (try e.activate(11)) is .Err(.Unauthorized)
+    assert !std.json.encode(e.state).contains("fixture")
+    validate_state(e.state)?
+}
+
+test "uncertain first use requires an explicit decision and matching absence on both reads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-first-review-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 610, key, .Create)?
+        defer LocalStore.release(move store)
+        let request = store.engine.prepare_user_creation(empty_users(store.engine)?, .None)?
+        let _ = store.stage_user_creation(request)?
+        let review = current_change(store)?
+        let empty = roster_result("")
+        assert (try store.resolve_user_change(review, .ConfirmChange, NO_ACTIVE_USER, empty)) is .Err(_)
+        for bad in [USER_REMOVED_OK, MUTATION_COMMAND_ERROR, MUTATION_API_ERROR] {
+            assert (try store.resolve_user_change(review, .ConfirmUnchanged, bad, empty)) is .Err(_)
+        }
+        assert store.pending_user_change()? is .Some(_)
+        assert store.resolve_user_change(review, .ConfirmUnchanged, NO_ACTIVE_USER, empty)? is .None
+        assert store.pending_user_change()? is .None && store.engine.state.users.is_empty()
+        assert (try store.stage_user_creation(request)) is .Err(.StaleSession)
+        let next = store.engine.prepare_user_creation(empty_users(store.engine)?, .None)?
+        let _ = store.stage_user_creation(next)?
+        let user = created_user(7, "fresh", 1)
+        let result = store.resolve_user_change(current_change(store)?, .ConfirmChange, active_result(user),
+            roster_result(roster_entry(user, 0)))?
+        assert result is .Some(HistorySession { user_id: 7, .. })
+    }
+}
+
+test "user change recovery checks rich creation against both fresh reads and invalidates the old review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-user-change-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let initial = LocalStore.open(dir, 602, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move initial)
+            let request = initial.engine.prepare_user_creation(empty_users(initial.engine)?, .Some(rich_new_user()))?
+            let command = request.command(initial.engine)?
+            assert initial.stage_user_creation(request)? == command
+            assert (try initial.stage_user_creation(request)) is .Err(.PendingWork)
+            assert (try initial.transaction { mut e => try e.create_profile(7) }) is .Err(.PendingWork)
+            current_change(initial)?
+        }
+        close_clean(move initial)?
+        let reopened = LocalStore.open(dir, 602, key, .Existing)?
+        let fresh = {
+            errdefer LocalStore.release(move reopened)
+            let review = current_change(reopened)?
+            assert review.kind() == .Create && review.target() is .None
+            assert (try old.commands(reopened)) is .Err(.StaleSession)
+            let (one, all) = review.commands(reopened)?
+            assert one == "/user" && all == "/users"
+            let user = profile_user(rich_new_user().json()?)
+            let active = rich_new_user_frame()
+            let list = roster_result(roster_entry(user, 0))
+            let prior = std.sys.Fs.read(path)?
+            for bad in [list.replace("more", "other"), list.replace("profileId\":37", "profileId\":39"),
+                list.replace("activeUser\":true", "activeUser\":false"), roster_result(""), USER_REMOVED_OK] {
+                assert bad != list
+                assert (try reopened.resolve_user_change(review, .ConfirmChange, active, bad)) is .Err(_)
+            }
+            assert (try reopened.resolve_user_change(review, .ConfirmChange, active.replace("demo", "changed"),
+                list.replace("demo", "changed"))) is .Err(.InvalidProfile)
+            assert (try reopened.resolve_user_change(review, .ConfirmUnchanged, active, list)) is .Err(_)
+            assert std.sys.Fs.read(path)? == prior
+            let .Some(s) = reopened.resolve_user_change(review, .ConfirmChange, active, list)? else { fail LocalError.InvalidProfile }
+            assert reopened.pending_user_change()? is .None && s.user_id == 7
+            assert (try reopened.resolve_user_change(review, .ConfirmChange, active, list)) is .Err(.StaleSession)
+            profile_data(reopened.engine, s)?
+        }
+        close_clean(move reopened)?
+        let last = LocalStore.open(dir, 602, key, .Existing)?
+        defer LocalStore.release(move last)
+        let .Some(s) = last.engine.current()? else { fail LocalError.InvalidProfile }
+        assert profile_data(last.engine, s)? == fresh && last.pending_user_change()? is .None
+    }
+}
+
+test "user change recovery requires the selected hidden identity and activation order without retaining a credential" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-user-select-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 603, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try user_pair(mut e) }?
+            let users = reviewed_pair(first.engine, hidden_demo_user(9, false, 1), 2)?
+            let select = first.engine.prepare_activation(users, 9)?
+            let r = first.transaction { mut e => try e.begin_receive(s) }?
+            assert (try first.stage_activation(select, .Some("test-only"))) is .Err(.ReceiverBusy)
+            first.end_receive(r)?
+            assert (try first.stage_activation(select, .None)) is .Err(.Unauthorized)
+            assert first.pending_user_change()? is .None
+            let _ = first.stage_activation(select, .Some("test-only"))?
+            assert (try first.transaction { mut e => try e.activate(9) }) is .Err(.PendingWork)
+            let data = std.json.encode(first.engine.state)
+            assert !data.contains("test-only") && !data.contains("fixture") && !data.contains("viewPwdHash")
+            assert !data.contains("/_user ") && !data.contains("test-9")
+        }
+        close_clean(move first)?
+        let store = LocalStore.open(dir, 603, key, .Existing)?
+        defer LocalStore.release(move store)
+        let review = current_change(store)?
+        assert review.kind() == .Select && review.target() == .Some(9)
+        let survivor = roster_entry(demo_user(7, false, 2), 3)
+        let target = hidden_demo_user(9, true, 3)
+        let frame = active_result(target)
+        let selected = roster_entry(target, 1)
+        let list = roster_result("$selected,$survivor")
+        for bad in [list.replace("agentUserId\":17", "agentUserId\":18"), list.replace("activeOrder\":2", "activeOrder\":0"),
+            roster_result(selected), roster_result("$survivor,$survivor")] {
+            assert (try store.resolve_user_change(review, .ConfirmChange, frame, bad)) is .Err(_)
+        }
+        for wrong in [demo_user(9, true, 3), hidden_demo_user(9, true, 4), hidden_demo_user(9, true, 3).replace("profileId\":39", "profileId\":41")] {
+            let entry = roster_entry(wrong, 3)
+            assert (try store.resolve_user_change(review, .ConfirmChange, active_result(wrong), roster_result("$entry,$survivor"))) is .Err(_)
+        }
+        let .Some(s) = store.resolve_user_change(review, .ConfirmChange, frame, list)? else { fail LocalError.InvalidProfile }
+        assert s.user_id == 9 && profile_data(store.engine, s)?.user.hidden
+        assert !std.json.encode(store.engine.state).contains("fixture")
+        let old = store.transaction { mut e => try e.activate(7) }?
+        let _ = store.transaction { mut e => try e.start(old, StartOptions {}) }?
+        assert store.engine.pending(private_thread(old), .Inbox)?.len() == 1
+    }
+}
+
+test "user change recovery leaves hidden survivors unselected until a matching activation after restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-hidden-remainder-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 604, key, .Create)?
+        let hidden = hidden_demo_user(9, false, 1)
+        let survivors = roster_result(roster_entry(hidden, 0))
+        {
+            errdefer LocalStore.release(move first)
+            let _ = first.transaction { mut e => try user_change_pair(mut e) }?
+            let users = reviewed_pair(first.engine, hidden, 2)?
+            let remove = first.engine.prepare_user_removal(users, 7, REMOVE_LOCAL)?
+            assert first.stage_user_removal(remove, .None)? == "/_delete user 7 del_smp=off"
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 604, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let review = current_change(second)?
+            assert review.kind() == .Remove && review.target() == .Some(7)
+            for bad in [USER_REMOVED_OK, roster_result(""), roster_result(roster_entry(demo_user(9, false, 1), 0)),
+                survivors.replace("agentUserId\":19", "agentUserId\":25"), survivors.replace("activeUser\":false", "activeUser\":true")] {
+                assert (try second.resolve_user_change(review, .ConfirmChange, NO_ACTIVE_USER, bad)) is .Err(_)
+            }
+            assert (try second.resolve_user_change(review, .ConfirmChange, USER_REMOVED_OK, survivors)) is .Err(_)
+            assert second.resolve_user_change(review, .ConfirmChange, NO_ACTIVE_USER, survivors)? is .None
+            assert second.engine.current()? is .None && second.engine.state.users == [9]
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 604, key, .Existing)?
+        defer LocalStore.release(move last)
+        assert last.engine.current()? is .None && last.pending_user_change()? is .None
+        assert (try last.transaction { mut e => try e.activate(9) }) is .Err(.Unauthorized)
+        let read = last.engine.prepare_user_read()?
+        assert last.engine.decode_active_user(read, NO_ACTIVE_USER)? == .Absent
+        assert (try last.engine.decode_users(read, survivors.replace("profileId\":39", "profileId\":38"))) is .Err(.InvalidProfile)
+        let .Listed(list) = last.engine.decode_users(read, survivors)? else { fail LocalError.InvalidProfile }
+        assert list.entries(last.engine)? == [.Hidden(9)]
+        let p = last.engine.prepare_activation(list, 9)?
+        assert (try p.command(last.engine, .None)) is .Err(.Unauthorized)
+        let _ = last.stage_activation(p, .Some("demo"))?
+        let user = hidden_demo_user(9, true, 2)
+        let result = last.resolve_user_change(current_change(last)?, .ConfirmChange, active_result(user), roster_result(roster_entry(user, 0)))?
+        let .Some(s) = result else { fail LocalError.InvalidProfile }
+        assert s.user_id == 9 && last.engine.state.dormant.is_empty()
+        let _ = last.transaction { mut e => try e.start(s, StartOptions {}) }?
+    }
+}

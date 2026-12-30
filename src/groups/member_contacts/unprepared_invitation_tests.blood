@@ -1,0 +1,107 @@
+namespace vena_core
+
+priv fn unprepared_contact() -> str {
+    let fields = r#","groupDirectInv":{"groupDirectInvLink":"simplex:/synthetic-inv","fromGroupId_":42,"fromGroupMemberId_":17,"fromGroupMemberConnId_":18,"groupDirectInvStartedConnection":false},"contactUsed":true,"contactGrpInvSent":false"#
+    let connection = r#","activeConn":{"connType":"contact","connStatus":{"type":"ready"},"connId":11,"entityId":42}"#
+    metadata_direct(30, fields).replace(connection, "").replace("\"profileId\":5", "\"profileId\":19")
+        .replace("00:00:00Z", "00:00:01Z")
+}
+
+test "a contact lookup can review an old group invitation without inventing a prepared connection" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, chat_peer(true))?
+    let s = group.session
+    let contact = text_chat(s)
+    let client = e.start_dispatch(s)?
+    let legacy = unprepared_contact()
+    assert !legacy.contains("activeConn")
+    let input = delivery_input(client.receiver(), crossing_event(info, legacy), 1)
+    let before = e.state.clone()
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(_)
+    for bad in [legacy.replace("\"fromGroupId_\":42,", ""), legacy.replace("\"fromGroupMemberId_\":17,", ""),
+        legacy.replace("\"fromGroupMemberConnId_\":18,", ""), legacy.replace("StartedConnection\":false", "StartedConnection\":true"),
+        legacy.replace("fromGroupMemberConnId_\":18", "fromGroupMemberConnId_\":19"),
+        legacy.replace("contactUsed\":true", "contactUsed\":false"),
+        legacy.replace("contactGrpInvSent\":false", "contactGrpInvSent\":true"),
+        legacy.replace("groupDirectInv\":", "contactGroupMemberId\":17,\"groupDirectInv\":"),
+        legacy.replace("groupDirectInv\":", "activeConn\":null,\"groupDirectInv\":"),
+        legacy.replace("groupDirectInv\":", "preparedContact\":{},\"groupDirectInv\":")] {
+        assert bad != legacy && (try peer_review(mut e, group, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let reported = peer_review(mut e, group, legacy)?
+    assert reported.registered && reported.phase == .Unprepared && reported.contact.chat == contact
+    assert reported.contact.connection_id is .None && reported.contact.connection_status is .None
+    assert !std.json.encode(e.state).contains("synthetic-inv")
+    assert (try e.begin_member_chat(group, 17, peer_invite(s, .None))) is .Err(.PendingWork)
+    let roster = e.saved_roster(group)?
+    assert (try client.begin_member_contact(e, roster, 17, 42)) is .Err(.AlreadyExists)
+    assert (try peer_review(mut e, group, legacy.replace("synthetic-inv", "other"))) is .Err(.Unauthorized)
+    let accepted = peer_review(mut e, group, peer_received(false))?
+    assert accepted.phase == .Received && accepted.contact.connection_id == .Some(11)
+    assert (try peer_review(mut e, group, legacy)) is .Err(_)
+    assert (try peer_review(mut e, group, crossed_direct(true))) is .Err(.Unauthorized)
+    let _ = client.finish(mut e)?
+    validate_state(e.state)?
+}
+
+test "an older invitation binds the first started connection to the original member and membership profile" {
+    for hidden in [false, true] {
+        let info = owned_group(MEMBER_DM, "Room", hidden)?
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, chat_peer(true))?
+        let contact = text_chat(group.session)
+        let legacy = unprepared_contact()
+        let _ = peer_review(mut e, group, legacy)?
+        let client = e.start_dispatch(group.session)?
+        let attempt = e.begin_member_acceptance(mut client, group, 17, contact)?
+        assert attempt.command(client, e, e.saved_roster(group)?)? == "/_accept member contact @42"
+        let .Some(pending) = e.member_chat_state(group, 17)? else { fail LocalError.InvalidItem }
+        assert pending.phase == .Accepting && pending.refresh
+        let before = e.state.clone()
+        let joined = crossed_direct(true, hidden)
+        for bad in [legacy.clone(), crossed_direct(false, hidden), crossed_direct(true, !hidden),
+            joined.replace("\"connId\":21", "\"connId\":18"), joined.replace("synthetic-inv", "other"),
+            joined.replace("\"viaGroupLink\":false", "\"viaGroupLink\":true"),
+            joined.replace("\"fromGroupMemberConnId_\":18", "\"fromGroupMemberConnId_\":21"),
+            joined.replace("\"profileId\":19", "\"profileId\":18")] {
+            assert (try e.apply_member_acceptance(mut client, attempt, acceptance_reply(bad))) is .Err(_)
+            assert e.state == before
+        }
+        let reply = acceptance_reply(joined)
+        let .Success(done) = e.apply_member_acceptance(mut client, attempt, reply)? else { fail LocalError.InvalidItem }
+        assert done.phase == .Started && !done.registered && done.contact.connection_id == .Some(21)
+        assert (try e.apply_member_acceptance(mut client, attempt, reply)) is .Err(.UnknownItem)
+        assert (try peer_review(mut e, group, legacy)) is .Err(_)
+        assert (try peer_review(mut e, group, joined.replace("\"connId\":21", "\"connId\":22"))) is .Err(.Unauthorized)
+        let ended = client.finish_report(mut e)?
+        assert ended.member_contacts[0].phase == .Accepted
+        validate_state(e.state)?
+    }
+}
+
+test "an ambiguous legacy acceptance stays reserved through absent, prepared and partly joined reads" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, chat_peer(true))?
+    let contact = text_chat(group.session)
+    let legacy = unprepared_contact()
+    let _ = peer_review(mut e, group, legacy)?
+    let client = e.start_dispatch(group.session)?
+    let attempt = e.begin_member_acceptance(mut client, group, 17, contact)?
+    assert e.apply_member_acceptance(mut client, attempt, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    let ended = client.finish_report(mut e)?
+    assert ended.member_contacts[0].phase == .NeedsRefresh
+    refresh_crossing(mut e, group, info)?
+    let next = e.start_dispatch(group.session)?
+    for observed in [legacy.clone(), peer_received(false), peer_received(false).replace("prepared", "joined")] {
+        assert peer_review(mut e, group, observed)?.phase == .Accepting
+        assert (try e.begin_member_acceptance(mut next, group, 17, contact)) is .Err(.PendingWork)
+        validate_state(e.state)?
+    }
+    assert (try peer_review(mut e, group, crossed_direct(true))) is .Err(.Unauthorized)
+    assert peer_review(mut e, group, peer_received(true))?.phase == .Started
+    assert (try e.begin_member_acceptance(mut next, group, 17, contact)) is .Err(.PendingWork)
+    let _ = next.finish(mut e)?
+}

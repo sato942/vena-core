@@ -1,0 +1,129 @@
+namespace vena_core
+
+priv fn save_room_previews(mut e: LocalEngine, group: LocalChat, entries: str) fails { LocalError } {
+    let r = e.begin_receive(group.session)?
+    let event = e.decode_event(r, support_batch(entries)) catch { _ => fail .InvalidItem }
+    let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+    e.end_receive(r)?
+}
+
+priv fn from_room_link(id: i64, original: i64, sent: bool, body: str = "look", kind: str = SAMPLE_VIDEO) -> str {
+    group_origin(text_entry(id, "look"), original, sent)
+        .replace("file-$original", "fake-$original")
+        .replace(r#"{"type":"text","text":"look"}"#, quoted_link_body(kind))
+        .replace("\"hasLink\":false", "\"hasLink\":true,\"itemSharedMsgId\":\"copy-$id\"")
+        .replace("\"look\"", std.json.encode(body))
+}
+
+priv fn room_link_source(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = editable_room_link(mut e, info)?
+    e.register(text_chat(group.session), .None)?
+    save_room_previews(mut e, group, addressed_preview(info).replace("itemId\":10", "itemId\":12"))?
+    group
+}
+
+test "group source links use author scoped shared IDs, renamed text and raw and typed requests with direct timing" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = room_link_source(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let sent = sent_room_link(info, 10, "look")
+    let incoming = addressed_preview(info).replace("itemId\":10", "itemId\":12")
+    let batch = support_batch("$sent,$incoming")
+    let a = e.group_forward_access(group, chat, 1, true, [10, 12], batch)?
+    let p = e.prepare_forward(a, [12, 10], .Some(30), 0)?
+    let plan = p.plan_command(e, a, 0)?
+    assert plan == "/_forward plan #42 12,10"
+    let q = raw.prepare_forward_plan(e, a, plan, 0)?
+    assert e.decode_forward_plan(a, q, 0, room_forward_plan(2, "12,10"))? == .Eligible([12, 10])
+    let line = p.command(e, a, 0)?
+    assert line == "/_forward @42 #42 12,10 ttl=30"
+    for wrong in [line.replace("#42", "#42(_support)"), line.replace("@42", "#42"), line.replace("#42", "@42")] {
+        assert (try raw.prepare_forward(e, a, wrong, 0)) is .Err(_)
+    }
+    let parsed = raw.prepare_forward(e, a, line, 0)?
+    let one = from_room_link(21, 12, false, "See @New!").replace("fake-12", "fake-10")
+    let two = from_room_link(22, 10, true)
+    let reply = support_batch("$one,$two")
+    let before = e.state.clone()
+    assert (try e.apply_forward(a, p, 0, reply)) is .Err(.InvalidItem)
+    let timed = timed_link_copy(reply)
+    assert e.apply_forward(a, parsed, 0, timed)? == .Accepted([21, 22])
+    assert e.apply_forward(a, p, 0, timed)? == .Replay([21, 22])
+    let copy = e.item(chat, 21)?
+    assert copy.text == "See @New!" && copy.link_preview == e.item(group, 12)?.link_preview
+    assert copy.forward_mentions is .Some(ForwardMentions { retained: .None, .. }) && !copy.user_mention
+    assert copy.forwarded is .Some(.Group { item_id: 12, sent: false, .. }) && !copy.editable
+    assert e.item(chat, 22)?.forwarded is .Some(.Group { item_id: 10, sent: true, .. })
+    assert e.file_jobs(chat)?.is_empty() && e.item(group, 12)?.unread
+    let deadline: i64 = 1767225630000000
+    let read = raw.prepare_forward_info(e, chat, group, "/_get item info @42 21", deadline - 1)?
+    let version = link_version(21, "Title").replace("look", "See @New!")
+    let frame = profile_observation(link_forward_detail(timed_link_copy(one), version, incoming))
+    let .Details { original, newest_first } = e.decode_forward_info(read, deadline - 1, frame)? else { fail LocalError.InvalidItem }
+    assert original == e.item(group, 12)? && newest_first[0].text == copy.text && newest_first[0].link_preview == copy.link_preview
+    assert (try e.decode_forward_info(read, deadline, frame)) is .Err(.Unauthorized)
+    assert (try e.prepare_forward_info(chat, 21, group, deadline)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    assert (try parsed.command(e, a, 0)) is .Err(.InvalidReceiver)
+    let _ = e.expire_direct(chat, deadline)?
+    assert (try e.item(chat, 21)) is .Err(.UnknownItem) && (try e.item(chat, 22)) is .Err(.UnknownItem)
+    assert (try e.apply_forward(a, p, deadline, timed)) is .Err(.AlreadyExists)
+    assert e.state.chats[locate_chat(e, group)?] == before.chats[locate_chat(e, group)?]
+    validate_state(e.state)?
+}
+
+test "group source links check every preview, member and scope before publishing or reading an original" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = room_link_source(mut e, info)?
+    let chat = text_chat(group.session)
+    let entry = addressed_preview(info).replace("itemId\":10", "itemId\":12")
+    let page = origin_page(info, entry)?
+    let a = e.group_forward_access(group, chat, 1, true, [12], page)?
+    let p = e.prepare_forward(a, [12], .None, 0)?
+    let prior = e.state.clone()
+    let same = e.group_forward_access(group, group, 1, true, [12], page)?
+    assert (try p.command(e, same, 0)) is .Err(_)
+    assert (try e.group_forward_access(group, chat, 1, false, [12], page)) is .Err(.Unauthorized)
+    assert (try e.prepare_forward(a, [10], .None, 0)) is .Err(.Unauthorized)
+    for wrong in [page.replace("demo-creator", "other"), page.replace("demo-token-17", "other"),
+        page.replace("demo-token-18", "demo-token-19").replace("groupMemberId\":18", "groupMemberId\":19"),
+        page.replace(ordinary_info(info), support_info(info, .None)), page.replace("fake-10", "fake-12"),
+        page.replace("rcvNew", "rcvRead"), page.replace("Title", "Other"), page.replace(PREVIEW, ""),
+        page.replace(r#""hasLink":true"#, r#""hasLink":true,"editable":true"#),
+        page.replace(SAMPLE_URI, "changed"), page.replace("New", "Old")] {
+        assert wrong != page && (try e.group_forward_access(group, chat, 1, true, [12], wrong)) is .Err(_)
+    }
+    let copy = from_room_link(21, 12, false, "See @New!").replace("fake-12", "fake-10")
+    for wrong in [copy.replace("New!", "Old!"), copy.replace("fake-10", "fake-12"), copy.replace("Room", "Other"),
+        copy.replace("demo-token-17", "demo-token-18"), copy.replace("groupId\":42", "groupId\":41"),
+        copy.replace("contactId\":42", "contactId\":41"), copy.replace("chatItemId\":12", "chatItemId\":10"),
+        copy.replace("rcv\"", "snd\""), copy.replace("Summary", "else"), copy.replace("duration\":19", "duration\":18"),
+        copy.replace(SAMPLE_URI, "unknown"), copy.replace(PREVIEW, ""), copy.replace("Title", "else"),
+        copy.replace("mentions\":{}", "mentions\":{\"New\":{}}"), copy.replace("mentions\":{}", "mentions\":{},\"file\":{}"),
+        copy.replace("editable\":false", "editable\":true"), quoted_file_entry(copy, SOURCE_QUOTE)] {
+        assert wrong != copy && (try e.apply_forward(a, p, 0, support_batch(wrong))) is .Err(_)
+    }
+    assert e.state == prior
+    let _ = e.apply_forward(a, p, 0, support_batch(copy))?
+    let read = e.prepare_forward_info(chat, 21, group, 0)?
+    let v = link_version(21, "Title").replace("look", "See @New!")
+    let frame = profile_observation(link_forward_detail(copy, v, entry))
+    assert e.decode_forward_info(read, 0, frame)? is .Details { .. }
+    for bad in [frame.replace(entry, entry.replace("Title", "Other")), frame.replace(v, v.replace("Title", "Other")),
+        frame.replace(copy, copy.replace("Title", "Other")), frame.replace("demo-token-18", "other"),
+        frame.replace("fileXftpServers\":[]", "fileXftpServers\":[\"one.invalid\"]")] {
+        assert bad != frame && (try e.decode_forward_info(read, 0, bad)) is .Err(_)
+    }
+    let _ = refresh_support(mut e, group.session, info, mention_roster("Later"))?
+    assert (try p.command(e, a, 0)) is .Err(.StaleSession)
+    assert (try read.command(e, 0)) is .Err(.StaleSession)
+    let again = e.prepare_forward_info(chat, 21, group, 0)?
+    assert (try e.decode_forward_info(again, 0, frame)) is .Err(_)
+    let updated = frame.replace(entry, entry.replace("displayName\":\"New", "displayName\":\"Later"))
+    assert e.decode_forward_info(again, 0, updated)? is .Details { .. }
+    assert e.item(chat, 21)?.text == "See @New!"
+}

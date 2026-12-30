@@ -1,0 +1,118 @@
+namespace vena_core
+
+test "service inspections stay private to the original profile and expire with the receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-owner-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 663, key, .Create)?
+        defer LocalStore.release(move store)
+        let client = store.transaction { mut e => try stored_service_client(mut e) }?
+        let request = client.service_request(store.engine, stored_service_request("r1"))?
+        let (old, command) = store.stage_service_reply(mut client, request, SERVICE_BODY)?
+        let _ = store.finish_dispatch(mut client)?
+        let next = store.transaction { mut e => try stored_service_client(mut e) }?
+        let r = next.receiver()
+        let new_review = store.service_reply(r, "r1")?
+        assert !new_review.original_receiver() && new_review.phase() == .AwaitingResult
+        assert (try store.abandon_service_reply(mut next, old)) is .Err(.InvalidReceiver)
+        let _ = store.finish_dispatch(mut next)?
+        let _ = store.transaction { mut e => try e.stop() }?
+        let nine = store.transaction { mut e => try e.create_profile(9) }?
+        let read = store.engine.prepare_user_read()?
+        let result = active_result(created_user(9, "second", 2))
+        let _ = store.transaction { mut e => try e.record_active_user(read, result) }?
+        let other = store.transaction { mut e => try stored_service_client(mut e) }?
+        assert other.receiver().session == nine && store.service_replies(other.receiver())?.is_empty()
+        assert (try store.service_reply(other.receiver(), "r1")) is .Err(.UnknownItem)
+        assert (try store.reconcile_service_reply(mut other, new_review, command, stored_acceptance("c1"))) is .Err(.InvalidReceiver)
+        let _ = store.finish_dispatch(mut other)?
+        let _ = store.transaction { mut e => try e.activate(7) }?
+        let owner = store.transaction { mut e => try stored_service_client(mut e) }?
+        let back = store.service_reply(owner.receiver(), "r1")?
+        assert back.matches_command(command) && !back.original_receiver()
+        store.abandon_service_reply(mut owner, back)?
+        assert store.service_reply(owner.receiver(), "r1")?.phase() == .Abandoned
+        let _ = store.finish_dispatch(mut owner)?
+    }
+}
+
+test "pending service work blocks profile removal and retired connection IDs survive numeric profile reuse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-removal-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 664, key, .Create)?
+        defer LocalStore.release(move store)
+        let client = store.transaction { mut e => try stored_service_client(mut e) }?
+        let request = client.service_request(store.engine, stored_service_request("r1"))?
+        let (pending, command) = store.stage_service_reply(mut client, request, SERVICE_BODY)?
+        assert store.reconcile_service_reply(mut client, pending, command, stored_acceptance("c1"))? == .Accepted
+        let _ = store.finish_dispatch(mut client)?
+        let users = sole_user(store.engine)?
+        assert (try store.engine.prepare_user_removal(users, 7, REMOVE_LOCAL)) is .Err(.PendingWork)
+        let fresh = store.transaction { mut e => try stored_service_client(mut e) }?
+        let review = store.service_reply(fresh.receiver(), "r1")?
+        store.abandon_service_reply(mut fresh, review)?
+        let _ = store.finish_dispatch(mut fresh)?
+        let removal = store.engine.prepare_user_removal(sole_user(store.engine)?, 7, REMOVE_LOCAL)?
+        let .Verify(receipt) = store.engine.decode_user_removal(removal, USER_REMOVED_OK)? else { fail LocalError.InvalidProfile }
+        let _ = store.transaction { mut e => try e.apply_user_removal(receipt, roster_result("")) }?
+        assert store.engine.state.service_replies.is_empty()
+        assert store.engine.state.retired_services == [file_digest("c1")]
+        let again = store.transaction { mut e => try stored_service_client(mut e) }?
+        let replacement = again.service_request(store.engine, stored_service_request("r1"))?
+        assert (try again.reconcile_service(store.engine, replacement, stored_acceptance("c1"))) is .Err(.AlreadyExists)
+        let (a, text) = store.stage_service_reply(mut again, replacement, SERVICE_BODY)?
+        assert (try store.reconcile_service_reply(mut again, a, text, stored_acceptance("c1"))) is .Err(.AlreadyExists)
+        assert store.reconcile_service_reply(mut again, a, text, stored_acceptance("c2"))? == .Accepted
+        let _ = store.finish_dispatch(mut again)?
+    }
+}
+
+test "schema 30 explicitly migrates schema 29 and rejects incomplete or conflicting service history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(665)
+        let client = stored_service_client(mut e)?
+        let _ = client.finish(mut e)?
+        let old = e.state.clone()
+        old.version = 29
+        let legacy = before_service_replies(std.json.encode(old))
+        publish_snapshot(path, 665, key.expose_bytes(), legacy)?
+        let previous = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 665, key, .Existing)? == .MigrationRequired
+        assert std.sys.Fs.read(path)? == previous
+        let store = LocalStore.open(dir, 665, key, .Migrate)?
+        let (saved, entry) = {
+            errdefer LocalStore.release(move store)
+            let live = store.transaction { mut engine => try stored_service_client(mut engine) }?
+            assert store.engine.state.profiles == old.profiles && store.service_replies(live.receiver())?.is_empty()
+            let request = live.service_request(store.engine, stored_service_request("r1"))?
+            let (review, command) = store.stage_service_reply(mut live, request, SERVICE_BODY)?
+            let _ = store.reconcile_service_reply(mut live, review, command, stored_acceptance("c1"))?
+            let _ = store.finish_dispatch(mut live)?
+            (std.json.encode(store.engine.state), std.json.encode(store.engine.state.service_replies[0]))
+        }
+        close_clean(move store)?
+        let digest = std.json.encode(file_digest("c1"))
+        for bad in [before_live_text(saved).replace("\"version\":$LOCAL_SCHEMA", "\"version\":29"),
+            saved.replace("\"service_replies\":", "\"missing\":"),
+            saved.replace("\"retired_services\":[]", "\"retired_services\":[$digest]"),
+            saved.replace(entry, "$entry,$entry"), saved.replace(digest, "null"),
+            saved.replace("\"slot\":1", "\"slot\":0"), saved.replace("\"request_id\":\"r1\"", "\"request_id\":\"r 1\""),
+            saved.replace("\"command_digest\":", "\"extra\":true,\"command_digest\":"),
+            saved.replace(entry, entry.replace("\"profile_id\":37", "\"profile_id\":999"))] {
+            assert saved != bad
+            publish_snapshot(path, 665, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 665, key, .Migrate)? == .InvalidStore
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace vena_core
+
+priv fn named_info(frame: str, name: str) -> str {
+    frame.replace("\"localDisplayName\":\"demo\"", "\"localDisplayName\":\"$name\"")
+}
+
+priv fn named_invitation(mut e: LocalEngine, direct: bool, name: str) -> LocalChat fails { LocalError } {
+    let s = invite_setup(mut e)?
+    let room = incoming_room(s)
+    let r = e.begin_receive(s)?
+    let frame = incoming_invitation(direct).replace(invitation_info(direct, "invited"),
+        named_info(invitation_info(direct, "invited"), name))
+    let review = e.review_group_invitation(r, frame)?
+    let _ = e.register_invited_group(review, room)?
+    e.end_receive(r)?
+    invite_roster(mut e, room, named_info(invitation_info(direct, "invited"), name), invitation_host(direct, "invited"))?
+    room
+}
+
+test "a named join uses the local name, quotes delimiters and requires separate approval for mute" {
+    for (name, arg) in [("Room_2", "Room_2"), ("مجلس دبي", "'مجلس دبي'"), ("A,B", "'A,B'"),
+        ("O'Brien", "O'Brien"), ("Team mute", "'Team mute'")] {
+        let e = LocalEngine.new()
+        let room = named_invitation(mut e, true, name)?
+        let receiver = e.begin_receive(room.session)?
+        let raw = e.local_commands(receiver)?
+        assert (try e.prepare_named_join(room, .Mentions)) is .Err(.Unsupported)
+        assert (try e.join_notifications(room)) is .Err(.Unauthorized)
+        let before = e.state.clone()
+        let plain = "/join #$arg"
+        let short = "/j #$arg mute"
+        assert e.prepare_named_join(room, .All)?.command(e)? == plain
+        assert e.prepare_named_join(room, .None)?.command(e)? == "$plain mute"
+        assert raw.review_named_join(e, room, .All, plain)?.command(e)? == plain
+        assert raw.review_named_join(e, room, .None, short)?.command(e)? == short
+        if name == "Room_2" {
+            assert raw.review_named_join(e, room, .All, "/j #'Room_2'")?.command(e)? == "/j #'Room_2'"
+        }
+        for bad in ["/join #room", "/join #44", "/join #demo", "/join @$arg", "/join #$arg mentions",
+            "$plain mute", "$plain ", "$plain\n/_leave #44", "/_join #44 mute", "$plain\u{0}"] {
+            assert (try raw.review_named_join(e, room, .All, bad)) is .Err(_)
+        }
+        assert (try raw.review_named_join(e, room, .None, plain)) is .Err(.InvalidRequest)
+        assert (try raw.prepare_join(e, room, short)) is .Err(.InvalidRequest)
+        assert e.prepare_join(room, .All)?.command(e)? == "/_join #44" && before == e.state
+        e.end_receive(receiver)?
+    }
+    for bad in ["", "#room", "@name", " room", "'room", "room\nmore", "room\tmore", "a' b"] {
+        assert (try named_join_text(bad, .All, false, false)) is .Err(_)
+    }
+}
+
+test "named acceptance echoes old settings until a new roster reports mute or a different selection" {
+    for direct in [true, false] {
+        for muted in [true, false] {
+            let e = LocalEngine.new()
+            let name = "R_1"
+            let room = named_invitation(mut e, direct, name)?
+            let receiver = e.begin_receive(room.session)?
+            let raw = e.local_commands(receiver)?
+            let request = raw.review_named_join(e, room, .None, "/j #R_1 mute")?
+            let accepted = named_info(transition_frame(direct, "accepted"), name)
+            let before = e.state.clone()
+            for wrong in [accepted.replace("mentions", "none"), accepted.replace("R_1", "R_2"),
+                accepted.replace("accepted", "connected"), accepted.replace("groupId\":44", "groupId\":45")] {
+                assert (try e.record_group_transition(request, wrong)) is .Err(_)
+                assert e.state == before
+            }
+            assert e.record_group_transition(request, accepted)? == .Applied
+            assert e.record_group_transition(request, accepted)? == .Replay
+            assert (try e.join_notifications(room)) is .Err(.StaleSession)
+            let mode = if muted { "none" } else { "mentions" }
+            let data = named_info(invitation_info(direct, "accepted"), name).replace("mentions", mode)
+            invite_roster(mut e, room, data, invitation_host(direct, "accepted"))?
+            assert e.join_notifications(room)? == (if muted { GroupNotifications.None } else { .Mentions })
+            assert (try roster_authority(e, room)) is .Err(.Unauthorized)
+            assert (try e.prepare_named_join(room, .All)) is .Err(.Unauthorized)
+            assert (try request.command(e)) is .Err(.StaleSession)
+            e.end_receive(receiver)?
+        }
+    }
+}
+
+test "ambiguous names, renamed groups and replaced receivers revoke a join before application" {
+    let e = LocalEngine.new()
+    let room = named_invitation(mut e, true, "demo")?
+    assert (try e.prepare_named_join(room, .All)) is .Err(.AlreadyExists)
+    assert e.prepare_join(room, .All)?.command(e)? == "/_join #44"
+    let renamed = named_info(invitation_info(true, "invited"), "Chosen")
+    invite_roster(mut e, room, renamed, invitation_host(true, "invited"))?
+    let old = e.begin_receive(room.session)?
+    let raw = e.local_commands(old)?
+    let alias = raw.review_named_join(e, room, .All, "/join #Chosen")?
+    let numeric = raw.prepare_join(e, room, "/_join #44")?
+    e.end_receive(old)?
+    let live = e.begin_receive(room.session)?
+    let accepted = named_info(transition_frame(true, "accepted"), "Chosen")
+    for request in [alias, numeric] {
+        assert (try request.command(e)) is .Err(.InvalidReceiver)
+        assert (try e.record_group_transition(request, accepted)) is .Err(.InvalidReceiver)
+        assert (try e.record_group_transition(request, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    }
+    let current = e.prepare_named_join(room, .All)?
+    invite_roster(mut e, roster_room(room.session), named_info(invite_info(42), "Chosen"), "")?
+    let before = e.state.clone()
+    assert (try current.command(e)) is .Err(.AlreadyExists)
+    assert (try e.record_group_transition(current, accepted)) is .Err(.AlreadyExists)
+    assert e.state == before
+    invite_roster(mut e, roster_room(room.session), invite_info(42), "")?
+    invite_roster(mut e, room, named_info(invitation_info(true, "invited"), "Renamed"), invitation_host(true, "invited"))?
+    assert (try current.command(e)) is .Err(.StaleSession)
+    assert (try e.record_group_transition(current, accepted)) is .Err(.StaleSession)
+    let abort = e.prepare_named_join(room, .None)?
+    assert e.record_group_transition(abort, NO_ACTIVE_USER)? is .ApiError(_)
+    assert (try e.prepare_named_join(room, .None)) is .Err(.StaleSession)
+    e.end_receive(live)?
+}

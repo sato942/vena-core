@@ -1,20 +1,63 @@
 # Vena Core handover
 
-30 December 2026 · Branch `main`
+30 December 2026 · Dubai · `main` at `91364ca29bbbf17dcee5bcfe5e04d1aaed3c1a96`
 
-**Direct chats can now forward rich links into ordinary groups. The store writes schema 28.** Live Stage 4 remains on hold.
+**The Blood 0.0.27 upgrade is complete.** The verified working tree uses store schema 34. The next independent feature is [group invitations with missing replies](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Follow [the latest-release policy](AGENTS.md#start-every-development-cycle-with-blood) before continuing development. The [SDK](package.blood) and [probes](probes/package.blood) now pin [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), with a matching [regex lock](package.lock). Verify the current release live, upgrade both packages if behind and test on Windows and Debian even if already current.
-2. Run `git status -sb --untracked-files=all`. The [source tree](docs/guide.md#project-layout) now holds 182 implementation files and 246 sibling test files. Use `git rev-parse HEAD` to identify the checkout and preserve any local changes. The [lockfile](package.lock) belongs beside the root manifest.
-3. Follow [Blood only](AGENTS.md#blood-only) for all code and temporary work. Use synthetic data and disposable stores. Leave personal profiles, bot databases and live relays alone.
+1. Preserve the working tree. After the upgrade, `git status -sb --untracked-files=all` showed 132 modified files and 132 untracked files, with nothing staged. The [source tree](docs/guide.md#project-layout) has 215 implementation files and 345 sibling test files. The results below include uncommitted changes. Checking out the commit alone will omit them.
+2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and invitation recovery still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
-Check [milestone status](PROGRESS.md) and follow the [tracker maintenance rules](AGENTS.md#maintain-the-progress-tracker) before closing work. Use the [source and test map](AGENTS.md#source-and-test-map) to find each operation. Run the normal Blood commands at the repository root. The separate [probe package](probes/package.blood) remains opt-in.
+## Compiler upgrade
+
+The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.27) was published on 30 December at 03:19 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `7bcb4607` and Debian WSL build `b574eb11` without overrides. The [lockfile](package.lock) contains only first-party `regex` 0.1.0 from tag `v0.0.27`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
+
+The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives and release notes remain in `.tools/blood-0.0.27-assets/`. All five SHA-256 values matched the published release. The migration required no SDK implementation changes.
+
+A disposable schema 34 store created by Windows 0.0.26 reopened in sequence on Debian 0.0.27, Windows 0.0.27 and Debian 0.0.26. Each reader verified private support history, read state, attention and both queues before advancing the outbox. Keep the [storage limitations](docs/local-engine.md#protected-recovery) in mind.
+
+At the next development cycle, recheck [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) and follow the [required checks](AGENTS.md#start-every-development-cycle-with-blood).
 
 ## What was verified
 
-The [audit](docs/compatibility.md#implementation-audit) covers [schema 28](docs/local-engine.md#conversion-to-schema-28). On Blood 0.0.26, Windows x64 and Debian x64 under WSL each passed 861 full-tree tests, 823 tests without the held relay implementation and five separate probes in native development and release. Check and lint passed with zero findings. A disposable group forward written on 0.0.25 reopened and replayed on 0.0.26, then reopened again on 0.0.25. No official peer delivery was demonstrated.
+The [implementation audit](docs/compatibility.md#implementation-audit) records the last complete **Blood 0.0.27** run on Windows x64 and Debian x64 under WSL. Each cell shows the number passed on each platform.
+
+| Scope | Native development | Native release |
+| --- | ---: | ---: |
+| Full offline SDK including relay files | 1,176 | 1,176 |
+| Isolated SDK without relay code and sender or recipient state | 1,138 | 1,138 |
+| Separate storage, scheduler and loopback probes | 5 | 5 |
+
+Discovery matched across platforms. Check and lint passed with zero findings. The final runs had no failed, skipped or refused tests. All five [guide examples](docs/guide.md#examples) passed on each platform. Debian also passed the full SDK suite with AddressSanitizer. Two new tests and two extended cases exercise six previously uncalled public methods. These results establish local behavior with supplied data. Peer delivery and live interoperability remain unverified.
+
+- [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
+- [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
+- [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
+- [Schema 34](docs/local-engine.md#conversion-to-schema-34) is the [current writer](src/engine/local_store.blood). Older schema 34 readers may reject the new `Checking` or `Unprepared` phase or a null direct connection ID. Use disposable copies for cross-version checks.
+- The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
+
+## Next independent task
+
+**Recover outgoing group invitations when the send reply is missing.** This is the [next planned change](PLAN.md#remaining-work-independent-of-stage-4). The member-contact work above handles a different operation.
+
+[Preparation](src/groups/invitations/group_invitations.blood) returns a transient `PendingGroupInvitation`. [Result handling](src/groups/invitations/invitation_results.blood) records the source association after a matched success. An explicit command or API error invalidates the roster. A missing reply leaves no durable record of a new submission. A reissue can change the stored role before the send fails.
+
+1. Compare the [pinned handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2840-L2903) with the [typed workflow](docs/independent.md#group-invitations-and-membership) and [raw preparation](src/commands/raw_groups.blood). Keep the target, source, role and any previous invitation identity together.
+2. Prevent another submission while the outcome remains unknown, including after restart. Determine what a fresh list can prove using the direct contact and profile. A matching member number cannot reconstruct a missing [via-group association](src/groups/invitations/invitation_routes.blood).
+3. Exercise first sends, reissues, lost and late replies, changed identities, explicit errors and interruptions. Compare typed and raw behavior, [member confirmation](src/groups/member_results.blood) and [reopen](src/groups/invitations/invitation_store_tests.blood). Keep local acceptance, list confirmation and delivery separate.
+
+## Keep Stage 4 separate
+
+The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed seven-thread check for 30 December Dubai time. Reuse that attempt under the [once-daily rule](AGENTS.md#daily-stage-4-check). The subsequent compiler release check does not authorize a second issue review. Check the [live prerequisites](docs/relay.md#live-prerequisites) before any future change in scope. No live relay tests or publication were performed.
+
+## Earlier implementation notes
+
+<details>
+<summary>Historical notes through schema 28</summary>
+
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-34) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 
@@ -86,16 +129,6 @@ The [audit](docs/compatibility.md#implementation-audit) covers [schema 28](docs/
 
 [Forwarding into ordinary groups](docs/independent.md#forwarding-direct-links-into-ordinary-groups) requires a current author. [Request checks](src/messages/forwarding/group_forward_link_tests.blood) distinguish web previews from restricted connection links and keep `@` names literal. [Original reads](src/messages/forwarding/group_forward_link_info_tests.blood) compare the copied version with the current or retained contact message. An intermediate chat cannot replace a known first contact. [Mixed and storage cases](src/messages/forwarding/group_forward_link_store_tests.blood) and [twenty interruptions](src/messages/groups/group_send_store_tests.blood) cover complete and partial batches with an approved file. A copied preview binds the group actor and lookup fingerprint, with no edit authority. Older schema 28 builds can reject these rows.
 
-## Next independent task
+[Forwarding out of ordinary groups](docs/independent.md#forwarding-rich-links-from-ordinary-groups) checks the shared ID within the original author's messages. [Source cases](src/messages/forwarding/group_source_link_tests.blood) cover visible names, stripped references, direct timing and raw requests. [Original reads](src/messages/forwarding/group_source_link_info_tests.blood) bind both displays and the complete preview, including after another direct forward. [Store cases](src/messages/forwarding/group_source_link_store_tests.blood) and [twenty interruptions](src/messages/groups/group_send_store_tests.blood) cover separate file approval, partial results, stale reviews and reopen. A schema 27 snapshot cannot contain these copies. Earlier schema 28 readers may reject them.
 
-The [independent queue](PLAN.md#remaining-work-independent-of-stage-4) continues with forwarding rich links from ordinary groups into direct chats.
-
-- Compare [the source review](src/messages/forwarding/group_source.blood), [mention handling](src/messages/forwarding/forward_mentions.blood), [copy matching](src/messages/forwarding/forward_copies.blood) and [original reads](src/messages/forwarding/forward_info.blood) with the [pinned native commands](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1150-L1197).
-- Track the exact reviewed preview and attribution through a copy. Check the exact group and author, renamed members, direct timing, mixed and partial results, original reads, replay, reopen and interrupted writes. Keep file permission independent of the preview.
-- Run the [root checks](README.md#build-and-test) and update the [evidence](docs/compatibility.md#implementation-audit). Keep the isolated build and opt-in probes distinct from the root suite.
-
-## Keep Stage 4 separate
-
-The [tracker](PLAN.md#stage-4-blood-dependencies) links all seven Blood issues and the three comments. Relay authentication, client Finished comparison and protected blocks are prerequisites for live relay work. X448 is required for agent agreement. sntrup761 applies to negotiated post-quantum sessions. Issue closure alone does not demonstrate interoperability.
-
-The maintainer’s scheduled check runs once daily at 09:00 Dubai time. Follow the [daily rule](AGENTS.md#daily-stage-4-check) and reuse the last attempt in the plan. Do not create a second schedule or repeat the issue review on the same day. The new cycle still needs its own Blood release check.
+</details>

@@ -1,0 +1,138 @@
+namespace vena_core
+
+priv fn card_version(id: i64, message: str) -> str {
+    let base = version_entry(id, "placeholder", "2026-01-01T00:00:00Z")
+    base.replace(r#"{"type":"text","text":"placeholder"}"#, message)
+}
+
+priv fn observed_card_version(profile: str, owner: str = "") -> str {
+    card_version(10, "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$profile$owner}")
+}
+
+priv fn address_details() -> str {
+    info_response(address_entry(), observed_card_version(shared_address(), SHARED_OWNER))
+}
+
+test "typed and raw reads check one unedited contact, invitation, group or channel version" {
+    for profile in [shared_address(), SHARED_INVITE, SHARED_ROOM, shared_channel()] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let local = e.local_commands(r)?
+        record_quoted_source(mut e, chat, r, profile, SHARED_OWNER)?
+        let p = e.prepare_item_info(chat, 10)?
+        let line = p.command(e)?
+        assert line == "/_get item info @42 10"
+        let raw = local.prepare_item_info(e, chat, line)?
+        assert raw.command(e)? == line
+        for bad in ["/_get item info @42 010", "/_get item info @43 10", "/_get item info #42 10",
+            "/_get item info @42 10 ", "/_get item info @42 10,11", "/_get item info @42 -1"] {
+            assert (try local.prepare_item_info(e, chat, bad)) is .Err(_)
+        }
+        let item = e.item(chat, 10)?
+        let .Item(saved) = local.execute(mut e, line)? else { fail LocalError.InvalidItem }
+        assert saved == item
+        let .Some(link) = item.chat_link else { fail LocalError.InvalidItem }
+        let expected = DirectTextVersion { version_id: 10, text: "display", chat_link: .Some(link.clone()),
+            item_version_ts: item.item_ts, created_at: item.created_at }
+        let reply = info_response(shared_entry(10, profile, SHARED_OWNER), observed_card_version(profile, SHARED_OWNER))
+        let before = e.state.clone()
+        assert e.decode_item_info(p, reply)? == .Versions([expected.clone()])
+        assert e.record_item_info(raw, reply)? == .Versions([expected])
+        let history = e.text_versions(chat, 10)?
+        assert history.len() == 1 && history[0].stamp is .None && history[0].chat_link == item.chat_link
+        assert history[0].link_preview is .None && history[0].revision == 0
+        assert e.decode_item_info(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.record_item_info(raw, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert e.state == before && e.item(chat, 10)?.unread && e.file_jobs(chat)?.is_empty()
+        e.end_receive(r)?
+        let next = e.begin_receive(chat.session)?
+        assert (try raw.command(e)) is .Err(.InvalidReceiver)
+        assert (try e.record_item_info(raw, reply)) is .Err(.InvalidReceiver)
+        assert e.decode_item_info(p, reply)? is .Versions(_)
+        e.end_receive(next)?
+        validate_state(e.state)?
+    }
+}
+
+test "the current card and synthetic version independently bind profile details, signatures, content and timestamps" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let p = e.prepare_item_info(chat, 10)?
+    let entry = address_entry()
+    let version = observed_card_version(shared_address(), SHARED_OWNER)
+    let before = e.state.clone()
+    for part in [entry.clone(), version.clone()] {
+        for bad in [part.replace("private-address", "elsewhere"), part.replace("Dana Lee", "Dana"),
+            part.replace("business\":true", "business\":false"), part.replace("proof-header", "different"),
+            part.replace("dana.invalid", "other.invalid"), part.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+            part.replace("opaque-signature", "other"), part.replace("opaque-owner", "other"),
+            part.replace("opaque-binding", "other"), part.replace(SHARED_OWNER, ""), part.replace("display\"", "else\""),
+            part.replace("chatLink\":", "extra\":true,\"chatLink\":"), part.replace("type\":\"chat\"", "type\":\"text\""),
+            part.replace("business\":true", "business\":true,\"business\":true"), part.replace("2026-01-01", "2026-01-02"),
+            part.replace("000123", "000124")] {
+            assert bad != part
+            let frame = if part == entry { info_response(bad, version) } else { info_response(entry, bad) }
+            assert (try e.record_item_info(p, frame)) is .Err(_)
+            assert e.state == before
+        }
+    }
+    let reply = address_details()
+    for bad in [info_response(entry, ""), info_response(entry, "$version,$version"),
+        info_response(entry, version_entry(10, "display", "2026-01-01T00:00:00Z")),
+        reply.replace("VersionId\":10", "VersionId\":11"), reply.replace("itemId\":10", "itemId\":11"),
+        reply.replace("itemEdited\":false", "itemEdited\":true"), reply.replace("hasLink\":false", "hasLink\":true"),
+        reply.replace("fake-10", "changed"), reply.replace("contactId\":42", "contactId\":43"),
+        reply.replace("userId\":7", "userId\":8"), reply.replace("rcvNew", "rcvRead"),
+        reply.replace("mentions\":", "file\":{},\"mentions\":"), reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unexpected\"]"),
+        reply.replace("fileXftpServers", "absent"), reply.replace("itemVersions\":", "memberDeliveryStatuses\":[],\"itemVersions\":"),
+        reply.replace("itemVersions\":", "forwardedFromChatItem\":{},\"itemVersions\":"),
+        reply.replace("itemVersionTs\":", "extra\":1,\"itemVersionTs\":"), reply.replace("Dana Lee", "both changed")] {
+        assert bad != reply && (try e.decode_item_info(p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let names = r#""displayName":"Dana","fullName":"Dana Lee""#
+    let reordered = version.replace(names, r#""fullName":"Dana Lee","displayName":"Dana""#)
+    assert version != reordered && e.decode_item_info(p, info_response(entry, reordered))? is .Versions(_)
+}
+
+test "prepared address and channel reads retain user and connection identity through later send statuses" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let address = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let public = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let id: i64 = 7
+    for share in [address, public] {
+        id += 1
+        let token = if id == 8 { "sample-short" } else { "demo-channel-link" }
+        let body = share.content(e, chat)?
+        let send = e.prepare_share_send(chat, share)?
+        let entry = timed_entry(sent_share_entry(id, token, body))
+        assert e.apply_share_send(send, missing_card(item_batch(entry)))? == .Accepted([id])
+        let typed = e.prepare_item_info(chat, id)?
+        let p = e.local_commands(r)?.prepare_item_info(e, chat, typed.command(e)?)?
+        let version = card_version(id, body)
+        let reply = missing_card(info_response(entry, version))
+        let later = reply.replace("editable\":true", "editable\":false")
+            .replace(r#""sndNew""#, r#""sndRcvd","sndProgress":"complete","msgRcptStatus":"ok""#)
+        let original = e.item(chat, id)?
+        let .Versions(values) = e.record_item_info(p, later)? else { fail LocalError.InvalidItem }
+        assert values.len() == 1 && values[0].text == token && values[0].chat_link == original.chat_link
+        for bad in [reply.replace("agentUserId\":17", "agentUserId\":19"), reply.replace("connId\":11", "connId\":12"),
+            reply.replace("00:00:30Z", "00:00:31Z"), reply.replace("demo-signature", "other"),
+            reply.replace("share-$id", "share-10"), later.replace("sndProgress", "missing"),
+            info_response(entry, version)] {
+            assert bad != reply && (try e.decode_item_info(p, bad)) is .Err(_)
+        }
+        assert e.item(chat, id)? == original && e.next_direct_expiry(chat)? == .Some(1767225630000000)
+        assert (try e.prepare_edit_at(chat, id, "alter", 0)) is .Err(.Unsupported)
+    }
+    let read = e.prepare_item_info(chat, 8)?
+    assert e.expire_direct(chat, 1767225630000000)? == [8, 9]
+    assert (try read.command(e)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

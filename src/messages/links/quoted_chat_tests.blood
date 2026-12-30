@@ -1,0 +1,184 @@
+namespace vena_core
+
+priv fn full_card_quote(card: str, signature: str = "") -> str {
+    let body = "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$card$signature}"
+    rendered_chat_quote().replace(r#"{"type":"text","text":"display"}"#, body)
+}
+
+priv fn address_quote() -> str { full_card_quote(shared_address(), SHARED_OWNER) }
+
+priv fn record_quoted_source(mut e: LocalEngine, chat: LocalChat, r: Receiver, card: str, signature: str = "")
+    fails { LocalError } {
+    let source = item_batch(shared_entry(10, card, signature))
+    let event = e.decode_event(r, source) catch { _ => fail .InvalidItem }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+}
+
+test "text replies to a card require its exact quoted identity, profile and opaque claims in typed and raw results" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let pending = e.prepare_reply(chat, 10, "reply")?
+    let command = pending.command(e)?
+    assert command == r#"/_send @42 json [{"msgContent": {"type": "text", "text": "reply"}, "mentions": {}, "quotedItemId": 10}]"#
+    let a = file_access(chat)
+    let raw = e.local_commands(r)?.prepare_messages(e, a, command, [], FILE_LIMIT)?
+    let q = address_quote()
+    let before = e.state.clone()
+    for bad in [q.replace("display\"", "new\""), q.replace("itemId\":10", "itemId\":12"), q.replace("fake-10", "different"),
+        q.replace("directRcv", "directSnd"), q.replace("00:00:00Z", "00:00:01Z"), q.replace("Dana Lee", "Dana"),
+        q.replace("business\":true", "business\":false"), q.replace("private-address", "other-address"),
+        q.replace("proof-header", "other"), q.replace("dana.invalid", "else.invalid"),
+        q.replace("opaque-signature", "other"), q.replace("opaque-owner", "other"), q.replace("opaque-binding", "other"),
+        q.replace(SHARED_OWNER, ""), q.replace(PREVIEW, "data:image/jpeg;base64,/9j/"), q.replace("chatLink\":", "other\":1,\"chatLink\":"),
+        q.replace("business\":true", "business\":true,\"business\":false"), rendered_chat_quote(), full_card_quote(SHARED_INVITE)] {
+        assert bad != q
+        let frame = item_batch(reply_entry(8, "reply", bad))
+        assert (try e.apply_text(pending, frame)) is .Err(_)
+        assert (try e.apply_messages(a, raw, frame)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.mark_read_at(chat, [10], 44)? == 1
+    let frame = item_batch(reply_entry(8, "reply", q))
+    assert e.apply_text(pending, frame)? == .Accepted([8])
+    let reordered = frame.replace(r#""displayName":"Dana","fullName":"Dana Lee""#, r#""fullName":"Dana Lee","displayName":"Dana""#)
+    assert reordered != frame && e.apply_messages(a, raw, reordered)? is .Replay(_)
+    let row = e.item(chat, 8)?
+    let .Some(saved) = row.quote else { fail LocalError.InvalidItem }
+    let .Some(link) = saved.chat_link else { fail LocalError.InvalidItem }
+    assert link.kind == .Contact(true) && link.matches_link("private-address") && link.display_name == "Dana"
+    assert link.unverified_owner is .Some(owner) && owner.matches_owner_id("opaque-owner")
+    assert saved.text == "display" && row.text == "reply" && row.chat_link is .None && row.link_preview is .None
+    assert saved.media is .None && saved.link_preview is .None && !row.has_link && e.file_jobs(chat)?.is_empty()
+    assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    assert (try validate_local_item(.Direct(43), row)) is .Err(.InvalidItem)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    let encoded = std.json.encode(e.state)
+    for hidden in ["private-address", "opaque-owner", "opaque-signature", "proof-header", "dana.invalid", PREVIEW] {
+        assert !encoded.contains(hidden)
+    }
+    validate_state(e.state)?
+}
+
+test "received chat quotes wait for the exact original, never infer missing fields and survive source removal" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let q = address_quote()
+    let one = reply_observation(8, q)
+    let two = reply_observation(9, q.replace(r#""itemId":10,"#, ""))
+    let three = reply_observation(11, q.replace(r#""sharedMsgId":"fake-10","#, ""))
+    let four = reply_observation(12, q.replace(r#""chatDir":{"type":"directRcv"},"#, ""))
+    let five = reply_observation(13, q.replace("opaque-binding", "new"))
+    let six = reply_observation(14, q.replace("proof-header", "other"))
+    let event = e.decode_event(r, item_batch("$one,$two,$three,$four,$five,$six"))?
+    assert e.record_direct_text(chat, event)?.inserted == [8, 9, 11, 12, 13, 14]
+    let elsewhere = shared_entry(10, shared_address(), SHARED_OWNER).replace("contactId\":42", "contactId\":43")
+    let _ = e.record_direct_messages(other, e.decode_event(r, item_batch(elsewhere))?, FILE_LIMIT)?
+    assert e.resolve_direct_quote(chat, 8)? is .None
+    let prior = e.item(chat, 8)?
+    assert prior.received_quote is .Some(saved) && saved.chat_link is .Some(card) && card.matches_link("private-address")
+    record_quoted_source(mut e, chat, r, shared_address(), SHARED_OWNER)?
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    for id in [9i64, 11, 12, 13, 14] { assert e.resolve_direct_quote(chat, id)? is .None }
+    let changed = e.decode_event(r, item_batch(one.replace("opaque-signature", "new")))?
+    assert (try e.record_direct_text(chat, changed)) is .Err(.AlreadyExists)
+    assert (try e.append(chat, prior)) is .Err(.InvalidRequest)
+    let p = e.prepare_reply(chat, 10, "next")?
+    e.delete_item(chat, 10)?
+    record_quoted_source(mut e, chat, r, shared_address().replace("Dana Lee", "Dana"), SHARED_OWNER)?
+    assert (try p.command(e)) is .Err(.InvalidItem)
+    assert e.resolve_direct_quote(chat, 8)? is .None && e.item(chat, 8)? == prior
+    assert e.record_direct_text(chat, event)?.replayed == [8, 9, 11, 12, 13, 14]
+    validate_state(e.state)?
+}
+
+test "invitation and group quotes bind a full source while text edits preserve either direction" {
+    for source in [SHARED_INVITE, SHARED_ROOM, shared_channel()] {
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        record_quoted_source(mut e, chat, r, source)?
+        let q = full_card_quote(source)
+        let pending = e.prepare_reply(chat, 10, "reply")?
+        let reply = editable_entry(reply_entry(9, "reply", q), false)
+        assert e.apply_text(pending, item_batch(reply))? == .Accepted([9])
+        let event = e.decode_event(r, item_batch(reply_observation(8, q)))?
+        assert e.record_direct_text(chat, event)?.inserted == [8]
+        assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.resolve_direct_quote(chat, 9)? == .Some(10)
+        let .Some(original) = e.item(chat, 10)?.chat_link else { fail LocalError.InvalidItem }
+        let .Some(outgoing) = e.item(chat, 9)?.quote else { fail LocalError.InvalidItem }
+        let .Some(incoming) = e.item(chat, 8)?.received_quote else { fail LocalError.InvalidItem }
+        assert outgoing.chat_link == incoming.chat_link && incoming.chat_link is .Some(card) && card.same_profile(original)
+        e.delete_item(chat, 10)?
+        let change = e.review_received_text(r, chat, 8, 0)?
+        let update = edit_envelope("chatItemUpdated", quoted_file_entry(received_edited("body"), q))
+        let edit = e.prepare_edit(chat, 9, "body")?
+        let sent = edit_envelope("chatItemUpdated", editable_entry(reply_entry(9, "body", q), true))
+        assert (try e.apply_received_edit(change, 0, update.replace("private-", "other-"))) is .Err(.InvalidItem)
+        assert (try e.apply_edit(edit, sent.replace(q, rendered_chat_quote()))) is .Err(.InvalidItem)
+        assert e.apply_received_edit(change, 0, update)? is .Updated(_)
+        assert e.apply_edit(edit, sent)? is .Updated(_)
+        assert e.item(chat, 9)?.quote == .Some(outgoing) && e.item(chat, 8)?.received_quote == .Some(incoming)
+        assert e.resolve_direct_quote(chat, 9)? is .None
+        validate_state(e.state)?
+    }
+}
+
+test "partial text matches the full card in both ordered comparisons and rejects an identical reinserted source" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let plain = DirectText { text: "same" }
+    let reply = DirectText { text: "same", quoted_item_id: .Some(10) }
+    let pending = e.prepare_composed_text(chat, [plain.clone(), reply, plain])?
+    let a = file_access(chat)
+    let raw = e.local_commands(r)?.prepare_messages(e, a, pending.command(e)?, [], FILE_LIMIT)?
+    let frame = item_batch(reply_entry(8, "same", address_quote()))
+    let conflict = frame.replace("opaque-binding", "other")
+    let before = e.state.clone()
+    assert e.apply_text(pending, frame)? == .Incomplete { requested: 3, returned: 1 }
+    assert (try e.reconcile_text(r, pending, conflict, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, raw, conflict, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.reconcile_text(r, pending, item_batch(text_entry(8, "same")), FILE_ERRORS)? is .Ambiguous { .. }
+    assert e.state == before
+    assert e.reconcile_messages(r, a, raw, frame, FILE_ERRORS)? ==
+        .Applied { batch: SentBatch { item_ids: [8], files: [] }, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.reconcile_text(r, pending, frame, FILE_ERRORS)? ==
+        .Replay { item_ids: [8], missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    e.delete_item(chat, 10)?
+    record_quoted_source(mut e, chat, r, shared_address(), SHARED_OWNER)?
+    assert (try pending.command(e)) is .Err(.InvalidItem)
+    assert (try e.reconcile_messages(r, a, raw, frame, FILE_ERRORS)) is .Err(.InvalidItem)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+}
+
+test "a full quote of a sent address checks contact timing and retains only the shared display and card" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let p = e.prepare_share_send(chat, share)?
+    let body = share.content(e, chat)?
+    assert e.apply_share_send(p, share_receipt(10, "sample-short", body))? == .Accepted([10])
+    let q = sent_quote(10, body).replace("itemId\":10", "itemId\":10,\"sharedMsgId\":\"share-10\"")
+    let text = e.prepare_reply(chat, 10, "reply")?
+    let entry = reply_entry(8, "reply", q)
+    let frame = missing_card(item_batch(timed_entry(entry))).replace("00:00:30Z", "00:00:31Z")
+    assert (try e.apply_text(text, missing_card(item_batch(entry)))) is .Err(.InvalidItem)
+    assert (try e.apply_text(text, frame.replace("connId\":11", "connId\":12"))) is .Err(.StaleSession)
+    assert (try e.apply_text(text, frame.replace("demo-signature", "other"))) is .Err(.InvalidItem)
+    assert (try e.apply_text(text, frame.replace("agentUserId\":17", "agentUserId\":18"))) is .Err(_)
+    assert e.apply_text(text, frame)? == .Accepted([8])
+    let incoming = e.decode_event(r, missing_card(item_batch(reply_observation(9, q))))?
+    assert e.record_direct_text(chat, incoming)?.inserted == [9]
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.resolve_direct_quote(chat, 9)? == .Some(10)
+    assert e.expire_direct(chat, 1767225630000000)? == [10]
+    assert (try text.command(e)) is .Err(.UnknownItem)
+    assert e.resolve_direct_quote(chat, 8)? is .None && e.resolve_direct_quote(chat, 9)? is .None
+    assert e.item(chat, 8)?.quote is .Some(saved) && saved.text == "sample-short" && saved.chat_link is .Some(_)
+    validate_state(e.state)?
+}

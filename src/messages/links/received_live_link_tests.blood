@@ -1,0 +1,191 @@
+namespace vena_core
+
+priv fn receive_live_link(mut e: LocalEngine) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let first = item_batch(live_link_entry(false, "Title", true))
+    let event = e.decode_event(r, first) catch { _ => fail .InvalidItem }
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    (chat, r)
+}
+
+priv fn live_link_gap() -> str {
+    let first = display_version(40)
+    let middle = link_version(41, "Middle")
+    let newest = display_version(42)
+    info_response(live_link_entry(false, "Last", false), "$newest,$middle,$first")
+}
+
+test "received live links protect timing, phase, user and original identity through changes of kind" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, item_batch(live_entry(timed_link(8), true)))?
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_direct_messages(chat, event, small)) is .Err(.LimitExceeded)
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [8]
+    let review = e.review_received_link(r, chat, 8, LIVE_NOW)?
+    assert e.mark_read_at(chat, [8], LIVE_NOW)? == 1
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [8]
+    let next = live_link_timer(live_link_plain(false, "one", true), true).replace("rcvNew", "rcvRead")
+    let update = live_response(next)
+    assert (try e.apply_received_edit(review, LIVE_NOW, update)) is .Err(_)
+    let fresh = e.review_received_link(r, chat, 8, LIVE_NOW)?
+    let old = e.state.clone()
+    for bad in [update.replace("fake-8", "another"), update.replace("itemId\":8", "itemId\":9"),
+        update.replace("userId\":7", "userId\":8"), update.replace("contactId\":42", "contactId\":43"),
+        update.replace("hasLink\":true", "hasLink\":false"), update.replace("rcvRead", "rcvNew"),
+        update.replace("itemLive", "unknown"), update.replace("00:00:30Z", "00:00:31Z"),
+        update.replace("chatItemUpdated", "chatItemNotChanged"), update.replace("itemEdited\":false", "itemEdited\":true")] {
+        assert bad != update && (try e.apply_received_edit(fresh, LIVE_NOW, bad)) is .Err(_)
+    }
+    assert e.state == old
+    assert e.apply_received_edit(fresh, LIVE_NOW, update)? is .Updated(_)
+    assert e.apply_received_edit(fresh, LIVE_NOW, update)? is .Replay(_)
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let second = e.review_received_text(r, chat, 8, LIVE_NOW)?
+    let link = live_link_entry(false, "Last", false).replace(SAMPLE_VIDEO, REACTION_OPAQUE)
+    let body = live_link_timer(link, true).replace("rcvNew", "rcvRead")
+    let done = live_response(body)
+    assert (try e.apply_received_edit(second, LIVE_NOW + 30000000, done)) is .Err(.Unauthorized)
+    assert e.apply_received_edit(second, LIVE_NOW + 1, done)? is .Updated(_)
+    let final_row = e.item(chat, 8)?
+    assert final_row.viewed && !final_row.unread && final_row.has_link && !final_row.item_edited()
+    assert final_row.live_text == .Some(.Finalized(2)) && e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+    assert final_row.link_preview is .Some(p) && p.content is .Some(.Unknown { .. })
+    let sealed = e.review_received_link(r, chat, 8, LIVE_NOW + 2)?
+    assert (try e.apply_received_edit(sealed, LIVE_NOW + 2, done.replace("itemLive\":false", "itemLive\":true"))) is .Err(_)
+    let log = e.text_versions(chat, 8)?
+    assert log.len() == 3 && log[1].link_preview is .None && log[2].link_preview != log[0].link_preview
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "delayed live preview reads require an exact intermediate preview even when every display is identical" {
+    let e = LocalEngine.new()
+    let (chat, r) = receive_live_link(mut e)?
+    let review = e.review_received_link(r, chat, 8, 0)?
+    let middle = live_response(live_link_entry(false, "Middle", true))
+    let raw = e.local_commands(r)?
+    let pending = raw.prepare_received_edit_check(e, review, 0, middle, "/_get item info @42 8")?
+    let info = live_link_gap()
+    let first = display_version(40)
+    let accepted = link_version(41, "Middle")
+    let last = display_version(42)
+    let prior = e.state.clone()
+    for bad in [info.replace(accepted, display_version(41)), info.replace(accepted, link_version(41, "Wrong")),
+        info.replace(accepted, accepted.replace(PREVIEW, "")), info.replace(accepted, accepted.replace(SAMPLE_URI, "other")),
+        info.replace(first, link_version(40, "Wrong")), info.replace(last, link_version(42, "Middle")),
+        info.replace(accepted, "$accepted,$accepted"), info.replace("fake-8", "other"),
+        info.replace("VersionId\":41", "VersionId\":40"), info.replace("hasLink\":true", "hasLink\":false")] {
+        assert bad != info && (try e.record_received_edit_check(pending, 1, bad)) is .Err(_)
+    }
+    let final_event = live_response(live_link_entry(false, "Middle", false))
+    let terminal = e.prepare_received_edit_check(review, 1, final_event)?
+    assert (try e.record_received_edit_check(terminal, 1, info)) is .Err(_)
+    assert e.state == prior
+    assert e.record_received_edit_check(pending, 1, info)? is .Success(.Recovered(_))
+    let row = e.item(chat, 8)?
+    assert row.live_text == .Some(.Finalized(2)) && !row.item_edited() && row.link_preview is .Some(last_link) && last_link.title == "Last"
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[1].stamp is .Some(stamp) && stamp.version_id == 41
+    assert versions[1].link_preview is .Some(mid) && mid.title == "Middle" && !versions[1].display_only
+    assert versions[2].link_preview is .Some(start) && start.title == "Title"
+    assert (try e.record_received_edit_check(pending, 1, info)) is .Err(_)
+    let read = e.prepare_item_info(chat, 8)?
+    assert e.record_item_info(read, info.replace(accepted, display_version(41)))? is .Versions(_)
+    assert e.text_versions(chat, 8)? == versions
+    validate_state(e.state)?
+}
+
+test "paired live changes cannot swap a preview without a version or promote a rendered gap to a complete preview" {
+    let e = LocalEngine.new()
+    let (chat, r) = receive_live_link(mut e)?
+    let change = e.review_received_link(r, chat, 8, 0)?
+    let current = live_link_entry(false, "Latest", true)
+    let pending = e.prepare_received_edit_check(change, 0, live_response(current))?
+    let first = display_version(80)
+    let middle = display_version(81)
+    let last = display_version(82)
+    let displays = "$last,$middle,$first"
+    assert (try e.record_received_edit_check(pending, 1, info_response(current, link_version(8, "Latest")))) is .Err(_)
+    assert e.record_received_edit_check(pending, 1, info_response(current, displays))? is .Success(.Updated(_))
+    let versions = e.text_versions(chat, 8)?
+    assert versions[1].display_only && versions[1].link_preview is .None && versions[1].stamp is .Some(_)
+    assert !versions[2].display_only && versions[2].link_preview is .Some(p) && p.title == "Title"
+    let review = e.review_received_link(r, chat, 8, 1)?
+    let stale = live_response(live_link_entry(false, "Title", true))
+    assert (try e.apply_received_edit(review, 1, stale)) is .Err(.PendingWork)
+    let ambiguous = live_response(live_link_entry(false, "Middle", true))
+    assert (try e.apply_received_edit(review, 1, ambiguous)) is .Err(.PendingWork)
+    let guessed = e.prepare_received_edit_check(review, 1, ambiguous)?
+    assert (try e.record_received_edit_check(guessed, 1, info_response(current, displays))) is .Err(_)
+    let end = live_link_entry(false, "Latest", false)
+    let finish = e.prepare_received_edit_check(review, 1, live_response(end))?
+    assert (try e.record_received_edit_check(finish, 2, info_response(current, displays))) is .Err(_)
+    assert (try e.record_received_edit_check(finish, 2, info_response(end, displays.replace("81", "79")))) is .Err(_)
+    assert e.record_received_edit_check(finish, 2, info_response(end, displays))? is .Success(.Updated(_))
+    assert e.text_versions(chat, 8)? == versions && !e.item(chat, 8)?.is_live()
+    validate_state(e.state)?
+}
+
+test "a delayed live link can fill a missing version before an unstamped latest body without displacing it" {
+    let e = LocalEngine.new()
+    let (chat, r) = receive_live_link(mut e)?
+    let original = e.review_received_link(r, chat, 8, 0)?
+    let latest = live_link_plain(false, "latest", true)
+    let _ = e.apply_received_edit(original, 0, live_response(latest))?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let delayed = live_response(live_link_entry(false, "Gap", true))
+    let read = e.prepare_received_edit_check(review, 0, delayed)?
+    let a = display_version(40)
+    let b = link_version(41, "Gap")
+    let c = display_version(42, "latest")
+    let entry = info_response(latest, "$c,$b,$a")
+    assert (try e.record_received_edit_check(read, 0, entry.replace(b, display_version(41)))) is .Err(_)
+    assert e.record_received_edit_check(read, 0, entry)? is .Success(.Recovered(_))
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[0].text == "latest" && versions[1].link_preview is .Some(p) && p.title == "Gap"
+    assert e.item(chat, 8)?.is_live() && e.item(chat, 8)?.edit_revision == 2
+    validate_state(e.state)?
+}
+
+test "a missing live link keeps its original absence, edited flag and opaque preview after later updates" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = live_entry(missing_link_entry("First", REACTION_OPAQUE), true)
+    let event = missing_link_event(entry)
+    let first = display_version(78)
+    let info = missing_link_detail(entry, first)
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_missing_live_link(r, chat, 0, event)?
+    let read = raw.prepare_missing_live_link(e, chat, 0, event, typed.command_at(e, 0)?)?
+    assert (try e.prepare_missing_live_text(r, chat, 0, event)) is .Err(.Unsupported)
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, event)) is .Err(_)
+    assert (try e.prepare_missing_live_link(r, chat, 0, missing_live("first"))) is .Err(.Unsupported)
+    let prior = e.state.clone()
+    for bad in [info.replace("First", "Other"), info.replace(PREVIEW, ""), info.replace("0993", "0992"),
+        info.replace("2.00", "2.0"), info.replace("itemLive\":true", "itemLive\":false"),
+        info.replace("itemEdited\":true", "itemEdited\":false"), info.replace("connId\":11", "connId\":12"),
+        info.replace(first, ""), info.replace("fake-8", "other")] {
+        assert bad != info && (try e.record_missing_direct_edit(read, 1, bad)) is .Err(_)
+    }
+    assert e.state == prior
+    assert e.record_missing_direct_edit(read, 1, info)? is .Success(.Inserted(_))
+    assert e.record_missing_direct_edit(typed, 1, info)? is .Success(.Replay(_))
+    let row = e.item(chat, 8)?
+    assert row.original_unseen && row.is_live() && row.item_edited() && row.edit_revision == 1
+    let late = e.decode_event(r, missing_card(item_batch(entry.replace("itemEdited\":true", "itemEdited\":false"))))?
+    assert (try e.record_direct_messages(chat, late, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let change = e.review_received_link(r, chat, 8, 1)?
+    let end = edited_note(live_link_plain(false, "finished", false))
+    let final_frame = missing_link_event(end)
+    assert e.apply_received_edit(change, 2, final_frame)? is .Updated(_)
+    let final_row = e.item(chat, 8)?
+    assert final_row.original_unseen && final_row.item_edited() && final_row.live_text == .Some(.Finalized(2))
+    let log = e.text_versions(chat, 8)?
+    assert log.len() == 2 && log[1].stamp is .Some(s) && s.version_id == 78 && log[1].link_preview == row.link_preview
+    assert (try e.record_missing_direct_edit(typed, 2, info)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}

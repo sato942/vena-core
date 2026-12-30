@@ -1,0 +1,93 @@
+namespace vena_core
+
+/// Each state is an observation, never permission to retry or evidence
+/// of delivery. Abandoned may retain a previously accepted connection.
+@derive(Copy, Eq, std.Json)
+pub enum ServicePhase { AwaitingResult, Accepted, SentNotice, Abandoned }
+
+@derive(Eq, std.Json)
+priv struct StoredServiceReply {
+    user: UserIdentity
+    request_id: str
+    generation: u64
+    receiver: u64
+    slot: u64
+    command_digest: str
+    connection_digest: Option<str>
+    phase: ServicePhase
+}
+
+priv const MAX_SERVICE_RECORDS: u64 = 4096
+
+priv fn unresolved_service(phase: ServicePhase) -> bool {
+    phase is .AwaitingResult | .Accepted
+}
+
+priv fn saved_service(state: LocalState, user_id: i64, request_id: str) -> Option<u64> {
+    for i in 0..state.service_replies.len() {
+        let entry = state.service_replies[i]
+        if entry.user.user_id == user_id && entry.request_id == request_id { return .Some(i) }
+    }
+    .None
+}
+
+// The sent notice carries neither a user nor a request ID. Never accept
+// an old connection for a second slot, even after deleting its profile.
+priv fn service_connection_used(state: LocalState, digest: str) -> bool {
+    for entry in state.service_replies {
+        if entry.connection_digest is .Some(id) && id == digest { return true }
+    }
+    state.retired_services.contains(digest)
+}
+
+priv fn retire_service_user(mut state: LocalState, id: i64) {
+    for entry in state.service_replies {
+        if entry.user.user_id == id && entry.connection_digest is .Some(digest) {
+            state.retired_services.push(digest.clone())
+        }
+    }
+    state.service_replies.retain { row => row.user.user_id != id }
+}
+
+priv fn validate_service_replies(state: LocalState) fails { LocalError } {
+    if state.service_replies.len() + state.retired_services.len() > MAX_SERVICE_RECORDS { fail .InvalidStore }
+    let connections: Map<str, bool> = Map.new()
+    let requests: Map<str, bool> = Map.new()
+    let slots: Map<str, bool> = Map.new()
+    for digest in state.retired_services {
+        if !valid_digest(digest) || connections.contains(digest) { fail .InvalidStore }
+        connections.insert(digest.clone(), true)
+    }
+    for row in state.service_replies {
+        let .Some(i) = profile_index(state, row.user.user_id) else { fail .InvalidStore }
+        if state.profiles[i].user.identity != row.user || row.receiver == 0 || row.slot == 0 ||
+            row.generation == 0 || row.generation > state.generation || !valid_digest(row.command_digest) ||
+            row.request_id.len() > 1024 { fail .InvalidStore }
+        check_link_token(row.request_id)?
+        let key = "${row.user.user_id}/${row.request_id}"
+        let owner = "${row.generation}/${row.receiver}/${row.slot}"
+        if requests.contains(key) || slots.contains(owner) { fail .InvalidStore }
+        requests.insert(move key, true)
+        slots.insert(move owner, true)
+        if row.connection_digest is .Some(digest) {
+            if !valid_digest(digest) || connections.contains(digest) || row.phase == .AwaitingResult { fail .InvalidStore }
+            connections.insert(digest.clone(), true)
+        } else if row.phase is .Accepted | .SentNotice { fail .InvalidStore }
+    }
+}
+
+priv fn check_service_layout(root: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 30 {
+        if root.get("service_replies") is .Some(_) || root.get("retired_services") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(rows) = root.get("service_replies") else { fail .InvalidStore }
+    let .Some(retired) = root.get("retired_services") else { fail .InvalidStore }
+    if !rows.is_array() || !retired.is_array() || rows.len() + retired.len() > MAX_SERVICE_RECORDS { fail .InvalidStore }
+    let iter = rows.elems()
+    while iter.next(rows) is .Some(node) {
+        let saved = std.json.decode<StoredServiceReply>(node.to_value().encode()) catch { _ => fail .InvalidStore }
+        let expected = std.json.Doc.parse(std.json.encode(saved)) catch { _ => fail .InvalidStore }
+        if !same_fields(expected.to_value(), node.to_value()) { fail .InvalidStore }
+    }
+}

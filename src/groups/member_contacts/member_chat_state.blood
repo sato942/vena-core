@@ -1,10 +1,23 @@
 namespace vena_core
 
-/// The three in-progress states are durable reservations. They survive
-/// missing replies, a failed command and process restart. None authorizes
-/// resubmission. Inspect the member and contact before continuing.
+/// The controller can keep the original outgoing connection or report
+/// a different one for the incoming invitation. No link order is inferred.
 @derive(Copy, Eq, std.Json)
-pub enum MemberChatPhase { Creating, Created, Sending, Sent, Received, Accepting, Started, Connected }
+pub enum MemberConnectionChange { Retained, Prepared, Started }
+
+/// In-progress operations survive missing replies and process restart.
+/// Checking records a reported connection while the direct chat still
+/// has its previous observation. Only a matching fresh read can replace it.
+@derive(Copy, Eq, std.Json)
+pub enum MemberChatPhase {
+    Creating, Created, Sending, Sent, Received, Accepting, Started, Connected
+    /// An older incoming invitation with no direct connection yet.
+    Unprepared
+    Checking {
+        change: MemberConnectionChange, previous_connection: i64, observed_at: i64
+        parameters: MemberConnectionParameters
+    }
+}
 
 @derive(Eq)
 pub struct MemberChatState {
@@ -16,7 +29,7 @@ pub struct MemberChatState {
 @derive(Eq, std.Json)
 priv struct MemberChatBinding {
     contact_id: i64
-    connection_id: i64
+    connection_id: Option<i64>
     created_at: i64
     metadata_revision: u64
     // Never retain the invitation itself or an optional message.
@@ -85,11 +98,21 @@ priv fn validate_member_chats(roster: StoredRoster) fails { LocalError } {
             }
         } else if old.lookup(entry.member_id) != .Some(entry.fingerprint.clone()) { fail .InvalidItem }
         if entry.direct is .Some(link) {
-            if link.contact_id < 0 || link.connection_id < 0 || link.connection_id == entry.member_connection ||
+            if link.contact_id < 0 || link.connection_id == .Some(entry.member_connection) ||
                 link.metadata_revision == 0 || contacts.contains(link.contact_id) || entry.phase == .Creating {
                 fail .InvalidItem
             }
-            let incoming = entry.phase is .Received | .Accepting | .Started
+            if link.connection_id is .Some(id) {
+                if id < 0 || entry.phase == .Unprepared { fail .InvalidItem }
+            } else if !(entry.phase is .Unprepared | .Accepting) { fail .InvalidItem }
+            let incoming = entry.phase is .Unprepared | .Received | .Accepting | .Started
+            if entry.phase is .Checking { change, previous_connection, observed_at, parameters } {
+                incoming = change != .Retained
+                check_connection_parameters(parameters)?
+                if previous_connection < 0 || previous_connection == entry.member_connection ||
+                    (link.connection_id != .Some(previous_connection)) != incoming || observed_at < link.created_at ||
+                    entry.revision < 2 || entry.roster_epoch >= roster.revision { fail .InvalidItem }
+            }
             if incoming != (link.invitation is .Some(_)) { fail .InvalidItem }
             if link.invitation is .Some(digest) && !valid_digest(digest) { fail .InvalidItem }
             contacts.insert(link.contact_id, true)
@@ -125,13 +148,18 @@ priv fn validate_member_targets(state: LocalState, roster: StoredRoster, mut own
             let .Direct(person) = data.subject else { fail .InvalidItem }
             if person.profile_id != entry.profile_id || data.created_at != link.created_at ||
                 data.revision < link.metadata_revision { fail .InvalidItem }
-            if data.revision == link.metadata_revision {
-                if person.connection_id != .Some(link.connection_id) || person.status != .Active || person.chat_deleted {
+            if entry.phase is .Checking { previous_connection, observed_at, .. } {
+                if data.revision == link.metadata_revision &&
+                    (person.connection_id != .Some(previous_connection) || person.status != .Active ||
+                    person.chat_deleted || data.updated_at > observed_at) { fail .InvalidItem }
+            } else if data.revision == link.metadata_revision {
+                if person.connection_id != link.connection_id || person.status != .Active || person.chat_deleted {
                     fail .InvalidItem
                 }
                 match entry.phase {
                     .Created => if person.connection_status != .Some(.New) { fail .InvalidItem }
                     .Received => if person.connection_status != .Some(.Prepared) { fail .InvalidItem }
+                    .Unprepared => if person.connection_status is .Some(_) { fail .InvalidItem }
                     .Connected => if person.connection_status != .Some(.Ready) { fail .InvalidItem }
                     .Started => if !(person.connection_status is .Some(.Joined | .Requested | .Accepted | .SendReady | .Ready)) {
                         fail .InvalidItem
@@ -152,7 +180,7 @@ pub fn LocalEngine.member_chat_state(engine: LocalEngine, group: LocalChat, memb
     let .Some(roster) = engine.state.chats[i].roster else { return .None }
     let .Some(entry) = member_chat_entry(roster, member_id) else { return .None }
     let refresh = entry.generation != group.session.generation || entry.roster_epoch != roster.revision ||
-        roster.metadata_revision == 0 || entry.phase is .Creating | .Sending | .Accepting
+        roster.metadata_revision == 0 || entry.phase is .Creating | .Sending | .Accepting | .Checking { .. }
     let contact: Option<LocalChat> = .None
     if entry.direct is .Some(link) {
         let chat = LocalChat { session: group.session, target: .Direct(link.contact_id) }

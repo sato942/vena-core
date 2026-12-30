@@ -1,0 +1,75 @@
+namespace vena_core
+
+test "stored event serving publishes before callbacks and reopens without matching a previous owner or replaying held input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("vena-stream-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let store = LocalStore.open(dir, 771, key, .Create)?
+        let (old, old_cursor, subscription) = {
+            errdefer LocalStore.release(move store)
+            let client = store.transaction { mut e => try routed_fixture(mut e) }?
+            let receiver = client.receiver()
+            let chat = text_chat(receiver.session)
+            let _ = store.transaction { mut e => try sample_send(mut e, chat) }?
+            let sub = client.subscribe(store.engine, .None, 1)?
+            client.register(Handler { id: 1, route: .Event("sndFileCompleteXFTP") })?
+            let wait = client.wait_for(store.engine, .Connection, 30)?
+            client.accepted(store.engine, wait, 1)?
+            let changes: Vec<bool> = []
+            let polls: u64 = 0
+            let calls: u64 = 0
+            let result = store.serve_events(mut client, stop.token(), { r, _, _ =>
+                polls += 1
+                if polls == 1 { ReceivePoll.Input(delivery_input(r, send_complete(), 3)) }
+                else { ReceivePoll.Input(delivery_input(r, CONNECTED_EVENT, 4)) }
+            }, { note =>
+                if note is .Dispatched(delivery) && delivery.event.effect() is .Transfer { changed, .. } {
+                    changes.push(changed)
+                }
+            }) { _, _ =>
+                calls += 1
+                .Failed
+            }?
+            assert calls == 1 && polls == 2 && changes == [true] && result is .Pressure
+            assert store.engine.file_transfer(chat, 8)?.phase == .Completed
+            let cursor = store.events(mut client)?
+            assert (try store.receive_event(mut client, delivery_input(receiver, CONNECTED_EVENT, 5), normal_visit)) is .Err(.ReceiverBusy)
+            let report = store.finish_dispatch(mut client)?
+            assert report.undispatched_bytes == CONNECTED_EVENT.len() && report.discarded_events == 1
+            assert report.waits == [EndedWait { ticket: wait, accepted: true }]
+            (receiver, cursor, sub)
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 771, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let session = reopened.transaction { mut e => try startup(mut e) }?
+            let client = reopened.transaction { mut e => try e.start_dispatch(session) }?
+            assert reopened.engine.file_transfer(text_chat(session), 8)?.phase == .Completed
+            assert (try client.next_delivery(reopened.engine, subscription)) is .Err(.InvalidReceiver)
+            let live = reopened.events(mut client)?
+            let saved = std.sys.Fs.read(path)?
+            assert (try old_cursor.next_store(mut client, mut reopened, stop.token(), end_poll, no_notice, normal_visit)) is .Err(.InvalidReceiver)
+            let stale = try live.next_store(mut client, mut reopened, stop.token(), { _, _, _ =>
+                .Input(delivery_input(old, send_complete(), 7))
+            }, no_notice, normal_visit)
+            assert stale is .Err(.InvalidReceiver)
+            let next = reopened.events(mut client)?
+            let observed = next.next_store(mut client, mut reopened, stop.token(), { source, _, _ =>
+                .Input(delivery_input(source, send_complete(), 7))
+            }, no_notice, normal_visit)?
+            let .Delivered(delivery) = observed else { fail LocalError.UnknownItem }
+            assert delivery.event.effect() is .Transfer { changed: false, .. } && delivery.report.claimed == 0
+            assert next.next_store(mut client, mut reopened, stop.token(), end_poll, no_notice, normal_visit)? is .End
+            assert std.sys.Fs.read(path)? == saved
+            let _ = reopened.finish_dispatch(mut client)?
+        }
+        close_clean(move reopened)?
+    }
+}

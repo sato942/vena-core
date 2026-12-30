@@ -1,0 +1,101 @@
+namespace vena_core
+
+test "sixty interrupted invitation observations and contact confirmations recover a whole review or a whole contact" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        for (incoming, phase) in [(peer_direct(false, true), MemberChatPhase.Sent),
+            (crossed_direct(false), MemberChatPhase.Received), (crossed_direct(true), MemberChatPhase.Started)] {
+            let frame = crossing_event(info, incoming)
+            let final_id: i64 = if phase == .Sent { 11 } else { 21 }
+            for confirming in [false, true] {
+                let published: u64 = 0
+                let uncertain: u64 = 0
+                for edge in 1..=5 {
+                    for before in [true, false] {
+                        let _ = std.sim.Disk.run(.Reset)?
+                        let store = LocalStore.open(".", 933, key, .Create)?
+                        let (old, expected) = {
+                            errdefer LocalStore.release(move store)
+                            let group = store.transaction { mut e => try crossed_setup(mut e, info) }?
+                            let client = store.transaction { mut e => try e.start_dispatch(group.session) }?
+                            let input = delivery_input(client.receiver(), frame, 1)
+                            let inspect: Option<PendingMemberContact> = .None
+                            if confirming {
+                                let event = store.receive_event(mut client, input, { _, _ => .Continue })?
+                                let .MemberInvitation(review) = event.event.effect() else { fail LocalError.InvalidItem }
+                                store.transaction { mut e => try refresh_crossing(mut e, group, info) }?
+                                inspect = .Some(store.engine.inspect_member_invitation(review, text_chat(group.session))?)
+                            }
+                            client.register(Handler { id: 2, route: .Event("newMemberContactReceivedInv") })?
+                            let sub = client.subscribe(store.engine, .None, 1)?
+                            let prior = store.engine.state.clone()
+                            let next = store.engine.clone()
+                            let reply = peer_info(incoming)
+                            if inspect is .Some(read) { let _ = next.apply_member_chat(read, reply)? }
+                            else {
+                                let prepared = prepare_delivery(client, next, input)?
+                                let _ = engine_observation(mut next, prepared)?
+                            }
+                            assert prior != next.state
+                            let calls: u64 = 0
+                            let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                            let failure = if inspect is .Some(read) {
+                                let .Err(reason) = try store.apply_member_chat(read, reply) else { fail LocalError.InvalidStore }
+                                reason
+                            } else {
+                                let .Err(reason) = try store.receive_event(mut client, input, { _, _ =>
+                                    calls += 1
+                                    .Continue
+                                }) else { fail LocalError.InvalidStore }
+                                reason
+                            }
+                            let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                            assert hit && prior == store.engine.state
+                            assert calls == 0 && client.next_delivery(store.engine, sub)? is .None
+                            if failure == .CommitUncertain {
+                                uncertain += 1
+                                assert (try store.receive_event(mut client, input, { _, _ => .Continue })) is .Err(.CommitUncertain)
+                            } else { assert failure == .StoreFailure }
+                            let _ = store.finish_dispatch(mut client)?
+                            (prior.chats.clone(), next.state.chats.clone())
+                        }
+                        store.release()
+                        let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                        let restored = LocalStore.open(".", 933, key, .Existing)?
+                        defer LocalStore.release(move restored)
+                        let s = restored.transaction { mut e => try startup(mut e) }?
+                        let group = roster_room(s)
+                        let direct = text_chat(s)
+                        let committed = restored.engine.state.chats == expected
+                        if committed { published += 1 } else { assert restored.engine.state.chats == old }
+                        let .Some(state) = restored.engine.member_chat_state(group, 17)? else { fail LocalError.InvalidStore }
+                        assert state.refresh && !std.json.encode(restored.engine.state).contains("synthetic-inv")
+                        assert (try restored.begin_member_chat(group, 17, peer_invite(s, .None))) is .Err(_)
+                        if confirming && committed {
+                            assert state.phase == phase && restored.engine.saved_contact(direct)?.connection_id == .Some(final_id)
+                        } else {
+                            assert restored.engine.saved_contact(direct)?.connection_id == .Some(11)
+                            let client = restored.transaction { mut e => try e.start_dispatch(s) }?
+                            if !confirming && !committed {
+                                assert state.phase == .Sent
+                                let input = delivery_input(client.receiver(), frame, 2)
+                                let _ = restored.receive_event(mut client, input, { _, _ => .Continue })?
+                            } else { assert state.phase is .Checking { .. } }
+                            restored.transaction { mut e => try refresh_crossing(mut e, group, info) }?
+                            let .Some(review) = restored.engine.pending_member_invitation(client.receiver(), group, 17)? else {
+                                fail LocalError.InvalidStore
+                            }
+                            let read = restored.engine.inspect_member_invitation(review, direct)?
+                            let .Success(done) = restored.apply_member_chat(read, peer_info(incoming))? else { fail LocalError.InvalidStore }
+                            assert done.phase == phase && done.contact.connection_id == .Some(final_id)
+                            let _ = restored.finish_dispatch(mut client)?
+                        }
+                    }
+                }
+                assert published > 0 && published < 10 && uncertain > 0
+            }
+        }
+    }
+}

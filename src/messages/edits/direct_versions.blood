@@ -1,6 +1,6 @@
 namespace vena_core
 
-/// A read request scoped to reviewed direct text, a link, a direct attachment or a note.
+/// A read request scoped to reviewed direct text, a link, a shared card, an attachment or a note.
 pub struct PendingItemInfo {
     priv chat: LocalChat
     priv reviewed: LocalItem
@@ -8,6 +8,9 @@ pub struct PendingItemInfo {
     priv file: Option<FileTransfer> = .None
     priv contact_revision: Option<u64> = .None
     priv link_versions: bool = false
+    priv history_revision: Option<u64> = .None
+    priv detached_quote: bool = false
+    priv raw_owner: Option<Receiver> = .None
 }
 
 @derive(Eq)
@@ -15,6 +18,7 @@ pub struct DirectTextVersion {
     pub version_id: i64
     pub text: str
     pub link_preview: Option<ReceivedLinkPreview> = .None
+    pub chat_link: Option<ReceivedChatLink> = .None
     pub item_version_ts: i64
     pub created_at: i64
 }
@@ -37,26 +41,40 @@ pub fn LocalEngine.prepare_item_info(engine: LocalEngine, chat: LocalChat, id: i
         let file = note_file(engine, chat, reviewed)?
         return PendingItemInfo { chat, reviewed, file, users: .Some(engine.prepare_user_read()?) }
     }
+    if reviewed.chat_link is .Some(_) {
+        let stored = engine.state.chats[locate_chat(engine, chat)?]
+        let revision: Option<u64> = .Some(metadata_revision(stored))
+        check_direct_link_scope(engine, chat, reviewed, revision)?
+        let detached = reviewed.received_quote is .Some(_) && retired_link_quotes(stored, [reviewed.clone()]).contains(id)
+        return PendingItemInfo { chat, reviewed, users: .Some(engine.prepare_user_read()?), contact_revision: revision,
+            history_revision: .Some(history_change(engine, chat)), detached_quote: detached }
+    }
     if direct_caption_item(reviewed) {
         let index = locate_chat(engine, chat)?
         let file = caption_transfer(engine, chat, reviewed)?
+        let live_history: Option<u64> = if reviewed.live_text is .Some(_) { .Some(history_change(engine, chat)) } else { .None }
         return PendingItemInfo { chat, reviewed, file, users: .Some(engine.prepare_user_read()?)
-            contact_revision: .Some(metadata_revision(engine.state.chats[index])) }
+            contact_revision: .Some(metadata_revision(engine.state.chats[index])), history_revision: live_history }
     }
-    if has_link_versions(engine, chat, reviewed)? {
+    if reviewed.live_text is .Some(_) || has_link_versions(engine, chat, reviewed)? {
         let revision: Option<u64> = .Some(metadata_revision(engine.state.chats[locate_chat(engine, chat)?]))
         check_link_edit_scope(engine, chat, reviewed, revision)?
+        let live_history: Option<u64> = if reviewed.live_text is .Some(_) { .Some(history_change(engine, chat)) } else { .None }
         return PendingItemInfo { chat, reviewed, link_versions: true, users: .Some(engine.prepare_user_read()?)
-            contact_revision: revision }
+            contact_revision: revision, history_revision: live_history }
     }
     PendingItemInfo { chat, reviewed }
 }
 
 priv fn check_info_request(engine: LocalEngine, pending: PendingItemInfo) fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
     if engine.item(pending.chat, pending.reviewed.item_id)? != pending.reviewed { fail .InvalidItem }
+    if pending.history_revision is .Some(old) && history_change(engine, pending.chat) != old { fail .StaleSession }
     if pending.users is .Some(users) {
         check_user_read(engine, users)?
-        if pending.link_versions {
+        if pending.reviewed.chat_link is .Some(_) {
+            check_direct_link_scope(engine, pending.chat, pending.reviewed, pending.contact_revision)?
+        } else if pending.link_versions {
             check_link_edit_scope(engine, pending.chat, pending.reviewed, pending.contact_revision)?
         } else if pending.chat.target is .Direct(_) {
             check_caption_review(engine, pending.chat, pending.reviewed, pending.file, pending.contact_revision)?
@@ -75,17 +93,20 @@ priv fn text_version(node: std.json.DocNode, pending: PendingItemInfo, strict: b
     let .Some(message) = node.get("msgContent") else { fail .InvalidItem }
     if strict || pending.link_versions || pending.chat.target is .Local(_) | .Group(_) || pending.file is .Some(_) {
         only_fields(node, ["chatItemVersionId", "msgContent", "itemVersionTs", "createdAt", "formattedText", "markdownBlocks"])?
-        for key in ["formattedText", "markdownBlocks"] {
-            if node.get(key) is .Some(list) {
-                if !list.is_array() || (key == "markdownBlocks" && list.len() == 0) { fail .InvalidItem }
-            }
-        }
+    }
+    check_item_format(node) catch {
+        HistoryError.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidItem
     }
     let preview: Option<ReceivedLinkPreview> = .None
     // The pinned writer stores MCText (msgContentText mc). The synthetic
     // unedited fallback uses mc itself. Keep checking rich observations
     // when a supplied SDK version actually carries them.
-    let text = if pending.reviewed.edit_revision > 0 && file_text(message, "type")? == "text" {
+    let text = if pending.reviewed.chat_link is .Some(card) {
+        let actual = read_chat_link(message, AttachmentLimits { max_bytes: 0 }, pending.chat.session.user_id)?
+        check_card_identity(actual, card)?
+        contact_string(message, "text")?
+    } else if pending.reviewed.edit_revision > 0 && file_text(message, "type")? == "text" {
         if message.len() != 2 { fail .InvalidItem }
         let body = file_text(message, "text")?
         if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
@@ -115,7 +136,8 @@ priv fn text_version(node: std.json.DocNode, pending: PendingItemInfo, strict: b
     }
     let sent = string_field(node, "itemVersionTs") catch { _ => fail .InvalidItem }
     let created = string_field(node, "createdAt") catch { _ => fail .InvalidItem }
-    DirectTextVersion { version_id, text, link_preview: preview, item_version_ts: text_micros(sent)?, created_at: text_micros(created)? }
+    DirectTextVersion { version_id, text, link_preview: preview, chat_link: pending.reviewed.chat_link.clone(),
+        item_version_ts: text_micros(sent)?, created_at: text_micros(created)? }
 }
 
 /// The core orders stored edits by decreasing version ID. An unedited
@@ -140,18 +162,30 @@ priv fn decode_versions(engine: LocalEngine, pending: PendingItemInfo, envelope:
     if result.len() != 4 { fail .InvalidItem }
     let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
     let item = client_item(engine, pending.chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    item_info_body(engine, pending, result, entry, item, origin)?
+}
+
+priv fn item_info_body(engine: LocalEngine, pending: PendingItemInfo, result: std.json.DocNode,
+    entry: std.json.DocNode, item: ClientItem, origin: Option<PendingItemInfo>, strict_versions: bool = false)
+    -> DirectItemInfo fails { LocalError } {
     if item.chat != pending.chat { fail .InvalidItem }
     let record = item.item
     let row = pending.reviewed
+    if row.chat_link is .Some(_) {
+        if origin is .Some(_) { fail .Unsupported }
+        return chat_card_details(engine, pending, result, entry, record)?
+    }
     let rich_pair = origin is .Some(source) && (pending.link_versions || source.link_versions)
     if pending.link_versions || rich_pair {
         check_link_edit_record(engine, pending.chat, row, result, entry, item, true)?
+    } else if row.live_text is .Some(_) && direct_caption_item(row) {
+        let _ = live_caption_result(engine, pending.chat, result, entry, record, row.clone(), pending.file, row.is_live())?
     } else if row.direct_caption_origin is .Some(_) {
         let _ = group_writer_result(engine, pending.chat.session, result)?
         check_caption_contact(engine, pending.chat, entry, row)?
         if record.status != "rcvNew" && record.status != "rcvRead" { fail .InvalidItem }
         let _ = supplied_caption(entry, record, row.clone(), pending.file, false)?
-    } else if pending.chat.target is .Local(_) || pending.file is .Some(_) {
+    } else if strict_versions || pending.chat.target is .Local(_) || pending.file is .Some(_) {
         check_stored_content(entry, record, row, pending.file)?
     } else {
         check_direct_record(record, row)?
@@ -170,9 +204,12 @@ priv fn decode_versions(engine: LocalEngine, pending: PendingItemInfo, envelope:
         if expected.chat.target is .Group(_) {
             let _ = group_writer_result(engine, expected.chat.session, result)?
             check_original_mentions(row, check_group_read_entry(engine, expected, source)?)?
-            check_stored_content(source, other.item, expected.reviewed, .None)?
+            check_stored_content(source, other.item, expected.reviewed, expected.file)?
         } else if rich_pair {
             check_link_edit_record(engine, expected.chat, expected.reviewed, result, source, other, true)?
+        } else if strict_versions {
+            let _ = edit_contact(engine, expected.chat, source, .None)?
+            check_stored_content(source, other.item, expected.reviewed, expected.file)?
         } else {
             let original = other.item
             check_direct_record(original, expected.reviewed)?
@@ -188,13 +225,13 @@ priv fn decode_versions(engine: LocalEngine, pending: PendingItemInfo, envelope:
     }
     // An attributed direct copy cannot be edited. Its only version is
     // the full synthetic body, even when the original has since changed.
-    if rich_pair { return .Versions(ordered_versions(pending, info, true)?) }
-    .Versions(checked_versions(engine, pending, info)?)
+    if rich_pair || (strict_versions && origin is .Some(_)) { return .Versions(ordered_versions(pending, info, true)?) }
+    .Versions(checked_versions(engine, pending, info, strict_versions)?)
 }
 
-priv fn checked_versions(engine: LocalEngine, pending: PendingItemInfo, info: std.json.DocNode)
+priv fn checked_versions(engine: LocalEngine, pending: PendingItemInfo, info: std.json.DocNode, strict: bool = false)
     -> Vec<DirectTextVersion> fails { LocalError } {
-    let versions = ordered_versions(pending, info)?
+    let versions = ordered_versions(pending, info, strict)?
     check_version_history(engine, pending, versions, 0)?
     versions
 }

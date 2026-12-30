@@ -1,0 +1,124 @@
+namespace vena_core
+
+priv const NET_BEFORE: str = r#"{"socksMode":"always","hostMode":"onionViaSocks","requiredHostMode":true,"sessionMode":"entity","smpProxyMode":"unknown","smpProxyFallback":"prohibit","smpWebPortServers":"preset","tcpConnectTimeout":{"backgroundTimeout":9,"interactiveTimeout":2},"tcpTimeout":{"backgroundTimeout":10,"interactiveTimeout":3},"tcpTimeoutPerKb":1,"rcvConcurrency":4,"smpPingInterval":30,"smpPingCount":3,"logTLSErrors":false}"#
+priv const NET_ACK: str = r#"{"result":{"type":"cmdOk"}}"#
+
+priv fn network_frame(config: str) -> str {
+    lease_frame("networkConfig", "\"networkConfig\":$config")
+}
+
+priv fn network_after() -> str {
+    NET_BEFORE.replace("\"rcvConcurrency\":4", "\"rcvConcurrency\":6")
+        .replace("\"socksMode\":", "\"tcpKeepAlive\":{\"keepIdle\":5,\"keepIntvl\":4,\"keepCnt\":3},\"socksMode\":")
+}
+
+test "network change requires a matching read, expires competing proposals and reverses through a second read" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let commands = e.local_commands(r)?
+    let prior = e.state.clone()
+    let after = network_after()
+    assert (try commands.prepare_network_change(e, after)) is .Err(.Unavailable)
+    commands.record_network(e, r, network_frame(NET_BEFORE))?
+    let next = commands.prepare_network_change(e, after)?
+    let text = next.command(commands, e)?
+    assert text.starts_with("/_network {\"tcpKeepAlive\": {\"keepIdle\": 5, ")
+    let raw = commands.review_network_command(e, text)?
+    assert raw.command(commands, e)? == text
+    assert (try commands.execute(mut e, text)) is .Err(.Unsupported)
+    assert (try commands.review_network_command(e, "/_network $after")) is .Err(.InvalidRequest)
+    let reordered = after.replace("\"keepIdle\":5,\"keepIntvl\":4", "\"keepIntvl\":4,\"keepIdle\":5")
+    let .Confirmed(back) = commands.apply_network_change(e, next, NET_ACK, .Some(network_frame(reordered)))?
+        else { fail LocalError.InvalidItem }
+    assert (try raw.command(commands, e)) is .Err(.StaleSession)
+    let .Network(current) = commands.execute(mut e, "/net")? else { fail LocalError.InvalidItem }
+    assert current.get("rcvConcurrency")?.as_i64() == .Some(6)
+    assert back.command(commands, e)?.starts_with("/_network {\"socksMode\": \"always\"")
+    let returned = commands.apply_network_change(e, back, NET_ACK, .Some(network_frame(NET_BEFORE)))?
+    assert returned is .Confirmed(_)
+    assert (try back.command(commands, e)) is .Err(.StaleSession)
+    let .Network(original) = commands.execute(mut e, "/network")? else { fail LocalError.InvalidItem }
+    assert equal_settings(original.encode(), NET_BEFORE)? && prior == e.state
+}
+
+test "network refusal preserves observations while a lost acknowledgement or conflicting read requires refresh" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let c = e.local_commands(r)?
+    let after = network_after()
+    let replies: Vec<Option<str>> = [.None, .Some(network_frame(NET_BEFORE)), .Some("{}"), .Some(NO_ACTIVE_USER)]
+    for read in replies {
+        c.record_network(e, r, network_frame(NET_BEFORE))?
+        let change = c.prepare_network_change(e, after)?
+        assert c.apply_network_change(e, change, MUTATION_COMMAND_ERROR, .None)? is .CommandError(.Store)
+        assert c.apply_network_change(e, change, NO_ACTIVE_USER, .None)? is .ApiError(_)
+        for bad in [r#"{"result":{"type":"cmdOk","user_":{"userId":7}}}"#, r#"{"remoteHostId":3,"result":{"type":"cmdOk"}}"#, "{}"] {
+            assert (try c.apply_network_change(e, change, bad, .Some(network_frame(after)))) is .Err(_)
+        }
+        assert c.execute(mut e, "/net")? is .Network(_)
+        assert c.apply_network_change(e, change, NET_ACK, read)? is .RefreshRequired
+        assert (try c.execute(mut e, "/net")) is .Err(.Unavailable)
+        assert (try c.apply_network_change(e, change, NET_ACK, .Some(network_frame(after)))) is .Err(.StaleSession)
+    }
+    c.record_network(e, r, network_frame(NET_BEFORE))?
+    let missing = c.prepare_network_change(e, after)?
+    c.mark_network_uncertain(e, missing)?
+    assert (try c.execute(mut e, "/net")) is .Err(.Unavailable)
+    c.record_network(e, r, network_frame(NET_BEFORE))?
+    assert (try missing.command(c, e)) is .Err(.StaleSession)
+}
+
+test "network rollback cannot overwrite a newer read or claim success from the previous configuration" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let c = e.local_commands(r)?
+    let after = network_frame(network_after())
+    for refresh in [true, false] {
+        c.record_network(e, r, network_frame(NET_BEFORE))?
+        let change = c.prepare_network_change(e, network_after())?
+        let .Confirmed(back) = c.apply_network_change(e, change, NET_ACK, .Some(after.clone()))?
+            else { fail LocalError.InvalidItem }
+        if refresh {
+            c.record_network(e, r, after)?
+            assert (try c.apply_network_change(e, back, NET_ACK, .Some(network_frame(NET_BEFORE)))) is .Err(.StaleSession)
+            let .Network(observed) = c.execute(mut e, "/net")? else { fail LocalError.InvalidItem }
+            assert equal_settings(observed.encode(), network_after())?
+        } else {
+            assert c.apply_network_change(e, back, NET_ACK, .Some(after.clone()))? is .RefreshRequired
+            assert (try c.execute(mut e, "/net")) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "network settings reject invalid nested fields, reused reads, numeric changes and stale leases" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let c = e.local_commands(r)?
+    c.record_network(e, r, network_frame(NET_BEFORE))?
+    let config = network_after()
+    let current = c.prepare_network_change(e, config)?
+    for bad in [config.replace("\"keepCnt\":3", "\"keepCnt\":3,\"other\":0"), config.replace("always", "other"),
+        config.replace("\"keepIdle\":5", "\"keepIdle\":-1"), config.replace("\"keepIdle\":5", "\"keepIdle\":true"),
+        config.replace("\"interactiveTimeout\":2", "\"interactiveTimeout\":2.5"), config.replace("false", "null"),
+        config.replace("\"socksMode\":", "\"socksProxy\":\"a\\nb\",\"socksMode\":"),
+        config.replace("\"rcvConcurrency\":6", "\"rcvConcurrency\":2,\"rcvConcurrency\":6")] {
+        assert bad != config && (try c.prepare_network_change(e, bad)) is .Err(_)
+        assert (try c.record_network(e, r, network_frame(bad))) is .Err(_)
+    }
+    assert (try c.prepare_network_change(e, NET_BEFORE)) is .Err(.AlreadyExists)
+    let exact = config.replace("\"smpPingInterval\":30", "\"smpPingInterval\":9007199254740993")
+    let adjacent = exact.replace("9007199254740993", "9007199254740992")
+    let request = c.prepare_network_change(e, exact)?
+    assert request.command(c, e)?.contains("9007199254740993")
+    assert c.apply_network_change(e, request, NET_ACK, .Some(network_frame(adjacent)))? is .RefreshRequired
+    c.record_network(e, r, network_frame(NET_BEFORE))?
+    assert (try current.command(c, e)) is .Err(.StaleSession)
+    let pending = c.prepare_network_change(e, config)?
+    e.end_receive(r)?
+    let _ = e.begin_receive(s)?
+    assert (try pending.command(c, e)) is .Err(.InvalidReceiver)
+}

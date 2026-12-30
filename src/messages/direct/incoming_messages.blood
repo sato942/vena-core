@@ -10,6 +10,9 @@ pub struct IncomingMessageResult {
 }
 
 priv fn same_incoming_row(old: LocalItem, row: LocalItem) -> bool {
+    if row.direction == .DirectReceived && old.reaction_revision == 0 && old.reactions != row.reactions { return false }
+    if old.live_text != row.live_text || old.chat_link != row.chat_link { return false }
+    if old.live_text is .Some(_) && (old.original_unseen || old.edit_revision != row.edit_revision) { return false }
     if old.direction != row.direction || old.content != row.content || old.forward_mentions != row.forward_mentions ||
         old.item_ts != row.item_ts || old.created_at != row.created_at || old.text != row.text ||
         old.has_link != row.has_link || old.shared_msg_id != row.shared_msg_id || old.user_mention != row.user_mention ||
@@ -27,14 +30,16 @@ priv fn same_incoming_row(old: LocalItem, row: LocalItem) -> bool {
     old.timer is .None
 }
 
-priv fn incoming_message(entry: ClientItem, limits: Option<AttachmentLimits>, previews: Map<i64, ReceivedLinkPreview>)
+priv fn incoming_message(entry: ClientItem, limits: Option<AttachmentLimits>, links: DirectLinks)
     -> MessageRow fails { LocalError } {
     if entry.item.record.get_view("file") is .Some(_) {
         let .Some(allowed) = limits else { fail .Unsupported }
-        let (row, job) = project_attachment(entry, false, false, allowed, .None)?
+        let (row, job) = project_attachment(entry, false, false, allowed, .None, false, incoming_live_text(entry))?
         return MessageRow { row, job: .Some(move job) }
     }
-    let row = project_direct_content(entry, .None, .None, .Receive, .None, previews.lookup(entry.item.item_id))?
+    let phase: Option<LiveText> = if incoming_live_text(entry) { .Some(.Active) } else { .None }
+    let row = project_direct_content(entry, .None, .None, .Receive, .None, links.web.lookup(entry.item.item_id),
+        phase, false, links.shared.lookup(entry.item.item_id))?
     validate_local_item(entry.chat.target, row)?
     if row.unread && row.timer is .Some(timer) && timer.delete_at is .Some(_) { fail .InvalidItem }
     MessageRow { row, job: .None }
@@ -53,29 +58,84 @@ priv fn incoming_shared_key(row: LocalItem, shared: str) -> str {
     shared.clone()
 }
 
-priv fn record_message_event(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
-    limits: Option<AttachmentLimits>) -> IncomingMessageResult fails { LocalError } {
+priv fn check_incoming_event(engine: LocalEngine, chat: LocalChat, event: ClientEvent) -> u64 fails { LocalError } {
     check_event_access(engine, event)?
     if event.owner.session != chat.session { fail .InvalidReceiver }
     let i = locate_chat(engine, chat)?
     if event.tag != "newChatItems" { fail .Unsupported }
     if event.items.is_empty() { fail .InvalidRequest }
     if event.items.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    i
+}
+
+priv fn record_message_event(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: Option<AttachmentLimits>) -> IncomingMessageResult fails { LocalError } {
+    let i = check_incoming_event(engine, chat, event)?
     if chat.target is .Group(_) {
         let .Some(allowed) = limits else { fail .Unsupported }
         let group = incoming_group_rows(engine, chat, event, allowed)?
         return install_observations(mut engine, chat, i, move group)?
     }
+    let rows = direct_message_rows(engine, chat, event, limits)?
+    install_observations(mut engine, chat, i, move rows)?
+}
+
+// Check the original event even when middleware replaced the callback view.
+priv fn check_direct_intake(engine: LocalEngine, chat: LocalChat, event: ClientEvent) fails { LocalError } {
+    let live = for entry in event.items {
+        if incoming_live_text(entry) { break true }
+    } else { false }
+    let counts = for entry in event.items {
+        if carries_reactions(entry) { break true }
+    } else { false }
+    if !live && !counts { return }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    if live { let _ = direct_send_timing(stored, .None)? }
+    if counts {
+        let _ = reaction_chat(engine, chat, false)?
+        check_link_identities(stored, event.items)?
+    }
+    let doc = direct_document(event.envelope)?
+    let result = scoped_result(doc.root(), chat.session, "newChatItems")?
+    metadata_user(engine, chat.session, result)?
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if !list.is_array() || list.len() != event.items.len() { fail .InvalidItem }
+    let it = list.elems()
+    let observed: Option<EditContact> = .None
+    let shared: Map<str, bool> = Map.new()
+    for item in event.items {
+        let .Some(entry) = it.next(list) else { fail .InvalidItem }
+        if item.chat != chat || entry.len() != 2 { fail .InvalidItem }
+        let supplied = supplied_direct_contact(engine, chat, entry)?
+        if carries_reactions(item) && supplied is .Some(peer) { check_reaction_permission(engine, chat, peer, false)? }
+        observe_link_contact(mut observed, direct_contact_identity(engine, chat, entry, .None)?)?
+        if !incoming_live_text(item) { continue }
+        if item.item.record.get_view("file") is .Some(_) {
+            check_live_media_contact(engine, chat, entry, item.message_type == .Some("voice"), false)?
+        }
+        let .Some(meta) = item.item.record.get_view("meta") else { fail .InvalidItem }
+        let .Some(id) = shared_id(meta, "itemSharedMsgId")? else { fail .InvalidItem }
+        shared.insert(id, true)
+    }
+    if counts { return }
+    for row in stored.rows {
+        if row.direction == .DirectSent && row.shared_msg_id is .Some(id) && shared.contains(id) { fail .AlreadyExists }
+    }
+}
+
+priv fn direct_message_rows(engine: LocalEngine, chat: LocalChat, event: ClientEvent, limits: Option<AttachmentLimits>)
+    -> Vec<MessageRow> fails { LocalError } {
     let rows: Vec<MessageRow> = []
-    let previews = direct_link_previews(engine, chat, event, limits)?
+    let links = direct_links(engine, chat, event, limits)?
+    check_direct_intake(engine, chat, event)?
     // Always ingest the supplied records. A middleware view belongs only
     // to dispatch and cannot replace an item in durable history.
     for entry in event.items {
         if entry.chat != chat { fail .Unauthorized }
-        let message = incoming_message(entry, limits, previews)?
+        let message = incoming_message(entry, limits, links)?
         rows.push(move message)
     }
-    install_observations(mut engine, chat, i, move rows)?
+    rows
 }
 
 priv fn install_observations(mut engine: LocalEngine, chat: LocalChat, i: u64, move rows: Vec<MessageRow>)
@@ -116,6 +176,9 @@ priv fn install_observations(mut engine: LocalEngine, chat: LocalChat, i: u64, m
                 }
                 if bound != incoming.row && (bound.public_post != incoming.row.public_post ||
                     !receiving(old.direction) || !same_incoming_row(bound, incoming.row)) { fail .AlreadyExists }
+            } else if old.chat_link is .Some(_) && old.deleted_at is .Some(at) {
+                // Replaying the original event cannot clear a local mark.
+                if !same_incoming_row(old, marked_copy(chat.target, incoming.row, at)) { fail .AlreadyExists }
             } else if old.public_post is .Some(_) || !same_incoming_row(old, incoming.row) { fail .AlreadyExists }
             if incoming.job is .Some(job) {
                 let j = transfer_index(stored, old.item_id) catch { _ => fail .AlreadyExists }

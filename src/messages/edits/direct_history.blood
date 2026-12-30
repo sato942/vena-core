@@ -18,6 +18,18 @@ pub struct LocalTextVersion {
     /// A prior version supplied as rendered text only. No
     /// observation establishes the message kind or its preview.
     pub display_only: bool = false
+    pub chat_link: Option<ReceivedChatLink> = .None
+}
+
+// Only the current row can be a shared card. Keep the existing serialized
+// shape of prior edits and never infer a card from an older display.
+@derive(Eq, std.Json)
+priv struct StoredTextVersion {
+    revision: u64
+    text: str
+    stamp: Option<VersionStamp>
+    link_preview: Option<ReceivedLinkPreview> = .None
+    display_only: bool = false
 }
 
 // Older bodies stay outside ordinary pages, previews, and mutation snapshots.
@@ -25,7 +37,7 @@ pub struct LocalTextVersion {
 @derive(Eq, std.Json)
 priv struct EditHistory {
     item_id: i64
-    prior: Vec<LocalTextVersion>
+    prior: Vec<StoredTextVersion>
     current_stamp: Option<VersionStamp>
 }
 
@@ -57,8 +69,8 @@ priv fn check_link_history(row: LocalItem, log: EditHistory) -> bool fails { Loc
         (row.content != .Some(.Text) && row.link_preview is .None) { fail .InvalidItem }
     if log.prior.is_empty() || log.prior[0].link_preview is .Some(_) {
         if !row.has_link { fail .InvalidItem }
-        if row.quote is .Some(q) && (q.media is .Some(_) || q.link_preview is .Some(_)) { fail .InvalidItem }
-        if row.received_quote is .Some(q) && (q.media is .Some(_) || q.link_preview is .Some(_)) { fail .InvalidItem }
+        if row.quote is .Some(q) && (q.media is .Some(_) || q.link_preview is .Some(_) || q.chat_link is .Some(_)) { fail .InvalidItem }
+        if row.received_quote is .Some(q) && (q.media is .Some(_) || q.link_preview is .Some(_) || q.chat_link is .Some(_)) { fail .InvalidItem }
     }
     if row.original_unseen && log.prior.is_empty() && row.received_quote is .Some(_) { fail .InvalidItem }
     for i in 0..log.prior.len() {
@@ -88,7 +100,7 @@ priv fn validate_edits(stored: StoredChat, source_schema: u64, identity: Option<
         // Legacy direct text may lack a log. A recovery from an update
         // must always have the first observed stamp, even for one body.
         for row in stored.rows {
-            if (direct_caption_item(row) || row.original_unseen || row.link_preview is .Some(_)) &&
+            if (direct_caption_item(row) || row.original_unseen || row.link_preview is .Some(_) || row.live_text is .Some(_)) &&
                 row.edit_revision > 0 && row.deleted_at is .None {
                 required_logs += 1
             }
@@ -104,16 +116,29 @@ priv fn validate_edits(stored: StoredChat, source_schema: u64, identity: Option<
     }
     index_reviewed_rows(stored, mut indexes)
     let authors: Map<i64, str> = Map.new()
+    let voice_seconds: Map<i64, i64> = Map.new()
+    if stored.target is .Direct(_) {
+        for file in stored.files {
+            if file.kind == .Voice && file.duration is .Some(seconds) { voice_seconds.insert(file.item_id, seconds) }
+        }
+    }
     let count: u64 = 0
     for log in stored.edits {
         let index = indexes.get(log.item_id) catch { _ => fail .InvalidStore }
         if index >= stored.rows.len() { fail .InvalidStore }
         let row = stored.rows[index]
-        if !group && (direct_caption_item(row) || row.original_unseen || row.link_preview is .Some(_)) {
+        if !group && (direct_caption_item(row) || row.original_unseen || row.link_preview is .Some(_) || row.live_text is .Some(_)) {
             if required_logs == 0 || row.deleted_at is .Some(_) { fail .InvalidStore }
             required_logs -= 1
         }
         let links = check_link_history(row, log) catch { _ => fail .InvalidStore }
+        if row.live_text is .Some(_) {
+            if !row.original_unseen && log.prior.len() != row.edit_revision { fail .InvalidStore }
+            for version in log.prior {
+                if !direct_caption_item(row) && !version.display_only && version.link_preview is .None &&
+                    version.text.is_empty() { fail .InvalidStore }
+            }
+        }
         if group {
             if links != edited_group_preview(row) { fail .InvalidStore }
             if links { check_saved_group_revision(identity, stored, row, log, mut authors)? }
@@ -145,8 +170,10 @@ priv fn validate_edits(stored: StoredChat, source_schema: u64, identity: Option<
             if version.revision != start + i || version.text.len() > MAX_LOCAL_TEXT_BYTES { fail .InvalidStore }
             if row.caption_media is .Some(media) && media.kind == .Voice {
                 check_voice_display(version.text, media.duration) catch { _ => fail .InvalidStore }
+            } else if row.live_text is .Some(_) && row.content == .Some(.Voice) {
+                check_voice_display(version.text, voice_seconds.lookup(row.item_id)) catch { _ => fail .InvalidStore }
             }
-            if !links && (local || group || direct_caption_item(row) || row.original_unseen) {
+            if !links && (local || group || direct_caption_item(row) || row.original_unseen || row.live_text is .Some(_)) {
                 let next = if i + 1 < log.prior.len() { log.prior[i + 1].text } else { row.text }
                 if version.text == next || (row.content == .Some(.Text) && version.text.is_empty()) { fail .InvalidStore }
             }
@@ -177,7 +204,7 @@ priv fn forget_edits(mut stored: StoredChat, selected: Map<i64, bool>) {
 }
 
 priv fn remember_edit(mut stored: StoredChat, old: LocalItem) fails { LocalError } {
-    let version = LocalTextVersion { revision: old.edit_revision, text: old.text.clone(), stamp: .None
+    let version = StoredTextVersion { revision: old.edit_revision, text: old.text.clone(), stamp: .None
         link_preview: old.link_preview.clone() }
     if edit_index(stored, old.item_id) is .Some(i) {
         history_space(stored, old.item_id, stored.edits[i].prior.len() + 1)?
@@ -205,7 +232,8 @@ pub fn LocalEngine.text_versions(engine: LocalEngine, chat: LocalChat, item_id: 
         validate_transfer(job, row)?
     }
     let versions: Vec<LocalTextVersion> = [
-        LocalTextVersion { revision: row.edit_revision, text: row.text.clone(), stamp: .None, link_preview: row.link_preview.clone() }
+        LocalTextVersion { revision: row.edit_revision, text: row.text.clone(), stamp: .None,
+            link_preview: row.link_preview.clone(), chat_link: row.chat_link.clone() }
     ]
     if edit_index(stored, item_id) is .Some(i) {
         let log = stored.edits[i]
@@ -213,7 +241,9 @@ pub fn LocalEngine.text_versions(engine: LocalEngine, chat: LocalChat, item_id: 
         let n = log.prior.len()
         while n > 0 {
             n -= 1
-            versions.push(log.prior[n].clone())
+            let old = log.prior[n]
+            versions.push(LocalTextVersion { revision: old.revision, text: old.text.clone(), stamp: old.stamp,
+                link_preview: old.link_preview.clone(), display_only: old.display_only })
         }
     }
     versions
@@ -232,6 +262,7 @@ priv fn check_version_history(engine: LocalEngine, pending: PendingItemInfo, ver
         let index = if fill_before_current && i == 0 { 0 } else { i + newer }
         let version = versions[index]
         if known[i].text != version.text { fail .InvalidItem }
+        if known[i].chat_link != version.chat_link { fail .InvalidItem }
         if version.link_preview is .Some(_) && known[i].link_preview != version.link_preview { fail .InvalidItem }
         if known[i].stamp is .Some(stamp) { if stamp != supplied_stamp(version) { fail .InvalidItem } }
     }
@@ -245,7 +276,7 @@ priv fn stamped_history(row: LocalItem, versions: Vec<DirectTextVersion>, group_
     let n = versions.len()
     while n > 1 {
         n -= 1
-        log.prior.push(LocalTextVersion {
+        log.prior.push(StoredTextVersion {
             revision: row.edit_revision - n, text: versions[n].text.clone(), stamp: .Some(supplied_stamp(versions[n]))
             link_preview: versions[n].link_preview.clone()
             display_only: projected && versions[n].link_preview is .None

@@ -1,0 +1,164 @@
+namespace vena_core
+
+priv fn reply_options(message: str) -> BotOptions {
+    BotOptions { display_name: "first", update_profile: false, welcome_content: .Some(message.clone()) }
+}
+
+priv fn reply_settings(message: str) -> str { "{\"businessAddress\":false,\"autoReply\":$message}" }
+
+priv fn reply_action(message: str, pq: Option<bool> = .None) -> ProfileAction {
+    .AddressSettings { settings: reply_settings(message), pq_ratchet: pq }
+}
+
+priv fn reply_ack(message: str) -> str {
+    address_frame("userContactLinkUpdated", SIMPLE_PROFILE, reply_settings(message))
+}
+
+priv fn reply_link(content: str) -> str {
+    WELCOME_LINK.replace(r#"{"type":"video","duration":65}"#, content)
+}
+
+priv fn reply_card(link: str, owner: str = "") -> str {
+    "{\"type\":\"chat\",\"text\":\"hi\",\"chatLink\":$link$owner}"
+}
+
+test "bot and address settings agree on all eight reply kinds and stop once the address matches" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    for message in [WELCOME_TEXT, WELCOME_LINK, WELCOME_IMAGE, WELCOME_VIDEO, WELCOME_VOICE, WELCOME_FILE, WELCOME_CHAT, WELCOME_REPORT] {
+        let options = reply_options(message)
+        let .Some(step) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+        let pending = e.prepare_profile(s, reply_action(message))?
+        assert step.command(e)? == pending.command(e)?
+        let response = reply_ack(message)
+        let saved = e.state.clone()
+        assert (try e.apply_profile(step, response.replace("test", "changed"))) is .Err(_)
+        assert e.state == saved
+        assert e.apply_profile(step, response)? == .Applied(.None)
+        assert e.apply_profile(pending, response)? == .Replay(.None)
+        assert e.next_bot_setup(s, options)? is .None
+        let .Available(address) = profile_data(e, s)?.address else { fail LocalError.Unavailable }
+        assert equal_settings(address.settings, reply_settings(message))?
+    }
+    assert e.state.chats.is_empty()
+    validate_state(e.state)?
+}
+
+test "address previews distinguish optional durations, images and content tags while accepting reordered settings" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let p = e.prepare_profile(s, reply_action(WELCOME_LINK))?
+    let expected = r#"/_address_settings 7 {"businessAddress": false, "autoReply": {"type": "link", "text": "test", "preview": {"uri": "https://demo.invalid", "title": "day", "description": "overview", "image": "", "content": {"type": "video", "duration": 65}}}}"#
+    assert p.command(e)? == expected
+    let reply = reply_ack(WELCOME_LINK)
+    let before = e.state.clone()
+    for bad in [reply.replace("demo.invalid", "changed.invalid"), reply.replace("day", "night"),
+        reply.replace("overview", "other"), reply.replace("image\":\"\"", "image\":\"$PREVIEW\""),
+        reply.replace("duration\":65", "duration\":0"), reply.replace(",\"duration\":65", ""),
+        reply.replace("video", "page"), reply.replace("content\":", "other\":"),
+        reply.replace("sample", "wrong"), reply.replace("userContactLinkId\":12", "userContactLinkId\":21")] {
+        assert bad != reply && (try e.apply_profile(p, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let reordered = reply.replace(r#""type":"video","duration":65"#, r#""duration":65,"type":"video""#)
+    assert e.apply_profile(p, reordered)? == .Applied(.None)
+    let committed = e.state.clone()
+    assert e.apply_profile(p, reply)? == .Replay(.None)
+    assert committed == e.state
+    assert e.next_bot_setup(s, reply_options(WELCOME_LINK))? is .None
+    for content in [r#"{"type":"page"}"#, r#"{"type":"image"}"#, r#"{"type":"video"}"#,
+        r#"{"type":"video","duration":0}"#, r#"{"type":"video","duration":2147483647}"#] {
+        let link = reply_link(content).replace("image\":\"\"", "image\":\"$PREVIEW\"")
+        let options = reply_options(link)
+        let .Some(change) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+        assert change.command(e)?.contains(PREVIEW)
+        assert e.apply_profile(change, reply_ack(link))? == .Applied(.None)
+        assert e.next_bot_setup(s, options)? is .None
+    }
+    validate_state(e.state)?
+}
+
+test "profile reads and settings reject malformed or unknown reply content before saving or composing a command" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let read = e.prepare_profile(s, .ShowAddress)?
+    let before = e.state.clone()
+    for bad in [reply_link(r#"{"type":"video","duration":-1}"#), reply_link(r#"{"type":"video","duration":2147483648}"#),
+        reply_link(r#"{"type":"video","duration":1.5}"#), reply_link(r#"{"type":"video","duration":null}"#),
+        reply_link(r#"{"type":"image","duration":3}"#), reply_link(r#"{"type":"page","type":"page"}"#),
+        reply_link(r#"{"type":"unknown","tag":"extension","json":{}}"#), reply_link("null"),
+        WELCOME_LINK.replace("demo.invalid", "two tokens"), WELCOME_LINK.replace("image\":\"\"", "image\":\"invalid\""),
+        WELCOME_LINK.replace("title", "unexpected"), WELCOME_REPORT.replace("other", "not-a-reason"),
+        WELCOME_CHAT.replace("sample-sig", ""), WELCOME_CHAT.replace("chatBinding", "wrong"),
+        WELCOME_CHAT.replace("displayName", "name"), WELCOME_CHAT.replace("business\":false", "business\":null"),
+        WELCOME_CHAT.replace("connLink\":\"demo", "connLink\":\""), WELCOME_TEXT.replace("text\"", "unknown\"")] {
+        assert (try e.next_bot_setup(s, reply_options(bad))) is .Err(_)
+        assert (try e.prepare_profile(s, reply_action(bad))) is .Err(_)
+        let response = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(bad))
+        assert (try e.apply_profile(read, response)) is .Err(_)
+    }
+    assert before == e.state
+    assert (try overlay_content(WELCOME_LINK)) is .Err(.Unsupported)
+    assert (try overlay_content(WELCOME_CHAT)) is .Err(.Unsupported)
+}
+
+test "address chat cards and reports keep every supplied field without following links or filing reports" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    for message in [WELCOME_CHAT, reply_card(SHARED_INVITE), reply_card(SHARED_ROOM, SHARED_OWNER)] {
+        let p = e.prepare_profile(s, reply_action(message))?
+        let ack = reply_ack(message)
+        let before = e.state.clone()
+        for field in ["demo", "Anonymous", "sample-sig", "sample", "private-invite", "Max", "private-room", "Room",
+            "opaque-owner", "opaque-binding", "opaque-signature"] {
+            if message.contains(field) {
+                let bad = reply_ack(message.replace(field, "different"))
+                assert (try e.apply_profile(p, bad)) is .Err(_)
+            }
+        }
+        assert before == e.state && e.apply_profile(p, ack)? == .Applied(.None)
+        assert e.next_bot_setup(s, reply_options(message))? is .None
+    }
+    for reason in ["spam", "content", "community", "profile", "other"] {
+        let message = WELCOME_REPORT.replace("other", reason)
+        let p = e.prepare_profile(s, reply_action(message))?
+        let other = if reason == "other" { "spam" } else { "other" }
+        assert (try e.apply_profile(p, reply_ack(WELCOME_REPORT.replace("other", other)))) is .Err(.InvalidItem)
+        assert e.apply_profile(p, reply_ack(message))? == .Applied(.None)
+        assert e.next_bot_setup(s, reply_options(message))? is .None
+    }
+    assert e.state.chats.is_empty()
+    validate_state(e.state)?
+}
+
+test "a concurrent address refresh invalidates the old reply while rotation requires a new profile step" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let options = reply_options(WELCOME_LINK)
+    options.update_profile = true
+    let .Some(old) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+    let read = e.prepare_profile(s, .ShowAddress)?
+    let refreshed = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(WELCOME_CHAT))
+    assert e.apply_profile(read, refreshed)? == .Applied(.None)
+    let saved = e.state.clone()
+    assert (try old.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_profile(old, reply_ack(WELCOME_LINK))) is .Err(.StaleSession)
+    assert saved == e.state
+    let .Some(step) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+    assert e.apply_profile(step, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert saved == e.state
+    let rotated = reply_ack(WELCOME_LINK).replace("sample-short", "rotated")
+    assert e.apply_profile(step, rotated)? == .Applied(.None)
+    let .Some(update) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+    let desired = options.profile(.Some("rotated"))?.encode()
+    let ack = changed_frame(SIMPLE_PROFILE, desired, "")
+    assert update.command(e)?.contains("rotated")
+    assert e.apply_profile(update, ack)? is .Applied(.Some(summary)) && summary.failures == 2
+    assert e.next_bot_setup(s, options)? is .None
+    validate_state(e.state)?
+}

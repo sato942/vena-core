@@ -1,0 +1,192 @@
+namespace vena_core
+
+test "recovered reactions survive a read and restart, then leave both identifiers retired after expiry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missed-reactions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = missing_timer(received_text(8, "first"))
+        let events = missed_pair(entry)
+        let reply = missing_card(info_response(two_peer_counts(entry), missed_text_version()))
+        let store = LocalStore.open(dir, 715, key, .Create)?
+        let (prior, saved) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = store.engine.prepare_missing_direct_reaction_batch(r, chat, 0, events)?
+            let bytes = std.sys.Fs.read(path)?
+            assert store.record_missing_direct_reaction(p, 0, reply, .VerifyOnly)? is .Success(.Verified(_))
+            assert (try store.record_missing_direct_reaction(p, 0, reply.replace("fake-8", "other"), .Recover)) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == bytes
+            assert store.record_missing_direct_reaction(p, 0, reply, .Recover)? is .Success(.Inserted(_))
+            assert store.transaction { mut e => try e.mark_read_at(chat, [8], 1) }? == 1
+            store.end_receive(r)?
+            (p, store.engine.item(chat, 8)?)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 715, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try opened.record_missing_direct_reaction(prior, 2, reply, .Recover)) is .Err(.InvalidReceiver)
+            let fresh = opened.engine.prepare_missing_direct_reaction_batch(r, chat, 2, [events[1].clone(), events[0].clone()])?
+            let bytes = std.sys.Fs.read(path)?
+            assert opened.record_missing_direct_reaction(fresh, 2, reply, .Recover)? is .Success(.Replay(row)) && row == saved
+            assert saved.viewed && saved.reaction_batch == fresh.actions() && saved.reactions.len() == 2
+            assert opened.engine.next_direct_expiry(chat)? == .Some(30000001)
+            assert std.sys.Fs.read(path)? == bytes
+            assert opened.expire_direct(chat, 30000001)? == [8]
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 715, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+        for denied in [events[0].clone(), renumber_missing(events[0])] {
+            assert (try last.engine.prepare_missing_direct_reaction(r, chat, 30000002, denied)) is .Err(.AlreadyExists)
+        }
+        assert last.engine.state.chats[0].rows.is_empty() && !std.json.encode(last.engine.state).contains("fake-8")
+    }
+}
+
+test "a recovered video reopens as an offer and never overwrites pending cancellation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missed-offer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = missed_media(.Video)
+        let events = missed_pair(entry)
+        let reply = missing_card(info_response(two_peer_counts(entry), missed_media_version(.Video)))
+        let store = LocalStore.open(dir, 716, key, .Create)?
+        let (row, offer) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = store.engine.prepare_missing_direct_reaction_batch(r, chat, 0, events, .Some(FILE_LIMIT))?
+            let .Success(.Inserted(saved)) = store.record_missing_direct_reaction(p, 0, reply, .Recover)? else { fail LocalError.InvalidItem }
+            store.end_receive(r)?
+            (saved, p.offer())
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 716, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+        let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+        assert opened.engine.item(chat, 13)? == row && offer == .Some(opened.engine.file_transfer(chat, 13)?)
+        assert row.reaction_batch.len() == 2 && opened.engine.file_transfer(chat, 13)?.phase == .Offered
+        let p = opened.engine.prepare_missing_direct_reaction_batch(r, chat, 1, events, .Some(FILE_LIMIT))?
+        let bytes = std.sys.Fs.read(path)?
+        assert opened.record_missing_direct_reaction(p, 1, reply, .Recover)? is .Success(.Replay(_))
+        assert std.sys.Fs.read(path)? == bytes
+        let cancel = opened.transaction { mut e => try e.cancel_file(r, chat, 13) }?
+        assert cancel == "/fcancel 103"
+        let changed = std.sys.Fs.read(path)?
+        assert (try opened.record_missing_direct_reaction(p, 1, reply, .Recover)) is .Err(.StaleSession)
+        assert opened.engine.file_transfer(chat, 13)?.cancel_pending && std.sys.Fs.read(path)? == changed
+    }
+}
+
+test "reopening an edited reaction keeps the complete version log and refuses a replacement stamp without writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missed-history-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let events = missed_pair(received_edited("third"))
+        let reply = missed_sequence()
+        let store = LocalStore.open(dir, 718, key, .Create)?
+        let (versions, row) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = store.engine.prepare_missing_direct_reaction_batch(r, chat, 0, events, .None, .Edited)?
+            let before = std.sys.Fs.read(path)?
+            assert store.record_missing_direct_reaction(p, 0, reply, .VerifyOnly)? is .Success(.Verified(_))
+            assert before == std.sys.Fs.read(path)?
+            let .Success(.Inserted(saved)) = store.record_missing_direct_reaction(p, 0, reply, .Recover)? else { fail LocalError.InvalidItem }
+            store.end_receive(r)?
+            (store.engine.text_versions(chat, 8)?, saved)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 718, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+        let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+        let p = opened.engine.prepare_missing_direct_reaction_batch(r, chat, 1, events, .None, .Edited)?
+        let bytes = std.sys.Fs.read(path)?
+        let changed = reply.replace("VersionId\":12", "VersionId\":13")
+        assert (try opened.record_missing_direct_reaction(p, 1, changed, .Recover)) is .Err(.InvalidItem)
+        assert opened.record_missing_direct_reaction(p, 1, reply, .Recover)? is .Success(.Replay(same)) && same == row
+        assert row.reaction_batch.len() == 2 && row.original_unseen && row.edit_revision == 3
+        assert opened.engine.text_versions(chat, 8)? == versions && bytes == std.sys.Fs.read(path)?
+    }
+}
+
+test "eighty interruptions leave the original chat or publish the reaction, history and any offer together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let original = MissingReactionHistory.Unedited
+        let edited = MissingReactionHistory.Edited
+        let earlier = note_version(16, "caption", "2026-01-01T00:00:00Z")
+        let later = note_version(19, "next", "2026-01-01T00:00:01Z")
+        for (entry, version, history) in [(received_text(8, "first"), missed_text_version(), original),
+            (link_entry(8, REACTION_OPAQUE, PREVIEW), link_version(8, "Title", REACTION_OPAQUE), original),
+            (shared_entry(10, SHARED_ROOM, SHARED_OWNER), observed_card_version(SHARED_ROOM, SHARED_OWNER), original),
+            (missed_media(.Video), missed_media_version(.Video), original),
+            (live_entry(received_edited("first"), true), first_missing_version(), edited),
+            (missing_link_entry("Current"), display_version(22), edited),
+            (direct_update_media(.Video, "next"), "$later,$earlier", edited),
+            (direct_update_media(.Image, "next", true), "$later,$earlier", edited)] {
+            let events = missed_pair(entry)
+            let reply = missing_card(info_response(two_peer_counts(entry), version))
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 717, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try missing_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = store.engine.prepare_missing_direct_reaction_batch(r, chat, 0, events, .Some(FILE_LIMIT), history)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        assert expected.record_missing_direct_reaction(p, 0, reply, .Recover)? is .Success(.Inserted(_))
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try store.record_missing_direct_reaction(p, 0, reply, .Recover)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.record_missing_direct_reaction(p, 0, reply, .Recover)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 717, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == next { committed += 1 }
+                    else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

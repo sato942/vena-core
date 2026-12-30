@@ -1,0 +1,127 @@
+namespace vena_core
+
+priv fn end_poll(_source: Receiver, _wait: u64, _stop: std.tasks.CancelToken) -> ReceivePoll { .End }
+priv fn no_notice(_notice: ReceiveNotice) {}
+priv fn normal_visit(_event: ClientEvent, _call: DispatchCall) -> HandlerResult { .Continue }
+
+test "event iterator skips timeouts, dispatches a claimed message before yielding and stops on source failure" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let client = routed_fixture(mut engine)?
+        let r = client.receiver()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let old = client.wait_for(engine, .Connection, 5)?
+        client.accepted(engine, old, 1)?
+        let reply = client.wait_for(engine, .Reply(42), 10)?
+        client.accepted(engine, reply, 1)?
+        client.register(Handler { id: 1, route: .Event("newChatItems") })?
+        client.register(Handler { id: 2, route: .Message })?
+        let cursor = client.events(engine)?
+        assert (try client.events(engine)) is .Err(.ReceiverBusy)
+        assert (try client.serve(mut engine, stop.token(), end_poll, no_notice, normal_visit)) is .Err(.ReceiverBusy)
+        assert (try deliver_sample(mut client, mut engine, delivery_input(r, CONNECTED_EVENT, 5))) is .Err(.ReceiverBusy)
+        let polls: u64 = 0
+        let expired: Vec<EndedWait> = []
+        let calls: Vec<u64> = []
+        let request_ok = true
+        let result = cursor.next(mut client, mut engine, stop.token(), { source, wait, _ =>
+            request_ok = request_ok && wait == 500000 && source == r
+            polls += 1
+            if polls == 1 { ReceivePoll.Timeout(6) }
+            else { ReceivePoll.Input(delivery_input(source, item_batch(received_entry("reply")), 7)) }
+        }, { note =>
+            if note is .Timeout(done) { expired = done.clone() }
+        }) { _, call =>
+            if call is .Event(id) { calls.push(id) }
+            if call is .Candidate { wait, .. } && wait.ticket == reply { calls.push(3) }
+            .Failed
+        }?
+        let .Delivered(delivery) = result else { fail LocalError.InvalidItem }
+        assert request_ok && polls == 2 && expired == [EndedWait { ticket: old, accepted: true }]
+        assert calls == [1, 3] && delivery.report.claimed == 1 && delivery.report.failures == 2
+        assert delivery.event.item(0)?.message_text == .Some("reply")
+        assert (try client.cancel(reply)) is .Err(.UnknownItem)
+        let failed = cursor.next(mut client, mut engine, stop.token(), { _, _, _ => .Failure(.Transport) }, no_notice, normal_visit)?
+        assert failed is .Failed(.Transport)
+        let next = client.events(engine)?
+        assert (try client.close_events(cursor)) is .Err(.InvalidReceiver)
+        assert next.next(mut client, mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .End
+        let _ = client.finish_report(mut engine)?
+    }
+}
+
+test "event serving keeps API and transport failures separate from visitor failures and idle polls" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let client = routed_fixture(mut engine)?
+        client.register(Handler { id: 1, route: .Event("contactConnected") })?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let polls: u64 = 0
+        let faults: Vec<ReceiveFailure> = []
+        let failures: Vec<u64> = []
+        let calls: u64 = 0
+        let result = client.serve(mut engine, stop.token(), { r, _, _ =>
+            polls += 1
+            match polls {
+                1 => ReceivePoll.Failure(.Api)
+                2 => ReceivePoll.Failure(.CriticalAgent)
+                3 => ReceivePoll.Failure(.Transport)
+                4 | 5 => ReceivePoll.Input(delivery_input(r, CONNECTED_EVENT, polls))
+                _ => ReceivePoll.End
+            }
+        }, { note =>
+            if note is .Failure(reason) { faults.push(reason) }
+            if note is .Dispatched(delivery) { failures.push(delivery.report.failures) }
+        }) { _, _ =>
+            calls += 1
+            if calls == 1 { HandlerResult.Failed } else { HandlerResult.Continue }
+        }?
+        assert result is .End && calls == 2 && polls == 6
+        assert faults == [.Api, .CriticalAgent, .Transport] && failures == [1, 0]
+        let bad = try client.serve(mut engine, stop.token(), { r, _, _ =>
+            .Input(delivery_input(r, "{}", 7))
+        }, no_notice, normal_visit)
+        assert bad is .Err(.InvalidItem)
+        assert client.serve(mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .End
+        let _ = client.finish_report(mut engine)?
+    }
+}
+
+test "event pressure holds one input across consumers without polling ahead, skipping or replaying" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let client = routed_fixture(mut engine)?
+        let sub = client.subscribe(engine, .None, 1)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let n: u64 = 0
+        let outcome = client.serve(mut engine, stop.token(), { r, _, _ =>
+            n += 1
+            let text = if n == 1 { "first" } else { "next" }
+            .Input(delivery_input(r, item_batch(received_entry(text)), n))
+        }, no_notice, normal_visit)?
+        assert outcome is .Pressure && n == 2 && client.clock == 1
+        assert (try client.wait_for(engine, .Reply(42), 10)) is .Err(.PendingWork)
+        assert (try client.expire(3)) is .Err(.PendingWork)
+        let input = delivery_input(client.receiver(), CONNECTED_EVENT, 3)
+        assert (try deliver_sample(mut client, mut engine, input)) is .Err(.PendingWork)
+        let cursor = client.events(engine)?
+        assert cursor.next(mut client, mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .Pressure
+        client.pause(true)
+        let .Some(first) = client.next_delivery(engine, sub)? else { fail LocalError.UnknownItem }
+        assert first.item(0)?.message_text == .Some("first")
+        assert cursor.next(mut client, mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .Pressure
+        client.close_events(cursor)?
+        client.pause(false)
+        let next = client.events(engine)?
+        let result = next.next(mut client, mut engine, stop.token(), end_poll, no_notice, normal_visit)?
+        let .Delivered(second) = result else { fail LocalError.UnknownItem }
+        assert second.event.item(0)?.message_text == .Some("next") && client.clock == 2
+        assert next.next(mut client, mut engine, stop.token(), end_poll, no_notice, normal_visit)? is .End
+        let .Some(last) = client.next_delivery(engine, sub)? else { fail LocalError.UnknownItem }
+        assert last.item(0)?.message_text == .Some("next") && client.next_delivery(engine, sub)? is .None
+        let _ = client.finish_report(mut engine)?
+    }
+}

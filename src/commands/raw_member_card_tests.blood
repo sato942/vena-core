@@ -1,0 +1,201 @@
+namespace vena_core
+
+priv fn reviewed_peer(mut e: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let group = peer_setup(mut e, info, chat_peer(true))?
+    let report = peer_review(mut e, group, peer_direct(false, false))?
+    assert report.phase == .Created
+    group
+}
+
+priv fn member_card_line(message: str) -> str fails { LocalError } {
+    let doc = direct_document(message)?
+    "/_invite member contact @42 json ${settings_json(doc.root())?}"
+}
+
+test "typed, parsed and independently reviewed member invitations agree on a rich card without persisting it" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let sent = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(false, true))
+    for message in [public_welcome("channel"), public_welcome("group"), claimed_invite(),
+        reply_card(shared_address(), SHARED_OWNER)] {
+        let e = LocalEngine.new()
+        let group = reviewed_peer(mut e, info)?
+        let direct = text_chat(group.session)
+        let lease = e.begin_receive(group.session)?
+        let raw = e.local_commands(lease)?
+        let typed = e.clone()
+        let parsed = e.clone()
+        let action = peer_invite(group.session, .Json(message.clone()))
+        let line = member_card_line(message)?
+        let first = typed.begin_member_chat(group, 17, action)?
+        let second = raw.begin_member_chat(mut parsed, group, 17, .Some(direct), line)?
+        let checked = raw.review_member_invitation(mut e, group, 17, direct, .Json(message.clone()), line)?
+        assert first.command(typed)? == line && second.command(parsed)? == line && checked.command(e)? == line
+        assert e.state == typed.state && e.state == parsed.state
+        let saved = std.json.encode(e.state)
+        for secret in ["private-room", "sample-proof", "private-invite", "proof-header", "opaque-signature",
+            "demo-presentation", "opaque-owner", "private-address", PUBLIC_ID_A] {
+            assert !saved.contains(secret)
+        }
+        assert (try raw.review_member_invitation(mut e, group, 17, direct, .Json(message.clone()), line)) is .Err(.PendingWork)
+        let forged = sent.replace("groupInfo\":", "msgContent\":$message,\"groupInfo\":")
+        assert forged != sent && (try e.apply_member_chat(checked, forged)) is .Err(_)
+        assert e.state == typed.state
+        let .Success(report) = e.apply_member_chat(checked, sent)? else { fail LocalError.InvalidItem }
+        assert report.phase == .Sent && !report.registered && !report.refresh_roster
+        assert typed.apply_member_chat(first, sent)? is .Success(_) && parsed.apply_member_chat(second, sent)? is .Success(_)
+        assert e.state == typed.state && e.state == parsed.state && e.state.chats[1].rows.is_empty()
+        assert (try e.apply_member_chat(checked, sent)) is .Err(.StaleSession)
+        e.end_receive(lease)?
+        validate_state(e.state)?
+    }
+}
+
+test "a substituted public card, malformed profile or wrong target cannot reserve a reviewed invitation" {
+    let e = LocalEngine.new()
+    let group = reviewed_peer(mut e, owned_group(MEMBER_DM, "Room", false)?)?
+    let direct = text_chat(group.session)
+    let lease = e.begin_receive(group.session)?
+    let raw = e.local_commands(lease)?
+    let message = public_welcome("channel")
+    let approved = MemberMessage.Json(message.clone())
+    let line = member_card_line(message)?
+    let before = e.state.clone()
+    for other in changed_public_cards(message) {
+        let altered = member_card_line(other)?
+        assert altered != line
+        assert (try raw.review_member_invitation(mut e, group, 17, direct, approved, altered)) is .Err(.InvalidRequest)
+    }
+    for bad in malformed_public_cards(message) {
+        let action = peer_invite(group.session, .Json(bad.clone()))
+        assert (try e.begin_member_chat(group, 17, action)) is .Err(_)
+        let raw_bad = "/_invite member contact @42 json $bad"
+        assert (try raw.begin_member_chat(mut e, group, 17, .Some(direct), raw_bad)) is .Err(_)
+    }
+    for other in [line.replace("@42", "@41"), line.replace(" json ", " text "), "$line ", "$line\n/_leave #42"] {
+        assert (try raw.review_member_invitation(mut e, group, 17, direct, approved, other)) is .Err(_)
+    }
+    assert (try raw.review_member_invitation(mut e, group, 18, direct, approved, line)) is .Err(_)
+    assert (try raw.review_member_invitation(mut e, group, 17, group, approved, line)) is .Err(_)
+    assert (try raw.execute(mut e, line)) is .Err(.Unsupported)
+    assert e.state == before
+    let request = raw.review_member_invitation(mut e, group, 17, direct, approved, line)?
+    assert request.command(e)? == line
+    e.end_receive(lease)?
+}
+
+test "rotating the raw receiver invalidates a member invitation and leaves a fresh inspection to reconcile it" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = reviewed_peer(mut e, info)?
+    let direct = text_chat(group.session)
+    let old = e.begin_receive(group.session)?
+    let raw = e.local_commands(old)?
+    let message = claimed_invite()
+    let cmd = member_card_line(message)?
+    let work = raw.review_member_invitation(mut e, group, 17, direct, .Json(message), cmd)?
+    let before = e.state.clone()
+    e.end_receive(old)?
+    let next = e.begin_receive(group.session)?
+    let reply = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(false, true))
+    assert (try work.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_member_chat(work, reply)) is .Err(.InvalidReceiver)
+    assert (try e.apply_member_chat(work, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    assert (try e.mark_member_chat_uncertain(work)) is .Err(.InvalidReceiver)
+    assert (try raw.begin_member_chat(mut e, group, 17, .Some(direct), cmd)) is .Err(.InvalidReceiver)
+    let live = e.local_commands(next)?
+    assert (try live.begin_member_chat(mut e, group, 17, .Some(direct), cmd)) is .Err(.PendingWork)
+    assert before == e.state
+    for sent in [false, true] {
+        let read = live.begin_member_chat(mut e, group, 17, .Some(direct), "/_info @42")?
+        let .Success(data) = e.apply_member_chat(read, peer_info(peer_direct(false, sent)))? else { fail LocalError.InvalidItem }
+        assert data.phase == (if sent { .Sent } else { .Sending })
+        assert (try live.begin_member_chat(mut e, group, 17, .Some(direct), cmd)) is .Err(.PendingWork)
+    }
+    e.end_receive(next)?
+}
+
+test "raw member creation and inspection require the original receiver even if their session stays active" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    for inspect in [false, true] {
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, chat_peer(inspect))?
+        let old = e.begin_receive(group.session)?
+        let raw = e.local_commands(old)?
+        let direct: Option<LocalChat> = if inspect { .Some(text_chat(group.session)) } else { .None }
+        let cmd = if inspect { "/_info @42" } else { "/_create member contact #42 17" }
+        let reply = if inspect { peer_info(peer_direct(false, false)) } else { peer_creation(info, false) }
+        let typed = e.clone()
+        let p = raw.begin_member_chat(mut e, group, 17, direct, cmd)?
+        let action: MemberContactAction = if direct is .Some(chat) { .Inspect(chat) } else { .Create }
+        let other = typed.begin_member_chat(group, 17, action)?
+        assert p.command(e)? == cmd && other.command(typed)? == cmd
+        e.end_receive(old)?
+        typed.end_receive(old)?
+        let next = e.begin_receive(group.session)?
+        let before = e.state.clone()
+        assert (try p.command(e)) is .Err(.InvalidReceiver)
+        assert (try e.apply_member_chat(p, reply)) is .Err(.InvalidReceiver)
+        assert before == e.state && e.state.chats.len() == 1
+        assert typed.apply_member_chat(other, reply)? is .Success(_)
+        e.end_receive(next)?
+    }
+}
+
+test "a member invitation reopened without an acknowledgement keeps the reservation and omits the card" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-card-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let msg = public_welcome("channel")
+        let line = member_card_line(msg)?
+        let first = LocalStore.open(dir, 723, key, .Create)?
+        let work = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try reviewed_peer(mut e, info) }?
+            let direct = text_chat(group.session)
+            let lease = first.transaction { mut e => try e.begin_receive(group.session) }?
+            let raw = first.engine.local_commands(lease)?
+            let approved = MemberMessage.Json(msg.clone())
+            let bad = line.replace("sample-proof", "forged")
+            let before = std.sys.Fs.read(path)?
+            let rejected = try first.transaction { mut e => try raw.review_member_invitation(mut e, group, 17, direct, approved, bad) }
+            assert rejected is .Err(.InvalidRequest) && before == std.sys.Fs.read(path)?
+            let p = first.transaction { mut e => try raw.review_member_invitation(mut e, group, 17, direct, approved, line) }?
+            assert p.command(first.engine)? == line && before != std.sys.Fs.read(path)?
+            first.end_receive(lease)?
+            p
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 723, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let lease = next.transaction { mut e => try e.begin_receive(s) }?
+            let raw = next.engine.local_commands(lease)?
+            let group = roster_room(s)
+            let direct = text_chat(s)
+            let saved = std.json.encode(next.engine.state)
+            for secret in ["private-room", "opaque-signature", "sample-proof", PUBLIC_ID_A, "opaque-binding"] {
+                assert !saved.contains(secret)
+            }
+            let before = std.sys.Fs.read(path)?
+            let sent = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(false, true))
+            assert (try next.apply_member_chat(work, sent)) is .Err(.InvalidReceiver)
+            let repeated = try next.transaction { mut e => try raw.begin_member_chat(mut e, group, 17, .Some(direct), line) }
+            assert repeated is .Err(.PendingWork) && before == std.sys.Fs.read(path)?
+            for done in [false, true] {
+                let read = next.transaction { mut e => try raw.begin_member_chat(mut e, group, 17, .Some(direct), "/_info @42") }?
+                let .Success(report) = next.apply_member_chat(read, peer_info(peer_direct(false, done)))? else { fail LocalError.InvalidItem }
+                assert report.phase == (if done { .Sent } else { .Sending })
+                assert (try next.begin_member_chat(group, 17, peer_invite(s, .Json(msg.clone())))) is .Err(.PendingWork)
+            }
+            assert next.engine.state.chats[1].rows.is_empty()
+            next.end_receive(lease)?
+        }
+        close_clean(move next)?
+    }
+}

@@ -1,0 +1,122 @@
+namespace vena_core
+
+priv fn shutdown_fixture(mut engine: LocalEngine) -> HistorySession fails { LocalError } {
+    let session = client_fixture(mut engine)?
+    let chat = text_chat(session)
+    let _ = sample_send(mut engine, chat)?
+    let _ = engine.append(chat, expiry_row(9, 0))?
+    session
+}
+
+priv fn shutdown_receiver(store: std.sync.Mutex<LocalStore>, session: HistorySession, stop: std.tasks.CancelToken,
+    parked: std.sync.WaitFlag) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let client = store.with { mut owner => try owner.transaction { mut e => try e.start_dispatch(session) } }?
+    client.register(Handler { id: 7, route: .Event("sndFileCompleteXFTP") })?
+    let sub = store.with { mut owner => try client.subscribe(owner.engine, .None, 1) }?
+    let ticket = store.with { mut owner => try client.wait_for(owner.engine, .Connection, 100000) }?
+    let polls: u64 = 0
+    let seen = false
+    let outcome = try client.serve_shared(store, stop, { r, wait, token =>
+        polls += 1
+        if polls == 1 { ReceivePoll.Input(delivery_input(r, send_complete(), 1)) }
+        else {
+            parked.notify_all()
+            let _ = token.wait_timeout(wait * 1000)
+            ReceivePoll.Timeout(polls)
+        }
+    }, no_notice, { _, _ =>
+        // Taking the mutex again proves the visitor is outside the write.
+        seen = store.with { mut owner =>
+            let file = try owner.engine.file_transfer(text_chat(session), 8)
+            file is .Ok(FileTransfer { phase: .Completed, .. })
+        }
+        .Continue
+    })
+    let report = store.with { mut owner => try owner.finish_dispatch(mut client) }?
+    outcome is .Ok(.Cancelled) && seen && polls >= 2 && report.discarded_events == 1 &&
+        report.subscribers == [EndedSubscription { ticket: sub, unread: 1 }] &&
+        report.waits == [EndedWait { ticket, accepted: false }]
+}
+
+priv fn shutdown_item() -> PendingItem {
+    PendingItem { side: .Outbox, logical_id: 33, body: [3, 4] }
+}
+
+// Signal only after the engine candidate has changed and before
+// publication. The writer owns this transaction until it resolves.
+priv fn outstanding_write(mut e: LocalEngine, session: HistorySession, ready: std.sync.WaitFlag,
+    stop: std.tasks.CancelToken, commit: bool) -> bool needs { std.tasks.Tasks } fails { LocalError } {
+    let added = e.enqueue(text_chat(session), shutdown_item())?
+    ready.notify_all()
+    if !stop.wait_timeout(5000000000) { fail .Unavailable }
+    if !commit { fail .InvalidRequest }
+    added
+}
+
+@timeout(ms: 30000)
+test "shutdown joins receiver and expiry with an outstanding transaction before closing and reopening" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        for commit in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-worker-shutdown-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+            defer std.crypto.Secret.wipe(move key)
+            let parked = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move parked)
+            let idle = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move idle)
+            let ready = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move ready)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let first = LocalStore.open(dir, 787, key, .Create)?
+            let original = {
+                errdefer LocalStore.release(move first)
+                first.transaction { mut e => try shutdown_fixture(mut e) }?
+            }
+            let lock = std.sync.Mutex.new(move first)
+            let done = scope {
+                let receiver = fork { try shutdown_receiver(lock, original, stop.token(), parked) }
+                let receiving = parked.wait_timeout(5000000000)
+                let expiry = fork {
+                    let worker = DirectExpiryWorker.new(original)
+                    try worker.run_store(lock, stop.token(), idle)
+                }
+                let scanned = idle.wait_timeout(5000000000)
+                let writer = fork {
+                    lock.with { mut owner =>
+                        try owner.transaction { mut e => try outstanding_write(mut e, original, ready, stop.token(), commit) }
+                    }
+                }
+                let writing = ready.wait_timeout(5000000000)
+                let busy = !std.tasks.Task.is_finished(receiver) && !std.tasks.Task.is_finished(expiry) &&
+                    !std.tasks.Task.is_finished(writer)
+                stop.cancel()
+                let result = std.tasks.Task.join_ok(move writer)
+                let ended = std.tasks.Task.join_ok(move receiver)
+                let expired = std.tasks.Task.join_ok(move expiry)
+                let resolved = if commit { result is .Ok(true) } else { result is .Err(.InvalidRequest) }
+                receiving && scanned && writing && busy && resolved && ended is .Ok(true) && expired is .Ok(_)
+            }
+            let owner = std.sync.Mutex.into_inner(move lock)
+            close_clean(move owner)?
+            assert done
+            let second = LocalStore.open(dir, 787, key, .Existing)?
+            {
+                errdefer LocalStore.release(move second)
+                let s = second.transaction { mut e => try startup(mut e) }?
+                let chat = text_chat(s)
+                assert (try second.engine.pending(text_chat(original), .Outbox)) is .Err(.StaleSession)
+                assert second.engine.file_transfer(chat, 8)?.phase == .Completed
+                assert (try second.engine.item(chat, 9)) is .Err(.UnknownItem)
+                let expected: Vec<PendingItem> = if commit { [shutdown_item()] } else { [] }
+                assert second.engine.pending(chat, .Outbox)? == expected
+                let client = second.transaction { mut e => try e.start_dispatch(s) }?
+                let ended = second.finish_dispatch(mut client)?
+                assert ended.waits.is_empty() && ended.subscribers.is_empty() && ended.discarded_events == 0
+            }
+            close_clean(move second)?
+        }
+    }
+}

@@ -1,0 +1,153 @@
+namespace vena_core
+
+priv fn rendered_chat_quote() -> str {
+    link_quote().replace(quoted_link_body(), r#"{"type":"text","text":"display"}"#)
+}
+
+priv fn chat_quote_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let source = shared_entry(10, shared_address(), SHARED_OWNER)
+    let event = e.decode_event(r, item_batch(source)) catch { _ => fail .InvalidItem }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    e.end_receive(r)?
+    chat
+}
+
+priv fn chat_quote_link_input() -> DirectLink {
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(10)
+    input
+}
+
+test "direct image and video replies quote only the chat card display text and retain independent transfers" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let a = file_access(chat)
+    let local = e.local_commands(e.begin_receive(chat.session)?)?
+    let q = rendered_chat_quote()
+    let card = "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$SHARED_CONTACT}"
+    let full = q.replace(r#"{"type":"text","text":"display"}"#, card)
+    let text_reply = e.prepare_reply(chat, 10, "reply")?
+    assert (try e.apply_text(text_reply, item_batch(reply_entry(8, "reply", q)))) is .Err(.InvalidItem)
+    for (kind, tag) in [(AttachmentContent.File, MsgContentTag.File), (.Voice(65), .Voice)] {
+        let pending = e.prepare_attachments(a, [quoted_file_input(kind, 10)], FILE_LIMIT)?
+        let reduced = item_batch(quoted_file_entry(forward_media_entry(8, 91, tag), q))
+        assert (try e.apply_attachments(a, pending, reduced)) is .Err(.InvalidItem)
+    }
+    for (id, kind, input) in [(13i64, MsgContentTag.Image, AttachmentContent.Image(PREVIEW)),
+        (14i64, MsgContentTag.Video, AttachmentContent.Video { preview: PREVIEW, seconds: 20 })] {
+        let file = quoted_file_input(input, 10)
+        let typed = e.prepare_attachments(a, [file.clone()], FILE_LIMIT)?
+        let text = typed.command(e, a)?
+        assert text.contains("quotedItemId\": 10") && !text.contains("display") && !text.contains("private-address")
+        let raw = local.prepare_messages(e, a, text, [file], FILE_LIMIT)?
+        let entry = forward_media_entry(id, id + 80, kind)
+        let prior = e.state.clone()
+        for bad in [full.clone(), q.replace("display", "private-address"), q.replace("fake-10", "other"),
+            q.replace("directRcv", "directSnd"), q.replace("00:00:00Z", "00:00:01Z"), q.replace("itemId\":10", "itemId\":11")] {
+            let frame = item_batch(quoted_file_entry(entry, bad))
+            assert (try e.apply_attachments(a, typed, frame)) is .Err(.InvalidItem)
+            assert (try e.apply_messages(a, raw, frame)) is .Err(.InvalidItem)
+            assert e.state == prior
+        }
+        let frame = item_batch(quoted_file_entry(entry, q))
+        assert e.apply_messages(a, raw, frame)? is .Accepted(_)
+        assert e.apply_attachments(a, typed, frame)? is .Replay(_)
+        let row = e.item(chat, id)?
+        let .Some(quote) = row.quote else { fail LocalError.InvalidItem }
+        assert quote.text == "display" && quote.media is .None && quote.link_preview is .None && row.chat_link is .None
+        assert e.resolve_direct_quote(chat, id)? == .Some(10)
+    }
+    assert e.file_jobs(chat)?.len() == 2 && !std.json.encode(e.state).contains("private-address")
+    validate_state(e.state)?
+}
+
+test "a web reply checks the reviewed card even when a replacement has identical display text" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let input = chat_quote_link_input()
+    let p = e.prepare_messages(a, [.Link(input.clone())], FILE_LIMIT, .None)?
+    let raw = e.local_commands(r)?.prepare_messages(e, a, p.command(e, a)?, [], FILE_LIMIT)?
+    let frame = item_batch(quoted_file_entry(sent_link_entry(11), rendered_chat_quote()))
+    assert e.mark_read_at(chat, [10], 35)? == 1
+    let old = e.clone()
+    for body in [shared_address(), shared_address().replace("Dana Lee", "Other")] {
+        let replaced = old.clone()
+        replaced.delete_item(chat, 10)?
+        let event = replaced.decode_event(r, item_batch(shared_entry(10, body, SHARED_OWNER)))?
+        let _ = replaced.record_direct_messages(chat, event, FILE_LIMIT)?
+        assert (try p.command(replaced, a)) is .Err(.InvalidItem)
+        assert (try replaced.apply_messages(a, raw, frame)) is .Err(.InvalidItem)
+    }
+    let collision = frame.replace("fake-11", "fake-10")
+    assert (try e.apply_messages(a, raw, collision)) is .Err(.AlreadyExists)
+    assert e.apply_messages(a, p, frame)? is .Accepted(_)
+    assert e.apply_messages(a, raw, frame)? is .Replay(_)
+    assert e.resolve_direct_quote(chat, 11)? == .Some(10)
+    let row = e.item(chat, 11)?
+    assert row.link_preview is .Some(_) && row.quote is .Some(q) && q.text == "display"
+    e.delete_item(chat, 10)?
+    assert e.resolve_direct_quote(chat, 11)? is .None && e.item(chat, 11)? == row
+    let bare = received_source()
+    bare.content = .Some(.Chat)
+    bare.item_id = 10
+    assert e.append(chat, bare)?
+    assert (try e.prepare_messages(a, [.Link(input)], FILE_LIMIT, .None)) is .Err(.Unsupported)
+}
+
+test "an incoming link or shared card resolves a rendered quote only against matching available evidence" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let q = rendered_chat_quote()
+    let first = quoted_file_entry(shared_entry(11, SHARED_INVITE), q)
+    let next = quoted_file_entry(link_entry(12, SAMPLE_VIDEO), q)
+    let other = quoted_file_entry(shared_entry(13, SHARED_ROOM), q.replace("display", "different"))
+    let missing = quoted_file_entry(link_entry(14, ""), q.replace(r#""sharedMsgId":"fake-10","#, ""))
+    let text = reply_observation(15, q)
+    let event = e.decode_event(r, item_batch("$first,$next,$other,$missing,$text"))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [11, 12, 13, 14, 15]
+    assert e.resolve_direct_quote(chat, 11)? is .None && e.resolve_direct_quote(chat, 12)? is .None
+    let source = e.decode_event(r, item_batch(shared_entry(10, shared_channel())))?
+    assert e.record_direct_messages(chat, source, FILE_LIMIT)?.inserted == [10]
+    assert e.resolve_direct_quote(chat, 11)? == .Some(10) && e.resolve_direct_quote(chat, 12)? == .Some(10)
+    for id in [13i64, 14, 15] { assert e.resolve_direct_quote(chat, id)? is .None }
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [11, 12, 13, 14, 15]
+    let another = received_source()
+    another.shared_msg_id = .Some("fake-10")
+    assert e.append(chat, another)?
+    assert e.resolve_direct_quote(chat, 11)? is .None
+    let a = file_access(chat)
+    assert (try e.prepare_messages(a, [.Link(chat_quote_link_input())], FILE_LIMIT, .None)) is .Err(.AlreadyExists)
+}
+
+test "a timed image reply to a sent address checks contact identity and outlives expiry of the source" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let p = e.prepare_share_send(chat, share)?
+    let sent = share_receipt(10, "sample-short", share.content(e, chat)?)
+    assert e.apply_share_send(p, sent)? == .Accepted([10])
+    let a = file_access(chat)
+    let input = quoted_file_input(.Image(PREVIEW), 10)
+    let image = e.prepare_attachments(a, [input], FILE_LIMIT)?
+    let q = rendered_chat_quote().replace("directRcv", "directSnd").replace("fake-10", "share-10").replace("display", "sample-short")
+    let entry = quoted_file_entry(forward_media_entry(8, 91, .Image), q)
+    let frame = missing_card(item_batch(timed_entry(entry))).replace("00:00:30Z", "00:00:31Z")
+    assert (try e.apply_attachments(a, image, frame.replace("connId\":11", "connId\":12"))) is .Err(.StaleSession)
+    assert (try e.apply_attachments(a, image, missing_card(item_batch(entry)))) is .Err(.InvalidItem)
+    assert e.apply_attachments(a, image, frame)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    let saved = e.item(chat, 8)?
+    assert e.expire_direct(chat, 1767225630000000)? == [10]
+    assert (try image.command(e, a)) is .Err(.UnknownItem)
+    assert e.resolve_direct_quote(chat, 8)? is .None && e.item(chat, 8)? == saved
+    assert saved.quote is .Some(q) && q.text == "sample-short"
+    assert e.file_transfer(chat, 8)?.file_id == 91
+    validate_state(e.state)?
+}

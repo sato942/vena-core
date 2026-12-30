@@ -1,0 +1,144 @@
+namespace vena_core
+
+priv fn live_received(text: str, active: bool) -> str { live_entry(received_text(8, text), active) }
+
+priv fn live_receive_setup(mut e: LocalEngine, timed: bool) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let one = live_received("first", true)
+    let input = if timed { live_timer(one) } else { one.clone() }
+    let event = e.decode_event(r, item_batch(input)) catch { _ => fail .InvalidItem }
+    let _ = e.record_direct_text(chat, event)?
+    (chat, r)
+}
+
+test "received live messages preserve scope, reject reversed phases and never overwrite a conflicting batch" {
+    let e = LocalEngine.new()
+    let (chat, r) = live_receive_setup(mut e, false)?
+    let first = live_received("first", true)
+    let incoming = e.decode_event(r, item_batch(first))?
+    assert e.record_direct_text(chat, incoming)?.replayed == [8]
+    let original = e.item(chat, 8)?
+    assert original.unread && original.is_live() && !original.editable && !original.item_edited()
+    let change = e.review_received_text(r, chat, 8, 0)?
+    let next = live_response(live_received("second", true))
+    let prior = e.state.clone()
+    for bad in [next.replace("fake-8", "other"), next.replace("itemEdited\":false", "itemEdited\":true"),
+        next.replace("itemLive", "extra"), next.replace("rcvNew", "rcvRead"), next.replace("rcvNew", "sndNew"),
+        next.replace("itemId\":8", "itemId\":7"), next.replace("chatItemUpdated", "chatItemNotChanged"),
+        next.replace("contactId\":42", "contactId\":43"), next.replace("userId\":7", "userId\":8")] {
+        assert bad != next && (try e.apply_received_edit(change, 1, bad)) is .Err(_)
+    }
+    let new_item = received_text(9, "batch")
+    let bad = first.replace("fake-8", "wrong")
+    let batch = e.decode_event(r, item_batch("$new_item,$bad"))?
+    assert (try e.record_direct_text(chat, batch)) is .Err(_)
+    assert e.state == prior
+    assert e.apply_received_edit(change, 1, next)? is .Updated(_)
+    assert e.apply_received_edit(change, 1, next)? is .Replay(_)
+    let second = e.review_received_text(r, chat, 8, 2)?
+    assert (try e.apply_received_edit(second, 2, live_response(first))) is .Err(.PendingWork)
+    let done = live_response(live_received("second", false))
+    assert e.apply_received_edit(second, 2, done)? is .Updated(_)
+    assert e.apply_received_edit(second, 2, done)? is .Replay(_)
+    let saved = e.item(chat, 8)?
+    assert saved.unread && saved.live_text == .Some(.Finalized(1)) && !saved.item_edited()
+    assert e.text_versions(chat, 8)?.len() == 2
+    let after = e.review_received_text(r, chat, 8, 3)?
+    assert (try e.apply_received_edit(after, 3, next)) is .Err(_)
+    assert (try e.record_direct_text(chat, incoming)) is .Err(.AlreadyExists)
+    assert (try e.apply_received_edit(change, 3, next)) is .Err(_)
+    let edit = live_response(live_received("third", false).replace("itemEdited\":false", "itemEdited\":true"))
+    assert e.apply_received_edit(after, 3, edit)? is .Updated(_)
+    assert e.item(chat, 8)?.item_edited() && e.text_versions(chat, 8)?.len() == 3
+    e.end_receive(r)?
+    assert (try e.apply_received_edit(after, 3, edit)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "received live timers wait for the first read and a later finalization never resets the countdown" {
+    for read_before in [true, false] {
+        let e = LocalEngine.new()
+        let (chat, r) = live_receive_setup(mut e, true)?
+        let old = e.review_received_text(r, chat, 8, LIVE_NOW)?
+        let deadline = LIVE_NOW + 30000000
+        let finish = live_received("last", false)
+        let unread = live_response(live_timer(finish))
+        let read = live_response(timed_entry(finish).replace("rcvNew", "rcvRead"))
+        if read_before {
+            assert e.mark_read_at(chat, [8], LIVE_NOW)? == 1
+            assert e.next_direct_expiry(chat)? == .Some(deadline)
+            assert (try e.apply_received_edit(old, LIVE_NOW, unread)) is .Err(_)
+            let change = e.review_received_text(r, chat, 8, LIVE_NOW + 1)?
+            assert (try e.apply_received_edit(change, deadline, read)) is .Err(.Unauthorized)
+            assert (try e.apply_received_edit(change, LIVE_NOW + 1, read.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+            assert e.apply_received_edit(change, LIVE_NOW + 1, read)? is .Updated(_)
+        } else {
+            assert (try e.apply_received_edit(old, LIVE_NOW, read)) is .Err(_)
+            assert e.apply_received_edit(old, LIVE_NOW, unread)? is .Updated(_)
+            assert e.next_direct_expiry(chat)? is .None
+            assert e.mark_read_at(chat, [8], LIVE_NOW)? == 1
+        }
+        assert e.next_direct_expiry(chat)? == .Some(deadline)
+        let row = e.item(chat, 8)?
+        assert row.viewed && !row.unread && !row.is_live() && !row.item_edited()
+        assert e.expire_direct(chat, deadline)? == [8]
+        assert (try e.text_versions(chat, 8)) is .Err(.UnknownItem)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "a delayed live update needs its exact version in a separately read history and cannot restore a stale body" {
+    let e = LocalEngine.new()
+    let (chat, r) = live_receive_setup(mut e, false)?
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let middle = live_response(live_received("second", true))
+    let paired = e.prepare_received_edit_check(review, 0, middle)?
+    let raw = e.local_commands(r)?
+    let pending = raw.prepare_received_edit_check(e, review, 0, middle, paired.command_at(e, 0)?)?
+    let one = version_entry(91, "first", "2026-01-01T00:00:00Z")
+    let two = version_entry(92, "second", "2026-01-01T00:00:02Z")
+    let three = version_entry(93, "third", "2026-01-01T00:00:01Z")
+    let last = live_received("third", false)
+    let info = info_response(last, "$three,$two,$one")
+    let old = e.state.clone()
+    for bad in [info_response(last, "$three,$one"), info_response(last, "$three,$one,$two"),
+        info.replace("second", "other"), info.replace("first", "wrong"), info.replace("fake-8", "wrong"),
+        info.replace("VersionId\":92", "VersionId\":93"), info.replace("itemEdited\":false", "itemEdited\":true")] {
+        assert bad != info && (try e.record_received_edit_check(pending, 1, bad)) is .Err(_)
+    }
+    assert e.state == old
+    let .Success(.Recovered(final_row)) = e.record_received_edit_check(pending, 1, info)? else { fail LocalError.InvalidItem }
+    assert final_row.text == "third" && final_row.live_text == .Some(.Finalized(2)) && !final_row.item_edited()
+    let log = e.text_versions(chat, 8)?
+    assert log.len() == 3 && log[1].text == "second" && log[1].stamp is .Some(s) && s.version_id == 92
+    assert (try e.record_received_edit_check(pending, 1, info)) is .Err(_)
+    assert e.record_item_info(e.prepare_item_info(chat, 8)?, info)? is .Versions(_)
+    validate_state(e.state)?
+}
+
+test "paired live reads can confirm the initial body, resolve a repeated body and finalize without another version" {
+    let e = LocalEngine.new()
+    let (chat, r) = live_receive_setup(mut e, false)?
+    let source = live_received("first", true)
+    let same = e.prepare_received_edit_check(e.review_received_text(r, chat, 8, 0)?, 0, live_response(source))?
+    let synthetic = version_entry(8, "first", "2026-01-01T00:00:00Z")
+    assert e.record_received_edit_check(same, 0, info_response(source, synthetic))? is .Success(.Confirmed(_))
+    let review = e.review_received_text(r, chat, 8, 0)?
+    let middle = live_response(live_received("second", true))
+    assert e.apply_received_edit(review, 0, middle)? is .Updated(_)
+    let one = version_entry(111, "first", "2026-01-01T00:00:00Z")
+    let two = version_entry(112, "second", "2026-01-01T00:00:01Z")
+    let back = version_entry(113, "first", "2026-01-01T00:00:02Z")
+    let retry = e.prepare_received_edit_check(e.review_received_text(r, chat, 8, 0)?, 0, live_response(source))?
+    assert e.record_received_edit_check(retry, 0, info_response(live_received("second", true), "$two,$one"))? is .Success(.Superseded(_))
+    let history = "$back,$two,$one"
+    assert e.record_received_edit_check(retry, 0, info_response(source, history))? is .Success(.Updated(_))
+    let end = live_received("first", false)
+    let finalize = e.prepare_received_edit_check(e.review_received_text(r, chat, 8, 0)?, 0, live_response(end))?
+    assert (try e.record_received_edit_check(finalize, 0, info_response(source, history))) is .Err(_)
+    assert e.record_received_edit_check(finalize, 0, info_response(end, history))? is .Success(.Updated(_))
+    assert !e.item(chat, 8)?.is_live() && e.text_versions(chat, 8)?.len() == 3
+    validate_state(e.state)?
+}

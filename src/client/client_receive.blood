@@ -66,12 +66,15 @@ priv fn prepare_delivery(client: ClientDispatch, engine: LocalEngine, input: Eve
     if tag == "newMemberContactReceivedInv" {
         let .Some(node) = result.get("contact") else { fail .InvalidItem }
         let contact = LocalChat { session: input.source.session, target: .Direct(contact_id_field(node, "contactId")?) }
-        if member_direct_index(engine, contact)? is .None {
-            let review = new_member_invitation(engine, input.source, result, contact)?
+        let registered = member_direct_index(engine, contact)? is .Some(_)
+        if !registered || tracked_member_invitation(engine, contact, result)? {
+            let review = new_member_invitation(engine, input.source, result, contact, registered)?
             let group = review.group()
+            let targets: Vec<ChatRef> = [group.target]
+            if registered { targets.push(contact.target) }
             return ClientEvent {
                 owner: input.source, tag: tag.clone(), envelope: input.envelope.clone(), payload: result.to_value()
-                identity: bound_identity(engine, input.source), targets: [group.target], effect: .MemberInvitation(move review)
+                identity: bound_identity(engine, input.source), targets: move targets, effect: .MemberInvitation(move review)
             }
         }
     }
@@ -156,6 +159,10 @@ priv fn engine_observation(mut engine: LocalEngine, event: ClientEvent) -> Event
         if event.targets.is_empty() { fail .InvalidItem }
         let chat = LocalChat { session: event.owner.session, target: event.targets[0] }
         let i = locate_chat(engine, chat)?
+        if event.effect is .MemberInvitation(review) && review.checking is .Some(entry) {
+            stage_member_invitation(mut engine.state.chats[i], entry)?
+            return event.effect.clone()
+        }
         invalidate_roster(mut engine.state.chats[i])?
         if event.effect is .MemberInvitation(_) { return event.effect.clone() }
         return .RosterRefresh(chat)
@@ -169,11 +176,15 @@ priv fn engine_observation(mut engine: LocalEngine, event: ClientEvent) -> Event
     .Transfer { chat, item_id, changed }
 }
 
-priv fn deliver_event(mut client: ClientDispatch, engine: LocalEngine, move event: ClientEvent, input: EventInput,
-    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
+priv fn bind_delivery(mut client: ClientDispatch, engine: LocalEngine, move event: ClientEvent, input: EventInput)
+    -> ClientEvent fails { LocalError } {
     match event.tag {
         "serviceRequest" => event.effect = .Service(client.service_request(engine, input.envelope)?)
-        "serviceReplySent" => event.effect = .ServiceSent(client.service_sent(engine, input.source, input.envelope)?)
+        "serviceReplySent" => {
+            if !(event.effect is .ServiceSent(_)) {
+                event.effect = .ServiceSent(client.service_sent(engine, input.source, input.envelope)?)
+            }
+        }
         "chatInfoUpdated" => {
             let .Some(attempt) = input.member_contact else { fail .InvalidRequest }
             let _ = client.member_contact_update(engine, attempt, input.envelope)?
@@ -186,7 +197,12 @@ priv fn deliver_event(mut client: ClientDispatch, engine: LocalEngine, move even
     }
     if specialized_event(event.tag) { event.support_epochs = event_support_epochs(engine, event)? }
     event.delivered = true
-    let report = run_dispatch(mut client, event, input.now_ms, visit)?
+    move event
+}
+
+priv fn deliver_event(mut client: ClientDispatch, move event: ClientEvent, now_ms: u64,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
+    let report = run_dispatch(mut client, event, now_ms, visit)?
     EventDelivery { event: move event, report }
 }
 
@@ -194,12 +210,19 @@ priv fn deliver_event(mut client: ClientDispatch, engine: LocalEngine, move even
 /// reported after delivery and never roll back an accepted observation.
 pub fn ClientDispatch.receive(mut client: ClientDispatch, mut engine: LocalEngine, input: EventInput,
     visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
+    manual_delivery(client)?
+    receive_input(mut client, mut engine, input, visit)?
+}
+
+priv fn receive_input(mut client: ClientDispatch, mut engine: LocalEngine, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery fails { LocalError } {
     let event = prepare_delivery(client, engine, input)?
     if file_event_tag(event.tag) || event.tag == "receivedContactRequest" || roster_event(event.tag) ||
         event.effect is .GroupInvitation(_) {
         event.effect = engine_observation(mut engine, event)?
     }
-    deliver_event(mut client, engine, move event, input, visit)?
+    let bound = bind_delivery(mut client, engine, move event, input)?
+    deliver_event(mut client, move bound, input.now_ms, visit)?
 }
 
 /// Do not expose a stored change, advance a waiter or enqueue a subscriber
@@ -208,11 +231,27 @@ pub fn ClientDispatch.receive(mut client: ClientDispatch, mut engine: LocalEngin
 pub fn LocalStore.receive_event(mut store: LocalStore, mut client: ClientDispatch, input: EventInput,
     visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery
     needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    manual_delivery(client)?
+    receive_stored_input(mut store, mut client, input, visit)?
+}
+
+priv fn receive_stored_input(mut store: LocalStore, mut client: ClientDispatch, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let event = bind_stored_input(mut store, mut client, input)?
+    deliver_event(mut client, move event, input.now_ms, visit)?
+}
+
+priv fn bind_stored_input(mut store: LocalStore, mut client: ClientDispatch, input: EventInput)
+    -> ClientEvent needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
     if store.uncertain { fail .CommitUncertain }
     let event = prepare_delivery(client, store.engine, input)?
+    if event.tag == "serviceReplySent" {
+        event.effect = .ServiceSent(bind_service_notice(mut store, mut client, input)?)
+    }
     if file_event_tag(event.tag) || event.tag == "receivedContactRequest" || roster_event(event.tag) ||
         event.effect is .GroupInvitation(_) {
         event.effect = store.transaction { mut engine => try engine_observation(mut engine, event) }?
     }
-    deliver_event(mut client, store.engine, move event, input, visit)?
+    bind_delivery(mut client, store.engine, move event, input)?
 }

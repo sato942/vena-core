@@ -1,0 +1,197 @@
+namespace vena_core
+
+/// Ordered, caller-supplied settings. Server addresses and role reports
+/// are private data. They never open a connection or select a provider.
+pub struct UserOperatorServers {
+    pub operator_id: Option<i64>
+    pub operator: Option<std.json.Value>
+    pub smp_servers: Vec<UserServer>
+    pub xftp_servers: Vec<UserServer>
+    pub chat_relays: Vec<UserRelay>
+}
+
+pub struct UserServer {
+    pub server_id: i64
+    pub server: str
+    pub preset: bool
+    pub tested: Option<bool>
+    pub enabled: bool
+    pub deleted: bool
+    pub roles: std.json.Value
+}
+
+pub struct UserRelay {
+    pub settings: RelaySettings
+    pub address: str
+    pub profile: std.json.Value
+    pub domains: Vec<str>
+}
+
+pub struct PendingServerRead {
+    priv source: Receiver
+    priv user: UserIdentity
+}
+
+pub fn LocalCommands.prepare_user_servers(commands: LocalCommands, engine: LocalEngine)
+    -> PendingServerRead fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    let .Some(snapshot) = engine.profile_snapshot(commands.owner.session)? else { fail .InvalidProfile }
+    PendingServerRead { source: commands.owner, user: snapshot.user.identity }
+}
+
+pub fn PendingServerRead.command(read: PendingServerRead, engine: LocalEngine) -> str fails { LocalError } {
+    local_scope(engine, read.source)?
+    let .Some(snapshot) = engine.profile_snapshot(read.source.session)? else { fail .InvalidProfile }
+    if snapshot.user.identity != read.user { fail .StaleSession }
+    "/_servers ${read.user.user_id}"
+}
+
+pub fn LocalCommands.review_server_command(commands: LocalCommands, engine: LocalEngine, text: str)
+    -> PendingServerRead fails { LocalError } {
+    let read = commands.prepare_user_servers(engine)?
+    if read.command(engine)? != text { fail .InvalidRequest }
+    read
+}
+
+priv fn server_roles(node: std.json.DocNode, overrides: bool) fails { LocalError } {
+    only_fields(node, ["storage", "proxy", "names"])?
+    for key in ["storage", "proxy", "names"] {
+        if !overrides || node.get(key) is .Some(_) { let _ = contact_flag(node, key)? }
+    }
+}
+
+priv fn operator_conditions(value: std.json.DocNode) fails { LocalError } {
+    match contact_string(value, "type")? {
+        "accepted" => {
+            only_fields(value, ["type", "acceptedAt", "autoAccepted"])?
+            let _ = contact_flag(value, "autoAccepted")?
+            if value.get("acceptedAt") is .Some(_) { let _ = text_micros(contact_string(value, "acceptedAt")?)? }
+        }
+        "required" => {
+            only_fields(value, ["type", "deadline"])?
+            if value.get("deadline") is .Some(_) { let _ = text_micros(contact_string(value, "deadline")?)? }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn server_operator(node: std.json.DocNode) -> i64 fails { LocalError } {
+    only_fields(node, ["operatorId", "operatorTag", "tradeName", "legalName", "serverDomains", "conditionsAcceptance",
+        "enabled", "smpRoles", "xftpRoles"])?
+    if node.get("operatorTag") is .Some(_) { network_choice(node, "operatorTag", ["simplex", "flux"])? }
+    let _ = contact_string(node, "tradeName")?
+    if node.get("legalName") is .Some(_) { let _ = contact_string(node, "legalName")? }
+    let _ = contact_flag(node, "enabled")?
+    let .Some(terms) = node.get("conditionsAcceptance") else { fail .InvalidItem }
+    operator_conditions(terms)?
+    for name in ["smpRoles", "xftpRoles"] {
+        let .Some(roles) = node.get(name) else { fail .InvalidItem }
+        server_roles(roles, false)?
+    }
+    let .Some(domains) = node.get("serverDomains") else { fail .InvalidItem }
+    if !domains.is_array() { fail .InvalidItem }
+    if domains.len() > 256 { fail .LimitExceeded }
+    let iter = domains.elems()
+    while iter.next(domains) is .Some(entry) {
+        let .Some(domain) = entry.as_str() else { fail .InvalidItem }
+        check_link_token(domain) catch { _ => fail .InvalidItem }
+    }
+    contact_id_field(node, "operatorId")?
+}
+
+priv fn server_list(node: std.json.DocNode, name: str, mut remaining: u64) -> std.json.DocNode from { node }
+    fails { LocalError } {
+    let .Some(items) = node.get(name) else { fail .InvalidItem }
+    if !items.is_array() { fail .InvalidItem }
+    if items.len() > remaining { fail .LimitExceeded }
+    remaining -= items.len()
+    items
+}
+
+priv fn protocol_servers(list: std.json.DocNode, prefix: str, mut ids: Map<i64, bool>) -> Vec<UserServer> fails { LocalError } {
+    let rows: Vec<UserServer> = []
+    let iter = list.elems()
+    while iter.next(list) is .Some(item) {
+        only_fields(item, ["serverId", "server", "preset", "tested", "enabled", "deleted", "roles"])?
+        let server_id = contact_id_field(item, "serverId")?
+        if ids.contains(server_id) { fail .InvalidItem }
+        ids.insert(server_id, true)
+        let server = public_token(item, "server")?
+        if !server.starts_with(prefix) || server.len() == prefix.len() { fail .InvalidItem }
+        let .Some(roles) = item.get("roles") else { fail .InvalidItem }
+        server_roles(roles, true)?
+        let tested: Option<bool> = .None
+        if item.get("tested") is .Some(_) { tested = .Some(contact_flag(item, "tested")?) }
+        rows.push(UserServer {
+            server_id, server, tested, preset: contact_flag(item, "preset")?, enabled: contact_flag(item, "enabled")?
+            deleted: contact_flag(item, "deleted")?, roles: roles.to_value()
+        })
+    }
+    rows
+}
+
+priv fn user_relays(list: std.json.DocNode, mut ids: Map<i64, bool>) -> Vec<UserRelay> fails { LocalError } {
+    let rows: Vec<UserRelay> = []
+    let iter = list.elems()
+    while iter.next(list) is .Some(item) {
+        let account = relay_account(item)?
+        let id = account.settings.chat_relay_id
+        if ids.contains(id) { fail .InvalidItem }
+        ids.insert(id, true)
+        let .Some(profile) = item.get("relayProfile") else { fail .InvalidItem }
+        rows.push(UserRelay {
+            settings: account.settings, address: public_token(item, "address")?
+            profile: profile.to_value(), domains: account.domains.clone()
+        })
+    }
+    rows
+}
+
+pub fn PendingServerRead.decode(read: PendingServerRead, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<Vec<UserOperatorServers>> fails { LocalError } {
+    let _ = read.command(engine)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), read.source.session, "userServers") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, read.source.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 3 { fail .InvalidItem }
+    metadata_user(engine, read.source.session, result)?
+    let remaining: u64 = 4096
+    let list = server_list(result, "userServers", mut remaining)?
+    let operators: Map<i64, bool> = Map.new()
+    let smp: Map<i64, bool> = Map.new()
+    let xftp: Map<i64, bool> = Map.new()
+    let relays: Map<i64, bool> = Map.new()
+    let custom = false
+    let rows: Vec<UserOperatorServers> = []
+    let iter = list.elems()
+    while iter.next(list) is .Some(node) {
+        only_fields(node, ["operator", "smpServers", "xftpServers", "chatRelays"])?
+        let operator_id: Option<i64> = .None
+        let operator: Option<std.json.Value> = .None
+        if node.get("operator") is .Some(value) {
+            let id = server_operator(value)?
+            if operators.contains(id) { fail .InvalidItem }
+            operators.insert(id, true)
+            operator_id = .Some(id)
+            operator = .Some(value.to_value())
+        } else {
+            if custom { fail .InvalidItem }
+            custom = true
+        }
+        let servers = server_list(node, "smpServers", mut remaining)?
+        let files = server_list(node, "xftpServers", mut remaining)?
+        let chat = server_list(node, "chatRelays", mut remaining)?
+        rows.push(UserOperatorServers {
+            operator_id, operator, smp_servers: protocol_servers(servers, "smp://", mut smp)?
+            xftp_servers: protocol_servers(files, "xftp://", mut xftp)?, chat_relays: user_relays(chat, mut relays)?
+        })
+    }
+    .Success(rows)
+}

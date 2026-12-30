@@ -1,0 +1,157 @@
+namespace vena_core
+
+test "a checked card reaction survives restart and a newly confirmed event does not publish a snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-reaction-check-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let event = peer_reaction(address_entry(), "❤", true, reaction_count("❤", false, 1))
+        let detail = with_counts(address_details(), reaction_count("❤", true, 2))
+        let store = LocalStore.open(dir, 705, key, .Create)?
+        let (pending, expected) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try reacted_card_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let review = store.engine.review_received_reaction(r, chat, 10, 0)?
+            let p = store.engine.prepare_received_reaction_check(review, 0, event)?
+            let prior = std.sys.Fs.read(path)?
+            let bad = detail.replace("opaque-owner", "different")
+            assert (try store.record_received_reaction_check(p, 0, bad)) is .Err(_)
+            assert std.sys.Fs.read(path)? == prior
+            assert store.record_received_reaction_check(p, 0, detail)? is .Success(.Updated(_))
+            let saved = store.engine.item(chat, 10)?
+            assert saved.unread && saved.reaction_revision == 2 && saved.reactions[0].total == 2
+            assert (try store.record_received_reaction_check(p, 0, detail)) is .Err(.InvalidItem)
+            store.end_receive(r)?
+            (p, saved)
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 705, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try next.record_received_reaction_check(pending, 1, detail)) is .Err(.InvalidReceiver)
+            let fresh = next.engine.review_received_reaction(r, chat, 10, 1)?
+            let read = next.engine.prepare_received_reaction_check(fresh, 1, event)?
+            assert next.record_received_reaction_check(read, 1, detail)? is .Success(.Confirmed(_))
+            assert next.engine.item(chat, 10)? == expected && next.engine.resolve_direct_quote(chat, 8)? == .Some(10)
+            assert next.engine.text_versions(chat, 10)?[0].stamp is .None
+            assert std.sys.Fs.read(path)? == bytes
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+    }
+}
+
+test "ten interruptions preserve only the original or complete checked reaction on an edited image" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(false)?
+    }
+}
+
+test "ten interruptions keep two checked peer changes and their evidence together on an edited image" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(true)?
+    }
+}
+
+test "ten interruptions preserve the current preview and its stamps while recording earlier reactions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(true, .SavedLink)?
+    }
+}
+
+test "ten interruptions preserve the current image and its transfer while recording earlier caption reactions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(true, .SavedCaption)?
+    }
+}
+
+test "ten interruptions preserve the finalized deadline while recording earlier draft reactions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(true, .SavedLive)?
+    }
+}
+
+test "ten interruptions keep reactions on the forwarded copy separate from the source chat" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        check_reaction_interruptions(true, .Current, true)?
+    }
+}
+
+priv fn check_reaction_interruptions(batch: bool, scope: ReactionBodyScope = .Current, forwarded: bool = false)
+    needs { std.sim.Disk, std.sys.Fs, std.sys.Random }
+    fails { LocalError, std.os.Errno, std.sys.IoError } {
+    let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+    defer std.crypto.Secret.wipe(move key)
+    let link = scope == .SavedLink || scope == .SavedLive
+    let id: i64 = if forwarded { 21 } else if link { 8 } else { 12 }
+    let (entry, current) = if forwarded { (forwarded_link(21, 8, "snd"), forwarded_link(21, 8, "snd")) }
+        else { reaction_media_entries(scope) }
+    let count = reaction_count("👍", false, 1)
+    let event = peer_reaction(entry, "👍", true, count)
+    let other = reaction_count("😀", false, 1)
+    let extra = peer_reaction(entry, "😀", true, other)
+    let counts = if batch { "$count,$other" } else { count.clone() }
+    let detail = if forwarded { link_forward_detail(with_counts(current, counts), link_version(21, "Title"), reaction_link_entry(true)) }
+        else if link { preview_history_page(with_counts(current, counts), false) }
+        else { caption_info(with_counts(current, counts), .Image, "latest") }
+    let committed: u64 = 0
+    let uncertain: u64 = 0
+    for edge in 1..=5 {
+        for before in [true, false] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let store = LocalStore.open(".", 706, key, .Create)?
+            let (prior, next) = {
+                errdefer LocalStore.release(move store)
+                let chat = if forwarded { store.transaction { mut e => try forward_reaction_setup(mut e) }?.destination }
+                    else { store.transaction { mut e => try reaction_media_setup(mut e, scope) }? }
+                let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                let change = store.engine.review_received_reaction(r, chat, id, 0)?
+                let expected = store.engine.clone()
+                let pending = if batch {
+                    let events: Vec<str> = [event.clone(), extra.clone()]
+                    let p = if forwarded { store.engine.prepare_forward_reaction_batch(change, text_chat(chat.session), 0, events)? }
+                        else { store.engine.prepare_received_reaction_batch(change, 0, events, scope)? }
+                    let .Success(.Updated(row)) = expected.record_received_reaction_check(p, 0, detail)? else { fail LocalError.InvalidItem }
+                    assert row.reaction_batch.len() == 2 && row.last_reaction_at is .None && row.reactions.len() == 2
+                    if forwarded {
+                        let source = text_chat(chat.session)
+                        assert expected.item(source, 8)? == store.engine.item(source, 8)?
+                    } else { assert expected.text_versions(chat, id)? == store.engine.text_versions(chat, id)? }
+                    assert expected.file_jobs(chat)? == store.engine.file_jobs(chat)?
+                    p
+                } else {
+                    assert expected.apply_received_reaction(change, 0, event)? is .Applied { .. }
+                    store.engine.prepare_received_reaction_check(change, 0, event)?
+                }
+                let old = store.engine.state.clone()
+                let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                let result = try store.record_received_reaction_check(pending, 0, detail)
+                let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                assert hit && store.engine.state == old
+                match result {
+                    .Err(.StoreFailure) => {}
+                    .Err(.CommitUncertain) => {
+                        uncertain += 1
+                        assert (try store.record_received_reaction_check(pending, 0, detail)) is .Err(.CommitUncertain)
+                    }
+                    _ => fail LocalError.InvalidStore
+                }
+                (old.chats.clone(), expected.state.chats.clone())
+            }
+            store.release()
+            let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+            let opened = LocalStore.open(".", 706, key, .Existing)?
+            defer LocalStore.release(move opened)
+            if opened.engine.state.chats == next { committed += 1 }
+            else { assert opened.engine.state.chats == prior }
+        }
+    }
+    assert committed > 0 && committed < 10 && uncertain > 0
+}

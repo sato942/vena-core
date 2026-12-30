@@ -1,0 +1,121 @@
+namespace vena_core
+
+priv fn missed_heart(entry: str) -> str {
+    missing_card(peer_reaction(entry, "❤", true, reaction_count("❤", false, 1)))
+}
+
+priv fn missed_detail(entry: str, version: str) -> str {
+    missing_card(info_response(with_counts(entry, reaction_count("❤", false, 1)), version))
+}
+
+priv fn missed_text_version() -> str { version_entry(8, "first", "2026-01-01T00:00:00Z") }
+
+priv fn missed_pair(entry: str) -> Vec<str> {
+    let events = two_peer_events(entry)
+    [missing_card(events[0]), missing_card(events[1]).replace("sentAt\":\"1970-01-01T00:00:01Z", "sentAt\":\"1970-01-01T00:00:02Z")]
+}
+
+test "the caller can verify missing text before recovery and the original arrival cannot erase the peer action" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let lease = e.begin_receive(chat.session)?
+    let entry = quoted_file_entry(received_text(8, "first"), SOURCE_QUOTE)
+    let event = missed_heart(entry)
+    let detail = missed_detail(entry, missed_text_version())
+    let before = e.state.clone()
+    assert (try e.review_received_reaction(lease, chat, 8, 0)) is .Err(.UnknownItem)
+    let typed = e.prepare_missing_direct_reaction(lease, chat, 0, event)?
+    assert typed.chat() == chat && typed.item_id() == 8 && typed.offer() is .None
+    assert typed.actions() == [PeerReactionChange { reaction: .Heart, add: true, sent_at: 1000000 }]
+    let raw = e.local_commands(lease)?
+    let command = typed.command_at(e, 1)?
+    assert command == "/_get item info @42 8"
+    let p = raw.prepare_missing_direct_reaction(e, chat, 1, event, command)?
+    for bad in ["/_get item info @42 08", "/_get item info #42 8", "/_get item info @43 8",
+        "/_get item info @42 9", "/_get item info @42 8 ", "/_get item info @42 8,9"] {
+        assert (try raw.prepare_missing_direct_reaction(e, chat, 1, event, bad)) is .Err(_)
+    }
+    assert e.record_missing_direct_reaction(p, 1, MUTATION_COMMAND_ERROR, .Recover)? is .CommandError(.Store)
+    assert e.record_missing_direct_reaction(p, 1, MUTATION_API_ERROR, .Recover)? is .ApiError(.Agent)
+    let .Success(.Verified(observed)) = e.record_missing_direct_reaction(p, 1, detail, .VerifyOnly)? else { fail LocalError.InvalidItem }
+    assert e.state == before && (try e.item(chat, 8)) is .Err(.UnknownItem)
+    assert observed.unread && !observed.viewed && !observed.original_unseen && !observed.item_edited()
+    assert observed.received_quote is .Some(q) && q.text == "source"
+    assert observed.reaction_revision == 1 && observed.last_reaction_at == .Some(1000000)
+    let .Success(.Inserted(row)) = e.record_missing_direct_reaction(typed, 2, detail, .Recover)? else { fail LocalError.InvalidItem }
+    assert row == observed && e.text_versions(chat, 8)?[0].stamp is .None
+    let received = e.decode_event(lease, missing_card(item_batch(entry)))?
+    let saved = e.state.clone()
+    assert e.record_direct_text(chat, received)?.replayed == [8]
+    assert e.record_missing_direct_reaction(p, 3, detail, .Recover)? is .Success(.Replay(same)) && same == row
+    assert saved == e.state
+    let review = e.review_received_reaction(lease, chat, 8, 4)?
+    let off = missing_card(peer_reaction(entry, "❤", false, ""))
+    assert e.apply_received_reaction(review, 4, off)? is .Applied { .. }
+    assert (try e.record_missing_direct_reaction(p, 4, detail, .Recover)) is .Err(.AlreadyExists)
+    assert e.item(chat, 8)?.reactions.is_empty() && e.item(chat, 8)?.reaction_revision == 2
+    e.end_receive(lease)?
+    validate_state(e.state)?
+}
+
+test "missing reactions require an active matching user, saved ready contact, peer actor and unedited received body" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = received_text(8, "first")
+    let event = missed_heart(entry)
+    let heart = reaction_count("❤", false, 1)
+    let before = e.state.clone()
+    for bad in [peer_reaction(entry, "❤", true, heart), event.replace("agentUserId\":17", "agentUserId\":19"),
+        event.replace("activeUser\":true", "activeUser\":false"), event.replace("contactId\":42", "contactId\":41"),
+        event.replace("profileId\":5", "profileId\":6"), event.replace("connId\":11", "connId\":13"),
+        event.replace("\"ready\"", "\"joined\""), event.replace("chatDeleted\":false", "chatDeleted\":true"),
+        missing_card(reaction_response(entry, "❤", true, heart)), missed_heart(old_entry()), missed_heart(received_edited("first")),
+        event.replace("itemEdited", "other"), event.replace("fake-8", ""), event.replace("itemSharedMsgId", "unknown"),
+        event.replace("rcvMsgContent", "sndMsgContent"), event.replace("rcvNew", "sndNew"),
+        event.replace("added\":true", "added\":false"), event.replace("sentAt", "old"), event.replace("first", ""),
+        event.replace("reactions\":[", "reactions\":{},\"other\":["), event.replace(heart, reaction_count("❤", true, 2)),
+        event.replace("hasLink\":false", "hasLink\":false,\"itemForwarded\":{\"type\":\"unknown\"}"),
+        event.replace("hasLink\":false", "hasLink\":false,\"editable\":true"), event.replace("itemId\":8", "itemId\":8,\"itemId\":8"),
+        event.replace("mentions\":{}", "mentions\":{\"x\":{}}"), event.replace("chatItemReaction", "chatItemUpdated")] {
+        assert event != bad && (try e.prepare_missing_direct_reaction(r, chat, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let fresh = LocalEngine.new()
+    let other = text_chat(client_fixture(mut fresh)?)
+    let lease = fresh.begin_receive(other.session)?
+    assert (try fresh.prepare_missing_direct_reaction(lease, other, 0, event)) is .Err(.Unavailable)
+    fresh.end_receive(lease)?
+    e.end_receive(r)?
+}
+
+test "recovery requires full current counts, an identical quote and one complete synthetic version" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = quoted_file_entry(received_text(8, "first"), SOURCE_QUOTE)
+    let event = missed_heart(entry)
+    let read = e.prepare_missing_direct_reaction(r, chat, 0, event)?
+    let version = missed_text_version()
+    let reply = missed_detail(entry, version)
+    let heart = reaction_count("❤", false, 1)
+    let old = e.state.clone()
+    for bad in [event, reply.replace("fake-8", "other"), reply.replace("rcvNew", "rcvRead"),
+        reply.replace("userId\":7", "userId\":8"), reply.replace("connId\":11", "connId\":12"),
+        reply.replace(heart, ""), reply.replace(heart, reaction_count("😀", false, 1)),
+        reply.replace(heart, reaction_count("❤", true, 2)), reply.replace("original", "other"),
+        reply.replace("source", "wrong"), reply.replace("hasLink\":false", "hasLink\":true"),
+        reply.replace("chatItemInfo\":{", "chatItemInfo\":{\"forwardedFromChatItem\":{},"),
+        reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"one.invalid\"]"),
+        reply.replace(version, ""), reply.replace(version, "$version,$version"),
+        reply.replace(version, version.replace("first", "other")), reply.replace("VersionId\":8", "VersionId\":9"),
+        reply.replace("itemVersionTs\":\"2026-01-01", "itemVersionTs\":\"2026-01-02"),
+        reply.replace("00:00:00.000123Z", "00:00:00.000124Z"),
+        reply.replace("VersionId\":8", "VersionId\":8,\"formattedText\":[{\"text\":\"first\"}]"),
+        reply.replace("VersionId\":8", "VersionId\":8,\"other\":1")] {
+        assert reply != bad && (try e.record_missing_direct_reaction(read, 0, bad, .VerifyOnly)) is .Err(_)
+        assert (try e.record_missing_direct_reaction(read, 0, bad, .Recover)) is .Err(_)
+    }
+    assert old == e.state
+    e.end_receive(r)?
+}

@@ -1,0 +1,252 @@
+namespace vena_core
+
+/// A local review of supplied controller observations. No phase grants
+/// access to an engine, a device or a remote message envelope.
+@derive(Copy, Eq)
+pub enum RemotePhase {
+    Starting
+    Connecting
+    PendingConfirmation
+    Verifying
+    ReportedConnected
+    Denied
+    TimedOut
+    Revoked
+    Refused
+    Stopped
+}
+
+@derive(Copy, Eq)
+pub struct RemoteAttempt {
+    priv owner: Receiver
+    priv serial: u64
+}
+
+@derive(Eq)
+pub struct RemoteStatus {
+    pub phase: RemotePhase
+    pub controller_id: Option<i64> = .None
+    pub device_name: Option<str> = .None
+    pub compression: Option<bool> = .None
+    pub stop_reason: Option<str> = .None
+}
+
+pub enum RemoteDecision {
+    Approve { session_code: str }
+    Deny
+    Revoke
+}
+
+priv struct RemoteReview {
+    attempt: RemoteAttempt
+    status: RemoteStatus
+    clock: u64
+    deadline: u64
+    offered_compression: bool = false
+    code: Option<str> = .None
+}
+
+priv fn remote_pending(phase: RemotePhase) -> bool {
+    phase is .Starting | .Connecting | .PendingConfirmation | .Verifying
+}
+
+priv fn end_remote(mut review: RemoteReview, phase: RemotePhase) {
+    review.status.phase = phase
+    review.code = .None
+    review.status.compression = .None
+}
+
+/// Format an opaque invitation for inspection. The caller sets one
+/// monotonic deadline for the whole attempt, in milliseconds.
+pub fn LocalEngine.begin_remote_pairing(mut engine: LocalEngine, lease: Receiver, invitation: str,
+    now_ms: u64, timeout_ms: u64) -> (RemoteAttempt, str) fails { LocalError } {
+    local_scope(engine, lease)?
+    check_link_token(invitation)?
+    if timeout_ms == 0 { fail .InvalidRequest }
+    if timeout_ms > std.u64.MAX - now_ms { fail .LimitExceeded }
+    if engine.remote_review is .Some(old) {
+        if now_ms < old.clock { fail .InvalidRequest }
+        if old.status.phase == .ReportedConnected || (remote_pending(old.status.phase) && now_ms < old.deadline) {
+            fail .PendingWork
+        }
+    }
+    engine.serial = next_epoch(engine.serial)?
+    let attempt = RemoteAttempt { owner: lease, serial: engine.serial }
+    engine.remote_review = .Some(RemoteReview {
+        attempt, status: RemoteStatus { phase: .Starting }, clock: now_ms, deadline: now_ms + timeout_ms
+    })
+    (attempt, "/crc $invitation")
+}
+
+priv fn remote_clock(mut engine: LocalEngine, attempt: RemoteAttempt, now_ms: u64) -> RemoteReview fails { LocalError } {
+    local_scope(engine, attempt.owner)?
+    let .Some(current) = engine.remote_review else { fail .StaleSession }
+    if current.attempt != attempt { fail .StaleSession }
+    if now_ms < current.clock { fail .InvalidRequest }
+    let review = current.clone()
+    review.clock = now_ms
+    if remote_pending(review.status.phase) && now_ms >= review.deadline { end_remote(mut review, .TimedOut) }
+    engine.remote_review = .Some(review.clone())
+    review
+}
+
+pub fn LocalEngine.remote_status(mut engine: LocalEngine, attempt: RemoteAttempt, now_ms: u64)
+    -> RemoteStatus fails { LocalError } {
+    remote_clock(mut engine, attempt, now_ms)?.status
+}
+
+priv fn remote_text(node: std.json.DocNode, field: str) -> str fails { LocalError } {
+    let value = contact_string(node, field)?
+    if value.is_empty() || value.len() > 256 { fail .InvalidItem }
+    let visible = false
+    for c in value.chars() {
+        if c < 32 || c == 127 || (c != ' ' && std.text.is_whitespace(c)) { fail .InvalidItem }
+        if c != ' ' { visible = true }
+    }
+    if !visible { fail .InvalidItem }
+    value
+}
+
+priv fn remote_state(node: std.json.DocNode, expected: str, code: Option<str>) fails { LocalError } {
+    if contact_string(node, "type")? != expected { fail .StaleSession }
+    if code is .Some(digest) {
+        if node.len() != 2 || file_digest(remote_text(node, "sessionCode")?) != digest { fail .StaleSession }
+    } else if node.len() != 1 { fail .InvalidItem }
+}
+
+priv fn remote_identity(info: std.json.DocNode, review: RemoteReview, expected: str, code: Option<str>)
+    -> i64 fails { LocalError } {
+    if info.len() != 3 || review.status.device_name != .Some(remote_text(info, "ctrlDeviceName")?) { fail .StaleSession }
+    let id = contact_id_field(info, "remoteCtrlId")?
+    if review.status.controller_id is .Some(prior) && prior != id { fail .StaleSession }
+    let .Some(state) = info.get("sessionState") else { fail .InvalidItem }
+    remote_state(state, expected, code)?
+    id
+}
+
+priv fn remote_connecting(mut review: RemoteReview, result: std.json.DocNode) fails { LocalError } {
+    only_fields(result, ["type", "remoteCtrl_", "ctrlAppInfo", "appVersion"])?
+    let _ = remote_text(result, "appVersion")?
+    let .Some(app) = result.get("ctrlAppInfo") else { fail .InvalidItem }
+    let .Some(range) = app.get("appVersionRange") else { fail .InvalidItem }
+    if app.len() != 3 || range.len() != 2 { fail .InvalidItem }
+    let _ = remote_text(range, "minVersion")?
+    let _ = remote_text(range, "maxVersion")?
+    review.status.device_name = .Some(remote_text(app, "deviceName")?)
+    review.offered_compression = contact_flag(app, "compression")?
+    if result.get("remoteCtrl_") is .Some(info) {
+        let id = remote_identity(info, review, "connecting", .None)?
+        review.status.controller_id = .Some(id)
+    }
+    review.status.phase = .Connecting
+}
+
+/// Supply the synchronous response paired by the caller with this step.
+/// These two SDK successes carry no user or request identifier.
+pub fn LocalEngine.apply_remote_response(mut engine: LocalEngine, attempt: RemoteAttempt, envelope: str, now_ms: u64)
+    -> RemoteStatus fails { LocalError } {
+    let review = remote_clock(mut engine, attempt, now_ms)?
+    if !(review.status.phase is .Starting | .Verifying) { fail .StaleSession }
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = client_envelope(root) catch { _ => fail .InvalidItem }
+    let tag = contact_string(result, "type")?
+    if tag == "chatCmdError" {
+        check_command_refusal(engine, attempt.owner.session, root)?
+        let .Some(error) = result.get("chatError") else { fail .InvalidItem }
+        let kind = error_kind(error) catch { _ => fail .InvalidItem }
+        if kind == .Other { fail .InvalidItem }
+        end_remote(mut review, .Refused)
+    } else if review.status.phase == .Starting {
+        if tag != "remoteCtrlConnecting" { fail .InvalidItem }
+        remote_connecting(mut review, result)?
+    } else {
+        if tag != "remoteCtrlConnected" || result.len() != 3 { fail .InvalidItem }
+        let .Some(info) = result.get("remoteCtrl") else { fail .InvalidItem }
+        let id = remote_identity(info, review, "connected", review.code)?
+        let compression = contact_flag(result, "compression")?
+        if compression && !review.offered_compression { fail .InvalidItem }
+        review.status.controller_id = .Some(id)
+        review.status.compression = .Some(compression)
+        review.status.phase = .ReportedConnected
+    }
+    let status = review.status.clone()
+    engine.remote_review = .Some(move review)
+    status
+}
+
+priv fn remote_stop(mut review: RemoteReview, result: std.json.DocNode) fails { LocalError } {
+    let .Some(state) = result.get("rcsState") else { fail .InvalidItem }
+    let .Some(reason) = result.get("rcStopReason") else { fail .InvalidItem }
+    let kind = contact_string(reason, "type")?
+    let expected = match review.status.phase {
+        .Starting => "starting"
+        .Connecting => "connecting"
+        .PendingConfirmation | .Verifying => "pendingConfirmation"
+        .ReportedConnected => "connected"
+        _ => fail .StaleSession
+    }
+    remote_state(state, expected, review.code)?
+    // decode_event already checked the error variant. Require the stop
+    // phase to agree as well, even for an unscoped disconnect.
+    if kind == "disconnected" {
+        if reason.len() != 1 { fail .InvalidItem }
+    } else {
+        if reason.len() != 2 { fail .InvalidItem }
+        if kind == "connectionFailed" {
+            if !(review.status.phase is .Starting | .Connecting) { fail .StaleSession }
+        } else if kind != "setupFailed" || expected != "pendingConfirmation" { fail .StaleSession }
+    }
+    end_remote(mut review, .Stopped)
+    review.status.stop_reason = .Some(kind)
+}
+
+pub fn LocalEngine.apply_remote_event(mut engine: LocalEngine, attempt: RemoteAttempt, event: ClientEvent,
+    now_ms: u64) -> RemoteStatus fails { LocalError } {
+    let review = remote_clock(mut engine, attempt, now_ms)?
+    if event.owner != attempt.owner { fail .InvalidReceiver }
+    if event.remote_attempt != .Some(attempt) || event.remote_phase != .Some(review.status.phase) { fail .StaleSession }
+    let doc = direct_document(event.envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    if event.tag == "remoteCtrlSessionCode" && review.status.phase == .Connecting {
+        let digest = file_digest(remote_text(result, "sessionCode")?)
+        let prior = result.get("remoteCtrl_")
+        if prior is .Some(info) {
+            if review.status.controller_id is .None { fail .StaleSession }
+            let _ = remote_identity(info, review, "pendingConfirmation", .Some(digest.clone()))?
+        } else if review.status.controller_id is .Some(_) { fail .StaleSession }
+        review.code = .Some(move digest)
+        review.status.phase = .PendingConfirmation
+    } else if event.tag == "remoteCtrlStopped" { remote_stop(mut review, result)? }
+    else { fail .StaleSession }
+    let status = review.status.clone()
+    engine.remote_review = .Some(move review)
+    status
+}
+
+/// An approval requires a separate exact code supplied by the caller.
+/// Denial and revocation terminate only this in-memory review.
+pub fn LocalEngine.decide_remote(mut engine: LocalEngine, attempt: RemoteAttempt, decision: RemoteDecision,
+    now_ms: u64) -> Option<str> fails { LocalError } {
+    let review = remote_clock(mut engine, attempt, now_ms)?
+    let command: Option<str> = .None
+    match decision {
+        .Approve(code) => {
+            if review.status.phase != .PendingConfirmation { fail .StaleSession }
+            if code.len() > 256 || review.code != .Some(file_digest(code)) { fail .Unauthorized }
+            review.status.phase = .Verifying
+            command = .Some("/verify remote ctrl $code")
+        }
+        .Deny => {
+            if !remote_pending(review.status.phase) { fail .StaleSession }
+            end_remote(mut review, .Denied)
+        }
+        .Revoke => {
+            if review.status.phase != .ReportedConnected { fail .StaleSession }
+            end_remote(mut review, .Revoked)
+        }
+    }
+    engine.remote_review = .Some(move review)
+    command
+}

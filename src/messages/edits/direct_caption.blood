@@ -7,6 +7,29 @@ priv fn direct_caption_item(row: LocalItem) -> bool {
         row.content is .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)
 }
 
+// A reduced contact identifies only the chat. Neither a reduced card
+// nor an updated caption can override a known refusal by either party.
+priv fn check_live_media_actor(engine: LocalEngine, chat: LocalChat, peer: DirectMetadata, voice: bool,
+    by_user: bool) fails { LocalError } {
+    if peer.status != .Active || peer.chat_deleted { fail .Unavailable }
+    if direct_actor_permission(engine, chat, peer, "files", by_user)? == .Some(false) ||
+        (voice && direct_actor_permission(engine, chat, peer, "voice", by_user)? == .Some(false)) {
+        fail .Unauthorized
+    }
+}
+
+priv fn check_live_media_contact(engine: LocalEngine, chat: LocalChat, entry: std.json.DocNode,
+    voice: bool, by_user: bool) fails { LocalError } {
+    if entry.len() != 2 { fail .InvalidItem }
+    if engine.chat_metadata(chat)? is .Some(saved) {
+        let .Direct(peer) = saved.subject else { fail .Unauthorized }
+        check_live_media_actor(engine, chat, peer, voice, by_user)?
+    }
+    if supplied_direct_contact(engine, chat, entry)? is .Some(peer) {
+        check_live_media_actor(engine, chat, peer, voice, by_user)?
+    }
+}
+
 priv fn caption_job(engine: LocalEngine, chat: LocalChat, row: LocalItem) -> FileTransfer fails { LocalError } {
     if !(chat.target is .Direct(_)) || !direct_caption_item(row) { fail .Unsupported }
     let job = engine.file_transfer(chat, row.item_id) catch { _ => fail .Unsupported }
@@ -29,6 +52,10 @@ priv fn check_caption_review(engine: LocalEngine, chat: LocalChat, row: LocalIte
     let index = locate_chat(engine, chat)?
     if revision != .Some(metadata_revision(engine.state.chats[index])) ||
         file != caption_transfer(engine, chat, row)? { fail .StaleSession }
+    if row.live_text is .Some(_) {
+        let _ = direct_send_timing(engine.state.chats[index], .None)?
+        check_direct_shared(engine.state.chats[index], row)?
+    }
 }
 
 /// Replace only the caption on a sent direct attachment. Supply the
@@ -36,16 +63,34 @@ priv fn check_caption_review(engine: LocalEngine, chat: LocalChat, row: LocalIte
 /// Use command_at to recheck the edit and expiry deadlines at submission.
 pub fn LocalEngine.prepare_direct_caption(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
     content: AttachmentContent, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    direct_caption_edit(engine, chat, id, caption, content, now_us, false)?
+}
+
+/// Continue an active caption. Use prepare_direct_caption to finish,
+/// including when no further characters have been entered.
+pub fn LocalEngine.prepare_live_caption(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
+    content: AttachmentContent, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    direct_caption_edit(engine, chat, id, caption, content, now_us, true)?
+}
+
+priv fn direct_caption_edit(engine: LocalEngine, chat: LocalChat, id: i64, caption: str,
+    content: AttachmentContent, now_us: i64, keep_live: bool) -> PendingTextEdit fails { LocalError } {
     let row = engine.item(chat, id)?
+    if keep_live && !row.is_live() { fail .Unsupported }
     if !(chat.target is .Direct(_)) || !direct_caption_item(row) { fail .Unsupported }
     if row.direction != .DirectSent || !row.editable || row.shared_msg_id is .None || row.deleted_at is .Some(_) { fail .Unauthorized }
     check_edit_time(row, now_us)?
     let index = locate_chat(engine, chat)?
     check_direct_media(engine, chat, index, row.content == .Some(.Voice))?
     let job = caption_job(engine, chat, row)?
-    let pending = caption_edit(engine, chat, move row, .Some(move job), caption, content, [])?
+    let pending = caption_edit(engine, chat, move row, .Some(move job), caption, content, [], keep_live)?
     pending.requires_clock = true
     pending.contact_revision = .Some(metadata_revision(engine.state.chats[index]))
+    if pending.original.live_text is .Some(_) {
+        check_direct_shared(engine.state.chats[index], pending.original)?
+        pending.live_history = .Some(history_change(engine, chat))
+        pending.keep_live = keep_live
+    }
     pending
 }
 
@@ -63,8 +108,40 @@ pub fn LocalEngine.review_received_caption(engine: LocalEngine, receiver: Receiv
         receiver, chat, original: move row, file: move file, users: engine.prepare_user_read()?
         contact_revision: metadata_revision(engine.state.chats[index])
     }
+    if change.original.live_text is .Some(_) { change.live_history = .Some(history_change(engine, chat)) }
     received_available(engine, change, now_us)?
     change
+}
+
+// The controller retains the attachment, quote and link flag. A caption
+// cannot advance the file job. Only a sent finalization can start a timer.
+priv fn live_caption_result(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode,
+    entry: std.json.DocNode, record: HistoryItem, move expected: LocalItem, file: Option<FileTransfer>,
+    keep_live: bool) -> LocalItem fails { LocalError } {
+    if entry.len() != 2 { fail .InvalidItem }
+    metadata_user(engine, chat.session, result)?
+    let _ = edit_contact(engine, chat, entry, .None)?
+    if expected.direct_caption_origin is .Some(_) {
+        let _ = group_writer_result(engine, chat.session, result)?
+        check_caption_contact(engine, chat, entry, expected)?
+    } else {
+        check_live_media_contact(engine, chat, entry, expected.content == .Some(.Voice), expected.direction == .DirectSent)?
+    }
+    if expected.direction == .DirectReceived && record.status != "rcvNew" && record.status != "rcvRead" { fail .InvalidItem }
+    let _ = version_count(expected)?
+    if keep_live && !expected.is_live() { fail .InvalidItem }
+    if expected.is_live() && !keep_live {
+        expected.live_text = .Some(.Finalized(expected.edit_revision))
+        if expected.direction == .DirectSent && expected.timer is .Some(timer) {
+            let .Some(meta) = record.record.get_view("meta") else { fail .InvalidItem }
+            let .Some(updated) = direct_timer(meta)? else { fail .InvalidItem }
+            if updated.ttl_seconds != timer.ttl_seconds || updated.delete_at is .None { fail .InvalidItem }
+            expected.timer = .Some(updated)
+        }
+    }
+    let row = supplied_caption(entry, record, move expected, file, false)?
+    validate_local_item(chat.target, row)?
+    row
 }
 
 priv fn supplied_caption(entry: std.json.DocNode, record: HistoryItem, move expected: LocalItem,

@@ -1,0 +1,147 @@
+namespace vena_core
+
+priv fn missed_media(kind: MsgContentTag) -> str {
+    let id = media_info_id(kind)
+    linked_media(incoming_media_entry(id, id + 90, kind), id)
+}
+
+priv fn missed_media_version(kind: MsgContentTag) -> str {
+    note_media_version(media_info_id(kind), kind, "caption", "2026-01-01T00:00:00Z")
+        .replace("2026-01-01T00:00:00.000123Z", "1970-01-01T00:00:00.000123Z")
+}
+
+test "a recovered preview compares the original number tokens and the entire synthetic link without fetching anything" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = quoted_file_entry(link_entry(8, REACTION_OPAQUE, PREVIEW), SOURCE_QUOTE)
+    let event = missed_heart(entry)
+    let version = link_version(8, "Title", REACTION_OPAQUE)
+    let reply = missed_detail(entry, version)
+    let before = e.state.clone()
+    let tiny = AttachmentLimits { max_bytes: 0, max_preview_bytes: 1 }
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, event)) is .Err(.Unsupported)
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(tiny))) is .Err(.LimitExceeded)
+    let raw = e.local_commands(r)?
+    let p = raw.prepare_missing_direct_reaction(e, chat, 0, event, "/_get item info @42 8", .Some(FILE_LIMIT))?
+    for bad in [reply.replace("original", "wrong"), reply.replace("2.00", "2.0"), reply.replace("Title", "changed"),
+        reply.replace(SAMPLE_URI, "unknown"), reply.replace(version, version.replace("0993", "0992")),
+        reply.replace(version, version.replace("Summary", "other")), reply.replace(version, version.replace(PREVIEW, "")),
+        reply.replace(version, version_entry(8, "look", "2026-01-01T00:00:00Z"))] {
+        assert bad != reply && (try e.record_missing_direct_reaction(p, 0, bad, .Recover)) is .Err(_)
+    }
+    assert e.state == before
+    let .Success(.Inserted(row)) = e.record_missing_direct_reaction(p, 0, reply, .Recover)? else { fail LocalError.InvalidItem }
+    assert row.link_preview is .Some(link) && link.content is .Some(.Unknown { .. }) && row.received_quote is .Some(_)
+    assert e.file_jobs(chat)?.is_empty() && e.text_versions(chat, 8)?[0].stamp is .None
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains(PREVIEW) && !encoded.contains(SAMPLE_URI) && !encoded.contains("9007199254740993")
+    let arrived = e.decode_event(r, missing_card(item_batch(entry)))?
+    assert e.record_direct_messages(chat, arrived, FILE_LIMIT)?.replayed == [8]
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "contact, invitation, group and channel cards recovered from reactions retain only the reviewed identity" {
+    for profile in [shared_address(), SHARED_INVITE, SHARED_ROOM, shared_channel()] {
+        let e = LocalEngine.new()
+        let chat = missing_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let entry = shared_entry(10, profile, SHARED_OWNER)
+        let version = observed_card_version(profile, SHARED_OWNER)
+        let event = missed_heart(entry)
+        let detail = missed_detail(entry, version)
+        assert (try e.prepare_missing_direct_reaction(r, chat, 0, event)) is .Err(.Unsupported)
+        let p = e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT))?
+        let saved = e.state.clone()
+        for bad in [detail.replace("opaque-owner", "new-owner"), detail.replace("private-", "changed-"),
+            detail.replace(version, version.replace("display", "other")),
+            detail.replace(version, version.replace("opaque-binding", "new-binding")),
+            detail.replace(version, version.replace("opaque-signature", "other")),
+            detail.replace(version, version.replace("displayName", "other"))] {
+            assert bad != detail && (try e.record_missing_direct_reaction(p, 0, bad, .Recover)) is .Err(_)
+        }
+        assert saved == e.state
+        let .Success(.Inserted(row)) = e.record_missing_direct_reaction(p, 0, detail, .Recover)? else { fail LocalError.InvalidItem }
+        assert row.chat_link is .Some(card) && card.unverified_owner is .Some(_) && row.content == .Some(.Chat)
+        assert e.text_versions(chat, 10)?[0].chat_link == row.chat_link && e.file_jobs(chat)?.is_empty()
+        let data = std.json.encode(e.state)
+        assert !data.contains("opaque-binding") && !data.contains("opaque-signature") && !data.contains("private-address")
+        assert !data.contains("private-invite") && !data.contains("private-room") && !data.contains(PREVIEW)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "recovered file image video and voice offers require limits and never consent or silently advance the transfer" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = missed_media(kind)
+        let event = missed_heart(entry)
+        let version = missed_media_version(kind)
+        let detail = missed_detail(entry, version)
+            .replace("fileXftpServers\":[]", "fileXftpServers\":[\"opaque.invalid\"]")
+        assert (try e.prepare_missing_direct_reaction(r, chat, 0, event)) is .Err(.Unsupported)
+        let tiny = AttachmentLimits { max_bytes: 32 }
+        assert (try e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(tiny))) is .Err(.LimitExceeded)
+        let read = e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT))?
+        assert read.offer() is .Some(job) && job.kind == kind && job.phase == .Offered && job.file_id == id + 90
+        let before = e.state.clone()
+        assert e.record_missing_direct_reaction(read, 0, detail, .VerifyOnly)? is .Success(.Verified(_))
+        for bad in [detail.replace("file-$id", "else"), detail.replace("demo.bin", "other.bin"),
+            detail.replace("fileSize\":33", "fileSize\":34"), detail.replace("fileId\":", "other\":"),
+            detail.replace("rcvInvitation", "rcvAccepted"), detail.replace("XFTP", "SMP"),
+            detail.replace("opaque.invalid", " "), detail.replace("fileName\":", "fileSource\":{},\"fileName\":"),
+            detail.replace(version, version.replace("caption", "other"))] {
+            assert bad != detail && (try e.record_missing_direct_reaction(read, 0, bad, .Recover)) is .Err(_)
+        }
+        if kind == .Video || kind == .Image {
+            assert (try e.record_missing_direct_reaction(read, 0, detail.replace(PREVIEW, "other"), .Recover)) is .Err(_)
+        }
+        if kind == .Voice {
+            assert (try e.record_missing_direct_reaction(read, 0, detail.replace("duration\":65", "duration\":66"), .Recover)) is .Err(_)
+        }
+        assert before == e.state
+        let .Success(.Inserted(row)) = e.record_missing_direct_reaction(read, 1, detail, .Recover)? else { fail LocalError.InvalidItem }
+        assert row.unread && row.content == .Some(kind) && row.reactions.len() == 1
+        assert read.offer() == .Some(e.file_transfer(chat, id)?)
+        let incoming = e.decode_event(r, missing_card(item_batch(entry)))?
+        let replay = e.record_direct_messages(chat, incoming, FILE_LIMIT)?
+        assert replay.replayed == [id] && replay.offers.is_empty()
+        assert e.record_missing_direct_reaction(read, 1, detail, .Recover)? is .Success(.Replay(_))
+        assert (try check_receipt(e, r, chat, id, .Refuse)) is .Err(.Unauthorized)
+        let copy = e.clone()
+        let _ = copy.cancel_file(r, chat, id)?
+        assert (try copy.record_missing_direct_reaction(read, 1, detail, .Recover)) is .Err(.StaleSession)
+    }
+    assert e.file_jobs(chat)?.len() == 4 && !std.json.encode(e.state).contains("opaque.invalid")
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "active recovered text retains its reaction through finalization and cannot change phase during verification" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = live_timer(live_received("first", true))
+    let event = missed_heart(entry)
+    let p = e.prepare_missing_direct_reaction(r, chat, 0, event)?
+    let detail = missed_detail(entry, missed_text_version())
+    for bad in [detail.replace("itemLive\":true", "itemLive\":false"), detail.replace("itemLive", "old"),
+        detail.replace("itemEdited\":false", "itemEdited\":true")] {
+        assert bad != detail && (try e.record_missing_direct_reaction(p, 0, bad, .Recover)) is .Err(_)
+    }
+    let .Success(.Inserted(draft)) = e.record_missing_direct_reaction(p, 1, detail, .Recover)? else { fail LocalError.InvalidItem }
+    assert draft.is_live() && !draft.item_edited() && e.next_direct_expiry(chat)? is .None
+    let review = e.review_received_text(r, chat, 8, 2)?
+    let finish = with_counts(live_timer(live_received("first", false)), reaction_count("❤", false, 1))
+    let .Updated(done) = e.apply_received_edit(review, 2, missing_card(live_response(finish)))? else { fail LocalError.InvalidItem }
+    assert done.live_text == .Some(.Finalized(0)) && done.last_reaction_at == draft.last_reaction_at
+    assert (try p.command_at(e, 3)) is .Err(.AlreadyExists)
+    assert e.mark_read_at(chat, [8], 3)? == 1 && e.next_direct_expiry(chat)? == .Some(30000003)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

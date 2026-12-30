@@ -9,6 +9,7 @@ pub struct ReceivedChange {
     priv file: Option<FileTransfer> = .None
     priv users: UserRead
     priv contact_revision: u64
+    priv live_history: Option<u64> = .None
     priv delete_only: bool = false
     priv link_deletion: Option<LinkDeletionBatch> = .None
 }
@@ -18,6 +19,12 @@ priv fn received_available(engine: LocalEngine, change: ReceivedChange, now_us: 
     check_user_read(engine, change.users)?
     let index = locate_chat(engine, change.chat)?
     if metadata_revision(engine.state.chats[index]) != change.contact_revision { fail .StaleSession }
+    if change.live_history is .Some(old) {
+        if old != history_change(engine, change.chat) { fail .StaleSession }
+        if !direct_caption_item(change.original) {
+            check_link_edit_scope(engine, change.chat, change.original, .Some(change.contact_revision))?
+        }
+    }
     if direct_caption_item(change.original) && !change.delete_only {
         check_caption_review(engine, change.chat, change.original, change.file, .Some(change.contact_revision))?
     } else if !change.delete_only && has_link_versions(engine, change.chat, change.original)? {
@@ -39,6 +46,7 @@ pub fn LocalEngine.review_received_text(engine: LocalEngine, receiver: Receiver,
     let index = locate_chat(engine, chat)?
     let change = ReceivedChange { receiver, chat, original, users: engine.prepare_user_read()?
         contact_revision: metadata_revision(engine.state.chats[index]) }
+    if change.original.live_text is .Some(_) { change.live_history = .Some(history_change(engine, chat)) }
     received_available(engine, change, now_us)?
     change
 }
@@ -47,13 +55,24 @@ priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: Loca
     result: std.json.DocNode, entry: std.json.DocNode, checked: bool) -> LocalItem fails { LocalError } {
     let decoded = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
     if decoded.chat != chat { fail .Unauthorized }
+    if original.live_text is .Some(_) && direct_caption_item(original) {
+        let row = original.clone()
+        if decoded.item.text != original.text || (checked && !original.is_live() && original.edit_revision == 0) {
+            row.text = decoded.item.text.clone()
+            row.edit_revision += 1
+        }
+        return live_caption_result(engine, chat, result, entry, decoded.item, move row, file, incoming_live_text(decoded))?
+    }
+    if original.is_live() {
+        return live_change_result(engine, chat, original, result, entry, decoded, incoming_live_text(decoded))?
+    }
     if checked {
         if entry.len() != 2 { fail .InvalidItem }
         metadata_user(engine, chat.session, result)?
     }
     let expected = original.clone()
     let link = decoded.message_type == .Some("link")
-    let reviewed = link || has_link_versions(engine, chat, original)?
+    let reviewed = link || original.live_text is .Some(_) || has_link_versions(engine, chat, original)?
     if reviewed {
         let index = locate_chat(engine, chat)?
         check_link_edit_scope(engine, chat, original, .Some(metadata_revision(engine.state.chats[index])))?
@@ -88,6 +107,7 @@ priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: Loca
         text.viewed = original.viewed
         text.reaction_revision = original.reaction_revision
         text.last_reaction_at = original.last_reaction_at
+        text.reaction_batch = original.reaction_batch.clone()
         if changed { expected.has_link = text.has_link }
         if text != expected { fail .InvalidItem }
         text
@@ -113,16 +133,18 @@ pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: Received
     let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
     let row = received_direct_row(engine, chat, original, change.file, result, entry, false)?
     let changed = row.text != original.text || row.link_preview != original.link_preview
-    let tag = if changed { "chatItemUpdated" } else { "chatItemNotChanged" }
+    let tag = if changed || original.is_live() { "chatItemUpdated" } else { "chatItemNotChanged" }
     if file_text(result, "type")? != tag { fail .InvalidItem }
     let current = engine.state.chats[i].rows[j]
     if current != original {
-        if changed && current == row { return .Replay(row) }
+        if (changed || original.is_live()) && current == row { return .Replay(row) }
         fail .InvalidItem
     }
-    if !changed { return .Unchanged(row) }
+    if !changed && !original.is_live() { return .Unchanged(row) }
+    if original.live_text is .Some(_) && changed &&
+        earlier_edit_body(engine.state.chats[i], original.item_id, row.text, row.link_preview, true) { fail .PendingWork }
     validate_local_item(chat.target, row)?
-    remember_edit(mut engine.state.chats[i], original)?
+    if changed { remember_edit(mut engine.state.chats[i], original)? }
     engine.state.chats[i].rows[j] = row.clone()
     .Updated(row)
 }
@@ -132,7 +154,7 @@ pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: Received
 pub fn LocalEngine.apply_received_delete(mut engine: LocalEngine, change: ReceivedChange, now_us: i64, envelope: str)
     -> DirectDeleteResult fails { LocalError } {
     received_available(engine, change, now_us)?
-    if (direct_caption_item(change.original) || change.original.link_preview is .Some(_)) && !change.delete_only { fail .Unsupported }
+    if (direct_caption_item(change.original) || deletion_has_link(change.original)) && !change.delete_only { fail .Unsupported }
     let links = change.link_deletion.clone().unwrap_or(LinkDeletionBatch { present: false, detached: Map.new() })
     let pending = PendingDelete { chat: change.chat, mode: .Broadcast, reviewed: [change.original.clone()]
         files: [change.file.clone()], users: change.users.clone(), revision: change.contact_revision, links }

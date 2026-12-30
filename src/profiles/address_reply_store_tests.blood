@@ -1,0 +1,122 @@
+namespace vena_core
+
+test "address replies reopen with the exact supplied settings and reject raw work from the previous lease" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for message in [WELCOME_LINK, WELCOME_REPORT, reply_card(SHARED_ROOM, SHARED_OWNER),
+            public_welcome("channel"), public_welcome("group"), reply_card(shared_address(), SHARED_OWNER), claimed_invite()] {
+            let temp = std.r#test.TempDir.with_prefix("vena-reply-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let store = LocalStore.open(dir, 719, key, .Create)?
+            let reply = reply_ack(message)
+            let options = reply_options(message)
+            let (pending, saved, card) = {
+                errdefer LocalStore.release(move store)
+                let s = store.transaction { mut e => try profile_setup(mut e) }?
+                store.transaction { mut e => try default_address(mut e, s) }?
+                let r = store.transaction { mut e => try e.begin_receive(s) }?
+                let raw = store.engine.local_commands(r)?
+                let .Some(step) = store.engine.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+                let p = raw.prepare_address_settings(store.engine, s, .None, step.command(store.engine)?)?
+                let wanted = p.reply_card(store.engine, FILE_LIMIT)?
+                assert wanted == step.reply_card(store.engine, FILE_LIMIT)?
+                assert store.engine.address_reply_card(s, FILE_LIMIT)? is .None
+                let before = std.sys.Fs.read(path)?
+                assert store.apply_profile(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+                assert (try store.apply_profile(p, reply.replace("userContactLinkId\":12", "userContactLinkId\":13"))) is .Err(_)
+                assert std.sys.Fs.read(path)? == before
+                assert store.apply_profile(p, reply)? == .Applied(.None)
+                let bytes = std.sys.Fs.read(path)?
+                let duplicate = reply.replace(r#""type":"video","duration":65"#, r#""duration":65,"type":"video""#)
+                assert store.apply_profile(p, duplicate)? == .Replay(.None)
+                assert bytes == std.sys.Fs.read(path)?
+                store.end_receive(r)?
+                (p, profile_data(store.engine, s)?, wanted)
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 719, key, .Existing)?
+            {
+                errdefer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let r = opened.transaction { mut e => try e.begin_receive(s) }?
+                let bytes = std.sys.Fs.read(path)?
+                assert (try opened.apply_profile(pending, reply)) is .Err(.InvalidReceiver)
+                assert (try pending.reply_card(opened.engine, FILE_LIMIT)) is .Err(.InvalidReceiver)
+                assert opened.engine.address_reply_card(s, FILE_LIMIT)? == card
+                assert saved == profile_data(opened.engine, s)? && opened.engine.next_bot_setup(s, options)? is .None
+                let read = opened.engine.local_commands(r)?.review_profile_command(opened.engine, s, .ShowAddress, "/_show_address 7")?
+                let frame = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(message))
+                assert opened.apply_profile(read, frame)? == .Unchanged(.None)
+                assert std.sys.Fs.read(path)? == bytes
+                opened.end_receive(r)?
+            }
+            close_clean(move opened)?
+        }
+    }
+}
+
+test "seventy interrupted address updates reconcile a fresh read before repeating setup" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for message in [WELCOME_LINK, WELCOME_CHAT, WELCOME_REPORT, public_welcome("channel"),
+            public_welcome("group"), reply_card(shared_address(), SHARED_OWNER), claimed_invite()] {
+            let options = reply_options(message)
+            let ack = reply_ack(message).replace("sample-short", "rotated")
+            let uncertain: u64 = 0
+            let published: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 720, key, .Create)?
+                    let (prior, expected, card) = {
+                        errdefer LocalStore.release(move store)
+                        let s = store.transaction { mut e => try profile_setup(mut e) }?
+                        store.transaction { mut e => try default_address(mut e, s) }?
+                        let .Some(p) = store.engine.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+                        let old = profile_data(store.engine, s)?
+                        let next = store.engine.clone()
+                        assert next.apply_profile(p, ack)? == .Applied(.None)
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try store.apply_profile(p, ack)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && profile_data(store.engine, s)? == old
+                        match outcome {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.apply_profile(p, ack)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                        (old, profile_data(next, s)?, p.reply_card(store.engine, FILE_LIMIT)?)
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 720, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let s = opened.transaction { mut e => try startup(mut e) }?
+                    let recovered = profile_data(opened.engine, s)?
+                    if recovered == expected {
+                        published += 1
+                        assert opened.engine.address_reply_card(s, FILE_LIMIT)? == card
+                    } else {
+                        assert recovered == prior && opened.engine.address_reply_card(s, FILE_LIMIT)? is .None
+                    }
+                    let observe = opened.engine.prepare_profile(s, .ShowAddress)?
+                    let fresh = ack.replace("userContactLinkUpdated", "userContactLink")
+                    let result = opened.apply_profile(observe, fresh)?
+                    if recovered == prior { assert result == .Applied(.None) }
+                    else { assert result == .Unchanged(.None) }
+                    assert profile_data(opened.engine, s)? == expected
+                    assert opened.engine.address_reply_card(s, FILE_LIMIT)? == card
+                    assert opened.engine.next_bot_setup(s, options)? is .None
+                }
+            }
+            assert uncertain > 0 && published > 0 && published < 10
+        }
+    }
+}

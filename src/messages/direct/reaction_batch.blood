@@ -1,0 +1,146 @@
+namespace vena_core
+
+/// An individual peer action, with the time reported for that event.
+@derive(Copy, Eq, std.Json)
+pub struct PeerReactionChange {
+    pub reaction: DirectReaction
+    pub add: bool
+    pub sent_at: i64
+}
+
+// A revision records either a single action with a time or a set of two
+// or more peer changes. A peer can replace at most three choices with three.
+priv fn validate_reaction_batch(row: LocalItem) fails { LocalError } {
+    let batch = row.reaction_batch
+    if batch.is_empty() {
+        if (row.reaction_revision > 0) != (row.last_reaction_at is .Some(_)) { fail .InvalidItem }
+        return
+    }
+    if row.reaction_revision == 0 || row.last_reaction_at is .Some(_) ||
+        batch.len() < 2 || batch.len() > 6 { fail .InvalidItem }
+    if row.forwarded is .Some(_) && !attributed_reaction_copy(row) { fail .InvalidItem }
+    let previous: u64 = 0
+    for count in row.reactions {
+        if !count.user_reacted || count.total == 2 { previous += 1 }
+    }
+    for i in 0..batch.len() {
+        let action = batch[i]
+        if i > 0 && batch[i - 1].reaction.emoji().cmp(action.reaction.emoji()) != .Less { fail .InvalidItem }
+        if peer_reacted(row.reactions, action.reaction) != action.add { fail .InvalidItem }
+        if action.add { previous -= 1 } else { previous += 1 }
+    }
+    if previous > 3 { fail .InvalidItem }
+}
+
+@derive(Eq)
+priv struct ReactionEvidence {
+    action: PeerReactionChange
+    revision: u64
+    snapshot: Vec<DirectReactionCount>
+    contact: Option<EditContact>
+}
+
+priv fn peer_evidence(engine: LocalEngine, change: ReceivedReaction, envelope: str, versions: Vec<LocalTextVersion>)
+    -> ReactionEvidence fails { LocalError } {
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), change.review.chat.session, "chatItemReaction") catch { _ => fail .InvalidItem }
+    let (observed, choice, sent_at, contact) = if versions.is_empty() {
+        reaction_observation(engine, change.review, .None, result, true)?
+    } else {
+        let prior = reaction_version_review(change.review, versions, result)?
+        reaction_observation(engine, prior, .None, result, true)?
+    }
+    if peer_reacted(observed.reactions, choice.reaction) != choice.add { fail .InvalidItem }
+    let action = PeerReactionChange { reaction: choice.reaction, add: choice.add, sent_at }
+    ReactionEvidence { action, revision: observed.edit_revision, snapshot: observed.reactions, contact }
+}
+
+// Keep the strongest identity requirements in either arrival order.
+priv fn reaction_identity(prior: Option<EditContact>, next: Option<EditContact>) -> Option<EditContact> fails { LocalError } {
+    let .Some(old) = prior else { return next }
+    let .Some(value) = next else { return prior }
+    if value.profile != old.profile || value.connection != old.connection ||
+        (value.created is .Some(_) && old.created is .Some(_) && value.created != old.created) { fail .StaleSession }
+    let merged = old
+    if merged.created is .None { merged.created = value.created }
+    if merged.updated < value.updated { merged.updated = value.updated }
+    .Some(merged)
+}
+
+/// Check one bounded set of delayed events on the same reviewed message.
+/// A duplicate must carry the same actor, action, time and normalized counts.
+pub fn LocalEngine.prepare_received_reaction_batch(engine: LocalEngine, change: ReceivedReaction, now_us: i64,
+    envelopes: Vec<str>, scope: ReactionBodyScope = .Current) -> PendingReceivedReactionCheck fails { LocalError } {
+    reaction_batch(engine, change, now_us, envelopes, scope, .None)?
+}
+
+priv fn reaction_batch(engine: LocalEngine, change: ReceivedReaction, now_us: i64, envelopes: Vec<str>,
+    scope: ReactionBodyScope, move forward: Option<PendingForwardInfo>) -> PendingReceivedReactionCheck fails { LocalError } {
+    if envelopes.is_empty() { fail .InvalidRequest }
+    if envelopes.len() > 16 { fail .LimitExceeded }
+    let (read, _, _) = reaction_read(engine, change, now_us, forward)?
+    let versions = saved_reaction_versions(engine, read, scope)?
+    let bytes: u64 = 0
+    let seen: Vec<ReactionEvidence> = []
+    let contact: Option<EditContact> = .None
+    for envelope in envelopes {
+        if envelope.len() > MAX_HISTORY_RESPONSE_BYTES - bytes { fail .LimitExceeded }
+        bytes += envelope.len()
+        let evidence = peer_evidence(engine, change, envelope, versions)?
+        contact = reaction_identity(contact, evidence.contact)?
+        add_reaction_evidence(mut seen, move evidence)?
+    }
+    let actions = reaction_actions(seen)
+    PendingReceivedReactionCheck { change: change.clone(), actions, contact, scope, versions, forward: move forward }
+}
+
+priv fn add_reaction_evidence(mut seen: Vec<ReactionEvidence>, move evidence: ReactionEvidence) fails { LocalError } {
+    for old in seen {
+        if old.action.reaction != evidence.action.reaction { continue }
+        if old != evidence { fail .InvalidItem }
+        return
+    }
+    seen.push(move evidence)
+}
+
+priv fn reaction_actions(seen: Vec<ReactionEvidence>) -> Vec<PeerReactionChange> {
+    let actions: Vec<PeerReactionChange> = []
+    for event in seen { actions.push(event.action) }
+    actions.sort_by { a, b => a.reaction.emoji().cmp(b.reaction.emoji()) }
+    actions
+}
+
+pub fn LocalCommands.prepare_received_reaction_batch(commands: LocalCommands, engine: LocalEngine,
+    change: ReceivedReaction, now_us: i64, envelopes: Vec<str>, text: str,
+    scope: ReactionBodyScope = .Current) -> PendingReceivedReactionCheck fails { LocalError } {
+    reaction_read_command(commands, engine, change, text)?
+    let pending = engine.prepare_received_reaction_batch(change, now_us, envelopes, scope)?
+    if pending.command_at(engine, now_us)? != text { fail .InvalidRequest }
+    pending
+}
+
+priv fn reaction_read_command(commands: LocalCommands, engine: LocalEngine, change: ReceivedReaction, text: str)
+    fails { LocalError } {
+    let body = raw_chat_body(commands, engine, change.review.chat, text, "/_get item info ", 128)?
+    if commands.owner != change.receiver { fail .InvalidReceiver }
+    if decimal_id(body)? != change.review.original.item_id { fail .Unauthorized }
+}
+
+// The current read must explain the whole delta. Event snapshots are not
+// successive states and cannot establish any other local or peer action.
+priv fn checked_peer_delta(old: Vec<DirectReactionCount>, counts: Vec<DirectReactionCount>,
+    actions: Vec<PeerReactionChange>) -> Vec<PeerReactionChange> fails { LocalError } {
+    let changed: Vec<PeerReactionChange> = []
+    for action in actions {
+        if peer_reacted(counts, action.reaction) != action.add { fail .InvalidItem }
+        if peer_reacted(old, action.reaction) != action.add { changed.push(action) }
+    }
+    let differences: u64 = 0
+    for reaction in [DirectReaction.ThumbsUp, .ThumbsDown, .Smile, .Laugh, .Sad, .Heart, .Rocket, .Check] {
+        if user_reacted(old, reaction) != user_reacted(counts, reaction) { fail .InvalidItem }
+        if peer_reacted(old, reaction) != peer_reacted(counts, reaction) { differences += 1 }
+    }
+    if differences == 0 || differences != changed.len() { fail .InvalidItem }
+    changed
+}

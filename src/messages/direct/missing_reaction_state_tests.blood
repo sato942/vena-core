@@ -1,0 +1,151 @@
+namespace vena_core
+
+test "a competing invitation cannot be replaced by a missing reaction with the same file ID" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missed_media(.Video).replace("fileId\":103", "fileId\":91")
+    let event = missed_heart(entry)
+    let reply = missed_detail(entry, missed_media_version(.Video))
+    let p = e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT))?
+    let retired = e.clone()
+    retired.state.chats[0].retired_files.push(91)
+    validate_state(retired.state)?
+    assert (try retired.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT))) is .Err(.AlreadyExists)
+    let arrived = e.decode_event(r, missing_card(item_batch(inbound_media("rcvInvitation"))))?
+    let _ = e.record_file_offer(arrived, 0, FILE_LIMIT)?
+    let saved = e.state.clone()
+    assert (try p.command_at(e, 1)) is .Err(.AlreadyExists)
+    assert (try e.record_missing_direct_reaction(p, 1, reply, .Recover)) is .Err(.AlreadyExists)
+    assert saved == e.state && e.file_transfer(chat, 8)?.file_id == 91
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing reaction recovery rechecks saved permission, both supplied contacts, receiver and availability" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = received_text(8, "first")
+    let event = missed_heart(entry)
+    let detail = missed_detail(entry, missed_text_version())
+    let pending = e.prepare_missing_direct_reaction(r, chat, 0, event)?
+    let card = metadata_direct(30, "")
+    let inherited = reaction_metadata("no", "always", true, false)
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, event.replace(card, inherited))) is .Err(.StaleSession)
+    let no = inherited.replace(r#""userPreferences":{"#, r#""userPreferences":{"reactions":{"allow":"no"},"#)
+        .replace(r#""type":"user","preference""#, r#""type":"contact","preference""#)
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, event.replace(card, no))) is .Err(.Unauthorized)
+    assert (try e.record_missing_direct_reaction(pending, 0, detail.replace(card, no), .Recover)) is .Err(.Unauthorized)
+    for changed in [card.replace("connId\":11", "connId\":12"), no] {
+        let copy = e.clone()
+        record_initial(mut copy, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$changed"))?
+        assert (try pending.command_at(copy, 1)) is .Err(.StaleSession)
+        assert (try copy.record_missing_direct_reaction(pending, 1, detail, .Recover)) is .Err(.StaleSession)
+        assert (try copy.prepare_missing_direct_reaction(r, chat, 1, event)) is .Err(_)
+    }
+    e.set_available(chat, false)?
+    assert (try pending.command_at(e, 1)) is .Err(.Unavailable)
+    e.set_available(chat, true)?
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try e.record_missing_direct_reaction(pending, 1, detail, .Recover)) is .Err(.InvalidReceiver)
+    let fresh = e.prepare_missing_direct_reaction(next, chat, 1, event)?
+    assert e.record_missing_direct_reaction(fresh, 2, detail, .Recover)? is .Success(.Inserted(_))
+    e.end_receive(next)?
+    validate_state(e.state)?
+}
+
+test "a concurrent arrival or either direction using the shared ID blocks recovery" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = received_text(8, "first")
+    let event = missed_heart(entry)
+    let reply = missed_detail(entry, missed_text_version())
+    let read = e.prepare_missing_direct_reaction(r, chat, 0, event)?
+    for direction in [HistoryDirection.DirectReceived, .DirectSent] {
+        let copy = e.clone()
+        let prior = received_source()
+        prior.direction = direction
+        prior.unread = false
+        prior.shared_msg_id = .Some("fake-8")
+        assert copy.append(chat, prior)?
+        assert (try read.command_at(copy, 1)) is .Err(.AlreadyExists)
+        assert (try copy.record_missing_direct_reaction(read, 1, reply, .Recover)) is .Err(.AlreadyExists)
+    }
+    let arrived = e.decode_event(r, missing_card(item_batch(entry)))?
+    assert e.record_direct_text(chat, arrived)?.inserted == [8]
+    let before = e.state.clone()
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, event)) is .Err(.AlreadyExists)
+    assert (try e.record_missing_direct_reaction(read, 0, reply, .Recover)) is .Err(.AlreadyExists)
+    assert before == e.state
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let existing = e.prepare_received_reaction_check(change, 0, event)?
+    assert e.record_received_reaction_check(existing, 0, reply)? is .Success(.Updated(_))
+    e.delete_item(chat, 8)?
+    assert (try read.command_at(e, 0)) is .Err(.StaleSession)
+    assert (try e.record_missing_direct_reaction(read, 0, reply, .Recover)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing reactions recheck both clocks, never reset a local read and reject retired shared identities" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = received_text(8, "first")
+    let event = missed_heart(entry)
+    let reply = missed_detail(entry, missed_text_version())
+    let running = timed_entry(event).replace("rcvNew", "rcvRead")
+    let current = timed_entry(reply).replace("rcvNew", "rcvRead")
+    let end = LIVE_NOW + 30000000
+    let active = e.prepare_missing_direct_reaction(r, chat, end - 1, running)?
+    assert e.record_missing_direct_reaction(active, end - 1, current, .VerifyOnly)? is .Success(.Verified(_))
+    assert (try e.prepare_missing_direct_reaction(r, chat, end, running)) is .Err(.Unauthorized)
+    assert (try active.command_at(e, end)) is .Err(.Unauthorized)
+    assert (try e.record_missing_direct_reaction(active, end, current, .Recover)) is .Err(.Unauthorized)
+    assert (try e.prepare_missing_direct_reaction(r, chat, 0, timed_entry(event))) is .Err(.InvalidItem)
+    let pending = e.prepare_missing_direct_reaction(r, chat, 0, missing_timer(event))?
+    let detail = missing_timer(reply)
+    assert e.record_missing_direct_reaction(pending, 0, detail, .Recover)? is .Success(.Inserted(_))
+    assert e.next_direct_expiry(chat)? is .None && e.mark_read_at(chat, [8], 100)? == 1
+    let saved = e.state.clone()
+    assert e.record_missing_direct_reaction(pending, 30000099, detail, .Recover)? is .Success(.Replay(row)) && row.viewed
+    assert e.state == saved && e.next_direct_expiry(chat)? == .Some(30000100)
+    assert (try e.record_missing_direct_reaction(pending, 30000100, detail, .Recover)) is .Err(.Unauthorized)
+    assert e.expire_direct(chat, 30000100)? == [8]
+    for blocked in [event.clone(), event.replace("fake-8", "fresh"), renumber_missing(event)] {
+        assert (try e.prepare_missing_direct_reaction(r, chat, 30000101, blocked)) is .Err(.AlreadyExists)
+    }
+    assert !std.json.encode(e.state).contains("fake-8")
+    let legacy = e.clone()
+    legacy.state.chats[0].retired_direct[0] = .Legacy
+    validate_state(legacy.state)?
+    assert (try legacy.prepare_missing_direct_reaction(r, chat, 30000101, renumber_missing(event))) is .Err(.Unavailable)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing reactions cannot undo a deletion or import a new ID for a marked message" {
+    for mark in [true, false] {
+        let e = LocalEngine.new()
+        let chat = missing_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let entry = received_text(8, "first").replace("hasLink\":false", "hasLink\":false,\"editable\":false")
+        let event = missed_heart(entry)
+        let detail = missed_detail(entry, missed_text_version())
+        let read = e.prepare_missing_direct_reaction(r, chat, 0, event)?
+        let _ = e.record_missing_direct_reaction(read, 0, detail, .Recover)?
+        let reviewed = e.review_received_text(r, chat, 8, 0)?
+        let reacted = with_counts(entry, reaction_count("❤", false, 1))
+        let removed = if mark { mark_entry(reacted) } else { remove_entry(reacted) }
+        assert e.apply_received_delete(reviewed, 0, missing_card(peer_delete(removed)))? is .Applied(_)
+        let after = e.state.clone()
+        assert (try e.record_missing_direct_reaction(read, 1, detail, .Recover)) is .Err(.AlreadyExists)
+        assert (try e.prepare_missing_direct_reaction(r, chat, 1, renumber_missing(event))) is .Err(.AlreadyExists)
+        assert e.state == after
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

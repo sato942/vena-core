@@ -1,0 +1,134 @@
+namespace vena_core
+
+test "a sent live body survives restart with its clock suspended and finalizes under a fresh review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-text-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 689, key, .Create)?
+        let stale = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let send = store.engine.prepare_live_text(chat, DirectText { text: "first" }, .Some(30))?
+            let first = item_batch(live_timer(live_sent("first", true)))
+            assert store.apply_text(send, first)? == .Accepted([8])
+            let change = store.engine.prepare_live_edit(chat, 8, "second", LIVE_NOW)?
+            assert store.apply_edit(change, live_response(live_timer(live_sent("second", true))))? is .Updated(_)
+            store.engine.prepare_edit_at(chat, 8, "second", LIVE_NOW)?
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 689, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+            assert reopened.engine.item(chat, 8)?.is_live() && reopened.engine.next_direct_expiry(chat)? is .None
+            let done = live_response(timed_entry(live_sent("second", false)))
+            let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try reopened.apply_edit(stale, done)) is .Err(_)
+            assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+            let edit = reopened.engine.prepare_edit_at(chat, 8, "second", LIVE_NOW)?
+            assert reopened.apply_edit(edit, done)? is .Updated(_)
+            assert reopened.apply_edit(edit, done)? is .Replay(_)
+        }
+        close_clean(move reopened)?
+        let last = LocalStore.open(dir, 689, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        let row = last.engine.item(chat, 8)?
+        assert row.live_text == .Some(.Finalized(1)) && !row.item_edited()
+        let log = last.engine.text_versions(chat, 8)?
+        assert log.len() == 2 && log[1].text == "first" && log[0].text == "second"
+        assert last.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+        assert (try last.engine.prepare_live_edit(chat, 8, "again", LIVE_NOW)) is .Err(.Unsupported)
+    }
+}
+
+test "a received live edit cannot reuse its old lease and a recovered version sequence survives reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-incoming-live-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 690, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let (chat, r) = store.transaction { mut e => try live_receive_setup(mut e, false) }?
+            let change = store.engine.review_received_text(r, chat, 8, 0)?
+            store.end_receive(r)?
+            change
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(temp.path(), 690, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let middle = live_response(live_received("second", true))
+            assert (try opened.apply_received_edit(old, 1, middle)) is .Err(_)
+            let current = opened.engine.review_received_text(r, chat, 8, 1)?
+            let check = opened.engine.prepare_received_edit_check(current, 1, middle)?
+            assert opened.record_received_edit_check(check, 2, live_gap_read())? is .Success(.Recovered(_))
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(temp.path(), 690, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        let row = last.engine.item(chat, 8)?
+        assert row.live_text == .Some(.Finalized(2)) && row.unread && !row.item_edited()
+        let log = last.engine.text_versions(chat, 8)?
+        assert log.len() == 3 && log[1].text == "second" && log[1].stamp is .Some(s) && s.version_id == 92
+    }
+}
+
+priv fn live_gap_read() -> str {
+    let a = version_entry(91, "first", "2026-01-01T00:00:00Z")
+    let b = version_entry(92, "second", "2026-01-01T00:00:02Z")
+    let c = version_entry(93, "third", "2026-01-01T00:00:01Z")
+    info_response(live_received("third", false), "$c,$b,$a")
+}
+
+test "migration from schema 30 preserves ordinary rows without guessing a live phase and rejects inconsistent live evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(691)
+        let chat = text_chat(client_fixture(mut e)?)
+        assert e.append(chat, received_source())?
+        let old = e.state.clone()
+        old.version = 30
+        let legacy = before_live_text(std.json.encode(old))
+        publish_snapshot(path, 691, key.expose_bytes(), legacy)?
+        let previous = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 691, key, .Existing)? == .MigrationRequired
+        assert std.sys.Fs.read(path)? == previous
+        let store = LocalStore.open(dir, 691, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            assert store.engine.state.chats == old.chats
+            let next = text_chat(store.transaction { mut engine => try startup(mut engine) }?)
+            assert store.engine.item(next, 7)?.live_text is .None
+        }
+        close_clean(move store)?
+        let first = e.prepare_live_text(chat, DirectText { text: "first" })?
+        assert e.apply_text(first, item_batch(live_sent("first", true)))? == .Accepted([8])
+        let finish = e.prepare_edit_at(chat, 8, "last", LIVE_NOW)?
+        assert e.apply_edit(finish, live_response(live_sent("last", false)))? is .Updated(_)
+        let saved = std.json.encode(e.state)
+        let marker = std.json.encode(LiveText.Finalized(1))
+        let damaged = e.state.clone()
+        damaged.chats[locate_chat(e, chat)?].edits = []
+        for bad in [std.json.encode(old), before_live_text(saved), saved.replace(marker, std.json.encode(LiveText.Finalized(2))),
+            saved.replace(marker, "false"), saved.replace("\"live_text\":", "\"unknown\":"), std.json.encode(damaged)] {
+            assert saved != bad
+            publish_snapshot(path, 691, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 691, key, .Migrate)? == .InvalidStore
+        }
+    }
+}

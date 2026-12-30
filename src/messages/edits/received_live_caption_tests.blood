@@ -1,0 +1,195 @@
+namespace vena_core
+
+priv fn received_live_media(kind: MsgContentTag, body: str, active: bool) -> str {
+    let id = media_info_id(kind)
+    let entry = linked_media(incoming_media_entry(id, id + 90, kind), id).replace("caption", body)
+    if kind == .Voice && body.is_empty() { entry = entry.replace("voice message (01:05); ", "voice message (01:05)") }
+    live_entry(entry, active)
+}
+
+priv fn live_media_gap() -> str {
+    let first = note_version(16, "caption", "2026-01-01T00:00:00Z")
+    let middle = note_media_version(17, .Video, "", "2026-01-01T00:00:03Z")
+    let latest = note_version(19, "final", "2026-01-01T00:00:01Z")
+    info_response(received_live_media(.Video, "final", false), "$latest,$middle,$first")
+}
+
+test "live incoming media can clear a caption, finish and edit later without approving or reading the offer" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = received_live_media(kind, "caption", true)
+        let first = e.decode_event(r, item_batch(entry))?
+        assert (try e.record_direct_text(chat, first)) is .Err(.Unsupported)
+        let saved = e.record_direct_messages(chat, first, FILE_LIMIT)?
+        assert saved.inserted == [id] && saved.offers == [AttachmentId { item_id: id, file_id: id + 90 }]
+        let again = e.record_direct_messages(chat, first, FILE_LIMIT)?
+        assert again.replayed == [id] && again.offers.is_empty()
+        let job = e.file_transfer(chat, id)?
+        let check = e.review_received_caption(r, chat, id, 0)?
+        assert (try e.review_received_text(r, chat, id, 0)) is .Err(_)
+        let update = live_response(received_live_media(kind, "", true))
+        let before = e.state.clone()
+        for bad in [update.replace("file-$id", "other"), update.replace("rcvInvitation", "rcvAccepted"),
+            update.replace("rcvNew", "rcvRead"), update.replace("itemLive", "unknown"),
+            update.replace("itemEdited\":false", "itemEdited\":true"), update.replace("fileSize\":33", "fileSize\":34"),
+            update.replace("hasLink\":false", "hasLink\":true"), update.replace("contactId\":42", "contactId\":43")] {
+            assert update != bad && (try e.apply_received_edit(check, 0, bad)) is .Err(_)
+        }
+        assert before == e.state
+        let .Updated(blank) = e.apply_received_edit(check, 0, update)? else { fail LocalError.InvalidItem }
+        assert blank.is_live() && !blank.item_edited() && blank.unread && blank.edit_revision == 1
+        assert e.apply_received_edit(check, 0, update)? == .Replay(blank.clone())
+        assert (try e.record_direct_messages(chat, first, FILE_LIMIT)) is .Err(.AlreadyExists)
+        let next = e.review_received_caption(r, chat, id, 1)?
+        let finished = live_response(received_live_media(kind, "", false))
+        assert (try e.apply_received_edit(next, 1, live_response(entry))) is .Err(.PendingWork)
+        assert e.apply_received_edit(next, 1, finished)? is .Updated(_)
+        assert e.item(chat, id)?.live_text == .Some(.Finalized(1)) && e.text_versions(chat, id)?.len() == 2
+        let ordinary = e.review_received_caption(r, chat, id, 2)?
+        assert (try e.apply_received_edit(ordinary, 2, update)) is .Err(_)
+        let later = live_response(edited_note(received_live_media(kind, "after", false)))
+        let .Updated(edited) = e.apply_received_edit(ordinary, 2, later)? else { fail LocalError.InvalidItem }
+        assert edited.item_edited() && edited.edit_revision == 2 && edited.unread && !edited.viewed
+        assert e.file_transfer(chat, id)? == job && job.phase == .Offered
+        assert (try check_receipt(e, r, chat, id, .Refuse)) is .Err(.Unauthorized)
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "live video delayed checks require one intermediate event, the exact file and a decreasing history" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let video = received_live_media(.Video, "caption", true)
+    let plain = received_text(8, "other")
+    let batch = e.decode_event(r, item_batch("$plain,$video"))?
+    assert (try e.record_direct_messages(chat, batch, AttachmentLimits { max_bytes: 33, max_preview_bytes: 4 })) is .Err(.LimitExceeded)
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    assert e.record_direct_messages(chat, batch, FILE_LIMIT)?.inserted == [8, 13]
+    let review = e.review_received_caption(r, chat, 13, 0)?
+    let middle = live_response(received_live_media(.Video, "", true))
+    let raw = e.local_commands(r)?
+    let read = raw.prepare_received_edit_check(e, review, 0, middle, "/_get item info @42 13")?
+    let full = live_media_gap()
+    let version = note_media_version(17, .Video, "", "2026-01-01T00:00:03Z")
+    let before = e.state.clone()
+    for bad in [full.replace(version, version.replace(PREVIEW, "data:image/jpeg;base64,/9j/")),
+        full.replace(version, version.replace("duration\":20", "duration\":21")),
+        full.replace(version, note_version(17, "other", "2026-01-01T00:00:03Z")),
+        full.replace(version, "$version,$version"), full.replace("VersionId\":17", "VersionId\":19"),
+        full.replace("fileId\":103", "fileId\":104"), full.replace("rcvInvitation", "rcvAccepted"),
+        full.replace("file-13", "other"), full.replace("caption", "different")] {
+        assert full != bad && (try e.record_received_edit_check(read, 1, bad)) is .Err(_)
+    }
+    let ended = e.prepare_received_edit_check(review, 1, middle.replace("itemLive\":true", "itemLive\":false"))?
+    assert (try e.record_received_edit_check(ended, 1, full)) is .Err(_)
+    assert e.state == before
+    let .Success(.Recovered(row)) = e.record_received_edit_check(read, 2, full)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(2)) && !row.item_edited() && row.text == "final" && row.unread
+    let history = e.text_versions(chat, 13)?
+    assert history.len() == 3 && history[1].text.is_empty() && history[1].stamp is .Some(VersionStamp { version_id: 17, .. })
+    assert (try read.command_at(e, 2)) is .Err(_)
+    let detail = e.prepare_item_info(chat, 13)?
+    assert e.record_item_info(detail, full)? is .Versions(_)
+    assert (try e.record_item_info(detail, full.replace("VersionId\":17", "VersionId\":18"))) is .Err(_)
+    assert e.file_transfer(chat, 13)?.phase == .Offered
+    validate_state(e.state)?
+}
+
+test "a live quoted invitation keeps its read deadline and requires independent receipt consent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-consent-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = LocalEngine.new()
+        let chat = mixed_store_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let entry = quoted_offer("rcvInvitation")
+        let event = e.decode_event(r, item_batch(live_entry(live_timer(entry), true)))?
+        let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+        let old = e.review_received_caption(r, chat, 8, LIVE_NOW)?
+        assert e.mark_read_at(chat, [8], LIVE_NOW)? == 1
+        assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [8]
+        let current = e.review_received_caption(r, chat, 8, LIVE_NOW)?
+        let changed = timed_entry(entry.replace("rcvNew", "rcvRead").replace("caption", "body"))
+        let frame = live_response(live_entry(changed, false))
+        let due = LIVE_NOW + 30000000
+        assert (try e.apply_received_edit(old, LIVE_NOW, frame)) is .Err(_)
+        assert (try e.apply_received_edit(current, LIVE_NOW, frame.replace("source", "other"))) is .Err(_)
+        assert (try e.apply_received_edit(current, LIVE_NOW, frame.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+        assert (try e.apply_received_edit(current, due, frame)) is .Err(.Unauthorized)
+        assert e.apply_received_edit(current, LIVE_NOW, frame)? is .Updated(_)
+        assert e.resolve_direct_quote(chat, 8)? == .Some(7) && e.next_direct_expiry(chat)? == .Some(due)
+        let check = e.review_received_caption(r, chat, 8, LIVE_NOW)?
+        let destination = FileDestination { directory: temp.path(), leaf: "selected.bin" }
+        assert (try e.receive_into_at(r, chat, 8, .Refuse, destination, .None, LIVE_NOW)) is .Err(.Unauthorized)
+        assert (try e.receive_into_at(r, chat, 8, .Approve, destination, .None, due)) is .Err(.Unauthorized)
+        assert e.file_transfer(chat, 8)?.phase == .Offered
+        let request = e.receive_into_at(r, chat, 8, .Approve, destination, .None, due - 1)?
+        assert request.starts_with("/freceive 91 approved_relays=on ") && e.file_transfer(chat, 8)?.phase == .Requested
+        assert (try e.apply_received_edit(check, LIVE_NOW, frame)) is .Err(.PendingWork)
+        e.end_receive(r)?
+        assert (try e.apply_received_edit(check, LIVE_NOW, frame)) is .Err(.InvalidReceiver)
+        validate_state(e.state)?
+    }
+}
+
+test "a delayed unchanged finish accepts only the synthetic original and defers expiry until the first read" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let active = live_timer(received_live_media(.Voice, "caption", true))
+    let event = e.decode_event(r, item_batch(active))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [14]
+    let corrupt = e.state.clone()
+    corrupt.chats[locate_chat(e, chat)?].files.clear()
+    assert (try validate_state(corrupt)) is .Err(.InvalidStore)
+    let original = e.review_received_caption(r, chat, 14, LIVE_NOW)?
+    let final = live_timer(received_live_media(.Voice, "caption", false))
+    let pending = e.prepare_received_edit_check(original, LIVE_NOW, live_response(final))?
+    let version = note_media_version(14, .Voice, "caption", "2026-01-01T00:00:00Z")
+        .replace("2026-01-01T00:00:00.000123Z", "1970-01-01T00:00:00.000123Z")
+    let info = info_response(final, version)
+    for bad in [info_response(active, version), info.replace(version, version.replace("duration\":65", "duration\":66")),
+        info.replace("VersionId\":14", "VersionId\":15"), info.replace("rcvInvitation", "rcvAccepted")] {
+        assert info != bad && (try e.record_received_edit_check(pending, LIVE_NOW, bad)) is .Err(_)
+    }
+    let .Success(.Updated(row)) = e.record_received_edit_check(pending, LIVE_NOW, info)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(0)) && row.unread && e.next_direct_expiry(chat)? is .None
+    let versions = e.text_versions(chat, 14)?
+    assert versions.len() == 1 && versions[0].stamp is .None
+    assert e.mark_read_at(chat, [14], LIVE_NOW)? == 1
+    assert e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000) && e.file_transfer(chat, 14)?.phase == .Offered
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "both intake paths respect the voice sender and a changed permission invalidates a pending caption" {
+    let e = LocalEngine.new()
+    let (chat, r) = missing_caption_setup(mut e)?
+    let entry = received_live_media(.Voice, "caption", true)
+    let offer = e.decode_event(r, caption_envelope(item_batch(entry)))?
+    let denied = caption_card(false)
+    let refused = e.decode_event(r, caption_envelope(item_batch(entry)).replace(caption_card(), denied))?
+    let access = file_access(chat)
+    assert (try e.prepare_live_attachment(access, media_input(.Voice(65)), FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_file_offer(refused, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_direct_messages(chat, refused, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    assert e.record_direct_messages(chat, offer, FILE_LIMIT)?.replayed == [14]
+    let review = e.review_received_caption(r, chat, 14, 0)?
+    let body = caption_update_event(received_live_media(.Voice, "more", true))
+    let other = body.replace(caption_card(), denied)
+    assert (try e.apply_received_edit(review, 1, other)) is .Err(.Unauthorized)
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$denied"))?
+    assert (try e.apply_received_edit(review, 1, body)) is .Err(.StaleSession)
+    let fresh = e.review_received_caption(r, chat, 14, 2)?
+    assert (try e.apply_received_edit(fresh, 2, body)) is .Err(.Unauthorized)
+    assert (try e.record_direct_messages(chat, offer, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert e.file_transfer(chat, 14)?.phase == .Offered
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

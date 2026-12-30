@@ -1,0 +1,90 @@
+namespace vena_core
+
+test "reopening preserves the configured card but invalidates prepared contact, invitation and business reviews" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for mode in ["CON", "INV", "business"] {
+            let temp = std.r#test.TempDir.with_prefix("vena-welcome-card-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let store = LocalStore.open(dir, 721, key, .Create)?
+            let message = public_welcome("channel")
+            let plan = shop_claim(card_plan(message, mode))
+            let original = card_page(message, mode)
+            let reply = if mode == "business" { original.clone() } else { shop_claim(original) }
+            let (pending, expected) = {
+                errdefer LocalStore.release(move store)
+                let s = store.transaction { mut e => try profile_setup(mut e) }?
+                let read = store.engine.prepare_profile(s, .ShowAddress)?
+                let observed = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(message))
+                assert store.apply_profile(read, observed)? == .Applied(.None)
+                let before = std.sys.Fs.read(path)?
+                let request = store.engine.prepare_connection_plan(s, "short", .Unknown)?
+                let p = store.engine.prepare_link_chat(request, plan, .None)?
+                let card = p.welcome_card(store.engine, FILE_LIMIT)?
+                assert card is .Some(_) && card == store.engine.address_reply_card(s, FILE_LIMIT)?
+                assert store.engine.decode_prepared_chat(p, reply)? is .Success(_)
+                assert store.engine.decode_prepared_chat(p, reply)? is .Success(_)
+                assert before == std.sys.Fs.read(path)? && store.engine.state.chats.is_empty()
+                (p, card)
+            }
+            close_clean(move store)?
+            let opened = LocalStore.open(dir, 721, key, .Existing)?
+            {
+                errdefer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let before = std.sys.Fs.read(path)?
+                assert (try pending.welcome_card(opened.engine, FILE_LIMIT)) is .Err(.StaleSession)
+                assert (try opened.engine.decode_prepared_chat(pending, reply)) is .Err(.StaleSession)
+                let request = opened.engine.prepare_connection_plan(s, "short", .Unknown)?
+                let p = opened.engine.prepare_link_chat(request, plan, .None)?
+                assert p.welcome_card(opened.engine, FILE_LIMIT)? == expected
+                assert opened.engine.address_reply_card(s, FILE_LIMIT)? == expected
+                assert (try opened.engine.decode_prepared_chat(p, reply.replace(PUBLIC_ID_A, PUBLIC_ID_B))) is .Err(_)
+                let .Success(details) = opened.engine.decode_prepared_chat_details(p, reply)? else { fail LocalError.InvalidItem }
+                assert details.link_domain is .Some(claim) && claim.domain == "shop.invalid" && claim.has_proof()
+                if mode != "business" {
+                    assert (try opened.engine.decode_prepared_chat(p, original)) is .Err(_)
+                    assert (try opened.engine.decode_prepared_chat(p, reply.replace("shop-header", "other"))) is .Err(_)
+                }
+                assert before == std.sys.Fs.read(path)? && opened.engine.state.chats.is_empty()
+            }
+            close_clean(move opened)?
+        }
+    }
+}
+
+test "an authenticated snapshot with malformed nested reply data fails closed without rewriting the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-welcome-bad-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let store = LocalStore.open(dir, 722, key, .Create)?
+        let saved = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let read = store.engine.prepare_profile(s, .ShowAddress)?
+            let observed = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(public_welcome("group")))
+            assert store.apply_profile(read, observed)? == .Applied(.None)
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        for bad in [saved.replace(PUBLIC_ID_A, "short"), saved.replace("groupLink", "groupRelays"),
+            saved.replace("sample-proof", ""), saved.replace("opaque-signature", " "),
+            saved.replace("allowEmbedding", "groupDomainVerified"), saved.replace("demo.invalid", "bad domain")] {
+            assert saved != bad
+            publish_snapshot(path, 722, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 722, key, .Existing)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+        publish_snapshot(path, 722, key.expose_bytes(), saved)?
+        let valid = LocalStore.open(dir, 722, key, .Existing)?
+        close_clean(move valid)?
+    }
+}

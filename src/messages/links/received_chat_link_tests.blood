@@ -1,0 +1,205 @@
+namespace vena_core
+
+priv const SHARED_CONTACT: str = r#"{"type":"contact","connLink":"private-address","business":true,"profile":{"displayName":"Dana","fullName":"Dana Lee","peerType":"business"}}"#
+priv const SHARED_INVITE: str = r#"{"type":"invitation","invLink":"private-invite","profile":{"displayName":"Max","fullName":""}}"#
+priv const SHARED_ROOM: str = r#"{"type":"group","connLink":"private-room","groupProfile":{"displayName":"Room","fullName":""}}"#
+priv const SHARED_OWNER: str = r#","ownerSig":{"ownerId":"opaque-owner","chatBinding":"opaque-binding","ownerSig":"opaque-signature"}"#
+
+priv fn shared_channel() -> str {
+    let public = "{\"groupType\":\"channel\",\"groupLink\":\"private-room\",\"publicGroupId\":\"$PUBLIC_ID_A\",$CHANNEL_CLAIM}"
+    SHARED_ROOM.replace("\"fullName\":", "\"publicGroup\":$public,\"fullName\":")
+}
+
+priv fn shared_address() -> str {
+    let proof = demo_proof(LINK_BADGE_INFO)
+    let domain = r#"{"domain":"dana.invalid","proof":{"presHeader":"proof-header","signature":"proof-signature"}}"#
+    SHARED_CONTACT.replace("\"peerType\":", "\"badge\":$proof,\"image\":\"$PREVIEW\",\"contactDomain\":$domain,\"peerType\":")
+}
+
+priv fn shared_entry(id: i64, link: str, owner: str = "") -> str {
+    let body = "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$link$owner}"
+    received_text(id, "display").replace(r#"{"type":"text","text":"display"}"#, body)
+}
+
+priv fn shared_batch() -> str {
+    let contact = shared_entry(10, shared_address(), SHARED_OWNER)
+        .replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+    let reply = quoted_file_entry(contact, SOURCE_QUOTE)
+    let invite = shared_entry(11, SHARED_INVITE)
+    let channel = shared_entry(12, shared_channel())
+    let web = link_entry(13, SAMPLE_VIDEO, PREVIEW)
+    let offer = quoted_offer("rcvInvitation")
+    item_batch("$reply,$invite,$channel,$web,$offer")
+}
+
+test "direct chat links keep three kinds distinct from previews and preserve independent link filters" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let first = shared_entry(8, SHARED_CONTACT, SHARED_OWNER)
+    let invite = shared_entry(9, SHARED_INVITE).replace("hasLink\":false", "hasLink\":true")
+    let group = shared_entry(10, SHARED_ROOM)
+    let token = SHARED_OWNER.replace(r#""ownerId":"opaque-owner","#, "")
+    let channel = shared_entry(11, shared_channel(), token)
+    let web = link_entry(12, SAMPLE_VIDEO)
+    let event = e.decode_event(r, item_batch("$first,$invite,$group,$channel,$web"))?
+    let before = e.state.clone()
+    let review = e.review_direct_chat_link(chat, event, 0, FILE_LIMIT)?
+    assert review.display_name == "Dana" && review.full_name == "Dana Lee" && review.kind == .Contact(true)
+    assert review.matches_link("private-address") && !review.matches_link("display")
+    let .Some(owner) = review.unverified_owner else { fail LocalError.InvalidItem }
+    assert owner.has_owner_id() && owner.matches_owner_id("opaque-owner") && !owner.matches_owner_id("other")
+    let joined = e.review_direct_chat_link(chat, event, 3, FILE_LIMIT)?
+    assert joined.kind == .PublicGroup { kind: .Channel, identity: file_digest(PUBLIC_ID_A) }
+    assert joined.unverified_owner is .Some(sig) && !sig.has_owner_id()
+    assert (try e.review_direct_chat_link(chat, event, 4, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.review_direct_chat_link(chat, event, 5, FILE_LIMIT)) is .Err(.InvalidRequest)
+    assert (try e.record_direct_text(chat, event)) is .Err(.Unsupported)
+    assert (try event.file_offer(e, 0)) is .Err(_)
+    assert e.state == before
+    let result = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [8, 9, 10, 11, 12] && result.offers.is_empty()
+    let row = e.item(chat, 8)?
+    assert row.chat_link == .Some(review) && row.text == "display" && !row.has_link && row.link_preview is .None
+    assert e.item(chat, 9)?.chat_link is .Some(inv) && inv.kind == .Invitation && inv.unverified_owner is .None
+    assert e.item(chat, 10)?.chat_link is .Some(room) && room.kind == .Group && room.matches_link("private-room")
+    assert e.item(chat, 11)?.chat_link == .Some(joined) && e.item(chat, 12)?.chat_link is .None
+    assert (try e.append(chat, row)) is .Err(.InvalidRequest)
+    assert e.state.chats.len() == before.chats.len() && e.file_jobs(chat)?.is_empty()
+    let page = read_page(chat, .Last(10))
+    page.content = .Some(.Chat)
+    assert ids(e.history(page)?) == [8, 9, 10, 11]
+    page.content = .Some(.Link)
+    assert ids(e.history(page)?) == [9, 12]
+    page.content = .Some(.Text)
+    assert e.history(page)?.items.is_empty()
+    validate_state(e.state)?
+}
+
+test "chat link replay compares the original profile and unverified claims despite a middleware replacement" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let frame = shared_batch()
+    let event = e.decode_event(r, frame)?
+    let pipeline = MessagePipeline {}
+    forward_layer(mut pipeline, event, 0, .Some(WELCOME_TEXT), .None)?
+    let changed = pipeline.edited[0]
+    assert changed.items()[0].message_type == .Some("text")
+    let observed = e.review_direct_chat_link(chat, changed, 0, FILE_LIMIT)?
+    let result = e.record_direct_messages(chat, changed, FILE_LIMIT)?
+    assert result.inserted == [10, 11, 12, 13, 8] && result.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    assert e.item(chat, 10)?.chat_link == .Some(observed.clone()) && e.resolve_direct_quote(chat, 10)? == .Some(7)
+    assert !requires_file_job(e.item(chat, 10)?)
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.file_jobs(chat)?.len() == 1
+    let reordered = frame.replace(r#""displayName":"Dana","fullName":"Dana Lee""#, r#""fullName":"Dana Lee","displayName":"D\u0061na""#)
+    assert reordered != frame
+    let repeat = e.decode_event(r, reordered)?
+    assert e.review_direct_chat_link(chat, repeat, 0, FILE_LIMIT)?.same_profile(observed)
+    assert e.record_direct_messages(chat, repeat, FILE_LIMIT)?.replayed == result.inserted
+    let prior = e.state.clone()
+    for bad in [frame.replace("private-address", "changed"), frame.replace("private-invite", "another"),
+        frame.replace("business\":true", "business\":false"), frame.replace("Dana Lee", "Dana"),
+        frame.replace("opaque-owner", "new"), frame.replace("opaque-binding", "new"), frame.replace("opaque-signature", "new"),
+        frame.replace(SHARED_OWNER, ""), frame.replace("demo-presentation", "other"), frame.replace("proof-signature", "other"),
+        frame.replace("dana.invalid", "different.invalid"), frame.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        frame.replace("sample-proof", "new"), frame.replace("channel\"", "group\""), frame.replace("fake-11", "new"),
+        frame.replace("\"itemId\":11", "\"itemId\":20"), frame.replace("display\"", "other\"")] {
+        assert bad != frame
+        let conflict = e.decode_event(r, bad)?
+        assert (try e.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert e.state == prior
+    }
+    validate_state(e.state)?
+}
+
+test "invalid chat link fields and oversized images leave adjacent text and file offers untouched" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let first = received_text(9, "first")
+    let offer = quoted_offer("rcvInvitation")
+    let address = shared_entry(10, shared_address(), SHARED_OWNER)
+    let group = shared_entry(11, shared_channel())
+    let invite = shared_entry(12, SHARED_INVITE)
+    let prior = e.state.clone()
+    for bad in [address.replace("connLink", "invLink"), address.replace("private-address", "a b"),
+        address.replace("business\":true", "business\":1"), address.replace("business\":true,", ""),
+        address.replace("Dana\"", "\""), address.replace("fullName", "nickname"), address.replace("peerType", "localAlias"),
+        address.replace("ownerId", "unknown"), address.replace("opaque-owner", ""), address.replace("opaque-binding", " "),
+        address.replace("opaque-signature", ""), address.replace("chatBinding", "chatId"), address.replace("ownerSig", "proofX"),
+        address.replace("demo-presentation", ""), address.replace("proof-header", ""), address.replace("dana.invalid", ""),
+        address.replace(PREVIEW, "data:image/png;base64,YQ=="), address.replace("chatLink", "preview"),
+        address.replace("fake-10", "fake-9"), address.replace(r#","itemSharedMsgId":"fake-10""#, ""),
+        address.replace("mentions\":{}", "mentions\":{},\"file\":{}"), address.replace("itemEdited\":false", "itemEdited\":true"),
+        address.replace("rcvMsgContent", "sndMsgContent"), live_entry(address, true),
+        address.replace("hasLink\":false", "hasLink\":false,\"itemForwarded\":{\"type\":\"unknown\"}"),
+        group.replace(PUBLIC_ID_A, "bad"), group.replace("groupLink\":\"private-room", "groupLink\":\"different"),
+        group.replace("groupProfile", "profile"), group.replace("allowEmbedding\":false", "allowEmbedding\":1"),
+        invite.replace("invLink", "connLink"), invite.replace("invitation", "unknown")] {
+        assert bad != address && bad != group && bad != invite
+        if (try e.decode_event(r, item_batch("$first,$offer,$bad"))) is .Ok(event) {
+            assert (try e.review_direct_chat_link(chat, event, 2, FILE_LIMIT)) is .Err(_)
+            assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        }
+        assert e.state == prior
+    }
+    let single = e.decode_event(r, item_batch(address))?
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.review_direct_chat_link(chat, single, 0, small)) is .Err(.LimitExceeded)
+    assert (try e.record_direct_messages(chat, single, small)) is .Err(.LimitExceeded)
+    assert e.state == prior
+    let exact = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() }
+    assert e.record_direct_messages(chat, single, exact)?.inserted == [10]
+}
+
+test "shared chat replies quote the rendered text of a preview without copying the preview" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = shared_entry(12, SHARED_INVITE)
+    let full = link_quote()
+    let reduced = full.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+    let bad = e.decode_event(r, item_batch(quoted_file_entry(entry, full)))?
+    assert (try e.record_direct_messages(chat, bad, FILE_LIMIT)) is .Err(.InvalidItem)
+    let event = e.decode_event(r, item_batch(quoted_file_entry(entry, reduced)))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [12]
+    let row = e.item(chat, 12)?
+    assert row.received_quote is .Some(q) && q.text == "look" && q.link_preview is .None
+    assert e.resolve_direct_quote(chat, 12)? == .Some(10) && e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "direct chat link review and recording require the current receiver user and contact" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let entry = shared_entry(10, SHARED_INVITE)
+    let frame = missing_card(item_batch(entry))
+    let event = e.decode_event(r, frame)?
+    assert (try e.review_direct_chat_link(other, event, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_direct_messages(other, event, FILE_LIMIT)) is .Err(.Unauthorized)
+    let prior = e.state.clone()
+    for bad in [frame.replace("agentUserId\":17", "agentUserId\":18"), frame.replace("connId\":11", "connId\":12"),
+        frame.replace("chatDeleted\":false", "chatDeleted\":true"), item_batch(entry)] {
+        assert bad != frame
+        if (try e.decode_event(r, bad)) is .Ok(invalid) {
+            assert (try e.review_direct_chat_link(chat, invalid, 0, FILE_LIMIT)) is .Err(_)
+            assert (try e.record_direct_messages(chat, invalid, FILE_LIMIT)) is .Err(_)
+        }
+        assert e.state == prior
+    }
+    let changed = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut changed, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try changed.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    e.end_receive(r)?
+    let fresh = e.begin_receive(chat.session)?
+    assert (try e.review_direct_chat_link(chat, event, 0, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    e.end_receive(fresh)?
+    validate_state(e.state)?
+}

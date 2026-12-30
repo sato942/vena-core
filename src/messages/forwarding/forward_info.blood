@@ -24,13 +24,75 @@ priv fn forward_anchor(engine: LocalEngine, chat: LocalChat, row: LocalItem, fil
     let prefix = "$scope/${chat.session.user_id}/${chat.target.command_arg()}/${row.item_id}/${row.created_at}/${row.item_ts}/$sent/"
     // Local maintenance can release an item ID. Transfer IDs remain
     // retired for this profile, even when a copy is only a caption.
-    // Direct edits can convert between text and a link. Both keep the
-    // same message identity. Check the observed body separately.
+    // Text and link edits keep the same message identity. Check the
+    // observed body separately.
     if row.content != .Some(.Text) && row.link_preview is .None {
         let .Some(id) = file_id else { return .None }
         return .Some(file_digest("vena/media/$id/$prefix$shared"))
     }
     .Some(file_digest("$prefix$shared"))
+}
+
+// After the last live mention is stripped the display stays fixed.
+priv fn group_link_copy_digest(copy: LocalItem) -> str {
+    let body = group_version_body(copy.text, copy.link_preview)
+    file_digest("$body/${std.json.encode(copy.forward_mentions)}/${std.json.encode(copy.forwarded)}")
+}
+
+priv fn group_link_anchor(identity: str, text: str, copy_digest: str) -> str {
+    file_digest("vena/group-link/$identity/${file_digest(text)}/$copy_digest")
+}
+
+priv fn retained_link_digest(copy: LocalItem, source: str) -> str {
+    file_digest("$source/${std.json.encode(copy.forwarded)}/${std.json.encode(copy.link_preview)}")
+}
+
+priv fn stripped_link_anchor(anchor: str, digest: str) -> str {
+    file_digest("vena/group-link/stripped/$anchor/$digest")
+}
+
+// Same-group copies may refresh a label on every hop. The first
+// reference and preview stay fixed. Each local group preview also
+// binds its own rendered text and member map in group_preview_identity.
+priv fn copied_group_link_anchor(identity: str, original: LocalItem, copy: LocalItem) -> str {
+    if original.forwarded is .Some(.Group { .. }) {
+        if original.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. }) &&
+            copy.forward_mentions is .Some(ForwardMentions { retained: .None, .. }) {
+            return stripped_link_anchor(identity, group_link_copy_digest(copy))
+        }
+        return identity.clone()
+    }
+    if copy.forward_mentions is .Some(proof) && proof.retained is .Some(_) {
+        return group_link_anchor(identity, original.text, retained_link_digest(copy, proof.source))
+    }
+    group_link_anchor(identity, original.text, group_link_copy_digest(copy))
+}
+
+priv fn matches_group_link_anchor(identity: str, body: str, digest: str, stripped: Option<str>, anchor: str) -> bool {
+    let first = group_link_anchor(identity, body, digest)
+    if stripped is .Some(display) {
+        // The copy left the group either immediately or after one or
+        // more same-group forwards.
+        return group_link_anchor(identity, body, display) == anchor || stripped_link_anchor(first, display) == anchor
+    }
+    first == anchor
+}
+
+priv fn check_group_link_anchor(stored: StoredChat, row: LocalItem, copy: LocalItem, identity: str) fails { LocalError } {
+    let .Some(anchor) = copy.forward_anchor else { fail .Unauthorized }
+    let stripped: Option<str> = .None
+    let digest = if copy.forward_mentions is .Some(proof) {
+        if proof.retained is .None { stripped = .Some(group_link_copy_digest(copy)) }
+        retained_link_digest(copy, proof.source)
+    } else { group_link_copy_digest(copy) }
+    if row.link_preview == copy.link_preview && matches_group_link_anchor(identity, row.text, digest, stripped, anchor) { return }
+    if edit_index(stored, row.item_id) is .Some(index) {
+        for prior in stored.edits[index].prior {
+            if !prior.display_only && prior.link_preview == copy.link_preview &&
+                matches_group_link_anchor(identity, prior.text, digest, stripped, anchor) { return }
+        }
+    }
+    fail .Unauthorized
 }
 
 priv struct ForwardRead {
@@ -65,10 +127,8 @@ priv fn review_forward_read(engine: LocalEngine, chat: LocalChat, id: i64, now_u
     if group is .Some(_) { let _ = group_author(engine, chat, row)? }
     let job: Option<FileTransfer> = .None
     let link = row.link_preview is .Some(_)
-    if link && group is .Some(_) {
-        if row.direction != .GroupSent || row.forwarded is .None { fail .Unsupported }
-        validate_group_preview(chat.target, row)?
-        check_group_copy_origin(engine, chat, row)?
+    if group is .Some(_) && row.group_preview_origin is .Some(_) {
+        check_group_forward_preview(engine, chat, row)?
     } else if row.content == .Some(.Text) || link {
         forward_source_ok(row, now_us)?
         let _ = version_count(row)?
@@ -113,25 +173,33 @@ pub fn LocalEngine.prepare_forward_info(engine: LocalEngine, destination: LocalC
             shared_fingerprint != group_shared_fingerprint(row.shared_msg_id) { fail .Unauthorized }
     }
     let file_id: Option<i64> = if original.job is .Some(file) { .Some(file.file_id) } else { .None }
-    if (row.direction is .DirectSent | .GroupSent) != sent ||
-        forward_anchor(engine, source, row, file_id)? != copy.item.reviewed.forward_anchor { fail .Unauthorized }
+    if (row.direction is .DirectSent | .GroupSent) != sent { fail .Unauthorized }
+    let .Some(identity) = forward_anchor(engine, source, row, file_id)? else { fail .Unauthorized }
+    let saved = copy.item.reviewed
+    let group_link = original.group is .Some(_) && copy.item.link_versions
+    if !group_link && saved.forward_anchor != .Some(identity.clone()) { fail .Unauthorized }
     let history: Option<ForwardHistory> = .None
     if copy.item.link_versions || original.item.link_versions {
-        let saved = copy.item.reviewed
-        if !(source.target is .Direct(_)) || !(destination.target is .Direct(_) | .Group(_)) ||
-            saved.public_post is .Some(_) { fail .Unsupported }
         let stored = engine.state.chats[locate_chat(engine, source)?]
-        if (saved.text != row.text || saved.link_preview != row.link_preview) &&
+        if saved.public_post is .Some(_) || row.public_post is .Some(_) { fail .Unsupported }
+        if !(destination.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+        if group_link {
+            check_group_link_anchor(stored, row, saved, identity)?
+        } else if (saved.text != row.text || saved.link_preview != row.link_preview) &&
             !earlier_edit_body(stored, row.item_id, saved.text, saved.link_preview) { fail .Unauthorized }
         history = .Some(forward_history(engine, source, destination))
-        if copy.group is .None { check_forward_contact(engine, copy.item)? }
-        check_forward_contact(engine, original.item)?
+        check_forward_link_read(engine, copy.item)?
+        check_forward_link_read(engine, original.item)?
     } else { check_forward_media_pair(engine, copy, original)? }
     PendingForwardInfo { copy, original, users: engine.prepare_user_read()?, history }
 }
 
-priv fn check_forward_contact(engine: LocalEngine, item: PendingItemInfo) fails { LocalError } {
+priv fn check_forward_link_read(engine: LocalEngine, item: PendingItemInfo) fails { LocalError } {
     let stored = engine.state.chats[locate_chat(engine, item.chat)?]
+    if item.chat.target is .Group(_) {
+        review_forward_links(stored, [item.reviewed.clone()])?
+        return
+    }
     if stored.metadata is .Some(data) {
         let .Direct(contact) = data.subject else { fail .Unauthorized }
         if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
@@ -140,9 +208,19 @@ priv fn check_forward_contact(engine: LocalEngine, item: PendingItemInfo) fails 
     if find_transfer(stored, item.reviewed.item_id) is .Some(_) { fail .InvalidItem }
 }
 
-priv fn check_group_copy_origin(engine: LocalEngine, chat: LocalChat, row: LocalItem) fails { LocalError } {
+priv fn check_group_forward_preview(engine: LocalEngine, chat: LocalChat, row: LocalItem) fails { LocalError } {
+    if row.deleted_at is .Some(_) || row.timer is .Some(_) { fail .InvalidItem }
+    validate_group_preview(chat.target, row)?
+    if edited_group_preview(row) {
+        match_group_edit_origin(engine, chat, row, .None)?
+        let stored = engine.state.chats[locate_chat(engine, chat)?]
+        let .Some(index) = edit_index(stored, row.item_id) else { fail .Unavailable }
+        if row.group_preview_origin != .Some(group_log_identity(row, stored.edits[index])?) { fail .StaleSession }
+        return
+    }
     let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
-    let origin = group_preview_identity(group_writer(engine, chat.session)?, chat.target, data, row, .None)?
+    let author: Option<str> = if receiving(row.direction) { group_author(engine, chat, row)? } else { .None }
+    let origin = group_preview_identity(group_writer(engine, chat.session)?, chat.target, data, row, author)?
     if row.group_preview_origin != .Some(origin) { fail .StaleSession }
 }
 
@@ -162,8 +240,8 @@ priv fn check_forward_info(engine: LocalEngine, pending: PendingForwardInfo, now
     check_forward_read(engine, pending.original, now_us)?
     if pending.history is .Some(old) {
         if old != forward_history(engine, pending.original.item.chat, pending.copy.item.chat) { fail .StaleSession }
-        if pending.copy.group is .None { check_forward_contact(engine, pending.copy.item)? }
-        check_forward_contact(engine, pending.original.item)?
+        check_forward_link_read(engine, pending.copy.item)?
+        check_forward_link_read(engine, pending.original.item)?
     }
 }
 

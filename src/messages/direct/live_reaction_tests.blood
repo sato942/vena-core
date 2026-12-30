@@ -1,0 +1,144 @@
+namespace vena_core
+
+priv fn two_peer_events(entry: str) -> Vec<str> {
+    [peer_reaction(entry, "❤", true, reaction_count("❤", false, 1)),
+        peer_reaction(entry, "😀", true, reaction_count("😀", false, 1))]
+}
+
+priv fn two_peer_counts(entry: str) -> str {
+    let first = reaction_count("❤", false, 1)
+    let second = reaction_count("😀", false, 1)
+    with_counts(entry, "$first,$second")
+}
+
+test "delayed reactions on a live incoming draft leave the read timer suspended through finalization" {
+    let e = LocalEngine.new()
+    let (chat, r) = live_receive_setup(mut e, true)?
+    let entry = live_timer(live_received("first", true))
+    let events = two_peer_events(entry)
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let raw = e.local_commands(r)?
+    let read = raw.prepare_received_reaction_batch(e, change, 0, events, "/_get item info @42 8")?
+    let version = version_entry(8, "first", "2026-01-01T00:00:00Z")
+    let detail = info_response(two_peer_counts(entry), version)
+    let prior = e.state.clone()
+    for bad in [entry.replace("itemLive\":true", "itemLive\":false"), entry.replace("itemLive", "unknown"),
+        entry.replace("first", "later"), entry.replace("rcvNew", "rcvRead"), entry.replace("ttl\":30", "ttl\":60")] {
+        assert bad != entry && (try e.prepare_received_reaction_batch(change, 0, two_peer_events(bad))) is .Err(_)
+        assert (try e.record_received_reaction_check(read, 0, info_response(two_peer_counts(bad), version))) is .Err(_)
+    }
+    assert e.state == prior
+    let .Success(.Updated(row)) = e.record_received_reaction_check(read, 1, detail)? else { fail LocalError.InvalidItem }
+    assert row.is_live() && row.unread && row.reaction_batch.len() == 2 && row.last_reaction_at is .None
+    assert e.next_direct_expiry(chat)? is .None && e.text_versions(chat, 8)?[0].stamp is .None
+    let again = e.review_received_reaction(r, chat, 8, 1)?
+    let old = e.prepare_received_reaction_batch(again, 1, events)?
+    let review = e.review_received_text(r, chat, 8, 1)?
+    let end = live_timer(live_received("first", false))
+    assert (try e.apply_received_edit(review, 1, live_response(end))) is .Err(_)
+    let .Updated(done) = e.apply_received_edit(review, 1, live_response(two_peer_counts(end)))? else { fail LocalError.InvalidItem }
+    assert done.live_text == .Some(.Finalized(0)) && done.reaction_batch == row.reaction_batch && done.unread
+    assert (try old.command_at(e, 1)) is .Err(.InvalidItem)
+    assert (try e.record_received_reaction_check(old, 1, detail)) is .Err(.InvalidItem)
+    assert e.next_direct_expiry(chat)? is .None && e.mark_read_at(chat, [8], 123)? == 1
+    assert e.next_direct_expiry(chat)? == .Some(30000123)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a live reaction requires the reviewed edit stamps and a later draft invalidates the pending read" {
+    let e = LocalEngine.new()
+    let chat = start_live_send(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let change = e.prepare_live_edit(chat, 8, "second", LIVE_NOW)?
+    let entry = live_sent("second", true)
+    assert e.apply_edit(change, live_response(entry))? is .Updated(_)
+    let old = version_entry(102, "first", "2026-01-01T00:00:00Z")
+    let latest = version_entry(103, "second", "2026-01-01T00:00:01Z")
+    let current = info_response(entry, "$latest,$old")
+    assert e.record_item_info(e.prepare_item_info(chat, 8)?, current)? is .Versions(_)
+    let history = e.text_versions(chat, 8)?
+    let heart = reaction_count("❤", false, 1)
+    let event = peer_reaction(entry, "❤", true, heart)
+    let review = e.review_received_reaction(r, chat, 8, LIVE_NOW)?
+    let read = e.prepare_received_reaction_check(review, LIVE_NOW, event)?
+    let detail = with_counts(current, heart)
+    for bad in [detail.replace("VersionId\":103", "VersionId\":105"), detail.replace("first", "earlier"),
+        detail.replace("itemLive\":true", "itemLive\":false"), detail.replace("second", "other")] {
+        assert bad != detail && (try e.record_received_reaction_check(read, LIVE_NOW, bad)) is .Err(_)
+    }
+    let copy = e.clone()
+    let later = copy.prepare_live_edit(chat, 8, "third", LIVE_NOW)?
+    assert copy.apply_edit(later, live_response(live_sent("third", true)))? is .Updated(_)
+    assert (try copy.record_received_reaction_check(read, LIVE_NOW, detail)) is .Err(.InvalidItem)
+    assert e.record_received_reaction_check(read, LIVE_NOW, detail)? is .Success(.Updated(row)) && row.is_live()
+    assert e.text_versions(chat, 8)? == history && e.item(chat, 8)?.last_reaction_at == .Some(1000000)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a live link binds its complete preview and invalidates local and paired reactions after identical replacement" {
+    let e = LocalEngine.new()
+    let chat = sent_live_link(mut e)?
+    let entry = live_link_entry(true, "Title", true)
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let mine = e.prepare_reaction(a, 8, .Heart, true)?
+    let review = e.review_received_reaction(r, chat, 8, LIVE_NOW)?
+    let pending = e.prepare_received_reaction_batch(review, LIVE_NOW, two_peer_events(entry))?
+    let current = info_response(two_peer_counts(entry), link_version(8, "Title"))
+    let copy = e.clone()
+    copy.delete_item(chat, 8)?
+    let access = file_access(chat)
+    let send = copy.prepare_live_link(access, sample_direct_link(), FILE_LIMIT)?
+    assert copy.apply_messages(access, send, item_batch(entry))? is .Accepted(_)
+    assert (try mine.command(copy, a)) is .Err(.StaleSession)
+    assert (try pending.command_at(copy, LIVE_NOW)) is .Err(.StaleSession)
+    for bad in [entry.replace("Title", "other"), entry.replace(PREVIEW, "other"), entry.replace("itemLive", "other")] {
+        assert bad != entry && (try e.prepare_received_reaction_batch(review, LIVE_NOW, two_peer_events(bad))) is .Err(_)
+        assert (try e.record_received_reaction_check(pending, LIVE_NOW, info_response(two_peer_counts(bad), link_version(8, "Title")))) is .Err(_)
+    }
+    let .Success(.Updated(row)) = e.record_received_reaction_check(pending, LIVE_NOW, current)? else { fail LocalError.InvalidItem }
+    assert row.is_live() && row.link_preview is .Some(_) && row.reaction_batch.len() == 2
+    let update = e.prepare_live_edit(chat, 8, "plain", LIVE_NOW)?
+    let plain = two_peer_counts(live_link_plain(true, "plain", true))
+    let .Updated(text) = e.apply_edit(update, live_response(plain))? else { fail LocalError.InvalidItem }
+    assert text.is_live() && text.text == "plain" && text.link_preview is .None && text.reaction_batch == row.reaction_batch
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "checked reactions on live media keep all four offers unaccepted through replay and finalization" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = received_live_media(kind, "caption", true)
+        let input = e.decode_event(r, item_batch(entry))?
+        assert e.record_direct_messages(chat, input, FILE_LIMIT)?.inserted == [id]
+        let job = e.file_transfer(chat, id)?
+        let review = e.review_received_reaction(r, chat, id, LIVE_NOW)?
+        let pending = e.prepare_received_reaction_batch(review, LIVE_NOW, two_peer_events(entry))?
+        let wrong_time = note_media_version(id, kind, "caption", "2026-01-01T00:00:00Z")
+        let version = wrong_time.replace("2026-01-01T00:00:00.000123Z", "1970-01-01T00:00:00.000123Z")
+        let current = info_response(two_peer_counts(entry), version)
+        assert (try e.record_received_reaction_check(pending, LIVE_NOW, info_response(two_peer_counts(entry), wrong_time))) is .Err(.InvalidItem)
+        for bad in [entry.replace("rcvInvitation", "rcvAccepted"), entry.replace("file-$id", "other"),
+            entry.replace("itemLive\":true", "itemLive\":false"), entry.replace("caption", "after")] {
+            assert bad != entry && (try e.prepare_received_reaction_batch(review, LIVE_NOW, two_peer_events(bad))) is .Err(_)
+            assert (try e.record_received_reaction_check(pending, LIVE_NOW, info_response(two_peer_counts(bad), version))) is .Err(_)
+        }
+        let .Success(.Updated(row)) = e.record_received_reaction_check(pending, LIVE_NOW, current)? else { fail LocalError.InvalidItem }
+        assert row.is_live() && row.unread && row.reaction_batch.len() == 2
+        let again = e.record_direct_messages(chat, input, FILE_LIMIT)?
+        assert again.replayed == [id] && again.offers.is_empty() && e.item(chat, id)? == row
+        let edit = e.review_received_caption(r, chat, id, LIVE_NOW)?
+        let response = live_response(two_peer_counts(received_live_media(kind, "later", false)))
+        let .Updated(done) = e.apply_received_edit(edit, LIVE_NOW, response)? else { fail LocalError.InvalidItem }
+        assert !done.is_live() && done.reaction_batch == row.reaction_batch && done.unread
+        assert e.file_transfer(chat, id)? == job && job.phase == .Offered
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

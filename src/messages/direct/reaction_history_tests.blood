@@ -1,0 +1,138 @@
+namespace vena_core
+
+priv fn saved_reaction_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = edit_fixture(mut e)?
+    let edit = e.prepare_edit(chat, 8, "after")?
+    let _ = e.apply_edit(edit, edit_response("after"))?
+    let info = e.prepare_item_info(chat, 8)?
+    let _ = e.record_item_info(info, edited_info())?
+    chat
+}
+
+test "a peer reaction on earlier sent text needs explicit history scope and preserves the current text and local choice" {
+    let e = LocalEngine.new()
+    let chat = saved_reaction_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let local = e.prepare_reaction(a, 8, .Heart, true)?
+    let mine = reaction_count("❤", true, 1)
+    let both = reaction_count("❤", true, 2)
+    let peer = reaction_count("❤", false, 1)
+    let current = editable_entry(text_entry(8, "after"), true)
+    assert e.apply_reaction(a, local, reaction_response(current, "❤", true, mine))? is .Applied { .. }
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let event = peer_reaction(old_entry(), "❤", true, peer)
+    let old: Vec<str> = [event.clone()]
+    assert (try e.apply_received_reaction(change, 0, event)) is .Err(_)
+    assert (try e.prepare_received_reaction_check(change, 0, event)) is .Err(_)
+    assert (try e.prepare_received_reaction_batch(change, 0, old)) is .Err(_)
+    let p = e.prepare_received_reaction_batch(change, 0, old, .SavedText)?
+    let raw = e.local_commands(r)?
+    let line = p.command_at(e, 0)?
+    assert line == "/_get item info @42 8"
+    let request = raw.prepare_received_reaction_batch(e, change, 0, old, line, .SavedText)?
+    assert (try raw.prepare_received_reaction_batch(e, change, 0, old, "/_get item info @43 8", .SavedText)) is .Err(_)
+    let history = e.text_versions(chat, 8)?
+    let original = e.state.clone()
+    let detail = with_counts(edited_info(), both)
+    for bad in [detail.replace("before", "invented"), detail.replace("after", "before"), detail.replace("sent-ref", "wrong"),
+        detail.replace("VersionId\":12", "VersionId\":13"), detail.replace("VersionId\":17", "VersionId\":18"),
+        detail.replace("00:00:01Z", "00:00:02Z"), detail.replace("VersionId\":12", "VersionId\":12,\"unknown\":1"),
+        detail.replace("fileXftpServers\":[]", "fileXftpServers\":[\"relay\"]"), with_counts(edited_info(), peer),
+        text_reaction_page(old_entry(), both)] {
+        assert bad != detail && (try e.record_received_reaction_check(request, 0, bad)) is .Err(_)
+    }
+    assert e.record_received_reaction_check(p, 0, with_counts(edited_info(), mine))? is .Success(.NotCurrent(_))
+    assert e.state == original
+    let .Success(.Updated(row)) = e.record_received_reaction_check(request, 0, detail)? else { fail LocalError.InvalidItem }
+    assert row.edit_revision == 1 && row.text == "after" && row.reaction_revision == 2 && row.reactions[0].total == 2
+    assert row.last_reaction_at == .Some(1000000) && e.text_versions(chat, 8)? == history
+    assert (try e.record_received_reaction_check(p, 0, detail)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a received message can reconcile reactions on two known revisions without rolling back text or read state" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let change = e.review_received_text(r, chat, 8, 0)?
+    assert e.apply_received_edit(change, 0, direct_update("second"))? is .Updated(_)
+    let second = e.review_received_text(r, chat, 8, 0)?
+    assert e.apply_received_edit(second, 0, direct_update("third"))? is .Updated(_)
+    let review = e.review_received_reaction(r, chat, 8, 0)?
+    let a = peer_reaction(received_text(8, "first"), "❤", true, reaction_count("❤", false, 1))
+    let b = peer_reaction(received_edited("second"), "😀", true, reaction_count("😀", false, 1))
+    let events: Vec<str> = [b.clone(), a.clone()]
+    assert (try e.prepare_received_reaction_batch(review, 0, events, .SavedText)) is .Err(.Unavailable)
+    let current = direct_sequence("third")
+    assert e.record_item_info(e.prepare_item_info(chat, 8)?, current)? is .Versions(_)
+    let history = e.text_versions(chat, 8)?
+    assert history.len() == 3 && history[0].stamp is .Some(_) && !history[1].display_only
+    let prior = e.state.clone()
+    for bad in [a.replace("first", "unknown"), a.replace("fake-8", "other"), a.replace("rcvNew", "rcvRead"),
+        a.replace("itemEdited\":false", "itemEdited\":true"), a.replace("contactId\":42", "contactId\":43"),
+        a.replace("itemText\":\"first", "itemText\":\"second"), b.replace("itemEdited\":true", "itemEdited\":false")] {
+        assert bad != a && (try e.prepare_received_reaction_batch(review, 0, [bad.clone()], .SavedText)) is .Err(_)
+    }
+    let conflict = peer_reaction(received_edited("second"), "❤", true, reaction_count("❤", false, 1))
+    assert (try e.prepare_received_reaction_batch(review, 0, [a, conflict], .SavedText)) is .Err(.InvalidItem)
+    let p = e.prepare_received_reaction_batch(review, 0, events, .SavedText)?
+    let result = two_peer_counts(current)
+    assert (try e.record_received_reaction_check(p, 0, result.replace("rcvNew", "rcvRead"))) is .Err(.InvalidItem)
+    assert e.state == prior
+    let .Success(.Updated(row)) = e.record_received_reaction_check(p, 0, result)? else { fail LocalError.InvalidItem }
+    assert row.text == "third" && row.unread && row.edit_revision == 2 && row.reaction_revision == 1
+    assert row.last_reaction_at is .None && row.reaction_batch.len() == 2 && history == e.text_versions(chat, 8)?
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "the saved text scope refuses repeated bodies, rendered projections and draft states" {
+    let e = LocalEngine.new()
+    let (chat, r) = direct_edit_setup(mut e)?
+    let change = e.review_received_text(r, chat, 8, 0)?
+    let check = e.prepare_received_edit_check(change, 0, direct_update("second"))?
+    assert e.record_received_edit_check(check, 0, direct_sequence("second"))? is .Success(.Updated(_))
+    let next = e.review_received_text(r, chat, 8, 0)?
+    let back = e.prepare_received_edit_check(next, 0, direct_update("first"))?
+    assert e.record_received_edit_check(back, 0, direct_sequence("first"))? is .Success(.Updated(_))
+    let review = e.review_received_reaction(r, chat, 8, 0)?
+    let events = two_peer_events(received_text(8, "first"))
+    assert (try e.prepare_received_reaction_batch(review, 0, events, .SavedText)) is .Err(.InvalidItem)
+    let clone = e.clone()
+    clone.state.chats[locate_chat(clone, chat)?].edits[0].prior[1].display_only = true
+    validate_state(clone.state)?
+    let prior = two_peer_events(received_edited("second"))
+    assert (try clone.prepare_received_reaction_batch(review, 0, prior, .SavedText)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    let live = LocalEngine.new()
+    let (target, lease) = live_receive_setup(mut live, false)?
+    let draft = live.review_received_reaction(lease, target, 8, 0)?
+    assert (try live.prepare_received_reaction_batch(draft, 0, events, .SavedText)) is .Err(.Unsupported)
+    live.end_receive(lease)?
+}
+
+test "a saved version review expires on an intervening edit, changed earlier stamp or replaced history" {
+    let e = LocalEngine.new()
+    let chat = saved_reaction_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let review = e.review_received_reaction(r, chat, 8, 0)?
+    let p = e.prepare_received_reaction_batch(review, 0, two_peer_events(old_entry()), .SavedText)?
+    let detail = two_peer_counts(edited_info())
+    let copy = e.clone()
+    let i = locate_chat(copy, chat)?
+    let .Some(stamp) = copy.state.chats[i].edits[0].prior[0].stamp else { fail LocalError.InvalidItem }
+    let other = stamp
+    other.version_id += 1
+    copy.state.chats[i].edits[0].prior[0].stamp = .Some(other)
+    validate_state(copy.state)?
+    assert (try p.command_at(copy, 0)) is .Err(.StaleSession)
+    assert (try copy.record_received_reaction_check(p, 0, detail.replace("VersionId\":12", "VersionId\":13"))) is .Err(.StaleSession)
+    let changed = e.clone()
+    let edit = changed.prepare_edit(chat, 8, "later")?
+    assert changed.apply_edit(edit, edit_response("later"))? is .Updated(_)
+    assert (try changed.record_received_reaction_check(p, 0, detail)) is .Err(.InvalidItem)
+    e.delete_item(chat, 8)?
+    assert (try p.command_at(e, 0)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}

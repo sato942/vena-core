@@ -1,0 +1,117 @@
+namespace vena_core
+
+test "direct chat links reopen with a quoted source and running timer without storing hidden tokens or proof bodies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-shared-chat-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = shared_batch()
+        let first = LocalStore.open(dir, 693, key, .Create)?
+        let (old, rows) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+            let lease = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = first.engine.decode_event(lease, frame)?
+            assert first.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10, 11, 12, 13, 8]
+            assert first.transaction { mut e => try e.mark_read_at(chat, [10], 38) }? == 1
+            let encoded = std.json.encode(first.engine.state)
+            for secret in [PREVIEW, "private-address", "private-invite", "private-room", "opaque-owner", "opaque-binding",
+                "opaque-signature", "demo-presentation", "proof-signature", "dana.invalid", "sample-proof", PUBLIC_ID_A] {
+                assert !encoded.contains(secret)
+            }
+            first.end_receive(lease)?
+            (event, first.engine.history(read_page(chat, .Last(10)))?.items)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 693, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let lease = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let saved = std.sys.Fs.read(path)?
+            assert (try second.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let event = second.engine.decode_event(lease, frame)?
+            let replay = second.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert replay.replayed == [10, 11, 12, 13, 8] && replay.inserted.is_empty() && replay.offers.is_empty()
+            assert second.engine.history(read_page(chat, .Last(10)))?.items == rows
+            assert second.engine.resolve_direct_quote(chat, 10)? == .Some(7)
+            assert second.engine.file_transfer(chat, 8)?.phase == .Offered && second.engine.next_direct_expiry(chat)? == .Some(30000038)
+            let conflict = second.engine.decode_event(lease, frame.replace("opaque-binding", "new"))?
+            assert (try second.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.AlreadyExists)
+            assert std.sys.Fs.read(path)? == saved
+            assert second.expire_direct(chat, 30000038)? == [10]
+            second.end_receive(lease)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 693, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let chat = text_chat(third.transaction { mut e => try startup(mut e) }?)
+            let lease = third.transaction { mut e => try e.begin_receive(chat.session) }?
+            let reused = third.engine.decode_event(lease, frame.replace("itemId\":10", "itemId\":14"))?
+            assert (try third.record_direct_messages(chat, reused, FILE_LIMIT)) is .Err(.AlreadyExists)
+            assert third.engine.item(chat, 11)?.chat_link is .Some(link) && link.matches_link("private-invite")
+            assert third.engine.next_direct_expiry(chat)? is .None
+            third.end_receive(lease)?
+        }
+        close_clean(move third)?
+    }
+}
+
+test "schema 31 migration preserves live rows and bare chat labels and rejects altered shared link identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-shared-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(694)
+        let chat = text_chat(client_fixture(mut e)?)
+        let bare = received_source()
+        bare.content = .Some(.Chat)
+        assert e.append(chat, bare)?
+        let active = e.prepare_live_text(chat, DirectText { text: "first" })?
+        assert e.apply_text(active, item_batch(live_sent("first", true)))? == .Accepted([8])
+        let old = e.state.clone()
+        old.version = 31
+        let legacy = before_chat_link(std.json.encode(old))
+        assert !legacy.contains("chat_link") && legacy.contains("live_text")
+        publish_snapshot(path, 694, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 694, key, .Existing)? == .MigrationRequired
+        assert bytes == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 694, key, .Migrate)?
+        let current = {
+            errdefer LocalStore.release(move store)
+            let next = text_chat(store.transaction { mut engine => try startup(mut engine) }?)
+            assert store.engine.item(next, 7)? == bare && store.engine.item(next, 8)?.is_live()
+            let lease = store.transaction { mut engine => try engine.begin_receive(next.session) }?
+            let entry = shared_entry(10, SHARED_CONTACT, SHARED_OWNER)
+            let event = store.engine.decode_event(lease, item_batch(entry))?
+            assert store.record_direct_messages(next, event, FILE_LIMIT)?.inserted == [10]
+            let row = store.engine.item(next, 10)?
+            assert (try validate_local_item(.Direct(43), row)) is .Err(.InvalidItem)
+            store.end_receive(lease)?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 694, key, .Existing)?
+        close_clean(move opened)?
+        for bad in [current.replace("chat_link", "missing"), current.replace("owner_digest", "unknown"),
+            current.replace("binding_digest\":", "extra\":false,\"binding_digest\":"),
+            current.replace(file_digest("private-address"), file_digest("changed")),
+            current.replace(file_digest("opaque-signature"), file_digest("changed")),
+            current.replace("Dana Lee", "Other"), current.replace("fake-10", "other"),
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":31"), std.json.encode(old)] {
+            assert bad != current
+            publish_snapshot(path, 694, key.expose_bytes(), bad)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 694, key, .Migrate)? == .InvalidStore
+            assert prior == std.sys.Fs.read(path)?
+        }
+    }
+}

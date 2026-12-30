@@ -39,12 +39,17 @@ priv fn validate_direct_link(row: LocalItem) fails { LocalError } {
     let .Some(preview) = row.link_preview else { return }
     if !(row.direction is .DirectSent | .DirectReceived) || row.content != .Some(.Link) || (!row.has_link && row.edit_revision == 0) ||
         row.user_mention || (!row.original_unseen && row.edit_revision >= MAX_HISTORY_COUNT) ||
-        (row.reaction_revision == 0 && !row.reactions.is_empty() && !row.original_unseen) ||
-        row.forward_media is .Some(_) || row.forward_mentions is .Some(_) { fail .InvalidItem }
+        row.forward_media is .Some(_) { fail .InvalidItem }
+    if row.reaction_revision == 0 && !row.original_unseen { initial_peer_counts(row)? }
+    // A group copy can retain proof of stripped references, never a live map.
+    if row.forward_mentions is .Some(proof) && (row.direction != .DirectSent || proof.retained is .Some(_) ||
+        (!(row.forwarded is .Some(.Group { .. })) && !remote_origin(row.forwarded))) { fail .InvalidItem }
     if row.direction == .DirectSent {
         if !row.viewed { fail .InvalidItem }
         if row.forwarded is .Some(_) {
-            if !(row.forwarded is .Some(.Contact { .. })) && !remote_origin(row.forwarded) { fail .InvalidItem }
+            if row.forwarded is .Some(.Group { shared_fingerprint, .. }) {
+                if (shared_fingerprint is .Some(_)) != (row.forward_anchor is .Some(_)) { fail .InvalidItem }
+            } else if !(row.forwarded is .Some(.Contact { .. })) && !remote_origin(row.forwarded) { fail .InvalidItem }
         } else if preview.content is .Some(.Unknown { .. }) { fail .InvalidItem }
     }
     if row.edit_revision == 0 && row.received_quote is .Some(quote) && quote.media is .Some(_) { fail .Unsupported }
@@ -152,11 +157,8 @@ priv fn read_link_preview(message: std.json.DocNode, limits: AttachmentLimits, a
 
 // Read from the original item, including when nested in a reaction.
 // Re-encoding HistoryItem.record can change an opaque number token.
-priv fn item_preview(node: std.json.DocNode, decoded: HistoryItem, limits: AttachmentLimits, copied: bool = false)
-    -> ReceivedLinkPreview fails { LocalError } {
-    let .Some(item) = node.get("chatItem") else { fail .InvalidItem }
-    let .Some(content) = item.get("content") else { fail .InvalidItem }
-    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+priv fn check_link_message(item: std.json.DocNode, content: std.json.DocNode, message: std.json.DocNode,
+    decoded: HistoryItem) fails { LocalError } {
     let .Some(meta) = item.get("meta") else { fail .InvalidItem }
     let .Some(dir) = item.get("chatDir") else { fail .InvalidItem }
     let incoming = decoded.direction == .DirectReceived
@@ -167,7 +169,15 @@ priv fn item_preview(node: std.json.DocNode, decoded: HistoryItem, limits: Attac
         let .Some(editable) = flag.as_bool() else { fail .InvalidItem }
         if incoming && editable { fail .InvalidItem }
     }
-    read_link_preview(message, limits, incoming || copied)?
+}
+
+priv fn item_preview(node: std.json.DocNode, decoded: HistoryItem, limits: AttachmentLimits, copied: bool = false)
+    -> ReceivedLinkPreview fails { LocalError } {
+    let .Some(item) = node.get("chatItem") else { fail .InvalidItem }
+    let .Some(content) = item.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    check_link_message(item, content, message, decoded)?
+    read_link_preview(message, limits, decoded.direction == .DirectReceived || copied)?
 }
 
 priv fn check_link_record(node: std.json.DocNode, item: HistoryItem, row: LocalItem, detached: bool = false)
@@ -180,17 +190,27 @@ priv fn check_link_record(node: std.json.DocNode, item: HistoryItem, row: LocalI
 
 // Read the original envelope once if needed. A message overlay for a
 // callback cannot replace the original link or its inline image.
-priv fn direct_link_previews(engine: LocalEngine, chat: LocalChat, event: ClientEvent, limits: Option<AttachmentLimits>)
-    -> Map<i64, ReceivedLinkPreview> fails { LocalError } {
+priv struct DirectLinks {
+    web: Map<i64, ReceivedLinkPreview>
+    shared: Map<i64, ReceivedChatLink>
+}
+
+priv fn direct_links(engine: LocalEngine, chat: LocalChat, event: ClientEvent, limits: Option<AttachmentLimits>)
+    -> DirectLinks fails { LocalError } {
     let found = false
+    let shared = false
     for entry in event.items {
-        if entry.message_type == .Some("link") {
+        if entry.message_type == .Some("link") || entry.message_type == .Some("chat") {
             if limits is .None { fail .Unsupported }
             found = true
+            if entry.message_type == .Some("chat") { shared = true }
         }
-        if entry.item.quoted_link is .Ok(.Some(_)) { found = true }
+        if entry.item.quoted_link is .Ok(.Some(link)) {
+            found = true
+            if link.kind is .Chat { .. } { shared = true }
+        }
     }
-    if !found { return Map.new() }
+    if !found { return DirectLinks { web: Map.new(), shared: Map.new() } }
     if event.targets != [chat.target] { fail .Unauthorized }
     let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
     check_size(0, allowed)?
@@ -201,9 +221,11 @@ priv fn direct_link_previews(engine: LocalEngine, chat: LocalChat, event: Client
     let doc = direct_document(event.envelope)?
     let result = scoped_result(doc.root(), event.owner.session, "newChatItems")?
     let .Some(user) = result.get("user") else { fail .InvalidProfile }
-    if user.len() > 2 { metadata_user(engine, chat.session, result)? }
+    if shared || user.len() > 2 { metadata_user(engine, chat.session, result)? }
     let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
-    batch_link_previews(engine, chat, list, event.items, allowed, .DirectReceived)?
+    let web = batch_link_previews(engine, chat, list, event.items, allowed, .DirectReceived)?
+    let links = if shared { incoming_chat_links(engine, chat, list, event.items, allowed)? } else { Map.new() }
+    DirectLinks { web, shared: links }
 }
 
 priv fn observe_link_contact(mut observed: Option<EditContact>, supplied: Option<EditContact>) fails { LocalError } {

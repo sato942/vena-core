@@ -23,7 +23,7 @@ pub linear enum CloseResult {
 }
 
 priv const SNAPSHOT_LIMIT: u64 = 16777216
-priv const LOCAL_SCHEMA: u64 = 28
+priv const LOCAL_SCHEMA: u64 = 34
 
 // The first schema predates pending agent work.
 @derive(std.Json)
@@ -60,7 +60,7 @@ priv fn validate_state(state: LocalState, source_schema: u64 = LOCAL_SCHEMA) fai
     if state.version != LOCAL_SCHEMA || state.users.len() > 32 || state.chats.len() > 512 { fail .InvalidStore }
     if state.active is .Some(id) {
         if !state.users.contains(id) { fail .InvalidStore }
-    } else if !state.users.is_empty() { fail .InvalidStore }
+    } else if state.users.len() != state.dormant.len() { fail .InvalidStore }
     for i in 0..state.users.len() {
         if state.users[i] < 0 { fail .InvalidStore }
         for j in 0..i {
@@ -68,7 +68,9 @@ priv fn validate_state(state: LocalState, source_schema: u64 = LOCAL_SCHEMA) fai
         }
     }
     validate_profiles(state)?
+    validate_user_change(state) catch { _ => fail .InvalidStore }
     validate_contact_decisions(state)?
+    validate_service_replies(state) catch { _ => fail .InvalidStore }
     validate_journal(state)?
     let member_owners: Map<str, bool> = Map.new()
     for i in 0..state.chats.len() {
@@ -131,11 +133,24 @@ priv fn validate_state(state: LocalState, source_schema: u64 = LOCAL_SCHEMA) fai
         for j in 0..chat.rows.len() {
             let row = chat.rows[j]
             validate_local_item(chat.target, row) catch { _ => fail .InvalidStore }
+            if row.chat_link is .Some(link) && (link.user_id != chat.user_id || source_schema < 32) { fail .InvalidStore }
+            if source_schema < 33 && row.chat_link is .Some(_) &&
+                (row.reaction_revision > 0 || !row.reactions.is_empty() || row.deleted_at is .Some(_)) { fail .InvalidStore }
+            if source_schema < 33 && row.link_preview is .Some(_) && !row.original_unseen &&
+                row.reaction_revision == 0 && !row.reactions.is_empty() { fail .InvalidStore }
+            if row.quote is .Some(q) && q.chat_link is .Some(card) &&
+                (card.user_id != chat.user_id || source_schema < 33) { fail .InvalidStore }
+            if row.received_quote is .Some(q) && q.chat_link is .Some(card) &&
+                (card.user_id != chat.user_id || source_schema < 33) { fail .InvalidStore }
             if row.original_unseen && legacy { fail .InvalidStore }
             if row.original_unseen && row.shared_msg_id is .Some(id) && retired.contains(file_digest(id)) {
                 fail .InvalidStore
             }
             if source_schema < 26 && row.original_unseen && group_caption_item(row) { fail .InvalidStore }
+            // A direct copy can outlive removal of every group row. Before
+            // schema 28 no group preview could have supplied that copy.
+            if source_schema < 28 && row.link_preview is .Some(_) &&
+                (row.forwarded is .Some(.Group { .. }) || row.forward_mentions is .Some(_)) { fail .InvalidStore }
             if row.group_preview_origin is .Some(_) {
                 if source_schema < 28 { fail .InvalidStore }
                 // Edited previews were checked with their full
@@ -208,6 +223,8 @@ priv fn projection_layout(expected: std.json.Value, actual: std.json.Value, sche
 // The decoder supplies defaults for omitted fields and ignores unknown ones.
 // A migration must never invent an empty queue or discard newer work.
 priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { LocalError } {
+    check_service_layout(root, schema)?
+    check_user_change_layout(root, schema)?
     check_decision_layout(root, schema)?
     let .Some(users) = root.get("users") else { fail .InvalidStore }
     let .Some(chats) = root.get("chats") else { fail .InvalidStore }
@@ -263,6 +280,12 @@ priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { Local
                     if !entries.is_array() || entries.len() > MAX_GROUP_MEMBERS { fail .InvalidStore }
                 }
                 let decoded = std.json.decode<StoredRoster>(data.to_value().encode()) catch { _ => fail .InvalidStore }
+                if schema < 34 {
+                    for entry in decoded.member_chats {
+                        if entry.phase is .Checking { .. } | .Unprepared { fail .InvalidStore }
+                        if entry.direct is .Some(link) && link.connection_id is .None { fail .InvalidStore }
+                    }
+                }
                 let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
                 let added: Vec<str> = if schema < 10 { ["versions", "sent", "host"] } else { [] }
                 if schema < 12 { added.push("links") }
@@ -319,6 +342,27 @@ priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { Local
             if (row.get("caption_media") is .Some(_)) != (schema >= 26) { fail .InvalidStore }
             if (row.get("direct_caption_origin") is .Some(_)) != (schema >= 27) { fail .InvalidStore }
             if (row.get("group_preview_origin") is .Some(_)) != (schema >= 28) { fail .InvalidStore }
+            if (row.get("live_text") is .Some(_)) != (schema >= 31) { fail .InvalidStore }
+            if (row.get("chat_link") is .Some(_)) != (schema >= 32) { fail .InvalidStore }
+            if (row.get("reaction_batch") is .Some(_)) != (schema >= 34) { fail .InvalidStore }
+            if row.get("reaction_batch") is .Some(batch) {
+                if !batch.is_array() || batch.len() > 6 { fail .InvalidStore }
+                let changes = batch.elems()
+                while changes.next(batch) is .Some(change) {
+                    if !change.is_object() || change.len() != 3 || change.get("reaction") is .None ||
+                        change.get("add") is .None || change.get("sent_at") is .None { fail .InvalidStore }
+                }
+            }
+            if row.get("chat_link") is .Some(link) && !link.is_null() {
+                let decoded = std.json.decode<ReceivedChatLink>(link.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                if !same_fields(expected.to_value(), link.to_value()) { fail .InvalidStore }
+            }
+            if row.get("live_text") is .Some(phase) && !phase.is_null() {
+                let decoded = std.json.decode<LiveText>(phase.to_value().encode()) catch { _ => fail .InvalidStore }
+                let expected = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+                if !same_fields(expected.to_value(), phase.to_value()) { fail .InvalidStore }
+            }
             if row.get("caption_media") is .Some(media) && !media.is_null() {
                 if !media.is_object() || media.len() != 3 || media.get("kind") is .None ||
                     media.get("duration") is .None || media.get("preview_hash") is .None { fail .InvalidStore }

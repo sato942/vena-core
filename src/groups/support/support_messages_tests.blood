@@ -1,0 +1,191 @@
+namespace vena_core
+
+priv fn support_inbound(scope: str, author: str, id: i64, body: str) -> str {
+    linked_media(support_entry(scope, id, body), id)
+        .replace("\"itemStatus\":", "\"showGroupAsSender\":false,\"itemStatus\":")
+        .replace(r#""type":"groupSnd""#, "\"type\":\"groupRcv\",\"groupMember\":$author")
+        .replace("sndNew", "rcvNew").replace("sndMsgContent", "rcvMsgContent")
+}
+
+priv fn support_offer(scope: str, author: str) -> str {
+    linked_media(inbound_media("rcvInvitation"), 8).replace(DIRECT, scope)
+        .replace("\"itemStatus\":", "\"showGroupAsSender\":false,\"itemStatus\":")
+        .replace(r#""type":"directRcv""#, "\"type\":\"groupRcv\",\"groupMember\":$author")
+}
+
+priv fn private_frame(info: str, member: str) -> str {
+    let scope = support_info(info, .Some(member.clone()))
+    support_batch("${support_inbound(scope, member, 7, "private")},${support_offer(scope, member)}")
+}
+
+test "support accepts text and an invitation together and preserves reads and file state on replay" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let _ = e.append(roster_room(s), local_row(7, .GroupReceived(17), true))?
+    let r = e.begin_receive(s)?
+    let frame = private_frame(info, row)
+    let event = e.decode_event(r, frame)?
+    let prior = e.state.clone()
+    let damaged = e.decode_event(r, frame.replace("demo.bin", "../demo.bin"))?
+    assert (try e.record_support_messages(chat, damaged, FILE_LIMIT)) is .Err(_)
+    assert (try e.record_support_messages(chat, event, AttachmentLimits { max_bytes: 32 })) is .Err(.LimitExceeded)
+    assert (try e.record_file_offer(event, 1, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.record_support_messages(own_thread(s), event, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_group_messages(roster_room(s), event, FILE_LIMIT)) is .Err(_)
+    assert prior == e.state
+    let saved = e.record_support_messages(chat, event, FILE_LIMIT)?
+    assert saved.inserted == [7, 8] && saved.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.item(chat, 7)?.text == "private"
+    assert e.mark_read(chat, [7, 8])? == 2
+    let replay = e.record_support_messages(chat, event, FILE_LIMIT)?
+    assert replay.replayed == [7, 8] && replay.offers.is_empty() && replay.inserted.is_empty()
+    assert e.item(chat, 7)?.viewed && e.item(chat, 8)?.viewed
+    assert e.item(roster_room(s), 7)?.text == "item 7" && e.item(roster_room(s), 7)?.unread
+    assert e.history(read_page(own_thread(s), .Last(2)))?.items.is_empty()
+    assert e.support_summary(chat)? is .Some(_)
+    validate_state(e.state)?
+}
+
+test "support separates moderator replies from unrelated senders and refuses mixed targets and duplicate identities" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let member = roster_row(17)
+    let other = roster_row(18)
+    let admin = support_mod(21, "admin", 15)
+    let s = support_setup(mut e, info, "$member,$other,$admin")?
+    let r = e.begin_receive(s)?
+    let own = own_thread(s)
+    let chat = private_thread(s)
+    let scope = support_info(info, .Some(member.clone()))
+    let first = support_inbound(scope, member, 7, "question")
+    let reply = support_inbound(scope, admin, 9, "answer")
+    let mine = support_inbound(support_info(info, .None), admin, 7, "mine")
+    let wrong = support_offer(scope, other)
+    let before = e.state.clone()
+    for bad in ["$first,$mine", "$first,$first", "$first,$wrong", "$first,${reply.replace("demo-token-21", "wrong")}",
+        "$first,${support_inbound(scope, member, 9, "duplicate").replace("file-9", "file-7")}"] {
+        let event = e.decode_event(r, support_batch(bad))?
+        assert (try e.record_support_messages(chat, event, FILE_LIMIT)) is .Err(_)
+    }
+    let bad_offer = e.decode_event(r, support_batch(wrong))?
+    assert (try e.record_file_offer(bad_offer, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    let wrong_own = e.decode_event(r, support_batch(support_inbound(support_info(info, .None), other, 8, "other")))?
+    assert (try e.record_support_messages(own, wrong_own, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert before == e.state
+    let event = e.decode_event(r, support_batch("$first,$reply"))?
+    assert e.record_support_messages(chat, event, FILE_LIMIT)?.inserted == [7, 9]
+    let private_event = e.decode_event(r, support_batch(mine))?
+    assert e.record_support_messages(own, private_event, FILE_LIMIT)?.inserted == [7]
+    assert e.item(own, 7)?.text == "mine" && e.item(chat, 7)?.text == "question"
+    let offer = e.decode_event(r, support_batch(support_offer(scope, member)))?
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Replay(_)
+}
+
+test "support batches expire on demotion, membership refresh, history removal and receiver replacement" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let member = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, member)?
+    let chat = private_thread(s)
+    let r = e.begin_receive(s)?
+    let frame = private_frame(info, member)
+    let pending = e.decode_event(r, frame)?
+    let _ = refresh_support(mut e, s, info.replace("moderator", "member"), member)?
+    assert (try e.record_support_messages(chat, pending, FILE_LIMIT)) is .Err(_)
+    let _ = refresh_support(mut e, s, info, member)?
+    assert (try e.record_support_messages(chat, pending, FILE_LIMIT)) is .Err(.StaleSession)
+    let fresh = e.decode_event(r, frame)?
+    let read = e.prepare_support_change(chat, .MarkRead)?
+    assert e.record_support_messages(chat, fresh, FILE_LIMIT)?.inserted == [7, 8]
+    assert (try read.command(e)) is .Err(.StaleSession)
+    e.delete_item(chat, 7)?
+    assert (try e.record_support_messages(chat, fresh, FILE_LIMIT)) is .Err(.StaleSession)
+    assert (try e.item(chat, 7)) is .Err(.UnknownItem)
+    let next = e.decode_event(r, frame)?
+    e.end_receive(r)?
+    let _ = e.begin_receive(s)?
+    assert (try e.record_support_messages(chat, next, FILE_LIMIT)) is .Err(.InvalidReceiver)
+}
+
+test "temporarily unavailable support scopes reject buffered arrivals even after access returns" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let member = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, member)?
+    let chat = private_thread(s)
+    let r = e.begin_receive(s)?
+    let frame = private_frame(info, member)
+    for target in [chat, roster_room(s)] {
+        let before = e.decode_event(r, frame)?
+        let read = e.prepare_support_change(chat, .MarkRead)?
+        e.set_available(target, false)?
+        assert (try e.record_support_messages(chat, before, FILE_LIMIT)) is .Err(.Unavailable)
+        e.set_available(target, true)?
+        if target != chat {
+            assert (try e.decode_event(r, frame)) is .Err(.WrongTarget)
+            let _ = refresh_support(mut e, s, info, member)?
+        }
+        assert (try e.record_support_messages(chat, before, FILE_LIMIT)) is .Err(.StaleSession)
+        assert (try read.command(e)) is .Err(.StaleSession)
+    }
+    assert (try e.decode_event(r, frame.replace("invitee", "host"))) is .Err(.WrongTarget)
+    let fresh = e.decode_event(r, frame)?
+    assert e.record_support_messages(chat, fresh, FILE_LIMIT)?.inserted == [7, 8]
+}
+
+test "support pending approval limits replies to the selected member while pending review allows moderators" {
+    let info = support_case()?
+    let admin = support_mod(21, "admin", 15)
+    for status in ["pending_approval", "pending_review"] {
+        let e = LocalEngine.new()
+        let member = roster_row(17).replace("connected", status)
+        let s = support_setup(mut e, info, "$member,$admin")?
+        let r = e.begin_receive(s)?
+        let chat = private_thread(s)
+        let scope = support_info(info, .Some(member.clone()))
+        let first = e.decode_event(r, support_batch(support_inbound(scope, member, 1, "question")))?
+        let second = e.decode_event(r, support_batch(support_inbound(scope, admin, 2, "answer")))?
+        assert e.record_support_messages(chat, first, FILE_LIMIT)?.inserted == [1]
+        if status == "pending_approval" {
+            assert (try e.record_support_messages(chat, second, FILE_LIMIT)) is .Err(.Unauthorized)
+        } else { assert e.record_support_messages(chat, second, FILE_LIMIT)?.inserted == [2] }
+    }
+}
+
+test "support whole thread reads and deletion cover several pages and detect a changed last row" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let member = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, member)?
+    let chat = private_thread(s)
+    let text = "0123456789abcdef"
+    for _ in 0..6 { text = "$text$text" }
+    let rows: Vec<LocalItem> = []
+    for id in 1i64..=2001 {
+        let row = local_row(id, .GroupReceived(17), true)
+        row.text = text.clone()
+        rows.push(move row)
+    }
+    let index = locate_chat(e, chat)?
+    let _ = insert_rows(mut e.state.chats[index], move rows)?
+    let request = e.prepare_support_change(chat, .MarkRead)?
+    assert e.mark_read(chat, [2001])? == 1
+    assert (try request.command(e)) is .Err(.StaleSession)
+    let read = e.prepare_support_change(chat, .MarkRead)?
+    let after = support_reduced(info)
+    let result = support_reply("memberSupportChatRead", after, read_summary(member))
+    let .Success(report) = e.apply_support_change(read, result)? else { fail LocalError.InvalidItem }
+    assert report.changed_rows == 2000
+    let _ = refresh_support(mut e, s, after, read_summary(member))?
+    assert !e.item(chat, 1)?.unread && e.item(chat, 2001)?.viewed
+    let delete = e.prepare_support_change(chat, .Delete)?
+    let removed = support_reply("memberSupportChatDeleted", after, roster_row(17))
+    let .Success(done) = e.apply_support_change(delete, removed)? else { fail LocalError.InvalidItem }
+    assert done.changed_rows == 2001
+    let _ = refresh_support(mut e, s, after, roster_row(17))?
+    assert e.history(read_page(chat, .Last(1)))?.items.is_empty()
+}

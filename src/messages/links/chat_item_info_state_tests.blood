@@ -1,0 +1,139 @@
+namespace vena_core
+
+test "card info compares the exact reviewed choices and cannot silently refresh or clear them" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let access = ReactionAccess { chat, enabled: true }
+    let prior = e.prepare_item_info(chat, 10)?
+    let entry = address_entry()
+    let version = observed_card_version(shared_address(), SHARED_OWNER)
+    let mine = reaction_count("❤", true, 1)
+    let theirs = reaction_count("✅", false, 1)
+    let result = info_response(with_counts(entry, mine), version)
+    assert (try e.decode_item_info(prior, result)) is .Err(.InvalidItem)
+    let p = e.prepare_reaction(access, 10, .Heart, true)?
+    assert e.apply_reaction(access, p, reaction_response(entry, "❤", true, mine))? is .Applied { .. }
+    assert (try e.decode_item_info(prior, address_details())) is .Err(.InvalidItem)
+    let fresh = e.prepare_item_info(chat, 10)?
+    assert (try e.record_item_info(fresh, address_details())) is .Err(.InvalidItem)
+    assert e.decode_item_info(fresh, result)? is .Versions(_)
+    let change = e.review_received_reaction(r, chat, 10, 0)?
+    let event = peer_reaction(entry, "✅", true, "$mine,$theirs")
+    assert e.apply_received_reaction(change, 0, event)? is .Applied { .. }
+    assert (try fresh.command(e)) is .Err(.InvalidItem)
+    let current = e.prepare_item_info(chat, 10)?
+    let before = e.state.clone()
+    for bad in ["", mine.clone(), theirs.clone(), "$mine,$mine", reaction_count("❤", true, 2)] {
+        assert (try e.record_item_info(current, info_response(with_counts(entry, bad), version))) is .Err(_)
+    }
+    assert e.record_item_info(current, info_response(with_counts(entry, "$theirs,$mine"), version))? is .Versions(_)
+    assert e.state == before
+    assert e.mark_read_at(chat, [10], 42)? == 1
+    assert (try current.command(e)) is .Err(.InvalidItem)
+    let read = e.prepare_item_info(chat, 10)?
+    let unread = info_response(with_counts(entry, "$mine,$theirs"), version)
+    assert (try e.decode_item_info(read, unread)) is .Err(.InvalidItem)
+    assert e.decode_item_info(read, unread.replace("rcvNew", "rcvRead"))? is .Versions(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "card item details require the original quoted fields and a prior retirement for a missing joined ID" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let source = received_text(7, "source")
+    let q = SOURCE_QUOTE.replace("original", "fake-7").replace("1970-01-01T01:00:01.234567+01:00", "2026-01-01T00:00:00Z")
+    let entry = quoted_file_entry(address_entry(), q)
+    let version = observed_card_version(shared_address(), SHARED_OWNER)
+    let reply = info_response(entry, version)
+    let detached = reply.replace(r#""itemId":7,"#, "")
+    let event = e.decode_event(r, item_batch("$source,$entry"))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [7, 10]
+    let p = e.prepare_item_info(chat, 10)?
+    assert e.decode_item_info(p, reply)? is .Versions(_)
+    assert (try e.decode_item_info(p, detached)) is .Err(.InvalidItem)
+    let row = e.item(chat, 10)?
+    let remove = e.prepare_delete(chat, [7], .Internal, 0)?
+    assert e.apply_delete(remove, deletion_response(remove_entry(source)))? == .Applied([.Removed(7)])
+    assert (try e.decode_item_info(p, detached)) is .Err(_)
+    let review = e.prepare_item_info(chat, 10)?
+    assert e.decode_item_info(review, detached)? is .Versions(_)
+    assert e.item(chat, 10)? == row && e.resolve_direct_quote(chat, 10)? is .None
+    for bad in [detached.replace("source", "other"), detached.replace("fake-7", "other"),
+        detached.replace("sentAt\":", "missing\":"), detached.replace("quotedItem\":", "missing\":"),
+        reply.replace("itemId\":7", "itemId\":8"), reply.replace("sentAt\":", "extra\":0,\"sentAt\":"),
+        info_response(address_entry(), version)] {
+        assert (try e.decode_item_info(review, bad)) is .Err(_)
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "card item reads reject lost scope and an identical replacement after maintenance" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_item_info(chat, 10)?
+    e.delete_item(chat, 10)?
+    record_quoted_source(mut e, chat, r, shared_address(), SHARED_OWNER)?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_item_info(p, address_details())) is .Err(.StaleSession)
+    let before = e.prepare_item_info(chat, 10)?
+    let peer = metadata_direct(30, "")
+    record_initial(mut e, chat, direct_info_frame(peer))?
+    assert (try e.decode_item_info(before, address_details())) is .Err(.StaleSession)
+    let raw = e.local_commands(r)?.prepare_item_info(e, chat, "/_get item info @42 10")?
+    let full = address_details().replace(r#"{"contactId":42}"#, peer)
+    assert (try e.decode_item_info(raw, full.replace("connId\":11", "connId\":12"))) is .Err(.StaleSession)
+    assert e.decode_item_info(raw, full)? is .Versions(_)
+    let mark = e.prepare_delete(chat, [10], .InternalMark, 0)?
+    assert e.apply_delete(mark, deletion_response(card_mark(address_entry())))? is .Applied(_)
+    assert (try raw.command(e)) is .Err(.InvalidItem)
+    assert (try e.prepare_item_info(chat, 10)) is .Err(.InvalidItem)
+    let legacy = received_source()
+    legacy.content = .Some(.Chat)
+    assert e.append(chat, legacy)?
+    assert (try e.prepare_item_info(chat, 7)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "the item and fallback must carry the same optional formatting" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let p = e.prepare_item_info(chat, 10)?
+    let fields = r#""formattedText":[{"text":"display"}],"markdownBlocks":[{"type":"paragraph","content":{"from":0,"to":1}}],"#
+    let entry = address_entry().replace("\"mentions\":", "$fields\"mentions\":")
+    let version = observed_card_version(shared_address(), SHARED_OWNER)
+    let same = version.replace("\"itemVersionTs\":", "$fields\"itemVersionTs\":")
+    assert e.decode_item_info(p, info_response(entry, same))? is .Versions(_)
+    let both = info_response(entry, same)
+    for bad in [both.replace("to\":1", "to\":2"), both.replace("paragraph", "new"),
+        both.replace("formattedText\":[{", "formattedText\":[{\"format\":{\"type\":\"bold\"},")] {
+        assert bad != both && (try e.decode_item_info(p, bad)) is .Err(.InvalidItem)
+    }
+    for bad in [info_response(address_entry(), same), info_response(entry, version),
+        info_response(entry, same.replace("paragraph", "quote")), info_response(entry, same.replace("to\":1", "to\":2")),
+        info_response(entry, same.replace("text\":\"display\"}]", "text\":\"other\"}]"))] {
+        assert bad != info_response(entry, same)
+        assert (try e.decode_item_info(p, bad)) is .Err(.InvalidItem)
+    }
+}
+
+test "optional card metadata is checked without upgrading owner evidence" {
+    let e = LocalEngine.new()
+    let chat = chat_quote_setup(mut e)?
+    let p = e.prepare_item_info(chat, 10)?
+    let fields = r#""sentViaProxy":false,"updatedAt":"2026-01-01T00:00:04Z","msgVerified":{"type":"signed","sigStatus":"verified"},"#
+    let reply = address_details().replace("\"itemTs\":", "$fields\"itemTs\":")
+    let saved = e.state.clone()
+    assert e.record_item_info(p, reply)? is .Versions(_)
+    for bad in [reply.replace("sentViaProxy\":false", "sentViaProxy\":1"), reply.replace("00:00:04Z", "00:00:04"),
+        reply.replace("verified", "other"), reply.replace("msgVerified", "extra"), reply.replace("signed", "sigMissing"),
+        reply.replace("updatedAt\":", "showGroupAsSender\":true,\"updatedAt\":")] {
+        assert bad != reply && (try e.record_item_info(p, bad)) is .Err(_)
+    }
+    assert e.state == saved
+}

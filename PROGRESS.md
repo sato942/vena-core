@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**51% overall · 42 of 83 milestones verified** · 30 December 2026
+**59% overall · 49 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [forwarding rich links from ordinary groups into direct chats](#5-direct-conversations).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [reconciling group invitations with missing replies](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -22,7 +22,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Format all [25 target and pagination combinations](src/engine/history_tests.blood), including filter and search placement.
 - [x] Decode [empty and populated pages](docs/compatibility.md#offline-history) with exact IDs, statistics and optional navigation.
 - [x] Reject [stale sessions, wrong scope, conflicting records and malformed replies](src/engine/history_tests.blood).
-- [ ] Validate the remaining nested history records against the [pinned types](docs/sdk-7.1.3/records.md).
+- [ ] Validate the remaining nested history records against the [pinned types](docs/sdk-7.1.3/records.md). [Status, formatting and block ranges](docs/independent.md#item-status-and-formatting) have offline coverage.
 - [ ] Compare pages, errors and helper results with an isolated official controller.
 
 ## 2. Blood dependencies
@@ -38,15 +38,15 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 3. Local engine and recovery
 
-**63% · 5/8** · [Scope](PLAN.md#3-local-engine-and-recovery) · [State and storage](docs/local-engine.md)
+**88% · 7/8** · [Scope](PLAN.md#3-local-engine-and-recovery) · [State and storage](docs/local-engine.md)
 
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-28) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-34) and reject damaged or incorrectly scoped stores.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
-- [ ] Reconcile uncertain user changes after restart, including a remaining roster of hidden users.
-- [ ] Demonstrate shutdown with active workers and outstanding writes.
+- [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
+- [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).
 - [ ] Verify recovery after real power loss and protection against restoring an older snapshot.
 
 ## 4. Relay and agent
@@ -63,7 +63,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 5. Direct conversations
 
-**64% · 7/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
+**73% · 8/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
 - [x] Prepare [connections](docs/independent.md#connection-plans) and reconcile supplied [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
@@ -72,38 +72,38 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Apply scoped [deletion](docs/independent.md#direct-deletion), [reactions](docs/independent.md#direct-reactions) and [timed expiry](docs/independent.md#running-direct-expiry).
 - [x] Create, edit, forward and remove [local notes](docs/independent.md#local-notes).
 - [x] Forward rich links [between direct chats](docs/independent.md#forwarding-direct-links) and [into ordinary groups](docs/independent.md#forwarding-direct-links-into-ordinary-groups).
-- [ ] Forward rich links from ordinary groups into direct chats with author, mention, replay and recovery checks.
-- [ ] Handle remaining rich content, live edits and out-of-order reconciliation in the [independent queue](PLAN.md#remaining-work-independent-of-stage-4).
+- [x] Forward rich links [from ordinary groups into direct chats and ordinary groups](docs/independent.md#forwarding-rich-links-from-ordinary-groups) with author, mention, [replay and recovery checks](src/messages/forwarding/group_source_link_store_tests.blood).
+- [ ] Extend [live direct text](docs/independent.md#live-direct-text), [links](docs/independent.md#live-direct-links), [captions](docs/independent.md#live-direct-attachment-captions), [sent](docs/independent.md#sending-a-prepared-share) and [received chat links](docs/independent.md#received-direct-chat-links), [rendered](docs/independent.md#rendered-chat-link-quotes) and [full quotes](docs/independent.md#full-chat-link-quotes), [card reactions](src/messages/links/chat_reaction_tests.blood), [deletion](docs/independent.md#deleting-direct-chat-cards), [item details](docs/independent.md#direct-chat-card-details), [delayed reaction checks](docs/independent.md#checking-delayed-direct-reactions), [multiple peer choices](docs/independent.md#checking-several-delayed-reactions), [reactions while composing](docs/independent.md#reactions-while-composing), [reactions on earlier text](docs/independent.md#reactions-on-earlier-text), [earlier previews, captions and drafts](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts), [forwarded copies](docs/independent.md#reactions-on-forwarded-copies), [reactions on arrival](docs/independent.md#reactions-on-arrival) and [recovery of missing messages](docs/independent.md#recovering-messages-from-peer-reactions) to cover the remaining rich content, live edits and out-of-order reconciliation in the [independent queue](PLAN.md#remaining-work-independent-of-stage-4).
 - [ ] Exchange invitations and messages with an official peer, with each side acting as inviter.
 - [ ] Confirm exactly one recipient history item after offline delivery, reconnect and interruption during a send.
 
 ## 6. Client and bot behavior
 
-**44% · 4/9** · [Scope](PLAN.md#6-client-and-bot-behavior) · [Client contract](docs/sdk-7.1.3/client.md)
+**56% · 5/9** · [Scope](PLAN.md#6-client-and-bot-behavior) · [Client contract](docs/sdk-7.1.3/client.md)
 
 - [x] Route supplied events across the [54 SDK event tags](docs/independent.md#receive-a-supplied-event).
 - [x] Apply [message filters](src/client/client_pattern_tests.blood) and preserve original events through [middleware](src/client/client_middleware_tests.blood).
 - [x] Exercise ordered [waiters](src/client/client_dispatch_tests.blood), [bounded subscriptions](src/client/client_subscriptions_tests.blood) and [shutdown](src/client/client_shutdown_tests.blood).
 - [x] Prepare [bot profiles](src/client/bot_profile_tests.blood) and track [service responses](src/client/client_services_tests.blood) with supplied outcomes.
-- [ ] Complete profile, address, sharing, welcome and domain operations for the pinned SDK.
-- [ ] Validate remaining nested event payloads and compare complex filter behavior with the reference.
-- [ ] Demonstrate a cancellable asynchronous receive loop and iterator under backpressure, timeouts and source failures.
-- [ ] Reconcile uncertain service submissions after restart and confirm actual receipt independently.
+- [ ] Complete profile, [address](docs/independent.md#address-auto-replies), [sharing](docs/independent.md#preparing-direct-chat-shares), [welcome](docs/independent.md#welcome-chat-cards) and [domain](docs/independent.md#contact-domain-claims) operations for the pinned SDK.
+- [ ] Validate remaining [nested event payloads](docs/independent.md#system-events-and-error-details) and compare [complex filter behavior](docs/independent.md#message-pattern-search) with the reference.
+- [x] Demonstrate a [cancellable asynchronous receive loop and iterator](src/client/client_stream_task_tests.blood) under [backpressure, timeouts and source failures](src/client/client_stream_tests.blood).
+- [ ] [Reconcile uncertain service submissions after restart](docs/independent.md#recovering-service-replies) and confirm actual receipt independently.
 - [ ] Compare remaining helper results, callback ordering and client lifecycle behavior against the reference.
 
 ## 7. Groups and channels
 
-**55% · 6/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
+**64% · 7/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
 
 - [x] Review [rosters and member authority](docs/independent.md#reviewed-group-members) and invalidate them after relevant events.
 - [x] Apply supplied [group creation and profile updates](docs/independent.md#group-creation-and-profile-updates) and check [group links](docs/independent.md#group-links).
-- [x] Handle supplied [membership changes](docs/independent.md#group-invitations-and-membership) and [member contact decisions](docs/independent.md#member-contacts).
+- [x] Handle supplied [membership changes](docs/independent.md#group-invitations-and-membership) and [member contact decisions](docs/independent.md#member-contacts), including [crossed invitations](docs/independent.md#crossed-member-invitations) and [older contacts](docs/independent.md#older-member-invitations).
 - [x] Process [ordinary sends](docs/independent.md#ordinary-group-sends), [incoming messages](docs/independent.md#receiving-ordinary-group-messages), [mentions](docs/independent.md#composing-group-mentions) and [edits](docs/independent.md#ordinary-group-edits).
 - [x] Verify scoped [support sends](docs/independent.md#private-support), [lists, reads and deletions](docs/independent.md#private-support-results).
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
-- [ ] Handle incoming private support batches, changing scope and larger histories.
+- [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).
 - [ ] Reconcile unresolved creation and relay requests, account-specific links and business profile variants.
-- [ ] Resolve remaining moderation and invitation cases, including concurrent and replaced member contacts.
+- [ ] Resolve remaining moderation and invitation cases, including missing invitation replies and subsequent invitations on established contacts.
 - [ ] Verify domains, sender identity and post signing with independent evidence.
 - [ ] Confirm delivery, withheld content and privacy separately for each peer role.
 
@@ -123,14 +123,14 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 9. Raw operations, remote control and platforms
 
-**38% · 3/8** · [Scope](PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native boundary](docs/sdk-7.1.3/native.md)
+**63% · 5/8** · [Scope](PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native boundary](docs/sdk-7.1.3/native.md)
 
 - [x] Execute the [25 scoped raw history cases](src/commands/raw_commands_tests.blood), item reads and markers locally.
 - [x] Bind supported [raw message and group requests](docs/independent.md#local-raw-operations) to the same review as typed requests.
 - [x] Read [network settings as scoped snapshots](src/commands/raw_commands_tests.blood) without mutating the host.
-- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface.
-- [ ] Validate configuration changes, server discovery and rollback.
-- [ ] Model pairing, denial, timeout and revocation locally.
+- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface, including the remaining forms beyond [canonical profile commands](src/commands/raw_profile_tests.blood) and [named group joins](docs/independent.md#joining-by-local-name).
+- [x] Validate [configuration changes and rollback](src/commands/network_changes_tests.blood) and [server discovery](src/commands/user_servers_tests.blood) with supplied results.
+- [x] Model [pairing, denial, timeout and revocation](src/client/remote_pairing_tests.blood) locally and [discard the review on shutdown](src/client/remote_pairing_store_tests.blood).
 - [ ] Verify remote sessions and revocation with official peers.
 - [ ] Demonstrate the supported operating system and database combinations against the reference.
 

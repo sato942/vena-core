@@ -1,0 +1,116 @@
+namespace vena_core
+
+test "active sent and received media reopen together and finalize with independent timers, stamps and jobs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-media-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 709, key, .Create)?
+        let (pending, late, jobs) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try before_live_write(mut e, .FinishMedia) }?
+            let event = first.engine.decode_event(r, item_batch(received_live_media(.Video, "caption", true)))?
+            assert first.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [13]
+            let finish = first.engine.prepare_direct_caption(chat, 12, "", .Image(PREVIEW), LIVE_NOW)?
+            let check = first.engine.review_received_caption(r, chat, 13, 0)?
+            let read = first.engine.prepare_received_edit_check(check, 0, live_response(received_live_media(.Video, "", true)))?
+            first.end_receive(r)?
+            (finish, read, first.engine.file_jobs(chat)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 709, key, .Existing)?
+        let (saved, history) = {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert second.engine.item(chat, 12)?.is_live() && second.engine.item(chat, 12)?.text.is_empty()
+            assert second.engine.item(chat, 13)?.is_live() && second.engine.next_direct_expiry(chat)? is .None
+            assert second.engine.file_jobs(chat)? == jobs
+            let reply = live_response(timed_entry(sent_live_media(.Image, "", false)))
+            let before = std.sys.Fs.read(path)?
+            assert (try second.apply_edit(pending, reply)) is .Err(.StaleSession)
+            assert (try second.record_received_edit_check(late, 1, live_media_gap())) is .Err(_)
+            let edit = second.engine.prepare_direct_caption(chat, 12, "", .Image(PREVIEW), LIVE_NOW)?
+            assert (try second.apply_edit(edit, reply.replace(PREVIEW, "data:image/jpeg;base64,/9j/"))) is .Err(_)
+            assert std.sys.Fs.read(path)? == before
+            assert second.apply_edit(edit, reply)? is .Updated(_)
+            let check = second.engine.review_received_caption(r, chat, 13, 0)?
+            let read = second.engine.prepare_received_edit_check(check, 0, live_response(received_live_media(.Video, "", true)))?
+            assert second.record_received_edit_check(read, 1, live_media_gap())? is .Success(.Recovered(_))
+            let sealed = std.sys.Fs.read(path)?
+            assert second.apply_edit(edit, reply)? is .Replay(_)
+            assert sealed == std.sys.Fs.read(path)?
+            second.end_receive(r)?
+            (second.engine.state.clone(), second.engine.text_versions(chat, 13)?)
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 709, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            assert last.engine.file_jobs(chat)? == jobs && jobs.len() == 2
+            assert last.engine.item(chat, 12)?.live_text == .Some(.Finalized(1))
+            assert last.engine.item(chat, 13)?.live_text == .Some(.Finalized(2))
+            assert last.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+            assert last.engine.text_versions(chat, 13)? == history && history[1].text.is_empty()
+            assert last.engine.text_versions(chat, 12)?.len() == 2 && last.engine.file_transfer(chat, 13)?.phase == .Offered
+        }
+        close_clean(move last)?
+        let encoded = std.json.encode(saved)
+        assert !encoded.contains(PREVIEW) && !encoded.contains("folder/demo.bin")
+        let missing = saved.clone()
+        missing.chats[0].files.clear()
+        assert (try validate_state(missing)) is .Err(.InvalidStore)
+        let invalid = saved.clone()
+        let i = find_row(invalid.chats[0], 12)?
+        invalid.chats[0].rows[i].live_text = .Some(.Active)
+        assert (try validate_state(invalid)) is .Err(.InvalidStore)
+    }
+}
+
+test "a recovered live voice caption reopens with its duration and first stamp but no file or consent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-voice-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 710, key, .Create)?
+        let stale = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_caption_setup(mut e) }?
+            let item = recreated_live_media(.Voice, "first", true)
+            let read = first.engine.prepare_missing_live_caption(r, chat, 0, caption_update_event(item))?
+            assert first.record_missing_direct_edit(read, 0, caption_one(item, "voice message (01:05); first"))? is .Success(.Inserted(_))
+            let review = first.engine.review_received_caption(r, chat, 14, 0)?
+            first.end_receive(r)?
+            review
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 710, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let done = caption_update_event(recreated_live_media(.Voice, "", false))
+            assert (try second.apply_received_edit(stale, 0, done)) is .Err(_)
+            let review = second.engine.review_received_caption(r, chat, 14, 0)?
+            assert second.apply_received_edit(review, 0, done)? is .Updated(_)
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 710, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let row = last.engine.item(chat, 14)?
+            assert row.original_unseen && row.item_edited() && row.live_text == .Some(.Finalized(2))
+            assert row.text == "voice message (01:05)" && last.engine.file_jobs(chat)?.is_empty()
+            assert last.engine.text_versions(chat, 14)?[1].stamp is .Some(VersionStamp { version_id: 16, .. })
+        }
+        close_clean(move last)?
+    }
+}

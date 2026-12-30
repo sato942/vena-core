@@ -38,7 +38,7 @@ priv fn deletion_chat(engine: LocalEngine, chat: LocalChat) -> u64 fails { Local
 
 priv fn check_delete_mode(mode: DirectDeleteMode, row: LocalItem, now_us: i64) fails { LocalError } {
     if row.direction is .LocalSent | .LocalReceived { return }
-    if mode == .History || (row.link_preview is .None &&
+    if mode == .History || (row.link_preview is .None && row.chat_link is .None &&
         !(row.content is .Some(.Text) | .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice))) {
         fail .Unsupported
     }
@@ -104,7 +104,7 @@ priv fn prepare_deletion(engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, mo
         reviewed.push(row.clone())
     }
     if mode == .Broadcast { check_link_delete_ids(stored, reviewed, true)? }
-    let links = link_deletion_batch(stored, reviewed)
+    let links = link_deletion_batch(stored, reviewed, history_change(engine, chat))
     PendingDelete { chat, mode, reviewed, files, users, revision: metadata_revision(stored), links }
 }
 
@@ -114,6 +114,7 @@ priv fn deletion_request(engine: LocalEngine, pending: PendingDelete) -> u64 fai
     check_user_read(engine, pending.users)?
     let stored = engine.state.chats[i]
     if pending.revision != metadata_revision(stored) { fail .StaleSession }
+    if pending.links.card_history is .Some(old) && old != history_change(engine, pending.chat) { fail .StaleSession }
     check_deletion_files(stored, pending)?
     check_link_delete_ids(stored, pending.reviewed, pending.mode == .Broadcast)?
     i
@@ -154,10 +155,15 @@ pub fn PendingDelete.command(pending: PendingDelete, engine: LocalEngine, now_us
     "/_delete item ${pending.chat.target.command_arg()} $arg $mode"
 }
 
-priv fn marked_copy(row: LocalItem, at: i64) -> LocalItem {
+priv fn marked_copy(target: ChatRef, row: LocalItem, at: i64) -> LocalItem {
     let marked = row.clone()
     marked.deleted_at = .Some(at)
     marked.editable = false
+    if row.chat_link is .Some(link) {
+        let card = link.clone()
+        card.origin = chat_link_origin(target, marked, card)
+        marked.chat_link = .Some(card)
+    }
     marked
 }
 
@@ -208,11 +214,11 @@ priv fn decode_deletions(engine: LocalEngine, pending: PendingDelete, result: st
             let .Some(record) = value.get("chatItem") else { fail .InvalidItem }
             let .Some(fields) = record.get("meta") else { fail .InvalidItem }
             let .Some(at) = deletion_time(fields.to_value())? else { fail .InvalidItem }
-            let after = direct_deletion_entry(engine, value, pending.chat, marked_copy(reviewed, at), file,
+            let after = direct_deletion_entry(engine, value, pending.chat, marked_copy(pending.chat.target, reviewed, at), file,
                 broadcast, by_user, true, mut links)?
             if original != after { fail .InvalidItem }
             // Only an incoming mark exposes the broker time used by the subscriber.
-            if !by_user && reviewed.link_preview is .Some(_) && at >= std.i64.MIN + 280800000000 &&
+            if !by_user && deletion_has_link(reviewed) && at >= std.i64.MIN + 280800000000 &&
                 reviewed.item_ts <= at - 280800000000 { fail .Unauthorized }
             effects.push(.Marked { item_id: id, deleted_at: at })
         } else {
@@ -251,7 +257,7 @@ priv fn commit_deletions(mut stored: StoredChat, pending: PendingDelete, effects
                 }
                 .Marked { item_id, deleted_at } => if item_id == id {
                     if unchanged { marked.push((index, deleted_at)) }
-                    else if present && stored.rows[index] == marked_copy(original, deleted_at) { replay += 1 }
+                    else if present && stored.rows[index] == marked_copy(stored.target, original, deleted_at) { replay += 1 }
                     else { fail .InvalidItem }
                     next += 1
                     continue
@@ -271,8 +277,7 @@ priv fn commit_deletions(mut stored: StoredChat, pending: PendingDelete, effects
     let marked_ids: Map<i64, bool> = Map.new()
     for (index, at) in marked {
         marked_ids.insert(stored.rows[index].item_id, true)
-        stored.rows[index].deleted_at = .Some(at)
-        stored.rows[index].editable = false
+        stored.rows[index] = marked_copy(stored.target, stored.rows[index], at)
     }
     if !marked.is_empty() {
         forget_edits(mut stored, marked_ids)

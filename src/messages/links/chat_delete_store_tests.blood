@@ -1,0 +1,82 @@
+namespace vena_core
+
+test "reopened card marks bind their timestamp, retain reaction choices and leave a quote after retirement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-delete-card-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = address_entry()
+        let mark = peer_delete(card_mark(entry))
+        let removal = deletion_response(remove_entry(marked_card(entry)))
+        let first = LocalStore.open(dir, 703, key, .Create)?
+        let (before, old, expected, reply, marked) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try reacted_card_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let p = first.engine.review_received_delete(r, chat, 10, 0)?
+            let saved = first.engine.item(chat, 8)?
+            let original = std.sys.Fs.read(path)?
+            assert (try first.apply_received_delete(p, 0, mark.replace("proof-header", "other"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == original
+            assert first.apply_received_delete(p, 0, mark)? is .Applied(_)
+            let bytes = std.sys.Fs.read(path)?
+            assert first.apply_received_delete(p, 0, mark)? is .Replay { .. }
+            assert bytes == std.sys.Fs.read(path)?
+            let drop = first.engine.prepare_delete(chat, [10], .Internal, 0)?
+            first.end_receive(r)?
+            (p, drop, first.engine.item(chat, 10)?, saved, std.json.encode(first.engine.state))
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 703, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let row = second.engine.item(chat, 10)?
+            assert row == expected && row.deleted_at == .Some(1767225601000000)
+            assert row.reactions == [DirectReactionCount { reaction: .Heart, user_reacted: true, total: 1 }]
+            assert second.engine.item(chat, 8)? == reply && second.engine.resolve_direct_quote(chat, 8)? is .None
+            let bytes = std.sys.Fs.read(path)?
+            assert (try second.apply_received_delete(before, 0, mark)) is .Err(.InvalidReceiver)
+            assert (try second.apply_delete(old, removal)) is .Err(.StaleSession)
+            let event = second.engine.decode_event(r, item_batch(entry))?
+            assert second.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [10]
+            assert bytes == std.sys.Fs.read(path)?
+            let p = second.engine.prepare_delete(chat, [10], .Internal, 0)?
+            assert second.apply_delete(p, removal)? == .Applied([.Removed(10)])
+            let changed = std.sys.Fs.read(path)?
+            assert second.apply_delete(p, removal)? is .Replay { .. }
+            assert std.sys.Fs.read(path)? == changed
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 703, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let chat = text_chat(third.transaction { mut e => try startup(mut e) }?)
+            let r = third.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try third.engine.item(chat, 10)) is .Err(.UnknownItem)
+            assert third.engine.item(chat, 8)? == reply && third.engine.resolve_direct_quote(chat, 8)? is .None
+            let bytes = std.sys.Fs.read(path)?
+            for reused in [entry, entry.replace("itemId\":10", "itemId\":11"), entry.replace("fake-10", "different")] {
+                let event = third.engine.decode_event(r, item_batch(reused))?
+                assert (try third.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+            }
+            assert bytes == std.sys.Fs.read(path)?
+            third.end_receive(r)?
+        }
+        close_clean(move third)?
+        for bad in [marked.replace("deleted_at\":1767225601000000", "deleted_at\":null"),
+            marked.replace("deleted_at\":1767225601000000", "deleted_at\":1767225602000000"),
+            marked.replace(file_digest("opaque-owner"), file_digest("other"))] {
+            assert bad != marked
+            publish_snapshot(path, 703, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 703, key, .Existing)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}

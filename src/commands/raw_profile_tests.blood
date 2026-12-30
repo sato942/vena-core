@@ -1,0 +1,106 @@
+namespace vena_core
+
+test "raw address settings require the exact user, ratchet choice, JSON and an active receiver" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let original = e.state.clone()
+    let message = WELCOME_LINK.replace("day", "é Ω")
+    let typed = e.prepare_profile(s, reply_action(message, .Some(false)))?
+    let line = typed.command(e)?
+    assert line.contains(r#""title": "\u00e9 \u03a9""#)
+    let p = raw.prepare_address_settings(e, s, .Some(false), line)?
+    assert p.command(e)? == line
+    for bad in [line.replace(" 7 ", " 8 "), line.replace(" 7 ", " 07 "), line.replace(" 7 ", "  7 "),
+        line.replace("=off", "=on"), line.replace(" pq_ratchet=off", ""), line.replace("address_settings", "profile"),
+        line.replace("65", "2147483648"), line.replace("65", "-1"), line.replace("65", "65, \"duration\": 65"),
+        line.replace("title", "extra"), line.replace("video", "other"), line.replace(": ", ":"),
+        line.replace(r#"\u00e9 \u03a9"#, "é Ω"), "$line ", "$line\n/_delete_address 7"] {
+        assert bad != line && (try raw.prepare_address_settings(e, s, .Some(false), bad)) is .Err(_)
+    }
+    assert (try raw.prepare_address_settings(e, s, .None, line)) is .Err(.InvalidRequest)
+    assert (try raw.prepare_address_settings(e, s, .Some(true), line)) is .Err(.InvalidRequest)
+    let other = HistorySession { user_id: 7, generation: s.generation + 1 }
+    assert (try raw.prepare_address_settings(e, other, .Some(false), line)) is .Err(.StaleSession)
+    assert (try raw.review_profile_command(e, other, reply_action(message), line)) is .Err(.StaleSession)
+    let huge = std.text.repeat(" ", MAX_TEXT_COMMAND_BYTES + 1)
+    assert (try raw.prepare_address_settings(e, s, .None, huge)) is .Err(.LimitExceeded)
+    assert (try raw.review_profile_command(e, s, .ShowAddress, huge)) is .Err(.LimitExceeded)
+    assert e.state == original
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert (try p.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_profile(p, reply_ack(message))) is .Err(.InvalidReceiver)
+    assert (try raw.prepare_address_settings(e, s, .Some(false), line)) is .Err(.InvalidReceiver)
+    assert typed.command(e)? == line
+    let fresh = e.local_commands(next)?.prepare_address_settings(e, s, .Some(false), line)?
+    assert e.apply_profile(fresh, reply_ack(message))? == .Applied(.None)
+    assert e.apply_profile(typed, reply_ack(message))? == .Replay(.None)
+    e.end_receive(next)?
+    validate_state(e.state)?
+}
+
+test "raw profile review retains the caller action for address creation, settings, exposure and deletion" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let read = raw.review_profile_command(e, s, .ShowAddress, "/_show_address 7")?
+    assert e.apply_profile(read, ADDRESS_ABSENT)? == .Applied(.None)
+    let create = raw.review_profile_command(e, s, .CreateAddress(.Some(true)), "/_address 7 pq_ratchet=on")?
+    assert (try raw.review_profile_command(e, s, .CreateAddress(.None), create.command(e)?)) is .Err(.InvalidRequest)
+    assert e.apply_profile(create, address_creation())? == .Applied(.None)
+    assert (try raw.prepare_address_settings(e, s, .None, "/_address_settings 7 {}")) is .Err(.Unavailable)
+    let observe = raw.review_profile_command(e, s, .ShowAddress, "/_show_address 7")?
+    assert e.apply_profile(observe, address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))? == .Applied(.None)
+    let action = reply_action(WELCOME_CHAT)
+    let line = e.prepare_profile(s, action)?.command(e)?
+    let p = raw.review_profile_command(e, s, action, line)?
+    let settings = raw.prepare_address_settings(e, s, .None, line)?
+    assert (try raw.review_profile_command(e, s, action, line.replace("Anonymous", "someone"))) is .Err(.InvalidRequest)
+    assert (try raw.review_profile_command(e, s, .DeleteAddress, line)) is .Err(.InvalidRequest)
+    assert e.apply_profile(settings, reply_ack(WELCOME_CHAT))? == .Applied(.None)
+    assert e.apply_profile(p, reply_ack(WELCOME_CHAT))? == .Replay(.None)
+    let publish = raw.review_profile_command(e, s, .ProfileAddress(true), "/_profile_address 7 on")?
+    let linked = r#"{"displayName":"first","fullName":"","contactLink":"sample-short"}"#
+    assert e.apply_profile(publish, changed_frame(SIMPLE_PROFILE, linked, ""))? is .Applied(.Some(_))
+    let remove = raw.review_profile_command(e, s, .DeleteAddress, "/_delete_address 7")?
+    assert e.apply_profile(remove, profile_frame("userContactLinkDeleted", SIMPLE_PROFILE, ""))? == .Applied(.None)
+    assert profile_data(e, s)?.address is .Missing
+    let profile = raw.review_profile_command(e, s, .Update(SIMPLE_PROFILE), r#"/_profile 7 {"displayName": "first", "fullName": ""}"#)?
+    assert e.apply_profile(profile, profile_frame("userProfileNoChange", SIMPLE_PROFILE, ""))? == .Unchanged(.None)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "raw auto accept cannot cross receiver changes between acknowledgement and roster confirmation" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let action = ProfileAction.AutoAccept { kind: .MemberContacts, enabled: true }
+    let command = "/_set accept member contacts 7 on"
+    let p = raw.review_profile_command(e, s, action, command)?
+    for bad in [command.replace("member contacts", "group invitations"), command.replace("on", "off"),
+        command.replace("7", "8"), "/users"] {
+        assert (try raw.review_profile_command(e, s, action, bad)) is .Err(.InvalidRequest)
+    }
+    assert e.apply_profile(p, USER_REMOVED_OK)? == .VerifyAutoAccept
+    assert p.confirmation_command(e, USER_REMOVED_OK)? == "/users"
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    let saved = e.state.clone()
+    let users = accept_roster(accept_member_user())
+    assert (try p.confirmation_command(e, USER_REMOVED_OK)) is .Err(.InvalidReceiver)
+    assert (try e.confirm_auto_accept(p, USER_REMOVED_OK, users)) is .Err(.InvalidReceiver)
+    assert (try e.apply_profile(p, USER_REMOVED_OK)) is .Err(.InvalidReceiver)
+    assert e.state == saved
+    let fresh = e.local_commands(next)?.review_profile_command(e, s, action, command)?
+    assert e.apply_profile(fresh, USER_REMOVED_OK)? == .VerifyAutoAccept
+    assert e.confirm_auto_accept(fresh, USER_REMOVED_OK, users)? == .Applied(.None)
+    assert e.confirm_auto_accept(fresh, USER_REMOVED_OK, users)? == .Replay(.None)
+    e.end_receive(next)?
+    validate_state(e.state)?
+}

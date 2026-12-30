@@ -20,6 +20,7 @@ pub struct ReceivedQuote {
     pub text: str
     pub media: Option<QuoteMedia>
     pub link_preview: Option<ReceivedLinkPreview> = .None
+    pub chat_link: Option<ReceivedChatLink> = .None
 }
 
 @derive(Eq)
@@ -27,6 +28,7 @@ priv struct QuoteReview {
     row: LocalItem
     snapshot: TextQuote
     file_id: Option<i64>
+    history: Option<u64> = .None
 }
 
 priv fn validate_quote_media(value: Option<QuoteMedia>) fails { LocalError } {
@@ -48,7 +50,8 @@ priv fn quote_reply_kind(row: LocalItem) -> Option<MsgContentTag> {
 priv fn validate_received_quote(row: LocalItem) fails { LocalError } {
     let .Some(quote) = row.received_quote else { return }
     if row.direction != .DirectReceived || row.forwarded is .Some(_) { fail .InvalidItem }
-    if row.link_preview is .None && !(row.content is .Some(.Text) | .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)) { fail .InvalidItem }
+    if row.link_preview is .None && row.chat_link is .None &&
+        !(row.content is .Some(.Text) | .Some(.File) | .Some(.Image) | .Some(.Video) | .Some(.Voice)) { fail .InvalidItem }
     if quote.item_id is .Some(id) { if id < 0 || id == row.item_id { fail .InvalidItem } }
     if quote.direction is .Some(direction) {
         if !(direction is .DirectSent | .DirectReceived) { fail .InvalidItem }
@@ -59,26 +62,38 @@ priv fn validate_received_quote(row: LocalItem) fails { LocalError } {
     validate_quote_link(quote_reply_kind(row), quote.media, quote.link_preview)?
 }
 
-priv fn quoted_body(item: HistoryItem, quote: std.json.Value)
-    -> (str, Option<QuoteMedia>, Option<ReceivedLinkPreview>) fails { LocalError } {
-    let .Some(content) = quote.get_view("content") else { fail .InvalidItem }
-    let text = nested_label(content, ["text"])?
-    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+priv fn quote_observation(quote: TextQuote) -> ReceivedQuote {
+    ReceivedQuote {
+        item_id: .Some(quote.item_id), direction: .Some(quote.direction), sent_at: quote.sent_at
+        text: quote.text.clone(), shared_msg_id: quote.shared_msg_id.clone(), media: quote.media.clone()
+        link_preview: quote.link_preview.clone(), chat_link: quote.chat_link.clone()
+    }
+}
+
+priv fn quoted_body(item: HistoryItem, content: std.json.Value, mut quote: ReceivedQuote) fails { LocalError } {
     let tag = nested_label(content, ["type"])?
-    if tag == "link" {
-        match item.quoted_link {
-            .Ok(.Some(link)) => return (text, .None, .Some(link.preview.clone()))
-            .Ok(.None) => fail .InvalidItem
-            .Err(reason) => fail reason
+    if tag == "link" || tag == "chat" {
+        if item.quoted_link is .Err(reason) { fail reason }
+        let .Ok(.Some(captured)) = item.quoted_link else { fail .InvalidItem }
+        match captured.kind {
+            .Web(preview) => {
+                if tag != "link" { fail .InvalidItem }
+                quote.link_preview = .Some(preview.clone())
+            }
+            .Chat { target, link } => {
+                if tag != "chat" { fail .InvalidItem }
+                quote.chat_link = .Some(quoted_card(target, quote, link))
+            }
         }
+        return
     }
     if tag == "text" {
         if content.len() != 2 { fail .InvalidItem }
-        return (text, .None, .None)
+        return
     }
     let doc = direct_document(content.encode())?
     let (kind, preview_hash, duration) = projected_content(doc.root(), AttachmentLimits { max_bytes: 0 })?
-    (text, .Some(QuoteMedia { kind, preview_hash, duration }), .None)
+    quote.media = .Some(QuoteMedia { kind, preview_hash, duration })
 }
 
 priv fn incoming_quote(item: HistoryItem) -> Option<ReceivedQuote> fails { LocalError } {
@@ -97,16 +112,26 @@ priv fn incoming_quote(item: HistoryItem) -> Option<ReceivedQuote> fails { Local
             _ => fail .InvalidItem
         }
     }
-    let (text, media, link_preview) = quoted_body(item, quote)?
-    .Some(ReceivedQuote {
+    let .Some(content) = quote.get_view("content") else { fail .InvalidItem }
+    let text = nested_label(content, ["text"])?
+    if text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let observed = ReceivedQuote {
         item_id, direction, shared_msg_id: shared_id(quote, "sharedMsgId")?
-        sent_at: text_micros(nested_label(quote, ["sentAt"])?)?, text, media, link_preview
-    })
+        sent_at: text_micros(nested_label(quote, ["sentAt"])?)?, text, media: .None
+    }
+    quoted_body(item, content, mut observed)?
+    .Some(move observed)
 }
 
-priv fn review_quote(engine: LocalEngine, chat: LocalChat, id: i64) -> QuoteReview fails { LocalError } {
+priv fn review_quote(engine: LocalEngine, chat: LocalChat, id: i64, rendered: bool = false)
+    -> QuoteReview fails { LocalError } {
     let row = quote_source(engine, chat, id)?
     let snapshot = text_snapshot(row)
+    if row.chat_link is .Some(link) {
+        check_direct_shared(engine.state.chats[locate_chat(engine, chat)?], row)?
+        if !rendered { snapshot.chat_link = .Some(quoted_card(chat.target, quote_observation(snapshot), link)) }
+        return QuoteReview { row, snapshot, file_id: .None, history: .Some(history_change(engine, chat)) }
+    }
     let file_id: Option<i64> = .None
     if row.link_preview is .Some(preview) {
         snapshot.link_preview = .Some(preview.clone())
@@ -129,12 +154,13 @@ priv fn review_quote(engine: LocalEngine, chat: LocalChat, id: i64) -> QuoteRevi
     QuoteReview { row, snapshot, file_id }
 }
 
-// In quoteContent a link, image or video reply carries only the source's
+// In quoteContent a web link, chat link, image or video reply carries only the source's
 // rendered text, falling back to a file name for an empty description.
 priv fn review_message_quote(engine: LocalEngine, chat: LocalChat, id: i64, reply: MsgContentTag)
     -> QuoteReview fails { LocalError } {
-    let review = review_quote(engine, chat, id)?
-    if reply is .Link | .Image | .Video {
+    let rendered = reply is .Link | .Chat | .Image | .Video
+    let review = review_quote(engine, chat, id, rendered)?
+    if rendered {
         review.snapshot.media = .None
         review.snapshot.link_preview = .None
         review.snapshot.text = review.row.text.clone()
@@ -157,6 +183,7 @@ pub fn LocalEngine.resolve_direct_quote(engine: LocalEngine, chat: LocalChat, re
         TextQuote {
             item_id: id, direction, text: incoming.text.clone(), sent_at: incoming.sent_at
             shared_msg_id: incoming.shared_msg_id.clone(), media: incoming.media.clone(), link_preview: incoming.link_preview.clone()
+            chat_link: incoming.chat_link.clone()
         }
     } else if reply.quote is .Some(original) { original.clone() } else { return .None }
     if quote.shared_msg_id is .None { return .None }
@@ -169,6 +196,7 @@ pub fn LocalEngine.resolve_direct_quote(engine: LocalEngine, chat: LocalChat, re
         kind = if prior[0].link_preview is .Some(_) { .Link } else { .Text }
     }
     let current = review_message_quote(engine, chat, quote.item_id, kind) catch {
+        LocalError.AlreadyExists => return .None
         LocalError.UnknownItem => return .None
         LocalError.InvalidItem => return .None
         LocalError.Unsupported => return .None

@@ -1,0 +1,118 @@
+namespace vena_core
+
+test "sent live links reopen with the preview and deferred timer, then preserve the final phase on restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sent-live-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 698, key, .Create)?
+        let stale = {
+            errdefer LocalStore.release(move first)
+            let chat = text_chat(first.transaction { mut e => try client_fixture(mut e) }?)
+            let access = file_access(chat)
+            let send = first.engine.prepare_live_link(access, sample_direct_link(), FILE_LIMIT, .Some(30))?
+            let initial = item_batch(live_link_timer(live_link_entry(true, "Title", true), false))
+            assert first.apply_messages(access, send, initial)? is .Accepted(_)
+            let next = first.engine.prepare_live_link_edit(chat, 8, "look", changed_preview("After"), LIVE_NOW)?
+            let response = live_response(live_link_timer(live_link_entry(true, "After", true), false))
+            assert first.apply_edit(next, response)? is .Updated(_)
+            first.engine.prepare_link_edit(chat, 8, "look", changed_preview("After"), LIVE_NOW)?
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 698, key, .Existing)?
+        let (saved, log) = {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            assert opened.engine.item(chat, 8)?.is_live() && opened.engine.next_direct_expiry(chat)? is .None
+            let done = live_response(live_link_timer(live_link_entry(true, "After", false), true))
+            let before = std.sys.Fs.read(path)?
+            assert (try opened.apply_edit(stale, done)) is .Err(.StaleSession)
+            let final_edit = opened.engine.prepare_link_edit(chat, 8, "look", changed_preview("After"), LIVE_NOW)?
+            assert (try opened.apply_edit(final_edit, done.replace(SAMPLE_URI, "changed"))) is .Err(_)
+            assert before == std.sys.Fs.read(path)?
+            assert opened.apply_edit(final_edit, done)? is .Updated(_)
+            let sealed = std.sys.Fs.read(path)?
+            assert opened.apply_edit(final_edit, done)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == sealed
+            (opened.engine.state.clone(), opened.engine.text_versions(chat, 8)?)
+        }
+        close_clean(move opened)?
+        let encoded = std.json.encode(saved)
+        assert !encoded.contains(SAMPLE_URI) && !encoded.contains(PREVIEW)
+        let last = LocalStore.open(dir, 698, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            assert last.engine.item(chat, 8)?.live_text == .Some(.Finalized(1)) && last.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+            assert last.engine.text_versions(chat, 8)? == log && log.len() == 2 && log[0].link_preview != log[1].link_preview
+            assert last.engine.file_jobs(chat)?.is_empty()
+        }
+        close_clean(move last)?
+        let damaged = saved.clone()
+        damaged.chats[0].edits[0].prior[0].link_preview = log[0].link_preview.clone()
+        let premature = saved.clone()
+        premature.chats[0].rows[0].live_text = .Some(.Active)
+        let wrong_filter = saved.clone()
+        wrong_filter.chats[0].rows[0].has_link = false
+        let no_history = saved.clone()
+        no_history.chats[0].edits = []
+        for bad in [std.json.encode(damaged), std.json.encode(premature), std.json.encode(wrong_filter), std.json.encode(no_history)] {
+            assert bad != encoded
+            publish_snapshot(path, 698, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 698, key, .Existing)? == .InvalidStore
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "received live links retain exact preview history across a delayed result and two receiver replacements" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-live-link-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 699, key, .Create)?
+        let middle = live_response(live_link_entry(false, "Middle", true))
+        let stale = {
+            errdefer LocalStore.release(move store)
+            let (chat, r) = store.transaction { mut e => try receive_live_link(mut e) }?
+            let review = store.engine.review_received_link(r, chat, 8, 0)?
+            let pending = store.engine.prepare_received_edit_check(review, 0, middle)?
+            store.end_receive(r)?
+            pending
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(temp.path(), 699, key, .Existing)?
+        let versions = {
+            errdefer LocalStore.release(move opened)
+            let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+            let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+            let info = live_link_gap()
+            assert (try opened.record_received_edit_check(stale, 1, info)) is .Err(.InvalidReceiver)
+            let review = opened.engine.review_received_link(r, chat, 8, 1)?
+            let read = opened.engine.prepare_received_edit_check(review, 1, middle)?
+            assert opened.record_received_edit_check(read, 2, info)? is .Success(.Recovered(_))
+            opened.end_receive(r)?
+            opened.engine.text_versions(chat, 8)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(temp.path(), 699, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+        let row = last.engine.item(chat, 8)?
+        assert row.live_text == .Some(.Finalized(2)) && row.unread && !row.item_edited()
+        assert versions.len() == 3 && versions[1].link_preview is .Some(p) && p.title == "Middle" && versions[1].stamp is .Some(_)
+        assert last.engine.text_versions(chat, 8)? == versions
+        let review = last.engine.review_received_link(r, chat, 8, 3)?
+        assert (try last.apply_received_edit(review, 3, middle)) is .Err(_)
+        let next = live_response(edited_note(live_link_plain(false, "ordinary", false)))
+        assert last.apply_received_edit(review, 3, next)? is .Updated(_)
+        assert last.engine.item(chat, 8)?.item_edited() && last.engine.text_versions(chat, 8)?.len() == 4
+        last.end_receive(r)?
+    }
+}

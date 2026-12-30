@@ -1,0 +1,70 @@
+namespace vena_core
+
+test "address and public shares never rewrite the store and require fresh reviews after restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-share-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let signed = channel_share_reply(info, PUBLIC_SIG)?
+        let first = LocalStore.open(dir, 695, key, .Create)?
+        let (old, prepared, address, card) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try share_setup(mut e, info) }?
+            let chat = text_chat(group.session)
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            let local = first.transaction { mut e => try e.local_commands(r) }?
+            let pending = first.transaction { mut e =>
+                try local.review_share_command(e, .PublicGroup(group), chat, "/_share chat content #42 @42", FILE_LIMIT)
+            }?
+            let .Success(share) = first.transaction { mut e => try e.decode_chat_share(pending, signed) }?
+                else { fail LocalError.InvalidItem }
+            let request = first.transaction { mut e => try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT) }?
+            let .Success(body) = first.transaction { mut e => try e.decode_chat_share(request, address_reply(ADDRESS_SIG)) }?
+                else { fail LocalError.InvalidItem }
+            assert first.transaction { mut e => try share.content(e, chat) }?.contains("demo-creator")
+            assert first.transaction { mut e => try body.content(e, chat) }?.contains("sample-short")
+            let bad = signed.replace("sample-proof", "replacement")
+            assert (try first.transaction { mut e => try e.decode_chat_share(pending, bad) }) is .Err(.InvalidItem)
+            let saved = std.json.encode(first.engine.state)
+            for secret in ["demo-binding", "demo-signature", "demo-channel-link", "sample-proof", PUBLIC_ID_A] {
+                assert !saved.contains(secret)
+            }
+            first.end_receive(r)?
+            assert std.sys.Fs.read(path)? == bytes
+            (pending, share, request, body)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 695, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(s)
+            let room = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            let prior = std.sys.Fs.read(path)?
+            assert (try old.command(second.engine)) is .Err(.InvalidReceiver)
+            assert (try second.engine.decode_chat_share(address, address_reply())) is .Err(.InvalidReceiver)
+            assert (try card.content(second.engine, chat)) is .Err(.InvalidReceiver)
+            assert (try prepared.link(second.engine)) is .Err(.InvalidReceiver)
+            assert (try second.engine.prepare_chat_share(r, .PublicGroup(room), chat, FILE_LIMIT)) is .Err(.StaleSession)
+            let fresh = second.engine.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+            assert second.engine.decode_chat_share(fresh, address_reply())? is .Success(_)
+            assert std.sys.Fs.read(path)? == prior
+            let _ = second.record_roster(second.engine.prepare_roster(room)?, peer_list(info, channel_rows()))?
+            let bytes = std.sys.Fs.read(path)?
+            let new = second.engine.prepare_chat_share(r, .PublicGroup(room), chat, FILE_LIMIT)?
+            let .Success(current) = second.engine.decode_chat_share(new, signed)? else { fail LocalError.InvalidItem }
+            assert current.link(second.engine)?.matches_link("demo-channel-link")
+            assert (try prepared.content(second.engine, chat)) is .Err(.InvalidReceiver)
+            assert second.engine.history(read_page(chat, .Last(10)))?.items.is_empty()
+            assert second.engine.file_jobs(chat)?.is_empty() && std.sys.Fs.read(path)? == bytes
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}

@@ -1,0 +1,114 @@
+namespace vena_core
+
+priv fn missing_live(body: str) -> str { live_entry(missing_update(body), true) }
+
+test "a missing live message requires the recreated flags and a separate stamped observation under the same contact" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let event = missing_live("first")
+    let reply = live_entry(missing_detail(), true)
+    let saved = e.state.clone()
+    let read = e.prepare_missing_live_text(r, chat, 0, event)?
+    let cmd = read.command_at(e, 0)?
+    assert cmd == "/_get item info @42 8"
+    let pending = raw.prepare_missing_live_text(e, chat, 0, event, cmd)?
+    assert (try raw.prepare_missing_live_text(e, chat, 0, event, "$cmd ")) is .Err(_)
+    assert (try raw.prepare_missing_live_text(e, chat, 0, event, "/_get item info @42 9")) is .Err(_)
+    for bad in [missing_update("first"), live_entry(missing_update("first"), false), live_entry(direct_update("first"), true),
+        event.replace("itemEdited\":true", "itemEdited\":false"), event.replace("connId\":11", "connId\":12"),
+        event.replace("itemSharedMsgId", "unknown"), event.replace("chatItemUpdated", "chatItemNotChanged")] {
+        assert bad != event && (try e.prepare_missing_live_text(r, chat, 0, bad)) is .Err(_)
+    }
+    for bad in [missing_detail(), live_entry(missing_detail(), false), reply.replace("first", "other"),
+        reply.replace("itemEdited\":true", "itemEdited\":false"), reply.replace("fake-8", "other"),
+        reply.replace("connId\":11", "connId\":12"), reply.replace(first_missing_version(), "")] {
+        assert bad != reply && (try e.record_missing_direct_edit(pending, 0, bad)) is .Err(_)
+    }
+    assert saved == e.state
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(pending, 0, reply)? else { fail LocalError.InvalidItem }
+    assert row.is_live() && row.item_edited() && row.original_unseen && row.edit_revision == 1
+    let first = e.text_versions(chat, 8)?
+    assert first.len() == 1 && first[0].revision == 1 && first[0].stamp is .Some(s) && s.version_id == 10
+    assert e.record_missing_direct_edit(read, 0, reply)? is .Success(.Replay(_))
+    assert (try e.record_missing_direct_edit(read, 0, reply.replace("VersionId\":10", "VersionId\":11"))) is .Err(_)
+    let change = e.review_received_text(r, chat, 8, 1)?
+    let change_frame = missing_live("second")
+    assert (try e.apply_received_edit(change, 1, change_frame.replace("itemEdited\":true", "itemEdited\":false"))) is .Err(_)
+    assert e.apply_received_edit(change, 1, change_frame)? is .Updated(_)
+    let finish = e.review_received_text(r, chat, 8, 2)?
+    assert e.apply_received_edit(finish, 2, live_entry(missing_update("second"), false))? is .Updated(_)
+    let last = e.item(chat, 8)?
+    assert last.live_text == .Some(.Finalized(2)) && last.item_edited() && last.original_unseen
+    let log = e.text_versions(chat, 8)?
+    assert log.len() == 2 && log[1] == first[0]
+    assert (try e.record_missing_direct_edit(read, 3, reply)) is .Err(.AlreadyExists)
+    let after = e.review_received_text(r, chat, 8, 3)?
+    assert e.apply_received_edit(after, 3, live_entry(missing_update("third"), false))? is .Updated(_)
+    assert e.record_item_info(e.prepare_item_info(chat, 8)?, live_entry(missing_card(direct_sequence("third")), false))? is .Versions(_)
+    validate_state(e.state)?
+}
+
+test "a recovered live history retains its missing original and rejects delayed displays until an independent read" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let pending = e.prepare_missing_live_text(r, chat, 0, missing_live("third"))?
+    let detail = live_entry(missing_card(direct_sequence("third")), true)
+    assert e.record_missing_direct_edit(pending, 0, detail)? is .Success(.Inserted(_))
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[2].revision == 1 && versions[1].display_only
+    let review = e.review_received_text(r, chat, 8, 1)?
+    let delayed = missing_live("second")
+    assert (try e.apply_received_edit(review, 1, delayed)) is .Err(.PendingWork)
+    let read = e.prepare_received_edit_check(review, 1, delayed)?
+    let changed = detail.replace("VersionId\":10", "VersionId\":11")
+    assert (try e.record_received_edit_check(read, 1, changed)) is .Err(_)
+    assert e.record_received_edit_check(read, 1, detail)? is .Success(.Superseded(_))
+    let final_read = live_entry(missing_card(direct_sequence("third")), false)
+    assert e.record_received_edit_check(read, 1, final_read)? is .Success(.Recovered(_))
+    assert e.text_versions(chat, 8)? == versions && e.item(chat, 8)?.live_text == .Some(.Finalized(3))
+    e.end_receive(r)?
+    assert (try e.record_missing_direct_edit(pending, 2, detail)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "a recovered live message keeps its first stamp over restart and expiration retires both identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missing-live-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 693, key, .Create)?
+        let event = missing_timer(missing_live("first"))
+        let reply = missing_timer(live_entry(missing_detail(), true))
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let pending = store.engine.prepare_missing_live_text(r, chat, 0, event)?
+            assert store.record_missing_direct_edit(pending, 0, reply)? is .Success(.Inserted(_))
+            assert store.transaction { mut e => try e.mark_read_at(chat, [8], 0) }? == 1
+            store.end_receive(r)?
+            pending
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(temp.path(), 693, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+        let r = opened.transaction { mut e => try e.begin_receive(chat.session) }?
+        assert opened.engine.item(chat, 8)?.is_live() && opened.engine.next_direct_expiry(chat)? == .Some(30000000)
+        assert (try opened.record_missing_direct_edit(old, 1, reply)) is .Err(_)
+        let fresh = opened.engine.prepare_missing_live_text(r, chat, 1, event)?
+        assert opened.record_missing_direct_edit(fresh, 1, reply)? is .Success(.Replay(_))
+        let log = opened.engine.text_versions(chat, 8)?
+        assert log.len() == 1 && log[0].stamp is .Some(s) && s.version_id == 10
+        assert opened.expire_direct(chat, 30000000)? == [8]
+        assert (try opened.engine.prepare_missing_live_text(r, chat, 30000001, event)) is .Err(.AlreadyExists)
+        let other = event.replace("itemId\":8", "itemId\":18")
+        assert other != event && (try opened.engine.prepare_missing_live_text(r, chat, 30000001, other)) is .Err(.AlreadyExists)
+        assert (try opened.engine.text_versions(chat, 8)) is .Err(.UnknownItem)
+        opened.end_receive(r)?
+    }
+}

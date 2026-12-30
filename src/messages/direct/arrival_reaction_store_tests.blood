@@ -1,0 +1,95 @@
+namespace vena_core
+
+test "a new message can reopen with untimed peer choices but cannot supply a local action or predate card support" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-early-reactions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 707, key, .Create)?
+        let (old, expected, encoded) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = first.engine.decode_event(r, reactions_on_arrival())?
+            let result = first.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert result.inserted == [9, 10, 11, 8] && result.offers.len() == 1
+            first.end_receive(r)?
+            (event, first.engine.state.chats.clone(), std.json.encode(first.engine.state))
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 707, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            assert next.engine.state.chats == expected
+            assert (try next.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let event = next.engine.decode_event(r, reactions_on_arrival())?
+            let result = next.record_direct_messages(chat, event, FILE_LIMIT)?
+            assert result.replayed == [9, 10, 11, 8] && result.offers.is_empty()
+            assert bytes == std.sys.Fs.read(path)?
+            let card = next.engine.item(chat, 10)?
+            assert card.reaction_revision == 0 && card.last_reaction_at is .None && peer_reacted(card.reactions, .Check)
+            assert next.engine.file_transfer(chat, 8)?.phase == .Offered
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+        for bad in [before_reaction_batch(encoded).replace("version\":$LOCAL_SCHEMA", "version\":32"),
+            encoded.replace("user_reacted\":false", "user_reacted\":true"),
+            encoded.replace("total\":1", "total\":2"), encoded.replace("last_reaction_at\":null", "last_reaction_at\":123")] {
+            assert bad != encoded
+            publish_snapshot(path, 707, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 707, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "ten interruptions publish the entire incoming reaction batch with its file or leave the earlier chat" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 708, key, .Create)?
+                let (prior, next) = {
+                    errdefer LocalStore.release(move store)
+                    let chat = store.transaction { mut e => try mixed_store_setup(mut e) }?
+                    let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let event = store.engine.decode_event(r, reactions_on_arrival())?
+                    let old = store.engine.state.clone()
+                    let expected = store.engine.clone()
+                    assert expected.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [9, 10, 11, 8]
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.record_direct_messages(chat, event, FILE_LIMIT)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 708, key, .Existing)?
+                defer LocalStore.release(move opened)
+                if opened.engine.state.chats == next { committed += 1 }
+                else { assert opened.engine.state.chats == prior }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

@@ -1,0 +1,169 @@
+namespace vena_core
+
+test "a timed live preview reopens with a checked reaction set and starts its deadline only on finish" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-draft-reactions-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 711, key, .Create)?
+        let entry = live_link_timer(live_link_entry(true, "Title", true), false)
+        let detail = info_response(two_peer_counts(entry), link_version(8, "Title"))
+        let (before, stale) = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let a = file_access(chat)
+            let p = store.engine.prepare_live_link(a, sample_direct_link(), FILE_LIMIT, .Some(30))?
+            assert store.apply_messages(a, p, item_batch(entry))? is .Accepted(_)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let change = store.engine.review_received_reaction(r, chat, 8, LIVE_NOW)?
+            let read = store.engine.prepare_received_reaction_batch(change, LIVE_NOW, two_peer_events(entry))?
+            let .Success(.Updated(saved)) = store.record_received_reaction_check(read, LIVE_NOW, detail)? else { fail LocalError.InvalidItem }
+            assert saved.is_live() && saved.reaction_batch.len() == 2 && saved.last_reaction_at is .None
+            let refreshed = store.engine.review_received_reaction(r, chat, 8, LIVE_NOW)?
+            let old = store.engine.prepare_received_reaction_batch(refreshed, LIVE_NOW, two_peer_events(entry))?
+            store.end_receive(r)?
+            (saved, old)
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 711, key, .Existing)?
+        let final = {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            assert next.engine.item(chat, 8)? == before && next.engine.next_direct_expiry(chat)? is .None
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try next.record_received_reaction_check(stale, LIVE_NOW, detail)) is .Err(.InvalidReceiver)
+            let finish = next.engine.prepare_link_edit(chat, 8, "look", changed_preview("Title"), LIVE_NOW)?
+            let done = live_link_timer(live_link_entry(true, "Title", false), true)
+            let .Updated(row) = next.apply_edit(finish, live_response(two_peer_counts(done)))? else { fail LocalError.InvalidItem }
+            assert row.live_text == .Some(.Finalized(0)) && row.reaction_batch == before.reaction_batch
+            assert next.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+            next.end_receive(r)?
+            row
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 711, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            assert last.engine.item(chat, 8)? == final && last.engine.text_versions(chat, 8)?.len() == 1
+        }
+        close_clean(move last)?
+    }
+}
+
+test "a card reaction batch reopens with its quote and individual evidence and reconfirmation writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-multi-reaction-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let heart = reaction_count("❤", false, 1)
+        let both = reaction_count("❤", true, 2)
+        let check = reaction_count("✅", false, 1)
+        let first = peer_reaction(address_entry(), "❤", true, heart)
+        let second = peer_reaction(address_entry(), "✅", true, check)
+        let detail = with_counts(address_details(), "$both,$check")
+        let store = LocalStore.open(dir, 709, key, .Create)?
+        let (pending, expected, encoded) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try reacted_card_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let review = store.engine.review_received_reaction(r, chat, 10, 0)?
+            let p = store.engine.prepare_received_reaction_batch(review, 0, [first.clone(), second.clone()])?
+            let prior = std.sys.Fs.read(path)?
+            for bad in [detail.replace("opaque-owner", "other"), detail.replace("rcvNew", "rcvRead"),
+                with_counts(address_details(), both), with_counts(address_details(), "$heart,$check")] {
+                assert (try store.record_received_reaction_check(p, 0, bad)) is .Err(_)
+                assert std.sys.Fs.read(path)? == prior
+            }
+            let .Success(.Updated(row)) = store.record_received_reaction_check(p, 0, detail)? else { fail LocalError.InvalidItem }
+            assert row.unread && row.reaction_revision == 2 && row.last_reaction_at is .None && row.reaction_batch.len() == 2
+            store.end_receive(r)?
+            (p, row, std.json.encode(store.engine.state))
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 709, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try next.record_received_reaction_check(pending, 1, detail)) is .Err(.InvalidReceiver)
+            let fresh = next.engine.review_received_reaction(r, chat, 10, 1)?
+            let read = next.engine.prepare_received_reaction_batch(fresh, 1, [second, first])?
+            assert next.record_received_reaction_check(read, 1, detail)? is .Success(.Confirmed(same)) && same == expected
+            assert next.engine.item(chat, 10)? == expected && next.engine.resolve_direct_quote(chat, 8)? == .Some(10)
+            assert std.sys.Fs.read(path)? == bytes
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+        let batch = std.json.encode(expected.reaction_batch)
+        let a = std.json.encode(expected.reaction_batch[0])
+        let b = std.json.encode(expected.reaction_batch[1])
+        let impossible: Vec<PeerReactionChange> = [PeerReactionChange { reaction: .ThumbsUp, add: false, sent_at: 1 },
+            PeerReactionChange { reaction: .Rocket, add: false, sent_at: 1 }]
+        for bad in [encoded.replace("version\":$LOCAL_SCHEMA", "version\":33"), before_reaction_batch(encoded),
+            encoded.replace("reaction_revision\":2", "reaction_revision\":0"),
+            encoded.replace("last_reaction_at\":null", "last_reaction_at\":1000000"),
+            encoded.replace(batch, "[]"), encoded.replace(batch, "[$a]"), encoded.replace(batch, "[$b,$a]"),
+            encoded.replace(batch, "[$a,$a]"), encoded.replace(batch, std.json.encode(impossible)),
+            encoded.replace(batch, "[$a,$a,$a,$a,$a,$a,$a]"), encoded.replace("add\":true", "add\":false"),
+            encoded.replace("sent_at\":1000000", "unknown\":1"), encoded.replace("sent_at\":1000000", "sent_at\":1,\"extra\":0")] {
+            assert bad != encoded
+            publish_snapshot(path, 709, key.expose_bytes(), bad)?
+            let original = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 709, key, .Migrate)? == .InvalidStore
+            assert std.sys.Fs.read(path)? == original
+        }
+    }
+}
+
+test "schema 33 migrates explicit reaction times and untimed arrival counts without creating batched evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-reaction-v33-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(710)
+        let chat = mixed_store_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let event = e.decode_event(r, reactions_on_arrival())?
+        let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+        let review = e.review_received_reaction(r, chat, 10, 0)?
+        let off = peer_reaction(address_entry(), "✅", false, "")
+        assert e.apply_received_reaction(review, 0, off)? is .Applied { .. }
+        e.end_receive(r)?
+        let old = e.state.clone()
+        old.version = 33
+        let mixed = std.json.encode(old)
+        let legacy = before_reaction_batch(mixed)
+        assert mixed != legacy
+        publish_snapshot(path, 710, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 710, key, .Migrate)? == .InvalidStore
+        publish_snapshot(path, 710, key.expose_bytes(), legacy)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 710, key, .Existing)? == .MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let migrated = LocalStore.open(dir, 710, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let active = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.engine.state.version == LOCAL_SCHEMA && migrated.engine.state.chats == e.state.chats
+            let card = migrated.engine.item(active, 10)?
+            assert card.reaction_revision == 1 && card.last_reaction_at == .Some(1000000) && card.reaction_batch.is_empty()
+            let link = migrated.engine.item(active, 11)?
+            assert link.reaction_revision == 0 && link.last_reaction_at is .None && link.reaction_batch.is_empty()
+            assert peer_reacted(link.reactions, .Heart) && migrated.engine.file_transfer(active, 8)?.phase == .Offered
+        }
+        close_clean(move migrated)?
+        let opened = LocalStore.open(dir, 710, key, .Existing)?
+        defer LocalStore.release(move opened)
+        assert opened.engine.state.chats == e.state.chats
+    }
+}

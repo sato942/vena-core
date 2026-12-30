@@ -59,6 +59,22 @@ priv fn reaction_value(node: std.json.Value) -> DirectReaction fails { LocalErro
     DirectReaction.parse(nested_label(node, ["emoji"])?)?
 }
 
+// A contact can react before the subscriber has a message to attach the
+// reaction to. Its later newChatItems carries counts but no reaction time.
+priv fn initial_peer_counts(row: LocalItem) fails { LocalError } {
+    if row.reactions.is_empty() { return }
+    if row.direction != .DirectReceived { fail .Unsupported }
+    let .Some(shared) = row.shared_msg_id else { fail .InvalidItem }
+    check_link_token(shared) catch { _ => fail .InvalidItem }
+    for count in row.reactions {
+        if count.user_reacted || count.total != 1 { fail .InvalidItem }
+    }
+}
+
+priv fn carries_reactions(entry: ClientItem) -> bool {
+    entry.item.record.get_view("reactions") is .Some(list) && list.len() != 0
+}
+
 priv fn reaction_counts(record: std.json.Value) -> Vec<DirectReactionCount> fails { LocalError } {
     let .Some(list) = record.get_view("reactions") else { fail .InvalidItem }
     if !list.is_array() || list.len() > 8 { fail .InvalidItem }
@@ -87,6 +103,7 @@ pub struct ReactionAccess {
 
 priv struct ReactionReview {
     contact_revision: u64
+    history_revision: Option<u64>
     users: UserRead
     chat: LocalChat
     original: LocalItem
@@ -142,12 +159,14 @@ priv fn reaction_time(row: LocalItem, now: Option<i64>) fails { LocalError } {
     }
 }
 
-priv fn reaction_job(stored: StoredChat, row: LocalItem) -> Option<FileTransfer> fails { LocalError } {
+priv fn reaction_job(stored: StoredChat, row: LocalItem, paired: bool = false) -> Option<FileTransfer> fails { LocalError } {
     let index = find_transfer(stored, row.item_id)
-    if row.direct_caption_origin is .Some(_) { check_direct_shared(stored, row)? }
-    if row.link_preview is .None { return mutation_file(stored, index, row)? }
+    let link = row.link_preview is .Some(_) || row.chat_link is .Some(_)
+    if paired || link || row.direct_caption_origin is .Some(_) || row.live_text is .Some(_) {
+        check_direct_shared(stored, row)?
+    }
+    if !link { return mutation_file(stored, index, row)? }
     if index is .Some(_) { fail .InvalidItem }
-    check_direct_shared(stored, row)?
     .None
 }
 
@@ -173,17 +192,21 @@ priv fn review_reaction(engine: LocalEngine, chat: LocalChat, id: i64, by_user: 
     if original.reaction_revision == std.u64.MAX { fail .LimitExceeded }
     reaction_time(original, now)?
     let file = reaction_job(engine.state.chats[i], original)?
-    ReactionReview { chat, original, file, users: engine.prepare_user_read()?
+    let history_revision: Option<u64> = if original.chat_link is .Some(_) || original.live_text is .Some(_) {
+        .Some(history_change(engine, chat))
+    } else { .None }
+    ReactionReview { chat, original, file, history_revision, users: engine.prepare_user_read()?
         contact_revision: metadata_revision(engine.state.chats[i]) }
 }
 
-priv fn check_reaction_review(engine: LocalEngine, review: ReactionReview, by_user: bool)
+priv fn check_reaction_review(engine: LocalEngine, review: ReactionReview, by_user: bool, paired: bool = false)
     -> (u64, u64) fails { LocalError } {
     let i = reaction_chat(engine, review.chat, by_user)?
     check_user_read(engine, review.users)?
     let stored = engine.state.chats[i]
     let j = find_row(stored, review.original.item_id)?
-    if review.contact_revision != metadata_revision(stored) || reaction_job(stored, stored.rows[j])? != review.file {
+    if review.history_revision is .Some(old) && old != history_change(engine, review.chat) { fail .StaleSession }
+    if review.contact_revision != metadata_revision(stored) || reaction_job(stored, stored.rows[j], paired)? != review.file {
         fail .StaleSession
     }
     (i, j)
@@ -298,39 +321,8 @@ priv fn apply_reaction_result(mut engine: LocalEngine, review: ReactionReview, i
         }
         _ => fail .InvalidItem
     }
-    metadata_user(engine, chat.session, result)?
-    if result.len() != 4 { fail .InvalidItem }
-    let .Some(added) = result.get("added") else { fail .InvalidItem }
-    let .Some(add) = added.as_bool() else { fail .InvalidItem }
-    let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
-    only_fields(wrapper, ["chatInfo", "chatReaction"])?
-    if supplied_direct_contact(engine, chat, wrapper)? is .Some(contact) {
-        check_reaction_permission(engine, chat, contact, by_user)?
-    }
-    if review.original.link_preview is .Some(_) {
-        let _ = direct_contact_identity(engine, chat, wrapper, .None)?
-    }
-    if review.original.direct_caption_origin is .Some(_) { require_caption_identity(engine, chat, wrapper)? }
-    let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
-    only_fields(details, ["chatDir", "chatItem", "sentAt", "reaction"])?
-    let .Some(direction) = details.get("chatDir") else { fail .InvalidItem }
-    let actor = decode_direction(direction, chat.target) catch { _ => fail .InvalidItem }
-    let expected = if by_user { HistoryDirection.DirectSent } else { HistoryDirection.DirectReceived }
-    if direction.len() != 1 || actor != expected { fail .InvalidItem }
-    let .Some(value) = details.get("reaction") else { fail .InvalidItem }
-    let choice = ReactionChoice { reaction: reaction_value(value.to_value())?, add }
-    if requested is .Some(wanted) && choice != wanted { fail .InvalidItem }
-    let sent_at = text_micros(file_text(details, "sentAt")?)?
-    if by_user { reaction_time(review.original, .Some(sent_at))? }
-    let item = direct_record(details, chat)?
-    let counts = reaction_counts(item.record)?
-    check_reaction_change(review.original.reactions, counts, choice, by_user)?
-    let updated = review.original.clone()
-    updated.reactions = counts
-    updated.reaction_revision += 1
-    updated.last_reaction_at = .Some(sent_at)
-    if updated.link_preview is .Some(_) { check_link_record(details, item, updated)? }
-    else { check_stored_content(details, item, updated, review.file)? }
+    let (updated, choice, sent_at, _) = reaction_observation(engine, review, requested, result, false)?
+    check_reaction_change(review.original.reactions, updated.reactions, choice, by_user)?
     if replay {
         if current != updated { fail .InvalidItem }
         return .Replay { item: updated, sent_at }
@@ -338,6 +330,56 @@ priv fn apply_reaction_result(mut engine: LocalEngine, review: ReactionReview, i
     validate_local_item(chat.target, updated)?
     engine.state.chats[i].rows[j] = updated.clone()
     .Applied { item: updated, sent_at }
+}
+
+priv fn reaction_action(chat: LocalChat, result: std.json.DocNode, details: std.json.DocNode, by_user: bool)
+    -> PeerReactionChange fails { LocalError } {
+    let .Some(added) = result.get("added") else { fail .InvalidItem }
+    let .Some(add) = added.as_bool() else { fail .InvalidItem }
+    only_fields(details, ["chatDir", "chatItem", "sentAt", "reaction"])?
+    let .Some(direction) = details.get("chatDir") else { fail .InvalidItem }
+    let actor = decode_direction(direction, chat.target) catch { _ => fail .InvalidItem }
+    let expected = if by_user { HistoryDirection.DirectSent } else { HistoryDirection.DirectReceived }
+    if direction.len() != 1 || actor != expected { fail .InvalidItem }
+    let .Some(value) = details.get("reaction") else { fail .InvalidItem }
+    PeerReactionChange { reaction: reaction_value(value.to_value())?, add, sent_at: text_micros(file_text(details, "sentAt")?)? }
+}
+
+// An event carries the counts seen when it was produced. Only the ordered
+// path can use that snapshot as the immediate successor of the saved row.
+priv fn reaction_observation(engine: LocalEngine, review: ReactionReview, requested: Option<ReactionChoice>,
+    result: std.json.DocNode, paired: bool) -> (LocalItem, ReactionChoice, i64, Option<EditContact>) fails { LocalError } {
+    let chat = review.chat
+    let by_user = requested is .Some(_)
+    metadata_user(engine, chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
+    only_fields(wrapper, ["chatInfo", "chatReaction"])?
+    if supplied_direct_contact(engine, chat, wrapper)? is .Some(contact) {
+        check_reaction_permission(engine, chat, contact, by_user)?
+    }
+    let contact: Option<EditContact> = if paired || review.original.link_preview is .Some(_) ||
+        review.original.chat_link is .Some(_) || review.original.live_text is .Some(_) {
+        direct_contact_identity(engine, chat, wrapper, .None)?
+    } else { .None }
+    if review.original.direct_caption_origin is .Some(_) { require_caption_identity(engine, chat, wrapper)? }
+    let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
+    let action = reaction_action(chat, result, details, by_user)?
+    let choice = ReactionChoice { reaction: action.reaction, add: action.add }
+    if requested is .Some(wanted) && choice != wanted { fail .InvalidItem }
+    let sent_at = action.sent_at
+    if by_user { reaction_time(review.original, .Some(sent_at))? }
+    let item = direct_record(details, chat)?
+    let counts = reaction_counts(item.record)?
+    let updated = review.original.clone()
+    updated.reactions = counts
+    updated.reaction_revision += 1
+    updated.last_reaction_at = .Some(sent_at)
+    updated.reaction_batch = []
+    if updated.chat_link is .Some(_) { check_chat_link_record(details, item, updated)? }
+    else if updated.link_preview is .Some(_) { check_link_record(details, item, updated)? }
+    else { check_stored_content(details, item, updated, review.file)? }
+    (updated, choice, sent_at, contact)
 }
 
 pub fn LocalStore.apply_reaction(mut store: LocalStore, access: ReactionAccess, pending: PendingReaction, envelope: str) -> DirectReactionResult

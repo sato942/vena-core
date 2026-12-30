@@ -9,6 +9,7 @@ pub struct PendingTextBatch {
     priv messages: Vec<ReviewedText>
     priv source: Option<QuoteReview>
     priv ttl: Option<i64>
+    priv live_history: Option<u64> = .None
     priv require_untimed: bool = false
     priv users: Option<UserRead> = .None
     priv raw_owner: Option<Receiver> = .None
@@ -100,13 +101,17 @@ priv fn compose_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectT
 }
 
 priv fn build_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>, ttl: Option<i64>,
-    move support: Option<MetadataRead>, post: Option<PublicSend>) -> PendingTextBatch fails { LocalError } {
+    move support: Option<MetadataRead>, post: Option<PublicSend>, live: bool = false) -> PendingTextBatch fails { LocalError } {
     if messages.is_empty() { fail .InvalidRequest }
     if messages.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
     let out = std.bytes.Bytes.new()
     let op = if chat.target is .Local(_) { "/_create" } else { "/_send" }
     let arg = send_argument(chat, post)?
     out.push_str("$op $arg")
+    if live {
+        if !(chat.target is .Direct(_)) || messages.len() != 1 { fail .InvalidRequest }
+        out.push_str(" live=on")
+    }
     if ttl is .Some(seconds) {
         let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
         out.push_str(" ttl=$seconds")
@@ -130,7 +135,9 @@ priv fn build_text(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectTex
     out.push_str("]")
     let command_text = out.to_str() catch { _ => fail .InvalidRequest }
     let pending = PendingTextBatch { chat, messages: move reviewed, source, ttl, command_text, support: move support }
-    if pending.source is .Some(original) && original.snapshot.link_preview is .Some(_) {
+    if live { pending.live_history = .Some(history_change(engine, chat)) }
+    if live || (pending.source is .Some(original) &&
+        (original.snapshot.link_preview is .Some(_) || original.snapshot.chat_link is .Some(_))) {
         let i = locate_chat(engine, chat)?
         let stored = engine.state.chats[i]
         check_saved_timing(engine, chat, stored)?
@@ -170,13 +177,16 @@ priv fn project_direct_text(entry: ClientItem, source: Option<TextQuote>, edit: 
 }
 
 priv fn project_direct_content(entry: ClientItem, source: Option<TextQuote>, edit: Option<u64>, mode: TextProjection,
-    preview: Option<str>, link_preview: Option<ReceivedLinkPreview> = .None) -> LocalItem fails { LocalError } {
+    preview: Option<str>, link_preview: Option<ReceivedLinkPreview> = .None,
+    live_text: Option<LiveText> = .None, original_unseen: bool = false,
+    chat_link: Option<ReceivedChatLink> = .None) -> LocalItem fails { LocalError } {
     let item = entry.item
     let incoming = mode == .Receive
     let group = !incoming && is_group(entry.chat.target)
     let direction: HistoryDirection = if incoming { .DirectReceived } else if group { .GroupSent }
         else if entry.chat.target is .Local(_) { .LocalSent } else { .DirectSent }
-    let kind: MsgContentTag = if link_preview is .Some(_) { .Link } else if preview is .Some(_) { .Image } else { .Text }
+    let kind: MsgContentTag = if chat_link is .Some(_) { .Chat } else if link_preview is .Some(_) { .Link }
+        else if preview is .Some(_) { .Image } else { .Text }
     if entry.message_type != .Some(content_token(kind)) || item.direction != direction { fail .InvalidItem }
     if kind == .Text {
         let .Some(content) = item.record.get_view("content") else { fail .InvalidItem }
@@ -193,8 +203,8 @@ priv fn project_direct_content(entry: ClientItem, source: Option<TextQuote>, edi
     let meta = item.record.get("meta") catch { _ => fail .InvalidItem }
     let revision = edit.unwrap_or(0)
     if meta.get_view("itemEdited") is .Some(flag) {
-        if flag.as_bool() != .Some(revision > 0) { fail .Unsupported }
-    } else if edit is .Some(_) { fail .InvalidItem }
+        if flag.as_bool() != .Some(original_unseen || edited_after_live(live_text, revision)) { fail .Unsupported }
+    } else if edit is .Some(_) || live_text is .Some(_) { fail .InvalidItem }
     let editable = false
     if meta.get_view("editable") is .Some(flag) {
         let .Some(allowed) = flag.as_bool() else { fail .InvalidItem }
@@ -206,32 +216,36 @@ priv fn project_direct_content(entry: ClientItem, source: Option<TextQuote>, edi
     if group && editable && forwarded is .Some(_) { fail .InvalidItem }
     // An ordinary note supplies no attribution. Forward matching checks
     // the exact expected attribution for every source, including absence.
-    for key in ["userMention", "itemLive"] {
-        if meta.get_view(key) is .Some(flag) {
-            if flag.as_bool() != .Some(false) { fail .Unsupported }
-        }
-    }
+    check_live_flag(meta, live_text)?
+    if meta.get_view("userMention") is .Some(flag) && flag.as_bool() != .Some(false) { fail .Unsupported }
     if item.record.get_view("file") is .Some(_) { fail .Unsupported }
     let .Some(mentions) = item.record.get_view("mentions") else { fail .InvalidItem }
     if mentions.len() != 0 && !(entry.chat.target is .Group(_) && direction == .GroupSent) { fail .Unsupported }
     let reactions = reaction_counts(item.record)?
-    if edit is .None && !reactions.is_empty() { fail .Unsupported }
+    if edit is .None && !incoming && !reactions.is_empty() { fail .Unsupported }
     let .Some(created) = meta.get_view("createdAt") else { fail .InvalidItem }
     let .Some(time) = created.as_str() else { fail .InvalidItem }
     let .Some(link) = meta.get_view("hasLink") else { fail .InvalidItem }
     let .Some(has_link) = link.as_bool() else { fail .InvalidItem }
-    LocalItem {
+    let row = LocalItem {
         item_id: item.item_id, direction, text: body.clone()
         created_at: text_micros(time)?, item_ts: text_micros(item.timestamp)?
         content: .Some(kind), has_link, viewed: !incoming, unread: incoming && item.status == "rcvNew"
         shared_msg_id: shared_id(meta, "itemSharedMsgId")?
         quote: if incoming { .None } else { project_quote(item, source)? }
         received_quote: if incoming { incoming_quote(item)? } else { .None }
-        editable: editable && !group, edit_revision: revision
+        editable: editable && !group, edit_revision: revision, live_text, original_unseen
         reactions, timer: direct_timer(meta)?, forwarded, link_preview: link_preview.clone()
         forward_media: if preview is .Some(digest) { .Some(.Preview(digest.clone())) } else { .None }
         forward_mentions: if mode == .Forward || mentions.len() != 0 { .None } else { literal_mentions(entry.chat, body) }
     }
+    if edit is .None && incoming { initial_peer_counts(row)? }
+    if chat_link is .Some(link) {
+        let bound = link.clone()
+        bound.origin = chat_link_origin(entry.chat.target, row, link)
+        row.chat_link = .Some(move bound)
+    }
+    row
 }
 
 priv fn text_matches(message: ReviewedText, row: LocalItem) -> bool {
@@ -252,7 +266,14 @@ priv fn text_rows(engine: LocalEngine, batch: PendingTextBatch, result: std.json
     let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
     if !list.is_array() || list.len() > batch.messages.len() { fail .InvalidItem }
     let items = sent_items(engine, chat, result, batch.group, true)?
-    if batch.source is .Some(original) && original.snapshot.link_preview is .Some(_) {
+    if batch.live_history is .Some(_) {
+        let iter = list.elems()
+        while iter.next(list) is .Some(entry) {
+            if entry.len() != 2 { fail .InvalidItem }
+            let _ = edit_contact(engine, chat, entry, .None)?
+        }
+    }
+    if batch.source is .Some(original) && (original.snapshot.link_preview is .Some(_) || original.snapshot.chat_link is .Some(_)) {
         let _ = batch_link_previews(engine, chat, list, items, AttachmentLimits { max_bytes: 0 }, .DirectSent)?
     }
     let messages = batch.messages
@@ -267,7 +288,11 @@ priv fn text_rows(engine: LocalEngine, batch: PendingTextBatch, result: std.json
     // assign a partial result to a particular occurrence of repeated text.
     let next: u64 = 0
     for i in 0..items.len() {
-        let row = project_text(items[i], source, .None)?
+        let row = if batch.live_history is .Some(_) {
+            let live = project_direct_content(items[i], source, .None, .Send, .None, .None, .Some(.Active))?
+            check_direct_shared(engine.state.chats[locate_chat(engine, chat)?], live)?
+            live
+        } else { project_text(items[i], source, .None)? }
         bind_sent_mentions(engine, items[i], mut row)?
         bind_group_edit(engine, items[i], mut row, batch.group, .None)?
         bind_public_send(engine, items[i], mut row, batch.group)?

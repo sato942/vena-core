@@ -1,0 +1,96 @@
+namespace vena_core
+
+// Scope and sender are different identities. A reply to a member may
+// come from a moderator. An ordinary bystander cannot enter that thread.
+priv fn support_sender(engine: LocalEngine, review: SupportReview, target: ChatRef, sender: i64,
+    record: std.json.DocNode) -> GroupRole fails { LocalError } {
+    let .Group(group) = review.group.target else { fail .Unauthorized }
+    let .Some(dir) = record.get("chatDir") else { fail .InvalidItem }
+    let .Some(member) = dir.get("groupMember") else { fail .InvalidItem }
+    if dir.len() != 2 { fail .InvalidItem }
+    let saved = engine.saved_member(review.group, sender)?
+    let .Some(data) = engine.chat_metadata(review.group)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .Unavailable }
+    if saved.profile_id == actor.profile_id || saved.profile_id == contact_profile_id { fail .Unauthorized }
+    let current = member_record(group, member)?
+    if !same_member_identity(saved, current) || current.category != saved.category || current.role != saved.role ||
+        current.status != saved.status || current.blocked || current.updated_at < saved.updated_at { fail .StaleSession }
+    let _ = support_summary_field(member)?
+    if target is .MemberSupport { member_id, .. } {
+        let peer = support_peer(review, member_id)?
+        if member_id == sender { return saved.role }
+        if peer.pending_approval { fail .Unauthorized }
+    }
+    if member_state(saved.status) != .Current || saved.role == .Relay || rank(saved.role) < rank(.Moderator) {
+        fail .Unauthorized
+    }
+    saved.role
+}
+
+priv fn support_message(engine: LocalEngine, review: SupportReview, entry: ClientItem, record: std.json.DocNode,
+    limits: AttachmentLimits, prefs: std.json.DocNode) -> MessageRow fails { LocalError } {
+    let .GroupReceived(sender) = entry.item.direction else { fail .Unauthorized }
+    let role = support_sender(engine, review, entry.chat.target, sender, record)?
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    let .Some(mentions) = record.get("mentions") else { fail .InvalidItem }
+    if !mentions.is_object() || mentions.len() != 0 || record.get("quotedItem") is .Some(_) ||
+        contact_flag(meta, "showGroupAsSender")? || meta.get("msgVerified") is .Some(_) ||
+        meta.get("forwardedByMember") is .Some(_) { fail .Unsupported }
+    if meta.get("editable") is .Some(flag) && flag.as_bool() != .Some(false) { fail .InvalidItem }
+    let message = if record.get("file") is .Some(_) {
+        let (row, job) = project_attachment(entry, false, false, limits, .None)?
+        MessageRow { row: move row, job: .Some(move job) }
+    } else {
+        MessageRow { row: received_body_without_file(entry, false, .None)?, job: .None }
+    }
+    let row = message.row
+    if row.user_mention || row.forwarded is .Some(_) { fail .Unsupported }
+    let allowed = group_feature_allowed(prefs, "simplexLinks", role)?
+    if !allowed && possible_connection_link(row.text)? { fail .Unauthorized }
+    check_formatted_connections(allowed, record)?
+    check_stored_item(record, entry.item, row, message.job)?
+    validate_local_item(entry.chat.target, row)?
+    message
+}
+
+/// Save one complete newChatItems observation in the reviewed private
+/// thread. Receiving a file invitation grants no permission to fetch it.
+pub fn LocalEngine.record_support_messages(mut engine: LocalEngine, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult fails { LocalError } {
+    if !is_support(chat.target) || event.tag != "newChatItems" { fail .Unsupported }
+    check_event_access(engine, event)?
+    if event.owner.session != chat.session { fail .InvalidReceiver }
+    if event.targets != [chat.target] { fail .Unauthorized }
+    let i = locate_chat(engine, chat)?
+    let .Some(idx) = support_index(engine, chat)? else { fail .Unavailable }
+    let review = engine.support[idx]
+    let .Some(data) = engine.chat_metadata(review.group)? else { fail .Unavailable }
+    let settings = direct_document(group_send_preferences(data)?)?
+    let doc = direct_document(event.envelope)?
+    let root = doc.root()
+    let result = direct_result(root, chat.session, "newChatItems") catch { _ => fail .InvalidItem }
+    if root.len() != 1 || result.len() != 3 { fail .InvalidItem }
+    let _ = group_writer_result(engine, chat.session, result)?
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if !list.is_array() || list.len() != event.items.len() || event.items.is_empty() { fail .InvalidItem }
+    if event.items.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let nodes = list.elems()
+    let rows: Vec<MessageRow> = []
+    for entry in event.items {
+        if entry.chat != chat { fail .Unauthorized }
+        let .Some(node) = nodes.next(list) else { fail .InvalidItem }
+        let .Some(info) = node.get("chatInfo") else { fail .InvalidItem }
+        let .Some(record) = node.get("chatItem") else { fail .InvalidItem }
+        if node.len() != 2 { fail .InvalidItem }
+        check_support_info(engine, chat, info)?
+        let message = support_message(engine, review, entry, record, limits, settings.root())?
+        rows.push(move message)
+    }
+    install_observations(mut engine, chat, i, move rows)?
+}
+
+pub fn LocalStore.record_support_messages(mut store: LocalStore, chat: LocalChat, event: ClientEvent,
+    limits: AttachmentLimits) -> IncomingMessageResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_support_messages(chat, event, limits) }?
+}

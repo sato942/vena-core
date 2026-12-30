@@ -1,0 +1,185 @@
+namespace vena_core
+
+priv const LIVE_NOW: i64 = 1767225600000000
+
+priv fn live_entry(entry: str, active: bool) -> str {
+    entry.replace("\"itemEdited\":", "\"itemLive\":$active,\"itemEdited\":")
+}
+
+priv fn live_sent(body: str, active: bool) -> str {
+    live_entry(editable_entry(text_entry(8, body), false), active)
+}
+
+priv fn live_response(entry: str) -> str { edit_envelope("chatItemUpdated", entry) }
+
+priv fn live_timer(entry: str) -> str {
+    entry.replace(r#""hasLink":false"#, r#""hasLink":false,"itemTimed":{"ttl":30}"#)
+}
+
+priv fn start_live_send(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let batch = e.prepare_live_text(chat, DirectText { text: "first" })?
+    let _ = e.apply_text(batch, item_batch(live_sent("first", true)))?
+    chat
+}
+
+test "a live send inherits the reviewed timer and an old review cannot finish a replacement with the same ID" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = metadata_direct(30, "")
+    let b = metadata_direct(60, "")
+    record_initial(mut e, chat, direct_info_frame(a))?
+    let message = DirectText { text: "first" }
+    let send = e.prepare_live_text(chat, message)?
+    assert !send.command(e)?.contains("ttl=")
+    let start = live_sent("first", true)
+    let first = item_batch(live_timer(start))
+    assert (try e.apply_text(send, item_batch(start))) is .Err(.InvalidItem)
+    assert e.apply_text(send, first)? == .Accepted([8])
+    let stale = e.prepare_edit_at(chat, 8, "last", LIVE_NOW)?
+    let change = e.prepare_contact_preferences(chat, TIMING_30.replace("30", "60"))?
+    assert e.apply_metadata_change(change, changed_prefs(a, b))? == .Applied
+    assert (try send.command(e)) is .Err(.StaleSession)
+    assert (try stale.command_at(e, LIVE_NOW)) is .Err(.StaleSession)
+    let finish = e.prepare_edit_at(chat, 8, "last", LIVE_NOW)?
+    let done = live_response(timed_entry(live_sent("last", false)))
+    assert (try e.apply_edit(finish, done.replace("ttl\":30", "ttl\":60"))) is .Err(_)
+    e.delete_item(chat, 8)?
+    let again = e.prepare_live_text(chat, message, .Some(30))?
+    assert e.apply_text(again, first)? == .Accepted([8])
+    assert (try e.apply_edit(finish, done)) is .Err(.StaleSession)
+    let current = e.prepare_edit_at(chat, 8, "last", LIVE_NOW)?
+    assert e.apply_edit(current, done)? is .Updated(_)
+    assert e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+    validate_state(e.state)?
+}
+
+test "live direct text records changed bodies separately from the edited flag and finishes without a duplicate version" {
+    let e = LocalEngine.new()
+    let chat = start_live_send(mut e)?
+    let first = e.item(chat, 8)?
+    assert first.is_live() && !first.item_edited() && first.edit_revision == 0
+    assert (try e.prepare_edit(chat, 8, "next")) is .Err(.InvalidRequest)
+    let stale = e.prepare_edit_at(chat, 8, "other", LIVE_NOW)?
+    let change = e.prepare_live_edit(chat, 8, "second", LIVE_NOW)?
+    assert change.command_at(e, LIVE_NOW)? == r#"/_update item @42 8 live=on json {"msgContent": {"type": "text", "text": "second"}, "mentions": {}}"#
+    assert (try change.command(e)) is .Err(.InvalidRequest)
+    assert (try change.command_at(e, LIVE_NOW + 86400000000)) is .Err(.Unauthorized)
+    let next = live_sent("second", true)
+    let frame = live_response(next)
+    assert e.apply_edit(change, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_edit(change, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.item(chat, 8)? == first
+    let .Updated(row) = e.apply_edit(change, frame)? else { fail LocalError.InvalidItem }
+    assert row.edit_revision == 1 && !row.item_edited() && row.is_live() && row.text == "second"
+    assert e.apply_edit(change, frame)? == .Replay(row.clone())
+    assert (try stale.command_at(e, LIVE_NOW)) is .Err(.InvalidItem)
+    assert (try e.apply_edit(stale, live_response(live_sent("other", false)))) is .Err(.InvalidItem)
+    let same = e.prepare_live_edit(chat, 8, "second", LIVE_NOW)?
+    assert (try e.apply_edit(same, frame.replace("chatItemUpdated", "chatItemNotChanged"))) is .Err(_)
+    assert e.apply_edit(same, frame)? == .Updated(row.clone())
+    let info = e.prepare_item_info(chat, 8)?
+    let old = version_entry(102, "first", "2026-01-01T00:00:00Z")
+    let latest = version_entry(103, "second", "2026-01-01T00:00:01Z")
+    assert e.record_item_info(info, info_response(next, "$latest,$old"))? is .Versions(_)
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 2 && versions[0].stamp is .Some(stamp) && stamp.version_id == 103
+    let final_edit = e.prepare_edit_at(chat, 8, "second", LIVE_NOW)?
+    assert final_edit.command_at(e, LIVE_NOW)?.starts_with("/_update item @42 8 json ")
+    let done = live_response(live_sent("second", false))
+    assert (try e.apply_edit(final_edit, done.replace("chatItemUpdated", "chatItemNotChanged"))) is .Err(_)
+    let .Updated(finished) = e.apply_edit(final_edit, done)? else { fail LocalError.InvalidItem }
+    assert finished.live_text == .Some(.Finalized(1)) && !finished.item_edited()
+    assert e.text_versions(chat, 8)? == versions
+    assert e.apply_edit(final_edit, done)? == .Replay(finished.clone())
+    assert (try e.apply_edit(change, frame)) is .Err(_)
+    assert (try e.prepare_live_edit(chat, 8, "again", LIVE_NOW)) is .Err(.Unsupported)
+    let normal = e.prepare_edit_at(chat, 8, "third", LIVE_NOW)?
+    let ordinary = live_response(live_entry(editable_entry(text_entry(8, "third"), true), false))
+    let .Updated(last) = e.apply_edit(normal, ordinary)? else { fail LocalError.InvalidItem }
+    assert last.item_edited() && !last.is_live() && last.edit_revision == 2
+    assert e.text_versions(chat, 8)?.len() == 3 && ids(e.history(read_page(chat, .Last(4)))?) == [8]
+    validate_state(e.state)?
+}
+
+test "live replies preserve the reviewed quote and reject identity changes, phase substitution and stale responses" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    assert e.append(chat, received_source())?
+    let message = DirectText { text: "first", quoted_item_id: .Some(7) }
+    let send = e.prepare_live_text(chat, message)?
+    let entry = live_entry(editable_entry(reply_entry(8, "first", SOURCE_QUOTE), false), true)
+    let ack = item_batch(entry)
+    assert send.command(e)? == r#"/_send @42 live=on json [{"msgContent": {"type": "text", "text": "first"}, "mentions": {}, "quotedItemId": 7}]"#
+    let prior = e.state.clone()
+    for bad in [ack.replace("itemLive", "unknown"), ack.replace("itemLive\":true", "itemLive\":false"),
+        ack.replace("editable\":true", "editable\":false"), ack.replace("sent-ref", ""), ack.replace("sent-ref", "original"),
+        ack.replace("source", "other"), ack.replace("contactId\":42", "contactId\":43"), item_batch("$entry,$entry")] {
+        assert bad != ack && (try e.apply_text(send, bad)) is .Err(_)
+    }
+    assert e.state == prior && e.apply_text(send, ack)? == .Accepted([8])
+    assert e.apply_text(send, ack)? == .Replay([8])
+    let change = e.prepare_edit_at(chat, 8, "last", LIVE_NOW)?
+    let final_entry = live_entry(editable_entry(reply_entry(8, "last", SOURCE_QUOTE), false), false)
+    let done = live_response(final_entry)
+    let original = e.state.clone()
+    for bad in [done.replace("itemId\":8", "itemId\":9"), done.replace("original", "other"),
+        done.replace("itemLive\":false", "itemLive\":true"), done.replace("itemEdited\":false", "itemEdited\":true"),
+        done.replace("sent-ref", "other"), done.replace("hasLink\":false", "hasLink\":true"),
+        done.replace("userId\":7", "userId\":8"), done.replace("000123", "000124"), done.replace("last", "different")] {
+        assert bad != done && (try e.apply_edit(change, bad)) is .Err(_)
+    }
+    assert original == e.state
+    let .Updated(row) = e.apply_edit(change, done)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(1)) && row.quote is .Some(q) && q.text == "source"
+    assert (try e.apply_text(send, ack)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "live raw sends and updates bind the receiver and defer a sent deadline until finalization" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let message = DirectText { text: "first" }
+    let typed = e.prepare_live_text(chat, message, .Some(30))?
+    let cmd = typed.command(e)?
+    assert cmd == r#"/_send @42 live=on ttl=30 json [{"msgContent": {"type": "text", "text": "first"}, "mentions": {}}]"#
+    let send = raw.prepare_live_text(e, chat, cmd)?
+    for bad in [cmd.replace("live=on ", ""), cmd.replace("ttl=30", "ttl=030"), cmd.replace("@42", "#42"),
+        cmd.replace("mentions", "other"), cmd.replace("text\",", "file\","), cmd.replace("}]", "},{}]"), "$cmd "] {
+        assert bad != cmd && (try raw.prepare_live_text(e, chat, bad)) is .Err(_)
+    }
+    assert (try e.prepare_live_text(chat, message, .Some(0))) is .Err(.InvalidRequest)
+    let first = live_sent("first", true)
+    for bad in [first.clone(), timed_entry(first), live_timer(first).replace("ttl\":30", "ttl\":31")] {
+        assert (try e.apply_text(send, item_batch(bad))) is .Err(_)
+    }
+    assert e.apply_text(send, item_batch(live_timer(first)))? == .Accepted([8])
+    assert e.next_direct_expiry(chat)? is .None
+    let update = e.prepare_live_edit(chat, 8, "next", LIVE_NOW)?
+    let patch = update.command_at(e, LIVE_NOW)?
+    let request = raw.prepare_edit(e, chat, patch, LIVE_NOW)?
+    let next = live_sent("next", true)
+    assert (try e.apply_edit(request, live_response(timed_entry(next)))) is .Err(_)
+    assert e.apply_edit(request, live_response(live_timer(next)))? is .Updated(_)
+    let final_edit = e.prepare_edit_at(chat, 8, "next", LIVE_NOW)?
+    let finish = raw.prepare_edit(e, chat, final_edit.command_at(e, LIVE_NOW)?, LIVE_NOW)?
+    let last = live_sent("next", false)
+    let result = live_response(timed_entry(last))
+    for bad in [live_response(last), live_response(live_timer(last)), result.replace("ttl\":30", "ttl\":31"),
+        result.replace("2026-01-01T00:00:30Z", "1970-01-01T00:00:10Z")] {
+        assert (try e.apply_edit(finish, bad)) is .Err(_)
+    }
+    assert e.next_direct_expiry(chat)? is .None
+    e.end_receive(r)?
+    assert (try send.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_edit(finish, result)) is .Err(.InvalidReceiver)
+    assert e.apply_edit(final_edit, result)? is .Updated(_)
+    assert e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+    assert (try e.apply_edit(final_edit, result.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+    assert e.expire_direct(chat, LIVE_NOW + 29999999)?.is_empty()
+    assert e.expire_direct(chat, LIVE_NOW + 30000000)? == [8]
+    assert (try e.apply_text(typed, item_batch(live_timer(first)))) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}

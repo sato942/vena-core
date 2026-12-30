@@ -1,0 +1,140 @@
+namespace vena_core
+
+priv fn chat_problem(problem: str) -> str { "{\"type\":\"error\",\"errorType\":$problem}" }
+priv fn store_problem(problem: str) -> str { "{\"type\":\"errorStore\",\"storeError\":$problem}" }
+priv fn agent_problem(problem: str, entity: str) -> str {
+    let extra = if entity.is_empty() { "" } else { ",\"connectionEntity_\":$entity" }
+    "{\"type\":\"errorAgent\",\"agentConnId\":\"demo\",\"agentError\":$problem$extra}"
+}
+
+priv fn error_frame(problem: str) -> str { lease_frame("chatError", "\"chatError\":$problem") }
+
+test "subscription and controller events validate each nested variant before pairing review" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let status = observation_cases()[35].1
+    let removed = r#"{"type":"removed","subError":"sample"}"#
+    assert e.decode_event(r, status)?.tag() == "subscriptionStatus"
+    for tag in ["pending", "active", "noSub"] {
+        let good = status.replace(removed, "{\"type\":\"$tag\"}")
+        assert good != status && e.decode_event(r, good)?.envelope() == good
+        assert (try e.decode_event(r, status.replace("removed", tag))) is .Err(.Malformed)
+    }
+    for bad in [status.replace(removed, r#"{"type":"removed"}"#), status.replace("[\"test\"]", "[null]"),
+        controller_code(true).replace("\"remoteCtrlId\"", "\"other\":true,\"remoteCtrlId\""),
+        controller_code(true).replace("pendingConfirmation", "starting"),
+        controller_code(true).replace("pendingConfirmation", "future")] {
+        assert (try e.decode_event(r, bad)) is .Err(_)
+    }
+    let problem = chat_problem(r#"{"type":"noActiveUser"}"#)
+    for state in [r#"{"type":"starting"}"#, r#"{"type":"searching"}"#, r#"{"type":"connecting"}"#,
+        CTRL_SESSION, CTRL_SESSION.replace("connected", "pendingConfirmation")] {
+        let stop = stopped_frame(state, r#"{"type":"disconnected"}"#)
+        assert e.decode_event(r, stop)?.envelope() == stop
+        assert (try e.decode_event(r, stop.replace("disconnected\"", "disconnected\",\"chatError\":$problem"))) is .Err(.Malformed)
+        for why in ["discoveryFailed", "connectionFailed", "setupFailed"] {
+            let failure = stopped_frame(state, "{\"type\":\"$why\",\"chatError\":$problem}")
+            assert e.decode_event(r, failure)?.tag() == "remoteCtrlStopped"
+            assert (try e.decode_event(r, failure.replace("noActiveUser", "unknown"))) is .Err(.UnexpectedResult)
+        }
+    }
+    assert e.remote_review is .None
+}
+
+test "chat and store diagnostics keep variant names, integer identities and optional fields separate" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let message = r#"{"type":"fileNotFound","message":"test"}"#
+    let file = r#"{"type":"fileNotFound","fileId":9007199254740993}"#
+    let group = r#"{"type":"cantBlockMemberForSelf","groupInfo":{"groupId":3},"member":{"groupId":3,"groupMemberId":5},"setShowMessages":false}"#
+    let duplicate = r#"{"type":"duplicateGroupMessage","groupId":3,"sharedMsgId":"s","authorGroupMemberId":7,"forwardedByGroupMemberId":8}"#
+    let stamp = r#"{"type":"badChatItem","itemId":4,"itemTs":"2025-12-01T13:00:00Z"}"#
+    let domain = r#"{"type":"simplexDomainNotReady","simplexDomain":{"nameTLD":"testing","domain":"demo","subDomain":["one"]},"simplexDomainError":{"type":"noValidLink"}}"#
+    let badge = r#"{"type":"badgeRedeemError","badgeRedeemError":{"type":"serviceError","serviceError":"test_purchase"}}"#
+    let servers = r#"{"type":"fileNotApproved","fileId":7,"unknownServers":["test"]}"#
+    for good in [chat_problem(message), store_problem(file), chat_problem(group), store_problem(duplicate),
+        store_problem(stamp), store_problem(r#"{"type":"badChatItem","itemId":4}"#), chat_problem(domain),
+        chat_problem(badge), chat_problem(servers)] {
+        let text = error_frame(good)
+        let event = e.decode_event(r, text)?
+        assert event.envelope() == text && !event.has_user() && event.targets().is_empty()
+    }
+    for bad in [store_problem(message), chat_problem(file), store_problem(file.replace("9007199254740993", "0.5")),
+        chat_problem(group.replace("3,\"groupMemberId\"", "5,\"groupMemberId\"")), store_problem(stamp.replace("T13", "T99")),
+        store_problem(duplicate.replace("Id\":8", "Id\":false")), chat_problem(badge.replace("test_purchase", "other")),
+        chat_problem(domain.replace("testing", "foreign")), chat_problem(servers.replace("[\"test\"]", "[1]")),
+        store_problem(file).replace("\"storeError\":", "\"errorType\":{},\"storeError\":")] {
+        assert (try e.decode_event(r, error_frame(bad))) is .Err(_)
+    }
+}
+
+test "agent diagnostics retain protocol distinctions and check connection and member identities" {
+    let e = LocalEngine.new()
+    let r = controller_setup(mut e)?
+    let link = r#""entityConnection":{"connId":4,"agentConnId":"demo"}"#
+    let direct = "{\"type\":\"rcvDirectMsgConnection\",$link,\"contact\":{\"contactId\":7}}"
+    let group = "{\"type\":\"rcvGroupMsgConnection\",$link,\"groupInfo\":{\"groupId\":5},\"groupMember\":{\"groupId\":5,\"groupMemberId\":6}}"
+    let address = "{\"type\":\"userContactConnection\",$link,\"userContact\":{\"userContactLinkId\":8,\"connReqContact\":\"demo\"}}"
+    let smp = r#"{"type":"SMP","serverAddress":"demo.invalid","smpErr":{"type":"PROXY","proxyErr":{"type":"BROKER","brokerErr":{"type":"NETWORK","networkError":{"type":"tLSError","tlsError":"message"}}}}}"#
+    let xftp = r#"{"type":"XFTP","serverAddress":"demo.invalid","xftpErr":{"type":"DIGEST"}}"#
+    let notice = r#"{"type":"NOTICE","server":"demo.invalid","preset":true,"expiresAt":"2025-12-01T13:00:00Z"}"#
+    let dropped = r#"{"type":"AGENT","agentErr":{"type":"A_DUPLICATE","droppedMsg_":{"brokerTs":"2025-12-01T13:00:00Z","attempts":3}}}"#
+    let service = r#"{"type":"AGENT","agentErr":{"type":"A_SERVICE","serviceError":{"type":"rejected","rejectReason":"sample"}}}"#
+    let broker = r#"{"type":"BROKER","brokerAddress":"demo.invalid","brokerErr":{"type":"TRANSPORT","transportErr":{"type":"handshake","handshakeErr":"IDENTITY"}}}"#
+    let entities = ["", direct.clone(), group.clone(), address.clone()]
+    for agent in [smp.clone(), xftp.clone(), notice.clone(), dropped.clone(), service.clone(), broker.clone(), r#"{"type":"INACTIVE"}"#,
+        r#"{"type":"NO_NAME_SERVERS"}"#, r#"{"type":"NO_USER"}"#, r#"{"type":"INTERNAL","internalErr":"demo"}"#,
+        r#"{"type":"CMD","cmdErr":{"type":"NO_CONN"},"errContext":"test"}"#,
+        r#"{"type":"CONN","connErr":{"type":"NOT_AVAILABLE"},"errContext":"test"}"#,
+        r#"{"type":"FILE","fileErr":{"type":"REDIRECT","redirectError":"demo"}}"#,
+        r#"{"type":"NTF","serverAddress":"demo.invalid","ntfErr":{"type":"BLOCKED","blockInfo":{"reason":"spam","notice":{"ttl":1}}}}"#,
+        r#"{"type":"PROXY","proxyServer":"test","relayServer":"demo","proxyErr":{"type":"protocolError","protocolErr":{"type":"NO_MSG"}}}"#,
+        r#"{"type":"RCP","rcpErr":{"type":"tLSStartFailed"}}"#, r#"{"type":"CRITICAL","offerRestart":false,"criticalErr":"test"}"#] {
+        for entity in entities {
+            let text = error_frame(agent_problem(agent, entity))
+            assert e.decode_event(r, text)?.envelope() == text
+        }
+    }
+    for agent in [smp.replace("tLSError", "other"), xftp.replace("DIGEST", "STORE"), notice.replace("true", "0"),
+        service.replace("\"rejectReason\"", "\"other\""), broker.replace("IDENTITY", "other"),
+        dropped.replace("attempts\":3", "attempts\":true"), xftp.replace("XFTP", "SMP").replace("xftpErr", "smpErr")] {
+        assert (try e.decode_event(r, error_frame(agent_problem(agent, "")))) is .Err(_)
+    }
+    for entity in [direct.replace("demo", "other"), group.replace("5,\"groupMemberId\"", "7,\"groupMemberId\""),
+        address.replace("userContactLinkId", "other"), group.replace("rcvGroupMsgConnection", "rcvDirectMsgConnection")] {
+        assert (try e.decode_event(r, error_frame(agent_problem(smp, entity)))) is .Err(_)
+    }
+}
+
+test "a malformed later diagnostic rejects the entire event before clock, waits, subscribers or callbacks advance" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let client = e.start_dispatch(session)?
+    let r = client.receiver()
+    let sub = client.subscribe(e, .Some("chatErrors"), 1)?
+    client.register(Handler { id: 1, route: .Event("chatErrors") })?
+    let ticket = client.wait_for(e, .Connection, 5)?
+    client.accepted(e, ticket, 1)?
+    let a = chat_problem(r#"{"type":"chatNotStarted"}"#)
+    let b = agent_problem(r#"{"type":"NO_USER"}"#, "")
+    let batch = lease_frame("chatErrors", "\"chatErrors\":[$a,$b]")
+    let calls: u64 = 0
+    let old = e.state.clone()
+    for bad in [batch.replace("NO_USER", "NEW"), batch.replace("\"agentConnId\":\"demo\",", ""),
+        batch.replace("NO_USER\"", "NO_USER\",\"extra\":0"), batch.replace(b, "null")] {
+        let input = delivery_input(r, bad, 10)
+        assert (try client.receive(mut e, input, { _, _ =>
+            calls += 1
+            .Continue
+        })) is .Err(_)
+        assert calls == 0 && client.next_delivery(e, sub)? is .None && client.clock == 1 && e.state == old
+    }
+    assert client.cancel(ticket)?.accepted
+    let _ = client.receive(mut e, delivery_input(r, batch, 2), { event, _ =>
+        assert event.envelope() == batch
+        calls += 1
+        .Continue
+    })?
+    assert calls == 1 && client.next_delivery(e, sub)? is .Some(_) && e.state == old
+    let _ = client.finish(mut e)?
+}

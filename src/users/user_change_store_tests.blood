@@ -1,0 +1,173 @@
+namespace vena_core
+
+test "user change confirmation of no change and inactive removal require identical surviving identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-remove-review-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 606, key, .Create)?
+        defer LocalStore.release(move store)
+        let s = store.transaction { mut e => try user_pair(mut e) }?
+        let hidden = hidden_demo_user(9, false, 1)
+        let target = roster_entry(hidden, 3)
+        let user = demo_user(7, true, 2)
+        let active = active_result(user)
+        let kept = roster_entry(user, 1)
+        let both = roster_result("$kept,$target")
+        let users = reviewed_pair(store.engine, hidden, 2)?
+        let p = store.engine.prepare_user_removal(users, 9, REMOVE_LOCAL)?
+        let _ = store.stage_user_removal(p, .Some("test-only"))?
+        let current = current_change(store)?
+        assert (try store.resolve_user_change(current, .ConfirmChange, active, both)) is .Err(.InvalidProfile)
+        assert (try store.resolve_user_change(current, .ConfirmUnchanged, active, roster_result(kept))) is .Err(.InvalidProfile)
+        assert store.pending_user_change()? is .Some(_)
+        let .Some(fresh) = store.resolve_user_change(current, .ConfirmUnchanged, active, both)? else { fail LocalError.InvalidProfile }
+        assert fresh.user_id == 7 && fresh.generation > s.generation
+        assert (try store.stage_user_removal(p, .Some("test-only"))) is .Err(.StaleSession)
+        let _ = store.transaction { mut e => try e.start(fresh, StartOptions {}) }?
+        let next = reviewed_pair(store.engine, hidden, 2)?
+        let request = store.engine.prepare_user_removal(next, 9, REMOVE_LOCAL)?
+        let _ = store.stage_user_removal(request, .Some("test-only"))?
+        let review = current_change(store)?
+        assert (try store.resolve_user_change(current, .ConfirmChange, active, roster_result(kept))) is .Err(.StaleSession)
+        let replaced = user.replace("userContactId\":27", "userContactId\":29")
+        assert (try store.resolve_user_change(review, .ConfirmChange, active_result(replaced),
+            roster_result(roster_entry(replaced, 0)))) is .Err(.InvalidProfile)
+        let .Some(after) = store.resolve_user_change(review, .ConfirmChange, active, roster_result(kept))?
+            else { fail LocalError.InvalidProfile }
+        assert after.user_id == 7 && store.engine.state.users == [7]
+        let _ = store.transaction { mut e => try e.start(after, StartOptions {}) }?
+        assert store.engine.pending(private_thread(after), .Inbox)?.len() == 1
+    }
+}
+
+test "user change recovery checks the signed order rebase on every surviving identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-order-review-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 607, key, .Create)?
+        defer LocalStore.release(move store)
+        let _ = store.transaction { mut e => try user_change_pair(mut e) }?
+        let users = reviewed_pair(store.engine, demo_user(9, false, 1), std.i64.MAX)?
+        let p = store.engine.prepare_activation(users, 9)?
+        let _ = store.stage_activation(p, .None)?
+        let review = current_change(store)?
+        let target = demo_user(9, true, 0)
+        let selected = roster_entry(target, 0)
+        let old = roster_entry(demo_user(7, false, std.i64.MAX), 0)
+        let rebased = roster_entry(demo_user(7, false, 0), 0)
+        let active = active_result(target)
+        assert (try store.resolve_user_change(review, .ConfirmChange, active, roster_result("$old,$selected"))) is .Err(.InvalidProfile)
+        let outcome = store.resolve_user_change(review, .ConfirmChange, active, roster_result("$rebased,$selected"))?
+        assert outcome is .Some(HistorySession { user_id: 9, .. })
+    }
+}
+
+test "migration from schema 28 requires explicit consent and refuses forged or incomplete user recovery state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-user-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let engine = LocalEngine.with_owner(608)
+        let _ = user_pair(mut engine)?
+        let old = engine.state.clone()
+        old.version = 28
+        let legacy = before_user_change(std.json.encode(old))
+        publish_snapshot(path, 608, key.expose_bytes(), legacy)?
+        let saved = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 608, key, .Existing)? == .MigrationRequired
+        assert std.sys.Fs.read(path)? == saved
+        let store = LocalStore.open(dir, 608, key, .Migrate)?
+        let staged = {
+            errdefer LocalStore.release(move store)
+            assert store.engine.state.version == LOCAL_SCHEMA && store.engine.state.dormant.is_empty()
+            assert store.pending_user_change()? is .None && store.engine.state.chats == old.chats
+            let _ = store.transaction { mut e => try startup(mut e) }?
+            let users = reviewed_pair(store.engine, hidden_demo_user(9, false, 1), 2)?
+            let p = store.engine.prepare_activation(users, 9)?
+            let _ = store.stage_activation(p, .Some("test-only"))?
+            std.json.encode(store.engine.state)
+        }
+        close_clean(move store)?
+        for bad in [before_service_replies(staged).replace("\"version\":$LOCAL_SCHEMA", "\"version\":28"), staged.replace("\"target\":9", "\"target\":42"),
+            staged.replace("\"dormant\":[]", "\"missing\":[]"), staged.replace("\"before\":", "\"extra\":0,\"before\":"),
+            staged.replace("\"user_change\":", "\"missing\":"), staged.replace("\"agent_user_id\":19", "\"agent_user_id\":17"),
+            staged.replace("\"hidden\":true", "\"hidden\":\"yes\""), staged.replace("\"active\":7", "\"active\":null")] {
+            assert bad != staged
+            publish_snapshot(path, 608, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 608, key, .Migrate)? == .InvalidStore
+            assert std.sys.Fs.read(path)? == bytes
+        }
+    }
+}
+
+priv fn cut_user_write(mut store: LocalStore, resolving: bool, active: str, list: str)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if resolving {
+        let review = current_change(store)?
+        let _ = store.resolve_user_change(review, .ConfirmChange, active, list)?
+    } else {
+        let request = store.engine.prepare_user_creation(empty_users(store.engine)?, .Some(rich_new_user()))?
+        let _ = store.stage_user_creation(request)?
+    }
+}
+
+test "user change interruptions recover before or after the intent and atomic profile resolution" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let active = rich_new_user_frame()
+        let list = roster_result(roster_entry(profile_user(rich_new_user().json()?), 0))
+        for resolving in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let first = LocalStore.open(".", 609, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move first)
+                        if resolving { cut_user_write(mut first, false, active, list)? }
+                        let prior = first.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try cut_user_write(mut first, resolving, active, list)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && first.engine.state == prior
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try first.pending_user_change()) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                    }
+                    first.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let reopened = LocalStore.open(".", 609, key, .Existing)?
+                    defer LocalStore.release(move reopened)
+                    let pending = reopened.pending_user_change()? is .Some(_)
+                    if pending != resolving { committed += 1 }
+                    if resolving && !pending {
+                        let .Some(s) = reopened.engine.current()? else { fail LocalError.InvalidProfile }
+                        assert s.user_id == 7 && equal_settings(profile_data(reopened.engine, s)?.profile, rich_new_user().json()?)?
+                    } else {
+                        assert reopened.engine.current()? is .None && reopened.engine.state.profiles.is_empty()
+                        if pending {
+                            let _ = reopened.resolve_user_change(current_change(reopened)?, .ConfirmChange, active, list)?
+                            assert reopened.engine.state.users == [7] && reopened.pending_user_change()? is .None
+                        }
+                    }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

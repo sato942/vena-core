@@ -1,0 +1,222 @@
+namespace vena_core
+
+@derive(Eq, std.Json)
+pub enum SharedChatKind {
+    Contact { business: bool }
+    Invitation
+    Group
+    PublicGroup { kind: PublicGroupKind, identity: str }
+}
+
+/// The signature and its binding are opaque observations. Their presence
+/// makes no claim about authorship or authority over the shared chat.
+@derive(Eq, std.Json)
+pub struct UnverifiedLinkOwner {
+    priv owner_digest: Option<str>
+    priv binding_digest: str
+    priv signature_digest: str
+}
+
+pub fn UnverifiedLinkOwner.has_owner_id(owner: UnverifiedLinkOwner) -> bool {
+    owner.owner_digest is .Some(_)
+}
+
+pub fn UnverifiedLinkOwner.matches_owner_id(owner: UnverifiedLinkOwner, id: str) -> bool {
+    id.len() <= MAX_LOCAL_TEXT_BYTES && owner.owner_digest == .Some(file_digest(id))
+}
+
+/// A supplied chat link is separate from both a web preview and the
+/// controller's hasLink flag. The display text stays on the history row.
+@derive(Eq, std.Json)
+pub struct ReceivedChatLink {
+    pub kind: SharedChatKind
+    pub display_name: str
+    pub full_name: str
+    pub unverified_owner: Option<UnverifiedLinkOwner>
+    priv link_digest: str
+    priv profile_digest: str
+    priv user_id: i64
+    priv origin: str
+}
+
+pub fn ReceivedChatLink.matches_link(link: ReceivedChatLink, token: str) -> bool {
+    token.len() <= MAX_LOCAL_TEXT_BYTES && link.link_digest == file_digest(token)
+}
+
+pub fn ReceivedChatLink.same_profile(link: ReceivedChatLink, other: ReceivedChatLink) -> bool {
+    link.kind == other.kind && link.profile_digest == other.profile_digest
+}
+
+priv fn unverified_owner(message: std.json.DocNode) -> Option<UnverifiedLinkOwner> fails { LocalError } {
+    let .Some(sig) = message.get("ownerSig") else { return .None }
+    only_fields(sig, ["ownerId", "chatBinding", "ownerSig"])?
+    let owner_digest: Option<str> = .None
+    if sig.get("ownerId") is .Some(_) { owner_digest = .Some(file_digest(public_token(sig, "ownerId")?)) }
+    .Some(UnverifiedLinkOwner {
+        owner_digest, binding_digest: file_digest(public_token(sig, "chatBinding")?)
+        signature_digest: file_digest(public_token(sig, "ownerSig")?)
+    })
+}
+
+priv fn shared_contact_profile(profile: std.json.DocNode) fails { LocalError } {
+    if profile.get("badge") is .Some(proof) { let _ = read_badge_proof(proof, .None)? }
+    let _ = contact_preview_fields(profile, false)?
+}
+
+priv fn shared_group_kind(profile: std.json.DocNode, token: str) -> SharedChatKind fails { LocalError } {
+    let .Some(public) = profile.get("publicGroup") else {
+        let _ = checked_group_fields(profile)?
+        return .Group
+    }
+    check_group_profile_size(profile)?
+    let fields = public_profile_fields(public)?
+    if fields.link_digest != file_digest(token) { fail .InvalidItem }
+    let _ = channel_base_profile(profile)?
+    .PublicGroup { kind: fields.kind, identity: fields.identity }
+}
+
+priv fn read_chat_link(message: std.json.DocNode, limits: AttachmentLimits, user_id: i64)
+    -> ReceivedChatLink fails { LocalError } {
+    only_fields(message, ["type", "text", "chatLink", "ownerSig"])?
+    if contact_string(message, "type")? != "chat" { fail .InvalidItem }
+    let .Some(link) = message.get("chatLink") else { fail .InvalidItem }
+    let tag = contact_string(link, "type")?
+    let key = if tag == "group" { "groupProfile" } else { "profile" }
+    let token_key = if tag == "invitation" { "invLink" } else { "connLink" }
+    let .Some(profile) = link.get(key) else { fail .InvalidItem }
+    if profile.raw_bytes().len > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    bounded_custom(profile, 0)?
+    let token = public_token(link, token_key)?
+    let kind: SharedChatKind = match tag {
+        "contact" => {
+            only_fields(link, ["type", "connLink", "profile", "business"])?
+            shared_contact_profile(profile)?
+            .Contact(contact_flag(link, "business")?)
+        }
+        "invitation" => {
+            only_fields(link, ["type", "invLink", "profile"])?
+            shared_contact_profile(profile)?
+            .Invitation
+        }
+        "group" => {
+            only_fields(link, ["type", "connLink", "groupProfile"])?
+            shared_group_kind(profile, token)?
+        }
+        _ => fail .Unsupported
+    }
+    if profile.get("image") is .Some(_) { let _ = preview_digest(contact_string(profile, "image")?, limits)? }
+    let out = std.bytes.Bytes.new()
+    write_preview_value(mut out, profile)?
+    let value = out.to_str() catch { _ => fail .InvalidItem }
+    ReceivedChatLink {
+        kind, display_name: contact_string(profile, "displayName")?, full_name: contact_string(profile, "fullName")?
+        unverified_owner: unverified_owner(message)?, link_digest: file_digest(token), profile_digest: file_digest(value)
+        user_id, origin: ""
+    }
+}
+
+// An explicit read can start a timer. A deletion mark binds a new
+// observation, including the timestamp and the loss of editability.
+priv fn chat_link_origin(target: ChatRef, row: LocalItem, link: ReceivedChatLink) -> str {
+    let copy = link.clone()
+    copy.origin = ""
+    let parts: Vec<str> = [target.command_arg(), std.json.encode(row.item_id), std.json.encode(row.shared_msg_id),
+        std.json.encode(row.item_ts), std.json.encode(row.created_at), std.json.encode(row.has_link), row.text.clone(),
+        stable_received_quote(row.received_quote), std.json.encode(copy)]
+    // A sent share starts with its final timer and carries no quotation.
+    // Keep the original schema 32 fingerprint for incoming observations.
+    if row.direction == .DirectSent {
+        parts.push("directSnd")
+        parts.push(std.json.encode(row.editable))
+        parts.push(std.json.encode(row.timer))
+    }
+    if row.deleted_at is .Some(at) { parts.push(std.json.encode(at)) }
+    file_digest(std.json.encode(parts))
+}
+
+priv fn validate_chat_link(target: ChatRef, row: LocalItem) fails { LocalError } {
+    let .Some(link) = row.chat_link else { return }
+    let .Some(shared) = row.shared_msg_id else { fail .InvalidItem }
+    check_link_token(shared) catch { _ => fail .InvalidItem }
+    if !(target is .Direct(_)) || row.content != .Some(.Chat) || row.edit_revision != 0 ||
+        row.user_mention || row.forwarded is .Some(_) || row.forward_media is .Some(_) ||
+        row.live_text is .Some(_) ||
+        (row.unread && row.timer is .Some(t) && t.delete_at is .Some(_)) { fail .InvalidItem }
+    if row.reaction_revision == 0 { initial_peer_counts(row)? }
+    if row.direction == .DirectSent {
+        if !row.viewed || row.unread || row.quote is .Some(_) || row.received_quote is .Some(_) ||
+            !link.matches_link(row.text) || !(link.kind is .Contact(_) | .PublicGroup { .. }) { fail .InvalidItem }
+        if link.unverified_owner is .Some(owner) && owner.has_owner_id() != (link.kind is .PublicGroup { .. }) {
+            fail .InvalidItem
+        }
+    } else if row.direction != .DirectReceived { fail .InvalidItem }
+    if row.received_quote is .Some(quote) && quote.media is .Some(_) { fail .Unsupported }
+    validate_card_fields(link)?
+    if link.origin != chat_link_origin(target, row, link) { fail .InvalidItem }
+}
+
+priv fn validate_card_fields(link: ReceivedChatLink) fails { LocalError } {
+    if link.display_name.is_empty() || link.display_name.len() > MAX_LOCAL_TEXT_BYTES || link.full_name.len() > MAX_LOCAL_TEXT_BYTES ||
+        !valid_digest(link.link_digest) || !valid_digest(link.profile_digest) { fail .InvalidItem }
+    if link.kind is .PublicGroup { identity, .. } && !valid_digest(identity) { fail .InvalidItem }
+    if link.unverified_owner is .Some(owner) {
+        if !valid_digest(owner.binding_digest) || !valid_digest(owner.signature_digest) ||
+            (owner.owner_digest is .Some(id) && !valid_digest(id)) { fail .InvalidItem }
+    }
+}
+
+priv fn item_chat_link(node: std.json.DocNode, decoded: HistoryItem, limits: AttachmentLimits, user_id: i64)
+    -> ReceivedChatLink fails { LocalError } {
+    let .Some(item) = node.get("chatItem") else { fail .InvalidItem }
+    let .Some(content) = item.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    let kind = if decoded.direction == .DirectReceived { "rcvMsgContent" } else { "sndMsgContent" }
+    if contact_string(content, "type")? != kind { fail .InvalidItem }
+    check_link_message(item, content, message, decoded)?
+    read_chat_link(message, limits, user_id)?
+}
+
+priv fn check_chat_link_record(node: std.json.DocNode, item: HistoryItem, row: LocalItem, detached: bool = false)
+    fails { LocalError } {
+    let .Some(saved) = row.chat_link else { fail .InvalidItem }
+    check_direct_fields(item, row, detached)?
+    if row.direction == .DirectReceived && row.unread != (item.status == "rcvNew") { fail .InvalidItem }
+    let actual = item_chat_link(node, item, AttachmentLimits { max_bytes: 0 }, saved.user_id)?
+    check_card_identity(actual, saved)?
+}
+
+priv fn check_card_identity(observed: ReceivedChatLink, saved: ReceivedChatLink) fails { LocalError } {
+    // The saved origin binds the card to its local row and is absent on the wire.
+    let expected = saved.clone()
+    expected.origin = ""
+    if observed != expected { fail .InvalidItem }
+}
+
+priv fn incoming_chat_links(engine: LocalEngine, chat: LocalChat, list: std.json.DocNode,
+    entries: Vec<ClientItem>, limits: AttachmentLimits) -> Map<i64, ReceivedChatLink> fails { LocalError } {
+    check_link_identities(engine.state.chats[locate_chat(engine, chat)?], entries)?
+    let found: Map<i64, ReceivedChatLink> = Map.new()
+    let seen: Map<i64, bool> = Map.new()
+    let items = list.elems()
+    for entry in entries {
+        let .Some(node) = items.next(list) else { fail .InvalidItem }
+        if node.len() != 2 || entry.chat != chat || seen.contains(entry.item.item_id) { fail .InvalidItem }
+        seen.insert(entry.item.item_id, true)
+        if entry.message_type != .Some("chat") { continue }
+        if entry.item.direction != .DirectReceived { fail .InvalidItem }
+        found.insert(entry.item.item_id, item_chat_link(node, entry.item, limits, chat.session.user_id)?)
+    }
+    found
+}
+
+/// Inspect a zero-based position in a supplied direct batch. The result
+/// confers no connection rights. Recording rechecks the batch and history.
+pub fn LocalEngine.review_direct_chat_link(engine: LocalEngine, chat: LocalChat, event: ClientEvent, index: u64,
+    limits: AttachmentLimits) -> ReceivedChatLink fails { LocalError } {
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let _ = check_incoming_event(engine, chat, event)?
+    if index >= event.items.len() { fail .InvalidRequest }
+    let rows = direct_message_rows(engine, chat, event, .Some(limits))?
+    let .Some(link) = rows[index].row.chat_link else { fail .Unsupported }
+    link.clone()
+}

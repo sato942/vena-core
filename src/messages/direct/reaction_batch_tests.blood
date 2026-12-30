@@ -1,0 +1,192 @@
+namespace vena_core
+
+test "reversed and duplicate events yield one revision with independent peer times across a local reaction" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let a = ReactionAccess { chat, enabled: true }
+    let r = e.begin_receive(chat.session)?
+    let entry = old_entry()
+    let mine = reaction_count("❤", true, 1)
+    let both = reaction_count("❤", true, 2)
+    let heart = reaction_count("❤", false, 1)
+    let check = reaction_count("✅", false, 1)
+    let extra = reaction_count("😢", false, 1)
+    let local = e.prepare_reaction(a, 8, .Heart, true)?
+    let _ = e.apply_reaction(a, local, reaction_response(entry, "❤", true, mine))?
+    let first = peer_reaction(entry, "❤", true, "$heart,$extra")
+    let second = peer_reaction(entry, "✅", true, check).replace("00:00:01Z", "00:00:09Z")
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let pending = e.prepare_received_reaction_batch(change, 0, [first.clone(), second.clone()])?
+    let line = pending.command_at(e, 0)?
+    assert line == "/_get item info @42 8"
+    let raw = e.local_commands(r)?
+    let reversed: Vec<str> = [second, first.clone(), first.replace("$heart,$extra", "$extra,$heart")]
+    for bad in ["/_get item info @42 08", "/_get item info @43 8", "/_get item info @42 9", "/_get item info #42 8"] {
+        assert (try raw.prepare_received_reaction_batch(e, change, 0, reversed, bad)) is .Err(_)
+    }
+    let other = raw.prepare_received_reaction_batch(e, change, 0, reversed, line)?
+    let copy = e.clone()
+    let current = text_reaction_page(entry, "$both,$check")
+    let .Success(.Updated(saved)) = e.record_received_reaction_check(pending, 0, current)? else { fail LocalError.InvalidItem }
+    assert copy.record_received_reaction_check(other, 1, text_reaction_page(entry, "$check,$both"))? is .Success(.Updated(_))
+    assert copy.state == e.state
+    assert saved.reaction_revision == 2 && saved.last_reaction_at is .None && saved.reactions.len() == 2
+    assert saved.reaction_batch == [PeerReactionChange { reaction: .Check, add: true, sent_at: 9000000 },
+        PeerReactionChange { reaction: .Heart, add: true, sent_at: 1000000 }]
+    assert user_reacted(saved.reactions, .Heart) && peer_reacted(saved.reactions, .Heart) && !peer_reacted(saved.reactions, .Sad)
+    assert (try other.command_at(e, 0)) is .Err(.InvalidItem)
+    assert (try e.record_received_reaction_check(other, 0, current)) is .Err(.InvalidItem)
+    assert (try e.append(chat, saved)) is .Err(.InvalidRequest)
+    let edit = e.prepare_edit(chat, 8, "next")?
+    let .Updated(edited) = e.apply_edit(edit, with_counts(edit_response("next"), "$both,$check"))? else { fail LocalError.InvalidItem }
+    assert edited.reaction_batch == saved.reaction_batch && edited.last_reaction_at is .None
+    let remove = e.prepare_reaction(a, 8, .Heart, false)?
+    let next = editable_entry(text_entry(8, "next"), true)
+    let result = reaction_response(next, "❤", false, "$heart,$check")
+    assert e.apply_reaction(a, remove, result)? is .Applied { .. }
+    let after = e.item(chat, 8)?
+    assert after.reaction_revision == 3 && after.reaction_batch.is_empty() && after.last_reaction_at == .Some(1000000)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "one read may replace all three peer choices and later confirm just one outstanding action" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = old_entry()
+    let old = reaction_count("😂", false, 1)
+    let yes = reaction_count("👍", false, 1)
+    let no = reaction_count("👎", false, 1)
+    let a = ReactionAccess { chat, enabled: true }
+    let local = e.prepare_reaction(a, 8, .ThumbsUp, true)?
+    let both = reaction_count("👍", true, 2)
+    let mine = reaction_count("👍", true, 1)
+    let _ = e.apply_reaction(a, local, reaction_response(entry, "👍", true, "$old,$both,$no"))?
+    let heart = reaction_count("❤", false, 1)
+    let check = reaction_count("✅", false, 1)
+    let smile = reaction_count("😀", false, 1)
+    let add = peer_reaction(entry, "❤", true, heart)
+    let events: Vec<str> = [peer_reaction(entry, "👍", false, ""), add.clone(), peer_reaction(entry, "👎", false, yes),
+        peer_reaction(entry, "✅", true, check), peer_reaction(entry, "😂", false, ""), peer_reaction(entry, "😀", true, smile)]
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let pending = e.prepare_received_reaction_batch(change, 0, events)?
+    let current = text_reaction_page(entry, "$heart,$mine,$check,$smile")
+    let .Success(.Updated(row)) = e.record_received_reaction_check(pending, 0, current)? else { fail LocalError.InvalidItem }
+    assert row.reaction_batch.len() == 6 && row.last_reaction_at is .None && row.reaction_revision == 2
+    assert user_reacted(row.reactions, .ThumbsUp) && !peer_reacted(row.reactions, .ThumbsUp)
+    validate_state(e.state)?
+    let fresh = e.review_received_reaction(r, chat, 8, 0)?
+    let off = peer_reaction(entry, "✅", false, "").replace("00:00:01Z", "00:00:03Z")
+    let read = e.prepare_received_reaction_batch(fresh, 0, [off.clone(), add, off])?
+    assert e.record_received_reaction_check(read, 0, current)? is .Success(.NotCurrent(_))
+    assert e.item(chat, 8)? == row
+    let page = text_reaction_page(entry, "$heart,$mine,$smile")
+    let .Success(.Updated(next)) = e.record_received_reaction_check(read, 0, page)? else { fail LocalError.InvalidItem }
+    assert next.reaction_batch.is_empty() && next.last_reaction_at == .Some(3000000) && next.reaction_revision == 3
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "reaction batches reject ambiguous evidence and incomplete or unrelated reads before applying any choice" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = old_entry()
+    let heart = reaction_count("❤", false, 1)
+    let check = reaction_count("✅", false, 1)
+    let other = reaction_count("🚀", false, 1)
+    let mine = reaction_count("❤", true, 2)
+    let first = peer_reaction(entry, "❤", true, heart)
+    let second = peer_reaction(entry, "✅", true, check)
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let prior = e.state.clone()
+    for bad in [peer_reaction(entry, "❤", false, ""), first.replace("00:00:01Z", "00:00:02Z"),
+        peer_reaction(entry, "❤", true, "$heart,$check"), second.replace("directRcv", "directSnd"),
+        second.replace("userId\":7", "userId\":8"), second.replace("contactId\":42", "contactId\":41"),
+        second.replace("sent-ref", "other"), second.replace("before", "changed"), second.replace(check, ""),
+        second.replace("itemId\":8", "itemId\":9"), MUTATION_COMMAND_ERROR, MUTATION_API_ERROR] {
+        assert bad != second && (try e.prepare_received_reaction_batch(change, 0, [first.clone(), bad.clone()])) is .Err(_)
+    }
+    let read = e.prepare_received_reaction_batch(change, 0, [first, second])?
+    let current = text_reaction_page(entry, "$heart,$check")
+    for bad in [heart, check, "$mine,$check", "$heart,$check,$other", "$other,$check", "$heart,$check,$check"] {
+        assert (try e.record_received_reaction_check(read, 0, text_reaction_page(entry, bad))) is .Err(_)
+    }
+    for bad in [current.replace("before", "other"), current.replace("sent-ref", "other"), current.replace("VersionId\":8", "VersionId\":9")] {
+        assert (try e.record_received_reaction_check(read, 0, bad)) is .Err(_)
+    }
+    assert e.record_received_reaction_check(read, 1, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.record_received_reaction_check(read, 1, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert e.state == prior
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try e.record_received_reaction_check(read, 2, current)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "reaction batches enforce the combined byte and event limits even when all events coincide" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let change = e.review_received_reaction(r, chat, 8, 0)?
+    let heart = reaction_count("❤", false, 1)
+    let event = peer_reaction(old_entry(), "❤", true, heart)
+    let inputs: Vec<str> = []
+    assert (try e.prepare_received_reaction_batch(change, 0, inputs)) is .Err(.InvalidRequest)
+    for _ in 0..16 { inputs.push(event.clone()) }
+    let pending = e.prepare_received_reaction_batch(change, 0, inputs)?
+    inputs.push(event.clone())
+    assert (try e.prepare_received_reaction_batch(change, 0, inputs)) is .Err(.LimitExceeded)
+    let pad = std.text.repeat(" ", MAX_HISTORY_RESPONSE_BYTES - 2 * event.len())
+    let _ = e.prepare_received_reaction_batch(change, 0, [event.clone(), "$event$pad"])?
+    assert (try e.prepare_received_reaction_batch(change, 0, [event.clone(), "$event$pad "])) is .Err(.LimitExceeded)
+    let detail = text_reaction_page(old_entry(), heart)
+    let .Success(.Updated(row)) = e.record_received_reaction_check(pending, 0, detail)? else { fail LocalError.InvalidItem }
+    assert row.reaction_revision == 1 && row.last_reaction_at == .Some(1000000) && row.reaction_batch.is_empty()
+    e.end_receive(r)?
+}
+
+test "reaction batches carry the strongest contact evidence in either order and stop at a timed deadline" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let send = e.prepare_timed_text(chat, [DirectText { text: "before" }], 30)?
+    let entry = timed_entry(old_entry())
+    assert e.apply_text(send, item_batch(entry))? == .Accepted([8])
+    let .Some(at) = e.next_direct_expiry(chat)? else { fail LocalError.InvalidItem }
+    let r = e.begin_receive(chat.session)?
+    let review = e.review_received_reaction(r, chat, 8, 0)?
+    let brief = r#"{"contactId":42}"#
+    let peer = metadata_direct(30, "")
+    let later = peer.replace("00:00:01Z", "00:00:02Z")
+    let heart = reaction_count("❤", false, 1)
+    let check = reaction_count("✅", false, 1)
+    let first = peer_reaction(entry, "❤", true, heart).replace(brief, peer)
+    let second = peer_reaction(entry, "✅", true, check)
+    let rich = second.replace(brief, later)
+    let current = text_reaction_page(entry, "$heart,$check")
+    let full = current.replace(brief, later)
+    let prior = e.state.clone()
+    for bad in [later.replace("connId\":11", "connId\":99"), later.replace("profileId\":5", "profileId\":6"),
+        later.replace("00:00:00Z", "00:00:01Z"), reaction_metadata("no", "always", true, false)] {
+        assert (try e.prepare_received_reaction_batch(review, 0, [first.clone(), second.replace(brief, bad)])) is .Err(_)
+    }
+    for reversed in [true, false] {
+        let events: Vec<str> = if reversed { [rich.clone(), first.clone()] } else { [first.clone(), rich.clone()] }
+        let pending = e.prepare_received_reaction_batch(review, 0, events)?
+        assert (try pending.command_at(e, at)) is .Err(.Unauthorized)
+        assert (try e.record_received_reaction_check(pending, at, full)) is .Err(.Unauthorized)
+        for bad in [current.clone(), current.replace(brief, peer), full.replace("connId\":11", "connId\":99")] {
+            assert (try e.record_received_reaction_check(pending, at - 1, bad)) is .Err(_)
+        }
+        let copy = e.clone()
+        assert copy.record_received_reaction_check(pending, at - 1, full)? is .Success(.Updated(_))
+        assert copy.next_direct_expiry(chat)? == .Some(at)
+    }
+    let mixed = e.prepare_received_reaction_batch(review, 0, [first, second])?
+    assert (try e.record_received_reaction_check(mixed, 0, current)) is .Err(.InvalidItem)
+    assert e.state == prior
+    record_initial(mut e, chat, direct_info_frame(peer))?
+    assert (try mixed.command_at(e, 0)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}

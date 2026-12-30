@@ -1,0 +1,193 @@
+namespace vena_core
+
+priv fn live_link_entry(sent: bool, title: str, active: bool) -> str {
+    let item = if sent { sent_link_entry(8) } else { link_entry(8, SAMPLE_VIDEO, PREVIEW) }
+    live_entry(item, active).replace("Title", title)
+}
+
+priv fn live_link_plain(sent: bool, body: str, active: bool) -> str {
+    let entry = live_link_entry(sent, "Title", active)
+    entry.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#).replace("look", body)
+}
+
+priv fn live_link_timer(entry: str, finished: bool) -> str {
+    let clock = if finished { r#"{"ttl":30,"deleteAt":"2026-01-01T00:00:30Z"}"# } else { r#"{"ttl":30}"# }
+    entry.replace("\"hasLink\":true", "\"hasLink\":true,\"itemTimed\":$clock")
+}
+
+priv fn sent_live_link(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let access = file_access(chat)
+    let p = e.prepare_live_link(access, sample_direct_link(), FILE_LIMIT)?
+    let _ = e.apply_messages(access, p, item_batch(live_link_entry(true, "Title", true)))?
+    chat
+}
+
+test "a live link preserves the reduced source quote and invalidates every review on identical replacement" {
+    let e = LocalEngine.new()
+    let chat = link_quote_setup(mut e)?
+    let a = file_access(chat)
+    let message = sample_direct_link()
+    message.quoted_item_id = .Some(10)
+    let send = e.prepare_live_link(a, message, FILE_LIMIT)?
+    let reduced = link_quote().replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#)
+    let entry = quoted_file_entry(live_link_entry(true, "Title", true), reduced)
+    let ack = item_batch(entry)
+    assert (try e.apply_messages(a, send, item_batch(quoted_file_entry(live_link_entry(true, "Title", true), link_quote())))) is .Err(_)
+    assert e.apply_messages(a, send, ack)? is .Accepted(_)
+    let info = e.prepare_item_info(chat, 8)?
+    let change = e.prepare_live_edit(chat, 8, "next", LIVE_NOW)?
+    let first = info_response(entry, link_version(8, "Title"))
+    assert e.record_item_info(info, first)? is .Versions(_)
+    let done = live_response(quoted_file_entry(live_link_plain(true, "next", true), reduced))
+    e.delete_item(chat, 8)?
+    assert (try e.apply_messages(a, send, ack)) is .Err(.StaleSession)
+    let fresh = e.prepare_live_link(a, message, FILE_LIMIT)?
+    assert e.apply_messages(a, fresh, ack)? is .Accepted(_)
+    assert (try e.record_item_info(info, first)) is .Err(.StaleSession)
+    assert (try e.apply_edit(change, done)) is .Err(.StaleSession)
+    let update = e.prepare_live_edit(chat, 8, "next", LIVE_NOW)?
+    assert (try e.apply_edit(update, done.replace(reduced, link_quote()))) is .Err(_)
+    assert e.apply_edit(update, done)? is .Updated(_)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    validate_state(e.state)?
+}
+
+test "one live direct preview uses the exact raw command, lease, quote and limits without creating a transfer" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let input = sample_direct_link()
+    input.quoted_item_id = .Some(7)
+    let send = e.prepare_live_link(a, input, FILE_LIMIT, .Some(30))?
+    let cmd = send.command(e, a)?
+    let normal = e.prepare_messages(a, [.Link(input.clone())], FILE_LIMIT, .Some(30))?
+    assert cmd == normal.command(e, a)?.replace("@42 ttl=30", "@42 live=on ttl=30")
+    assert cmd.starts_with("/_send @42 live=on ttl=30 json [") && cmd.ends_with("\"quotedItemId\": 7}]")
+    let parsed = raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)?
+    assert parsed.command(e, a)? == cmd
+    let tiny = AttachmentLimits { max_bytes: 0, max_preview_bytes: 4 }
+    assert (try e.prepare_live_link(a, input, tiny)) is .Err(.LimitExceeded)
+    assert (try raw.prepare_messages(e, a, cmd, [], tiny)) is .Err(.LimitExceeded)
+    assert (try raw.prepare_messages(e, a, cmd, [media_input(.File)], FILE_LIMIT)) is .Err(_)
+    for bad in [cmd.replace("live=on ", "live=off "), cmd.replace("ttl=30", "ttl=030"), cmd.replace("@42", "#42"),
+        cmd.replace("live=on ttl=30", "ttl=30 live=on"), cmd.replace("}]", "},{}]"), cmd.replace("video", "future"),
+        cmd.replace("mentions", "extra"), cmd.replace("quotedItemId", "fileSource"), "$cmd "] {
+        assert bad != cmd && (try raw.prepare_messages(e, a, bad, [], FILE_LIMIT)) is .Err(_)
+    }
+    let initial = quoted_file_entry(live_link_entry(true, "Title", true), SOURCE_QUOTE)
+    let result = item_batch(live_link_timer(initial, false))
+    let before = e.state.clone()
+    for bad in [item_batch(initial), item_batch(live_link_timer(initial, true)), result.replace("ttl\":30", "ttl\":29"),
+        result.replace("itemLive\":true", "itemLive\":false"), result.replace("itemLive", "other"),
+        result.replace("itemEdited\":false", "itemEdited\":true"), result.replace("source", "different"),
+        result.replace("hasLink\":true", "hasLink\":false"), result.replace(SAMPLE_URI, "elsewhere"),
+        result.replace("editable\":true", "editable\":false"), result.replace("userId\":7", "userId\":8"),
+        result.replace("contactId\":42", "contactId\":43"), result.replace("itemSharedMsgId", "other"),
+        result.replace("Title", "Other"), result.replace(PREVIEW, ""), result.replace("fake-8", "original")] {
+        assert bad != result && (try e.apply_messages(a, parsed, bad)) is .Err(_)
+    }
+    assert (try e.apply_messages(a, normal, result)) is .Err(_)
+    assert e.state == before && e.apply_messages(a, parsed, result)? is .Accepted(_)
+    assert e.apply_messages(a, send, result)? is .Replay(_)
+    let saved = e.item(chat, 8)?
+    assert saved.is_live() && !saved.item_edited() && saved.quote == .Some(text_snapshot(received_source()))
+    assert saved.link_preview is .Some(preview) && preview.matches_uri(SAMPLE_URI) && preview.has_image()
+    assert e.next_direct_expiry(chat)? is .None && e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    assert (try e.apply_messages(a, parsed, result)) is .Err(.InvalidReceiver)
+    let final_edit = e.prepare_link_edit(chat, 8, "look", changed_preview("Title"), LIVE_NOW)?
+    let done = live_response(live_link_timer(live_entry(quoted_file_entry(sent_link_entry(8), SOURCE_QUOTE), false), true))
+    assert (try e.apply_edit(final_edit, done.replace("source", "changed"))) is .Err(_)
+    assert e.apply_edit(final_edit, done)? is .Updated(_)
+    assert e.item(chat, 8)?.live_text == .Some(.Finalized(0)) && e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+    assert e.text_versions(chat, 8)?.len() == 1 && e.expire_direct(chat, LIVE_NOW + 30000000)? == [8]
+    assert (try e.apply_messages(a, send, result)) is .Err(_)
+    validate_state(e.state)?
+}
+
+test "live preview-only updates require the entire preview and finalization never duplicates a version" {
+    let e = LocalEngine.new()
+    let chat = sent_live_link(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let change = e.prepare_live_link_edit(chat, 8, "look", changed_preview("Second"), LIVE_NOW)?
+    let command = change.command_at(e, LIVE_NOW)?
+    assert command.starts_with("/_update item @42 8 live=on json ")
+    assert (try change.command(e)) is .Err(.InvalidRequest)
+    assert (try change.command_at(e, LIVE_NOW + 86400000000)) is .Err(.Unauthorized)
+    let pending = raw.prepare_edit(e, chat, command, LIVE_NOW)?
+    for bad in [command.replace("live=on", "live=true"), command.replace("8 live", "08 live"),
+        command.replace("video", "unknown"), command.replace("19", "-1"), command.replace("mentions", "other")] {
+        assert bad != command && (try raw.prepare_edit(e, chat, bad, LIVE_NOW)) is .Err(_)
+    }
+    let observed = live_link_entry(true, "Second", true)
+    let result = live_response(observed)
+    let before = e.state.clone()
+    for bad in [result.replace("Second", "Other"), result.replace("Summary", "Altered"),
+        result.replace(SAMPLE_URI, "elsewhere"), result.replace(PREVIEW, ""), result.replace("19}", "20}"),
+        result.replace("itemLive\":true", "itemLive\":false"), result.replace("fake-8", "fake-9"),
+        result.replace("hasLink\":true", "hasLink\":false"), result.replace("chatItemUpdated", "chatItemNotChanged"),
+        live_response(live_link_plain(true, "look", true)), live_response(edited_note(observed))] {
+        assert bad != result && (try e.apply_edit(pending, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.apply_edit(pending, result)? is .Updated(_)
+    assert e.apply_edit(change, result)? is .Replay(_)
+    let row = e.item(chat, 8)?
+    assert row.is_live() && !row.item_edited() && row.edit_revision == 1 && row.link_preview is .Some(p) && p.title == "Second"
+    let read = e.prepare_item_info(chat, 8)?
+    let a = display_version(22)
+    let b = display_version(21)
+    let displays = "$a,$b"
+    assert e.record_item_info(read, info_response(observed, displays))? is .Versions(_)
+    let log = e.text_versions(chat, 8)?
+    assert log.len() == 2 && log[0].text == log[1].text && log[0].link_preview != log[1].link_preview
+    let finish = raw.prepare_edit(e, chat, command.replace(" live=on", ""), LIVE_NOW)?
+    let done = live_response(live_link_entry(true, "Second", false))
+    assert (try e.apply_edit(finish, result)) is .Err(_)
+    assert e.apply_edit(finish, done)? is .Updated(_)
+    assert e.apply_edit(finish, done)? is .Replay(_)
+    assert e.item(chat, 8)?.live_text == .Some(.Finalized(1)) && e.text_versions(chat, 8)? == log
+    assert (try e.apply_edit(change, result)) is .Err(_)
+    assert (try raw.prepare_edit(e, chat, command, LIVE_NOW)) is .Err(.Unsupported)
+    let after = e.prepare_link_edit(chat, 8, "look", changed_preview("Ordinary"), LIVE_NOW)?
+    let frame = live_response(edited_note(live_link_entry(true, "Ordinary", false)))
+    assert e.apply_edit(after, frame)? is .Updated(_)
+    assert e.item(chat, 8)?.item_edited() && e.text_versions(chat, 8)?.len() == 3
+    validate_state(e.state)?
+}
+
+test "a live item switches between plain and rich content without resetting either original link filter" {
+    for link_first in [true, false] {
+        let e = LocalEngine.new()
+        let chat = if link_first { sent_live_link(mut e)? } else { start_live_send(mut e)? }
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let title = changed_preview("Title")
+        let update = if link_first { e.prepare_live_edit(chat, 8, "look", LIVE_NOW)? }
+            else { e.prepare_live_link_edit(chat, 8, "look", title, LIVE_NOW)? }
+        let next = raw.prepare_edit(e, chat, update.command_at(e, LIVE_NOW)?, LIVE_NOW)?
+        let link = live_link_entry(true, "Title", true).replace("fake-8", "sent-ref").replace("hasLink\":true", "hasLink\":false")
+        let result = if link_first { live_response(live_link_plain(true, "look", true)) } else { live_response(link) }
+        let bad = if link_first { result.replace("hasLink\":true", "hasLink\":false") }
+            else { result.replace("hasLink\":false", "hasLink\":true") }
+        assert (try e.apply_edit(next, bad)) is .Err(_)
+        assert e.apply_edit(next, result)? is .Updated(_)
+        let row = e.item(chat, 8)?
+        assert row.is_live() && row.has_link == link_first && (row.link_preview is .Some(_)) != link_first
+        let finish = if link_first { e.prepare_link_edit(chat, 8, "look", title, LIVE_NOW)? }
+            else { e.prepare_edit_at(chat, 8, "look", LIVE_NOW)? }
+        let end = if link_first { live_link_entry(true, "Title", false) } else { live_sent("look", false) }
+        assert e.apply_edit(finish, live_response(end))? is .Updated(_)
+        let final_row = e.item(chat, 8)?
+        assert final_row.live_text == .Some(.Finalized(2)) && !final_row.item_edited()
+        assert content_matches(final_row, .Some(.Link)) == link_first
+        let log = e.text_versions(chat, 8)?
+        assert log.len() == 3 && log[0].link_preview != log[1].link_preview && log[1].text == log[0].text
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

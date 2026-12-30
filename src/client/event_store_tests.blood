@@ -1,13 +1,15 @@
 namespace vena_core
 
 test "dispatch publication cuts never run a handler, expire a waiter or enqueue before the file state commits" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
         let material = std.sys.Random.bytes(32)?
         let key = std.crypto.Secret.new(move material)
         defer std.crypto.Secret.wipe(move key)
         let uncertain: u64 = 0
         for edge in 1..=5 {
-            for before in [true, false] {
+            for (before, stream) in [(true, false), (false, false), (true, true), (false, true)] {
                 let _ = std.sim.Disk.run(.Reset)?
                 let store = LocalStore.open(".", 23, key, .Create)?
                 let old = {
@@ -23,10 +25,20 @@ test "dispatch publication cuts never run a handler, expire a waiter or enqueue 
                     let input = delivery_input(r, send_complete(), 7)
                     let calls: u64 = 0
                     let _ = std.sim.Disk.run(.Cut { at: edge, before })?
-                    let outcome = try store.receive_event(mut client, input, { _, _ =>
-                        calls += 1
-                        .Continue
-                    })
+                    let outcome: Result<ReceiveStep, LocalError> = if stream {
+                        let cursor = store.events(mut client)?
+                        try cursor.next_store(mut client, mut store, stop.token(),
+                            { _, _, _ => .Input(input.clone()) }, no_notice, { _, _ =>
+                                calls += 1
+                                .Continue
+                            })
+                    } else {
+                        let result = try store.receive_event(mut client, input, { _, _ =>
+                            calls += 1
+                            .Continue
+                        })
+                        if result is .Err(reason) { .Err(reason) } else { .Ok(.End) }
+                    }
                     let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
                     assert hit
                     match outcome {
@@ -38,6 +50,7 @@ test "dispatch publication cuts never run a handler, expire a waiter or enqueue 
                         _ => fail LocalError.InvalidStore
                     }
                     assert calls == 0 && client.next_delivery(store.engine, sub)? is .None
+                    assert client.cursor is .None && client.held is .None
                     assert client.clock == 2 && client.cancel(ticket)?.accepted
                     assert store.engine.file_transfer(chat, 8)?.phase == .Stored
                     let stopped = store.finish_dispatch(mut client)?

@@ -1,0 +1,207 @@
+namespace vena_core
+
+/// A source must honor the supplied cancellation token and maximum wait.
+/// Only the source knows when it acquired an input and on which lease.
+pub const RECEIVE_WAIT_US: u64 = 500000
+
+@derive(Copy, Eq)
+pub enum ReceiveFailure { Api, CriticalAgent, Transport }
+
+pub enum ReceivePoll {
+    Input(EventInput)
+    Timeout { now_ms: u64 }
+    Failure(ReceiveFailure)
+    End
+}
+
+/// Serving reports deliveries here, including the handler failure count.
+/// Iteration returns the same delivery directly after dispatch.
+pub enum ReceiveNotice {
+    Timeout { expired: Vec<EndedWait> }
+    Failure(ReceiveFailure)
+    Dispatched(EventDelivery)
+}
+
+pub enum ReceiveStep {
+    Delivered(EventDelivery)
+    Pressure
+    Cancelled
+    End
+    Failed(ReceiveFailure)
+}
+
+@derive(Copy, Eq)
+pub struct EventCursor {
+    priv owner: Receiver
+    priv serial: u64
+}
+
+priv fn manual_delivery(client: ClientDispatch) fails { LocalError } {
+    if client.cursor is .Some(_) { fail .ReceiverBusy }
+    if client.held is .Some(_) { fail .PendingWork }
+}
+
+/// Acquire the same consumer guard as serve. Starting an iterator never
+/// polls. Close it explicitly when breaking after a delivery or pressure.
+pub fn ClientDispatch.events(mut client: ClientDispatch, engine: LocalEngine) -> EventCursor fails { LocalError } {
+    check_dispatch(client, engine)?
+    if client.cursor is .Some(_) { fail .ReceiverBusy }
+    client.serial = next_epoch(client.serial)?
+    let cursor = EventCursor { owner: client.lease, serial: client.serial }
+    client.cursor = .Some(cursor)
+    cursor
+}
+
+pub fn LocalStore.events(store: LocalStore, mut client: ClientDispatch) -> EventCursor fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    client.events(store.engine)?
+}
+
+priv fn check_cursor(client: ClientDispatch, cursor: EventCursor) fails { LocalError } {
+    if cursor.owner != client.lease || client.cursor != .Some(cursor) { fail .InvalidReceiver }
+}
+
+/// A blocked input stays with the lease. Changing consumers cannot skip it.
+pub fn ClientDispatch.close_events(mut client: ClientDispatch, cursor: EventCursor) fails { LocalError } {
+    check_cursor(client, cursor)?
+    client.cursor = .None
+}
+
+priv fn receive_stopped(stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    stop.is_cancelled() || std.tasks.scope_cancelled()
+}
+
+// Consume at most one input ahead of delivery. Polling and waiting never
+// occur inside a store transaction. Cancellation does not split an event.
+priv fn drive_events(mut client: ClientDispatch, serving: bool, stop: std.tasks.CancelToken,
+    poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll, notice: ReceiveNotice -> (),
+    deliver: (mut ClientDispatch, EventInput) -> Result<EventDelivery, LocalError> from {})
+    -> ReceiveStep needs { std.tasks.Tasks } fails { LocalError } {
+    while !receive_stopped(stop) {
+        if client.paused { return .Pressure }
+        let reply = if std.mem.replace(mut client.held, .None) is .Some(input) {
+            ReceivePoll.Input(move input)
+        } else { poll(client.lease, RECEIVE_WAIT_US, stop) }
+        match reply {
+            .Timeout(now_ms) => {
+                if receive_stopped(stop) { return .Cancelled }
+                notice(.Timeout(client.expire(now_ms)?))
+            }
+            .End => {
+                if receive_stopped(stop) { return .Cancelled }
+                return .End
+            }
+            .Failure(reason) => {
+                if receive_stopped(stop) { return .Cancelled }
+                if !serving { return .Failed(reason) }
+                notice(.Failure(reason))
+                if reason == .Transport && stop.wait_timeout(RECEIVE_WAIT_US * 1000) { return .Cancelled }
+            }
+            .Input(input) => {
+                if input.source != client.lease { fail .InvalidReceiver }
+                if input.envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+                if input.now_ms < client.clock { fail .InvalidRequest }
+                if receive_stopped(stop) {
+                    client.held = .Some(move input)
+                    return .Cancelled
+                }
+                let dispatched = deliver(mut client, input)
+                if dispatched is .Err(.PendingWork) {
+                    client.held = .Some(move input)
+                    return .Pressure
+                }
+                let delivery = dispatched?
+                if !serving { return .Delivered(move delivery) }
+                notice(.Dispatched(move delivery))
+            }
+        }
+    }
+    .Cancelled
+}
+
+priv fn stream_result(mut client: ClientDispatch, serving: bool, move outcome: Result<ReceiveStep, LocalError>)
+    -> ReceiveStep fails { LocalError } {
+    if serving || !(outcome is .Ok(.Delivered(_) | .Pressure)) { client.cursor = .None }
+    outcome?
+}
+
+/// Skip idle polls. A source failure ends the iterator. A failed visitor
+/// stays visible in the yielded report. Pressure leaves the cursor open.
+pub fn EventCursor.next(cursor: EventCursor, mut client: ClientDispatch, mut engine: LocalEngine,
+    stop: std.tasks.CancelToken, poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll,
+    notice: ReceiveNotice -> (), visit: (ClientEvent, DispatchCall) -> HandlerResult)
+    -> ReceiveStep needs { std.tasks.Tasks } fails { LocalError } {
+    check_cursor(client, cursor)?
+    check_dispatch(client, engine) catch { reason => {
+        client.cursor = .None
+        fail reason
+    } }
+    let result = try drive_events(mut client, false, stop, poll, notice, { mut owner, input =>
+        try receive_input(mut owner, mut engine, input, visit)
+    })
+    stream_result(mut client, false, move result)?
+}
+
+/// Run in the caller's task. After pressure, drain or remove the blocking
+/// subscription or resume a pause, then serve again on this same lease.
+pub fn ClientDispatch.serve(mut client: ClientDispatch, mut engine: LocalEngine, stop: std.tasks.CancelToken,
+    poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll, notice: ReceiveNotice -> (),
+    visit: (ClientEvent, DispatchCall) -> HandlerResult)
+    -> ReceiveStep needs { std.tasks.Tasks } fails { LocalError } {
+    let _ = client.events(engine)?
+    let result = try drive_events(mut client, true, stop, poll, notice, { mut owner, input =>
+        try receive_input(mut owner, mut engine, input, visit)
+    })
+    stream_result(mut client, true, move result)?
+}
+
+pub fn EventCursor.next_store(cursor: EventCursor, mut client: ClientDispatch, mut store: LocalStore,
+    stop: std.tasks.CancelToken, poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll,
+    notice: ReceiveNotice -> (), visit: (ClientEvent, DispatchCall) -> HandlerResult)
+    -> ReceiveStep needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { LocalError } {
+    check_cursor(client, cursor)?
+    if store.uncertain {
+        client.cursor = .None
+        fail .CommitUncertain
+    }
+    check_dispatch(client, store.engine) catch { reason => {
+        client.cursor = .None
+        fail reason
+    } }
+    let result = try drive_events(mut client, false, stop, poll, notice, { mut owner, input =>
+        try receive_stored_input(mut store, mut owner, input, visit)
+    })
+    stream_result(mut client, false, move result)?
+}
+
+pub fn LocalStore.serve_events(mut store: LocalStore, mut client: ClientDispatch, stop: std.tasks.CancelToken,
+    poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll, notice: ReceiveNotice -> (),
+    visit: (ClientEvent, DispatchCall) -> HandlerResult)
+    -> ReceiveStep needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let _ = store.events(mut client)?
+    let result = try drive_events(mut client, true, stop, poll, notice, { mut owner, input =>
+        try receive_stored_input(mut store, mut owner, input, visit)
+    })
+    stream_result(mut client, true, move result)?
+}
+
+priv fn shared_input(mut client: ClientDispatch, store: std.sync.Mutex<LocalStore>, input: EventInput,
+    visit: (ClientEvent, DispatchCall) -> HandlerResult) -> EventDelivery
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let event = store.with { mut s => try bind_stored_input(mut s, mut client, input) }?
+    deliver_event(mut client, move event, input.now_ms, visit)?
+}
+
+/// Allow independent transactions and expiry while a source is parked.
+/// Only validation, publication and effect binding hold the store mutex.
+/// The dispatcher belongs exclusively to the caller's receive task.
+pub fn ClientDispatch.serve_shared(mut client: ClientDispatch, store: std.sync.Mutex<LocalStore>,
+    stop: std.tasks.CancelToken, poll: (Receiver, u64, std.tasks.CancelToken) -> ReceivePoll,
+    notice: ReceiveNotice -> (), visit: (ClientEvent, DispatchCall) -> HandlerResult)
+    -> ReceiveStep needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let _ = store.with { mut s => try s.events(mut client) }?
+    let result = try drive_events(mut client, true, stop, poll, notice, { mut owner, input =>
+        try shared_input(mut owner, store, input, visit)
+    })
+    stream_result(mut client, true, move result)?
+}

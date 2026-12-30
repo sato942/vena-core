@@ -1,0 +1,224 @@
+namespace vena_core
+
+/// A missing local row requires a separate current item and an explicit
+/// decision. Recover never accepts a file or opens a shared link.
+@derive(Copy, Eq)
+pub enum MissingReactionDecision { VerifyOnly, Recover }
+
+/// Edited items have a stamped history of observed versions. The first
+/// observed version need not be the original sent by the contact.
+@derive(Copy, Eq)
+pub enum MissingReactionHistory { Unedited, Edited }
+
+@derive(Eq)
+pub enum MissingReactionResult {
+    Verified { item: LocalItem }
+    Inserted { item: LocalItem }
+    Replay { item: LocalItem }
+}
+
+pub struct PendingMissingDirectReaction {
+    priv receiver: Receiver
+    priv origin: MetadataRead
+    priv history: u64
+    priv contact: EditContact
+    priv candidate: LocalItem
+    priv offer: Option<FileTransfer>
+    priv limits: Option<AttachmentLimits>
+    priv actions: Vec<PeerReactionChange>
+}
+
+pub fn PendingMissingDirectReaction.chat(pending: PendingMissingDirectReaction) -> LocalChat { pending.origin.chat }
+pub fn PendingMissingDirectReaction.item_id(pending: PendingMissingDirectReaction) -> i64 { pending.candidate.item_id }
+pub fn PendingMissingDirectReaction.actions(pending: PendingMissingDirectReaction) -> Vec<PeerReactionChange> {
+    pending.actions.clone()
+}
+pub fn PendingMissingDirectReaction.offer(pending: PendingMissingDirectReaction) -> Option<FileTransfer> {
+    pending.offer.clone()
+}
+
+// Only the named peer choices can differ across event snapshots. Unknown
+// local choices must never be imported. An unrelated peer count can be
+// retained only if all events and the separate current read agree on it.
+priv fn recovered_counts(events: Vec<ReactionEvidence>, actions: Vec<PeerReactionChange>)
+    -> Vec<DirectReactionCount> fails { LocalError } {
+    let counts: Vec<DirectReactionCount> = []
+    let prior: u64 = 0
+    for reaction in [DirectReaction.ThumbsUp, .ThumbsDown, .Smile, .Laugh, .Sad, .Heart, .Rocket, .Check] {
+        let action: Option<bool> = .None
+        for change in actions {
+            if change.reaction == reaction { action = .Some(change.add) }
+        }
+        let present = action.unwrap_or(peer_reacted(events[0].snapshot, reaction))
+        if action is .None {
+            for observation in events {
+                if peer_reacted(observation.snapshot, reaction) != present { fail .InvalidItem }
+            }
+        }
+        if action == .Some(false) || (action is .None && present) { prior += 1 }
+        if present { counts.push(DirectReactionCount { reaction, user_reacted: false, total: 1 }) }
+    }
+    if prior > 3 || counts.len() > 3 { fail .InvalidItem }
+    counts.sort_by { a, b => a.reaction.emoji().cmp(b.reaction.emoji()) }
+    counts
+}
+
+pub fn LocalEngine.prepare_missing_direct_reaction(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    now_us: i64, envelope: str, limits: Option<AttachmentLimits> = .None, history: MissingReactionHistory = .Unedited)
+    -> PendingMissingDirectReaction fails { LocalError } {
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    engine.prepare_missing_direct_reaction_batch(receiver, chat, now_us, [envelope.clone()], limits, history)?
+}
+
+pub fn LocalEngine.prepare_missing_direct_reaction_batch(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    now_us: i64, envelopes: Vec<str>, limits: Option<AttachmentLimits> = .None, history: MissingReactionHistory = .Unedited)
+    -> PendingMissingDirectReaction fails { LocalError } {
+    if envelopes.is_empty() { fail .InvalidRequest }
+    if envelopes.len() > 16 { fail .LimitExceeded }
+    let origin = missing_direct_origin(engine, receiver, chat)?
+    let _ = reaction_chat(engine, chat, false)?
+    let bytes: u64 = 0
+    let first: Option<MessageRow> = .None
+    let seen: Vec<ReactionEvidence> = []
+    let identity: Option<EditContact> = .None
+    for envelope in envelopes {
+        if envelope.len() > MAX_HISTORY_RESPONSE_BYTES - bytes { fail .LimitExceeded }
+        bytes += envelope.len()
+        let doc = direct_document(envelope)?
+        if doc.root().len() != 1 { fail .InvalidItem }
+        let result = scoped_result(doc.root(), chat.session, "chatItemReaction")?
+        if result.len() != 4 { fail .InvalidItem }
+        let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
+        let contact = missing_direct_contact(engine, chat, result, wrapper, .None)?
+        identity = reaction_identity(identity, .Some(contact))?
+        let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
+        let action = reaction_action(chat, result, details, false)?
+        let message = missing_reaction_body(engine, chat, wrapper, details, limits, history == .Edited)?
+        if peer_reacted(message.row.reactions, action.reaction) != action.add { fail .InvalidItem }
+        let snapshot = std.mem.take(mut message.row.reactions)
+        if first is .Some(saved) {
+            if saved.row != message.row || saved.job != message.job { fail .InvalidItem }
+        } else { first = .Some(move message) }
+        add_reaction_evidence(mut seen, ReactionEvidence { action, revision: 0, snapshot, contact: .Some(contact) })?
+    }
+    let .Some(contact) = identity else { fail .InvalidItem }
+    let .Some(observed) = first else { fail .InvalidItem }
+    let actions = reaction_actions(seen)
+    let row = observed.row.clone()
+    row.reactions = recovered_counts(seen, actions)?
+    row.reaction_revision = 1
+    if actions.len() == 1 { row.last_reaction_at = .Some(actions[0].sent_at) }
+    else { row.reaction_batch = actions.clone() }
+    validate_local_item(chat.target, row)?
+    let pending = PendingMissingDirectReaction { receiver, origin: move origin, contact, history: history_change(engine, chat)
+        candidate: move row, offer: observed.job.clone(), limits, actions }
+    let _ = check_missing_reaction(engine, pending, now_us)?
+    pending
+}
+
+priv fn check_missing_reaction(engine: LocalEngine, pending: PendingMissingDirectReaction, now_us: i64)
+    -> (u64, Option<u64>) fails { LocalError } {
+    let chat = pending.chat()
+    partial_lease(engine, pending.receiver, chat)?
+    if pending.history != history_change(engine, chat) { fail .StaleSession }
+    let _ = pending.origin.command(engine)?
+    let i = reaction_chat(engine, chat, false)?
+    let stored = engine.state.chats[i]
+    let row = pending.candidate
+    reaction_time(row, .Some(now_us))?
+    review_caption_origin(engine, chat, row, pending.offer, true)?
+    if stored.retired_ids.contains(row.item_id) { fail .AlreadyExists }
+    check_retired_message(stored, row, true)?
+    let existing: Option<u64> = .None
+    for j in 0..stored.rows.len() {
+        let old = stored.rows[j]
+        if old.item_id != row.item_id {
+            if old.shared_msg_id == row.shared_msg_id { fail .AlreadyExists }
+            continue
+        }
+        // Rechecking an exact observation cannot undo a subsequent local
+        // read, restart an active countdown or rewind a later reaction.
+        if !matches_recovery(old, row) { fail .AlreadyExists }
+        reaction_time(old, .Some(now_us))?
+        if pending.offer is .Some(job) && engine.file_transfer(chat, old.item_id)? != job { fail .StaleSession }
+        existing = .Some(j)
+    }
+    if existing is .None {
+        if stored.rows.len() >= MAX_CHAT_ROWS { fail .LimitExceeded }
+        if pending.offer is .Some(job) {
+            if stored.files.len() >= MAX_FILE_JOBS { fail .LimitExceeded }
+            check_transient_id(engine, chat.session, job.file_id)?
+        }
+    }
+    (i, existing)
+}
+
+pub fn PendingMissingDirectReaction.command_at(pending: PendingMissingDirectReaction, engine: LocalEngine, now_us: i64)
+    -> str fails { LocalError } {
+    let _ = check_missing_reaction(engine, pending, now_us)?
+    "/_get item info ${pending.chat().target.command_arg()} ${pending.item_id()}"
+}
+
+pub fn LocalCommands.prepare_missing_direct_reaction(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    now_us: i64, envelope: str, text: str, limits: Option<AttachmentLimits> = .None, history: MissingReactionHistory = .Unedited)
+    -> PendingMissingDirectReaction fails { LocalError } {
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    commands.prepare_missing_direct_reaction_batch(engine, chat, now_us, [envelope.clone()], text, limits, history)?
+}
+
+pub fn LocalCommands.prepare_missing_direct_reaction_batch(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    now_us: i64, envelopes: Vec<str>, text: str, limits: Option<AttachmentLimits> = .None, history: MissingReactionHistory = .Unedited)
+    -> PendingMissingDirectReaction fails { LocalError } {
+    let body = raw_chat_body(commands, engine, chat, text, "/_get item info ", 128)?
+    let pending = engine.prepare_missing_direct_reaction_batch(commands.owner, chat, now_us, envelopes, limits, history)?
+    if decimal_id(body)? != pending.item_id() { fail .Unauthorized }
+    if pending.command_at(engine, now_us)? != text { fail .InvalidRequest }
+    pending
+}
+
+pub fn LocalEngine.record_missing_direct_reaction(mut engine: LocalEngine, pending: PendingMissingDirectReaction,
+    now_us: i64, reply: str, decision: MissingReactionDecision) -> ConnectionResult<MissingReactionResult> fails { LocalError } {
+    let (i, existing) = check_missing_reaction(engine, pending, now_us)?
+    let chat = pending.chat()
+    let doc = direct_document(reply)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "chatItemInfo") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, chat.session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let _ = missing_direct_contact(engine, chat, result, entry, .Some(pending.contact))?
+    let row = pending.candidate
+    let current = missing_reaction_body(engine, chat, entry, entry, pending.limits, row.original_unseen)?
+    current.row.reaction_revision = row.reaction_revision
+    current.row.last_reaction_at = row.last_reaction_at
+    current.row.reaction_batch = row.reaction_batch.clone()
+    if current.row != row || current.job != pending.offer { fail .StaleSession }
+    if row.original_unseen {
+        let saved = restore_edit_history(mut engine, chat, i, existing, move current.row, result, current.job,
+            pending.limits, decision == .VerifyOnly)?
+        if existing is .Some(_) { return .Success(.Replay(saved)) }
+        if decision == .VerifyOnly { return .Success(.Verified(saved)) }
+        return .Success(.Inserted(saved))
+    }
+    check_missing_reaction_version(pending, result, entry)?
+    if existing is .Some(j) { return .Success(.Replay(engine.state.chats[i].rows[j].clone())) }
+    if decision == .VerifyOnly { return .Success(.Verified(row.clone())) }
+    if pending.offer is .Some(job) {
+        let _ = insert_file_batch(mut engine, i, chat.session, [row.clone()], [job.clone()])?
+    } else {
+        let _ = insert_rows(mut engine.state.chats[i], [row.clone()])?
+    }
+    .Success(.Inserted(row.clone()))
+}
+
+pub fn LocalStore.record_missing_direct_reaction(mut store: LocalStore, pending: PendingMissingDirectReaction,
+    now_us: i64, reply: str, decision: MissingReactionDecision) -> ConnectionResult<MissingReactionResult>
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.record_missing_direct_reaction(pending, now_us, reply, decision) }?
+}

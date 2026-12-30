@@ -1,5 +1,14 @@
 namespace vena_core
 
+priv fn deletion_has_card(row: LocalItem) -> bool {
+    row.chat_link is .Some(_) || (row.quote is .Some(sent) && sent.chat_link is .Some(_)) ||
+        (row.received_quote is .Some(received) && received.chat_link is .Some(_))
+}
+
+priv fn deletion_has_link(row: LocalItem) -> bool {
+    row.link_preview is .Some(_) || deletion_has_card(row)
+}
+
 // A removal can be replayed against its own retired identity. For a
 // broadcast the shared ID must also be unambiguous across both directions.
 // Index the selected links once, even in a mixed thousand-item request.
@@ -8,7 +17,7 @@ priv fn check_link_delete_ids(stored: StoredChat, rows: Vec<LocalItem>, broadcas
     let shared: Map<str, i64> = Map.new()
     let digests: Map<str, i64> = Map.new()
     for row in rows {
-        if row.link_preview is .None { continue }
+        if !deletion_has_link(row) { continue }
         if row.shared_msg_id is .Some(id) {
             let digest = file_digest(id)
             if broadcast {
@@ -40,51 +49,60 @@ priv fn check_link_delete_ids(stored: StoredChat, rows: Vec<LocalItem>, broadcas
 
 priv struct LinkDeletionBatch {
     present: bool
+    card_history: Option<u64> = .None
     contact: Option<EditContact> = .None
     detached: Map<i64, bool>
 }
 
 // Only a matching retirement can explain a lost local ID in the
 // controller's LEFT JOIN on a quoted shared message. Keep the snapshot.
-priv fn link_deletion_batch(stored: StoredChat, rows: Vec<LocalItem>) -> LinkDeletionBatch {
-    let batch = LinkDeletionBatch { present: false, detached: Map.new() }
+priv fn link_deletion_batch(stored: StoredChat, rows: Vec<LocalItem>, history: u64) -> LinkDeletionBatch {
+    let batch = LinkDeletionBatch { present: false, detached: retired_link_quotes(stored, rows) }
+    for row in rows {
+        if !deletion_has_link(row) { continue }
+        if deletion_has_card(row) { batch.card_history = .Some(history) }
+        batch.present = true
+    }
+    batch
+}
+
+priv fn retired_link_quotes(stored: StoredChat, rows: Vec<LocalItem>) -> Map<i64, bool> {
+    let detached: Map<i64, bool> = Map.new()
     let sources: Map<i64, str> = Map.new()
     for row in rows {
-        if row.link_preview is .None { continue }
-        batch.present = true
+        if !deletion_has_link(row) { continue }
         if row.quote is .Some(q) { sources.insert(q.item_id, "") }
         if row.received_quote is .Some(q) && q.item_id is .Some(id) { sources.insert(id, "") }
     }
-    if sources.is_empty() { return batch }
+    if sources.is_empty() { return detached }
     for i in 0..stored.retired_direct.len() {
         let id = stored.retired_ids[i]
         if sources.contains(id) && stored.retired_direct[i] is .Shared(hash) { sources.insert(id, hash.clone()) }
     }
     for row in rows {
-        if row.link_preview is .None { continue }
+        if !deletion_has_link(row) { continue }
         if row.quote is .Some(q) && q.shared_msg_id is .Some(shared) &&
-            sources.lookup(q.item_id) == .Some(file_digest(shared)) { batch.detached.insert(row.item_id, true) }
+            sources.lookup(q.item_id) == .Some(file_digest(shared)) { detached.insert(row.item_id, true) }
         if row.received_quote is .Some(q) && q.item_id is .Some(id) && q.shared_msg_id is .Some(shared) &&
-            sources.lookup(id) == .Some(file_digest(shared)) { batch.detached.insert(row.item_id, true) }
+            sources.lookup(id) == .Some(file_digest(shared)) { detached.insert(row.item_id, true) }
     }
-    batch
+    detached
 }
 
 priv fn check_detached_link_quote(item: HistoryItem, row: LocalItem) fails { LocalError } {
     let .Some(actual) = incoming_quote(item)? else { fail .InvalidItem }
     if actual.item_id is .Some(_) || actual.shared_msg_id is .None { fail .InvalidItem }
-    if row.quote is .Some(sent) {
-        let expected = ReceivedQuote {
-            item_id: .None, direction: .Some(sent.direction), shared_msg_id: sent.shared_msg_id.clone()
-            sent_at: sent.sent_at, text: sent.text.clone(), media: sent.media.clone(), link_preview: sent.link_preview.clone()
-        }
-        if actual != expected { fail .InvalidItem }
-    } else {
+    let expected = if row.quote is .Some(sent) { quote_observation(sent) } else {
         let .Some(received) = row.received_quote else { fail .InvalidItem }
-        let expected = received.clone()
-        expected.item_id = .None
-        if actual != expected { fail .InvalidItem }
+        received.clone()
     }
+    expected.item_id = .None
+    if expected.chat_link is .Some(link) {
+        let .Ok(.Some(captured)) = item.quoted_link else { fail .InvalidItem }
+        let .Chat { target, .. } = captured.kind else { fail .InvalidItem }
+        expected.chat_link = .Some(quoted_card(target, expected, link))
+    }
+    if actual != expected { fail .InvalidItem }
 }
 
 @derive(Eq)
@@ -96,11 +114,18 @@ priv struct LinkDeletionEcho {
 }
 
 priv fn deletion_link_echo(entry: std.json.DocNode, item: HistoryItem, row: LocalItem,
-    batch: LinkDeletionBatch, full_contact: bool) -> LinkDeletionEcho fails { LocalError } {
+    file: Option<FileTransfer>, batch: LinkDeletionBatch, full_contact: bool) -> LinkDeletionEcho fails { LocalError } {
     only_fields(entry, ["chatInfo", "chatItem"])?
     let detached = batch.detached.contains(row.item_id) && item.record.get_view("quotedItem") is .Some(quote) &&
         quote.get_view("itemId") is .None
-    check_link_record(entry, item, row, detached)?
+    if row.chat_link is .Some(_) { check_chat_link_record(entry, item, row, detached)? }
+    else if row.link_preview is .Some(_) { check_link_record(entry, item, row, detached)? }
+    else {
+        // A text, voice or file reply can retain the whole quoted card
+        // after the core loses the join to its original item.
+        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+        check_stored_item(record, item, row, file, detached)?
+    }
     // getDirectChatItem returns an empty list before reaction enrichment.
     // A supplied list cannot overwrite counts or vanish on the marked copy.
     let counts = reaction_counts(item.record)?

@@ -1,0 +1,134 @@
+namespace vena_core
+
+priv fn rich_new_user() -> NewUserProfile {
+    NewUserProfile {
+        display_name: "first", full_name: "é"
+        short_description: .Some("demo"), description: .Some("one\ntwo")
+        image: .Some(PREVIEW), peer_type: .Some(.Bot)
+        preferences: .Some(r#"{"timedMessages":{"allow":"yes","ttl":30},"files":{"allow":"no"},"commands":[{"type":"menu","label":"more","commands":[{"type":"command","keyword":"go","label":"Go"}]}]}"#)
+    }
+}
+
+priv fn rich_new_user_frame() -> str {
+    let profile = RICH_PROFILE.replace("{\"displayName\":", "{\"image\":\"$PREVIEW\",\"description\":\"one\\ntwo\",\"displayName\":")
+    active_result(profile_user(profile))
+}
+
+test "rich user creation preserves field order, menus, ASCII escapes and every supplied preference" {
+    let e = LocalEngine.new()
+    let directory = empty_users(e)?
+    let profile = rich_new_user()
+    let p = e.prepare_user_creation(directory, .Some(profile.clone()))?
+    let fields = r#"{"displayName": "first", "fullName": "\u00e9", "shortDescr": "demo", "description": "one\ntwo", "image": "data:image/png;base64,iVBORw0KGgo=", "preferences": {"timedMessages": {"allow": "yes", "ttl": 30}, "files": {"allow": "no"}, "commands": [{"type": "menu", "label": "more", "commands": [{"type": "command", "keyword": "go", "label": "Go"}]}]}, "peerType": "bot"}"#
+    assert profile.json()? == fields
+    let start = r#"/_create user {"pastTimestamp": false, "userChatRelay": false, "clientService": false, "profile": "#
+    assert p.command(e)? == "$start$fields}"
+    let frame = rich_new_user_frame()
+    let before = e.state.clone()
+    assert e.apply_user_creation(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [frame.replace("demo", "other"), frame.replace("one\\ntwo", "other"), frame.replace(PREVIEW, "data:image/jpg;base64,/9j/"),
+        frame.replace("bot", "agent"), frame.replace("ttl\":30", "ttl\":31"), frame.replace("more", "other"),
+        frame.replace("go\"", "other\""), frame.replace("no\"", "always\""),
+        frame.replace("\"shortDescr\":\"demo\",", ""), frame.replace("\"image\":", "\"contactLink\":\"new\",\"image\":"),
+        frame.replace("\"image\":", "\"badge\":{},\"image\":"), frame.replace("\"image\":", "\"contactDomain\":{},\"image\":")] {
+        assert bad != frame && (try e.apply_user_creation(p, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let .Activated { session, .. } = e.apply_user_creation(p, frame)? else { fail LocalError.InvalidProfile }
+    let stored = profile_data(e, session)?
+    assert equal_settings(stored.profile, fields)? && stored.address == .Unknown
+    assert stored.effective_preferences()?.contains(r#""files": {"allow": "no"}"#)
+    assert (try p.command(e)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "rich user creation rejects invalid settings, spoofed images and oversized compact information" {
+    let e = LocalEngine.new()
+    let directory = empty_users(e)?
+    let base = NewUserProfile { display_name: "first", full_name: "" }
+    for bad in ["{}", "not JSON", r#"{"files":{"allow":"bad"}}"#, r#"{"files":{},"files":{"allow":"no"}}"#,
+        r#"{"commands":[{"type":"unknown","label":"name"}]}"#, r#"{"timedMessages":{"allow":"yes","ttl":-1}}"#] {
+        let profile = base.clone()
+        profile.preferences = .Some(bad.clone())
+        if bad == "{}" {
+            let explicit = e.prepare_user_creation(directory, .Some(profile))?
+            assert (try e.apply_user_creation(explicit, active_result(profile_user(SIMPLE_PROFILE)))) is .Err(.InvalidProfile)
+        } else { assert (try e.prepare_user_creation(directory, .Some(profile))) is .Err(_) }
+    }
+    for bad in ["bad  name", "one_2", "@name"] {
+        let profile = base.clone()
+        profile.display_name = bad.clone()
+        assert (try e.prepare_user_creation(directory, .Some(profile))) is .Err(.InvalidRequest)
+    }
+    for image in ["data:image/png;base64,AA==", "data:image/png;base64,?", "https://example.invalid/image"] {
+        let profile = base.clone()
+        profile.image = .Some(image.clone())
+        assert (try e.prepare_user_creation(directory, .Some(profile))) is .Err(_)
+    }
+    let large = base.clone()
+    let fill = ""
+    let overhead = USER_INFO_OVERHEAD.len() + r#"{"displayName":"first","fullName":"","description":""}"#.len()
+    for _i in overhead..GROUP_INFO_LIMIT { fill.push("x") }
+    large.description = .Some(fill.clone())
+    let _ = e.prepare_user_creation(directory, .Some(large.clone()))?
+    large.description = .Some("$fill!")
+    assert (try e.prepare_user_creation(directory, .Some(large.clone()))) is .Err(.LimitExceeded)
+    large.image = .Some(fill)
+    assert (try e.prepare_user_creation(directory, .Some(large))) is .Err(.LimitExceeded)
+    let generated = e.prepare_user_creation(directory, .None)?
+    let added = SIMPLE_PROFILE.replace("\"fullName\":", "\"contactLink\":\"demo\",\"fullName\":")
+    assert (try e.apply_user_creation(generated, active_result(profile_user(added)))) is .Err(.Unsupported)
+    assert e.current()? is .None
+}
+
+test "rich user creation keeps omission distinct and never imports peer type from another review" {
+    let e = LocalEngine.new()
+    let directory = empty_users(e)?
+    let first = rich_new_user()
+    let basic = NewUserProfile { display_name: "first", full_name: "é" }
+    let p = e.prepare_user_creation(directory, .Some(basic))?
+    let other = e.prepare_user_creation(directory, .Some(first.clone()))?
+    let frame = rich_new_user_frame()
+    assert (try e.apply_user_creation(p, frame)) is .Err(.InvalidProfile)
+    for kind in [ChatPeerType.Human, .Business, .Agent] {
+        let changed = first.clone()
+        changed.peer_type = .Some(kind)
+        let q = e.prepare_user_creation(directory, .Some(changed))?
+        assert (try e.apply_user_creation(q, frame)) is .Err(.InvalidProfile)
+    }
+    let replacement = NewUserProfile { display_name: "other", full_name: "" }
+    let winning = e.prepare_user_creation(directory, .Some(replacement))?
+    let _ = e.apply_user_creation(winning, active_result(created_user(9, "other", 1)))?
+    assert (try e.apply_user_creation(other, frame)) is .Err(.StaleSession)
+    assert e.state.profiles.len() == 1 && e.state.profiles[0].user.display_name == "other"
+}
+
+test "rich user creation reopens with complete fields and no pending authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-create-profile-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 779, key, .Create)?
+        let frame = rich_new_user_frame()
+        let (p, before) = {
+            errdefer LocalStore.release(move store)
+            let request = store.engine.prepare_user_creation(empty_users(store.engine)?, .Some(rich_new_user()))?
+            let .Activated { session, .. } = store.apply_user_creation(request, frame)? else { fail LocalError.InvalidProfile }
+            (request, profile_data(store.engine, session)?)
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 779, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let .Some(s) = second.engine.current()? else { fail LocalError.InvalidProfile }
+            let path = "$dir/vena.snapshot"
+            let saved = std.sys.Fs.read(path)?
+            assert profile_data(second.engine, s)? == before
+            assert (try second.apply_user_creation(p, frame)) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == saved
+        }
+        close_clean(move second)?
+    }
+}

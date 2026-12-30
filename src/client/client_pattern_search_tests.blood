@@ -1,0 +1,112 @@
+namespace vena_core
+
+priv fn search_filter(pattern: str) -> MessageFilter { MessageFilter { text_pattern: .Some(pattern.clone()) } }
+
+test "pattern search accepts one final LF while strict end, literal escapes and negative assertions retain their meaning" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    let examples: Vec<(str, str, bool)> = [
+        (r"end$", "prefix end\n", true), (r"end$", "end\n\n", false), (r"end$", "end\r\n", false),
+        (r"^(?:end|stop)$", "stop\n", true), (r"^(?:end$|stop$)", "end\n", true),
+        (r"^end\Z", "end", true), (r"^end\Z", "end\n", false), (r"^end\z", "end\n", false),
+        (r"^\\Z", r"\Z", true), (r"^\\Z", r"\z", false), (r"^\\\Z", "\\", true),
+        (r"^end\$$", "end$\n", true), (r"^end\$$", "end\n", false), (r"^[$]$", "$\n", true),
+        (r"(?m)^end$", "a\nend\nb", true), (r"^end$", "a\nend\nb", false),
+        (r"^end\n$", "end\n\n", true), (r"end(?!\n)$", "end\n", false),
+        (r"end\z|other$", "end\n", false), (r"^$", "\n", true), (r"^$", "\n\n", false)
+    ]
+    for (pattern, text, expected) in examples {
+        let event = e.decode_event(r, item_batch(received_entry(text)))?
+        let item = event.item(0)?
+        let filter = search_filter(pattern)
+        let .Some(compiled) = checked_pattern(filter)? else { fail LocalError.InvalidRequest }
+        assert pattern_search(compiled, text) == expected
+        assert filter.matches(item) == expected && item.message_text == .Some(text.clone())
+    }
+    let _ = client.finish(mut e)?
+}
+
+test "search covers Unicode words, line flags, optional text and compiled alternatives without changing exact equality" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    let item = e.decode_event(r, item_batch(received_entry("other")))?.item(0)?
+    let cases: Vec<(str, str, bool)> = [
+        (r"(?i:yes)no", "YESno", true), (r"(?i:yes)no", "YESNO", false),
+        (r"(?s)^one.two$", "one\ntwo", true), (r"^one.two$", "one\ntwo", false),
+        (r"(?x) a b", "abc", true), (r"(?P<id>\d+)", "sale ٢۳", true),
+        (r"\bβ42\b", " β42 ", true), (r"\bcat\b", "عcat", false),
+        (r"^\w+$", "é٢_Ⅶ", true), (r"^\s$", "\u{00a0}", true),
+        (r"^(?:ab|xy){2,3}?$", "xyab", true), (r"^(?:ab|xy){2,3}?$", "xy", false),
+        (r"^.$", "🌙", true), (r"(?i)^k$", "K", true), (r"(?i)^straße$", "STRAẞE", true),
+        (r"^α+", "xα", false), ("", "x", true), (r"(?!x)y", "y", true)
+    ]
+    for (pattern, text, expected) in cases {
+        item.message_text = .Some(text.clone())
+        let filter = search_filter(pattern)
+        let .Some(compiled) = checked_pattern(filter)? else { fail LocalError.InvalidRequest }
+        assert pattern_search(compiled, text) == expected && filter.matches(item) == expected
+    }
+    let exact = MessageFilter { text: .Some("") }
+    item.message_text = .None
+    assert search_filter(r"^$").matches(item) && !exact.matches(item)
+    item.message_text = .Some("")
+    assert exact.matches(item)
+    item.message_text = .Some("\n")
+    assert !exact.matches(item)
+    let _ = client.finish(mut e)?
+}
+
+test "unsupported expression syntax fails registration without consuming a route and distinct Unicode rules stay visible" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let item = e.decode_event(client.receiver(), item_batch(received_entry("abab")))?.item(0)?
+    for source in [r"(?<=a)b", r"(?=ab)ab", r"(ab)\1", r"(?a)^\w+$", r"(?<!prefix)word", r"(?!ab)c"] {
+        let filter = search_filter(source)
+        assert !filter.matches(item)
+        assert (try client.register(Handler { id: 1, route: .Message, filter })) is .Err(.InvalidRequest)
+    }
+    assert client.handlers.is_empty()
+    // Documented dialect differences from Python's default Unicode search.
+    item.message_text = .Some("a\u{0301}")
+    assert search_filter(r"^\w+$").matches(item)
+    item.message_text = .Some("İ")
+    assert !search_filter(r"(?i)^i$").matches(item)
+    item.message_text = .Some("\u{001c}")
+    assert !search_filter(r"^\s$").matches(item)
+    let _ = client.finish(mut e)?
+}
+
+test "overlapping filters short circuit in command order before falling back and preserve original multiline text" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let a = received_entry("/sum ٢\n")
+    let b = received_entry("/sum 3\n")
+    let c = received_entry("line\n/sum 4\nend")
+    let d = received_entry("/sum x")
+    let event = e.decode_event(client.receiver(), item_batch("$a,$b,$c,$d"))?
+    let ranked = MessageFilter { text_pattern: .Some(r"^/sum\s+\d+$"), contact_ids: .Some([42]), predicate: true }
+    let wrong = ranked.clone()
+    wrong.contact_ids = .Some([41])
+    client.register(Handler { id: 1, route: .Message, filter: search_filter(r"(?m)^/sum [0-9]+$") })?
+    client.register(Handler { id: 2, route: .Message })?
+    client.register(Handler { id: 3, route: .Command(["sum"]), filter: wrong })?
+    client.register(Handler { id: 4, route: .Command(["sum"]), filter: ranked })?
+    client.register(Handler { id: 5, route: .Command(["sum"]), filter: search_filter(r"^/sum \d+\Z") })?
+    let order: Vec<u64> = []
+    let report = client.dispatch(e, event, 1) { _, call =>
+        match call {
+            .Predicate { id, index } => {
+                order.push(id + 10)
+                if index == 1 { return .Skip }
+            }
+            .Invoke { id, .. } => order.push(id)
+            _ => order.push(99)
+        }
+        .Continue
+    }?
+    assert report.invoked == 4 && report.failures == 0 && order == [14,4,14,1,1,2]
+    assert event.item(0)?.message_text == .Some("/sum ٢\n")
+    let _ = client.finish(mut e)?
+}

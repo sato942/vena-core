@@ -1,0 +1,158 @@
+namespace vena_core
+
+test "a legacy contact retains no direct connection across reopen and a lost acceptance is never retried" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-unprepared-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let legacy = unprepared_contact()
+        let first = LocalStore.open(dir, 934, key, .Create)?
+        let data = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try peer_setup(mut e, info, chat_peer(true)) }?
+            let read = first.begin_member_chat(group, 17, .Inspect(text_chat(group.session)))?
+            let .Success(result) = first.apply_member_chat(read, peer_info(legacy))? else { fail LocalError.InvalidItem }
+            assert result.phase == .Unprepared && result.contact.connection_id is .None
+            std.json.encode(first.engine.state)
+        }
+        close_clean(move first)?
+        let digest = file_digest("simplex:/synthetic-inv")
+        assert data.contains(digest) && !data.contains("synthetic-inv")
+        for bad in [data.replace("\"phase\":\"Unprepared\"", "\"phase\":\"Received\""),
+            data.replace("\"connection_id\":null", "\"connection_id\":21"),
+            data.replace("\"invitation\":\"$digest\"", "\"invitation\":null"),
+            data.replace("\"version\":$LOCAL_SCHEMA", "\"version\":33")] {
+            assert bad != data
+            publish_snapshot(path, 934, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 934, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == bytes
+        }
+        publish_snapshot(path, 934, key.expose_bytes(), data)?
+        let second = LocalStore.open(dir, 934, key, .Existing)?
+        let old = {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let client = second.transaction { mut e => try e.start_dispatch(s) }?
+            let direct = text_chat(s)
+            assert second.engine.saved_contact(direct)?.connection_id is .None
+            assert (try second.begin_member_acceptance(mut client, group, 17, direct)) is .Err(.StaleSession)
+            let _ = second.transaction { mut e => try peer_review(mut e, group, legacy) }?
+            let attempt = second.begin_member_acceptance(mut client, group, 17, direct)?
+            let _ = second.finish_dispatch(mut client)?
+            attempt
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 934, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let s = third.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let direct = text_chat(s)
+            let client = third.transaction { mut e => try e.start_dispatch(s) }?
+            let started = crossed_direct(true)
+            let bytes = std.sys.Fs.read(path)?
+            assert (try third.apply_member_acceptance(mut client, old, acceptance_reply(started))) is .Err(.InvalidReceiver)
+            assert bytes == std.sys.Fs.read(path)?
+            let observed = third.transaction { mut e => try peer_review(mut e, group, legacy) }?
+            assert observed.phase == .Accepting && observed.contact.connection_id is .None
+            assert (try third.begin_member_acceptance(mut client, group, 17, direct)) is .Err(.PendingWork)
+            let read = third.begin_member_chat(group, 17, .Inspect(direct))?
+            let .Success(result) = third.apply_member_chat(read, peer_info(started))? else { fail LocalError.InvalidItem }
+            assert result.phase == .Started && result.contact.connection_id == .Some(21)
+            let _ = third.finish_dispatch(mut client)?
+        }
+        close_clean(move third)?
+        let last = LocalStore.open(dir, 934, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let .Some(state) = last.engine.member_chat_state(roster_room(s), 17)? else { fail LocalError.InvalidItem }
+            assert state.phase == .Started && state.refresh
+            assert last.engine.saved_contact(text_chat(s))?.connection_id == .Some(21)
+            assert !std.json.encode(last.engine.state).contains("synthetic-inv")
+        }
+        close_clean(move last)?
+    }
+}
+
+test "thirty interrupted legacy reads, acceptances and replies cannot publish half a binding" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let legacy = unprepared_contact()
+        let reply = acceptance_reply(crossed_direct(true))
+        for stage in ["inspect", "reserve", "reply"] {
+            let changed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 935, key, .Create)?
+                    let (old, expected) = {
+                        errdefer LocalStore.release(move store)
+                        let group = store.transaction { mut e => try peer_setup(mut e, info, chat_peer(true)) }?
+                        let direct = text_chat(group.session)
+                        let client = store.transaction { mut e => try e.start_dispatch(group.session) }?
+                        let read = store.begin_member_chat(group, 17, .Inspect(direct))?
+                        if stage != "inspect" { let _ = store.apply_member_chat(read, peer_info(legacy))? }
+                        let attempt: Option<MemberContactAttempt> = .None
+                        if stage == "reply" { attempt = .Some(store.begin_member_acceptance(mut client, group, 17, direct)?) }
+                        let prior = store.engine.state.clone()
+                        let next = store.engine.clone()
+                        if attempt is .Some(token) {
+                            let .Some(request) = token.tracked else { fail LocalError.InvalidItem }
+                            let _ = next.apply_member_chat(request, reply)?
+                        } else if stage == "reserve" {
+                            let _ = reserve_acceptance(mut next, client, group, 17, direct)?
+                        } else { let _ = next.apply_member_chat(read, peer_info(legacy))? }
+                        assert prior != next.state
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if attempt is .Some(token) {
+                            let .Err(reason) = try store.apply_member_acceptance(mut client, token, reply) else {
+                                fail LocalError.InvalidStore
+                            }
+                            assert client.member_contacts[0].phase == .Pending
+                            reason
+                        } else if stage == "reserve" {
+                            let .Err(reason) = try store.begin_member_acceptance(mut client, group, 17, direct) else {
+                                fail LocalError.InvalidStore
+                            }
+                            assert client.member_contacts.is_empty()
+                            reason
+                        } else {
+                            let .Err(reason) = try store.apply_member_chat(read, peer_info(legacy)) else {
+                                fail LocalError.InvalidStore
+                            }
+                            reason
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        if failure == .CommitUncertain { uncertain += 1 } else { assert failure == .StoreFailure }
+                        let _ = store.finish_dispatch(mut client)?
+                        (prior.chats.clone(), next.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 935, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let s = restored.transaction { mut e => try startup(mut e) }?
+                    if restored.engine.state.chats == expected { changed += 1 }
+                    else { assert restored.engine.state.chats == old }
+                    if restored.engine.member_chat_state(roster_room(s), 17)? is .Some(state) {
+                        let contact = restored.engine.saved_contact(text_chat(s))?
+                        if state.phase == .Started { assert contact.connection_id == .Some(21) }
+                        else { assert contact.connection_id is .None && state.phase is .Unprepared | .Accepting }
+                    } else { assert stage == "inspect" && restored.engine.state.chats.len() == 1 }
+                }
+            }
+            assert changed > 0 && changed < 10 && uncertain > 0
+        }
+    }
+}

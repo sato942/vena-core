@@ -1,0 +1,84 @@
+namespace vena_core
+
+// Both envelopes describe the received item. A reaction nests chatItem
+// under chatReaction while the read places it next to chatInfo.
+priv fn missing_reaction_body(engine: LocalEngine, chat: LocalChat, wrapper: std.json.DocNode,
+    entry: std.json.DocNode, limits: Option<AttachmentLimits>, edited: bool) -> MessageRow fails { LocalError } {
+    if supplied_direct_contact(engine, chat, wrapper)? is .Some(peer) {
+        check_reaction_permission(engine, chat, peer, false)?
+    }
+    let .Some(info) = wrapper.get("chatInfo") else { fail .InvalidItem }
+    let decoded = client_item_with_info(engine, chat.session, info, entry, .None) catch { _ => fail .InvalidItem }
+    if decoded.chat != chat || decoded.item.direction != .DirectReceived { fail .Unauthorized }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    only_fields(record, ["chatDir", "meta", "content", "mentions", "formattedText", "markdownBlocks",
+        "quotedItem", "reactions", "file"])?
+    let .Some(direction) = record.get("chatDir") else { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    if direction.len() != 1 || content.len() != 2 || file_text(content, "type")? != "rcvMsgContent" { fail .InvalidItem }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    if contact_flag(meta, "itemEdited")? != edited || meta.get("itemForwarded") is .Some(_) ||
+        meta.get("forwardedByMember") is .Some(_) || meta.get("msgVerified") is .Some(_) ||
+        (meta.get("showGroupAsSender") is .Some(_) && contact_flag(meta, "showGroupAsSender")?) { fail .Unsupported }
+
+    if decoded.message_type != .Some("text") && limits is .None { fail .Unsupported }
+    let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
+    check_size(0, allowed)?
+    if decoded.item.quoted_link is .Ok(.Some(quote)) && quote.image_bytes > allowed.max_preview_bytes { fail .LimitExceeded }
+    if record.get("quotedItem") is .Some(quote) && quote.get("content") is .Some(body) {
+        let kind = file_text(body, "type")?
+        if kind != "text" && kind != "link" && kind != "chat" { let _ = projected_content(body, allowed)? }
+    }
+    if record.get("file") is .Some(file) {
+        only_fields(file, ["fileId", "fileName", "fileSize", "fileStatus", "fileProtocol"])?
+        check_live_media_contact(engine, chat, wrapper, decoded.message_type == .Some("voice"), false)?
+    }
+    let finished = meta.get("itemLive") is .Some(flag) && flag.as_bool() == .Some(false)
+    let message = if edited {
+        // An edited, finished draft gives us no finish revision. Never
+        // guess which observed version crossed that boundary.
+        if finished || decoded.message_type == .Some("chat") { fail .Unsupported }
+        let observed = missing_edit_body(engine, chat, wrapper, entry, decoded, limits, incoming_live_text(decoded))?
+        initial_peer_counts(observed.row)?
+        observed
+    } else {
+        let links = DirectLinks { web: Map.new(), shared: Map.new() }
+        if decoded.message_type == .Some("link") {
+            links.web.insert(decoded.item.item_id, item_preview(entry, decoded.item, allowed)?)
+        } else if decoded.message_type == .Some("chat") {
+            links.shared.insert(decoded.item.item_id, item_chat_link(entry, decoded.item, allowed, chat.session.user_id)?)
+        }
+        incoming_message(decoded, limits, links)?
+    }
+    let .Some(shared) = message.row.shared_msg_id else { fail .InvalidItem }
+    check_link_token(shared) catch { _ => fail .InvalidItem }
+    if message.row.content == .Some(.Text) && message.row.text.is_empty() { fail .InvalidItem }
+    if message.row.editable || message.row.deleted_at is .Some(_) { fail .InvalidItem }
+    check_direct_detail_fields(record, message.row)?
+    // A terminal live flag on an unedited item is distinct from absence.
+    // The sole synthetic version must still be confirmed before insertion.
+    if finished { message.row.live_text = .Some(.Finalized(0)) }
+    validate_local_item(chat.target, message.row)?
+    message
+}
+
+// mkItemVersion copies the full current content and formatting when the
+// controller has no stored edits. It is never a durable edit stamp.
+priv fn check_missing_reaction_version(pending: PendingMissingDirectReaction, result: std.json.DocNode,
+    entry: std.json.DocNode) fails { LocalError } {
+    let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
+    only_fields(info, ["itemVersions", "fileXftpServers"])?
+    let _ = read_server_count(info, pending.offer)?
+    let read = PendingItemInfo { chat: pending.chat(), reviewed: pending.candidate.clone(), file: pending.offer.clone()
+        link_versions: pending.candidate.link_preview is .Some(_) }
+    let _ = ordered_versions(read, info, true, true, pending.limits)?
+    let .Some(versions) = info.get("itemVersions") else { fail .InvalidItem }
+    let it = versions.elems()
+    let .Some(version) = it.next(versions) else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let .Some(content) = record.get("content") else { fail .InvalidItem }
+    let .Some(body) = content.get("msgContent") else { fail .InvalidItem }
+    let .Some(copied) = version.get("msgContent") else { fail .InvalidItem }
+    if !equal_custom_node(body, copied) { fail .InvalidItem }
+    check_version_formatting(record, version)?
+}

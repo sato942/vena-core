@@ -1,0 +1,155 @@
+namespace vena_core
+
+/// An inspection is valid only while this exact receiver and observation
+/// remain current. It cannot regenerate the application reply.
+pub struct ServiceRecovery {
+    priv lease: Receiver
+    priv entry: StoredServiceReply
+}
+
+pub fn ServiceRecovery.request_id(review: ServiceRecovery) -> str { review.entry.request_id.clone() }
+pub fn ServiceRecovery.phase(review: ServiceRecovery) -> ServicePhase { review.entry.phase }
+pub fn ServiceRecovery.original_receiver(review: ServiceRecovery) -> bool {
+    review.entry.generation == review.lease.session.generation && review.entry.receiver == review.lease.serial
+}
+
+pub fn ServiceRecovery.matches_command(review: ServiceRecovery, command: str) -> bool {
+    command.len() <= MAX_TEXT_COMMAND_BYTES && file_digest(command) == review.entry.command_digest
+}
+
+pub fn ServiceRecovery.matches_connection(review: ServiceRecovery, id: str) -> bool {
+    id.len() <= 1024 && review.entry.connection_digest == .Some(file_digest(id))
+}
+
+priv fn service_user(engine: LocalEngine, lease: Receiver) -> UserIdentity fails { LocalError } {
+    local_scope(engine, lease)?
+    if !engine.options(lease.session)?.services { fail .Unsupported }
+    let .Some(user) = bound_identity(engine, lease) else { fail .InvalidProfile }
+    user
+}
+
+pub fn LocalStore.service_replies(store: LocalStore, lease: Receiver) -> Vec<ServiceRecovery> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let user = service_user(store.engine, lease)?
+    let reviews: Vec<ServiceRecovery> = []
+    for row in store.engine.state.service_replies {
+        if row.user == user { reviews.push(ServiceRecovery { lease, entry: row.clone() }) }
+    }
+    reviews
+}
+
+pub fn LocalStore.service_reply(store: LocalStore, lease: Receiver, request_id: str) -> ServiceRecovery fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let user = service_user(store.engine, lease)?
+    let .Some(i) = saved_service(store.engine.state, user.user_id, request_id) else { fail .UnknownItem }
+    let entry = store.engine.state.service_replies[i]
+    if entry.user != user { fail .InvalidProfile }
+    ServiceRecovery { lease, entry: entry.clone() }
+}
+
+priv fn service_review_slot(client: ClientDispatch, review: ServiceRecovery) -> Option<u64> fails { LocalError } {
+    if client.lease != review.lease { fail .InvalidReceiver }
+    if !review.original_receiver() { return .None }
+    for i in 0..client.services.len() {
+        let slot = client.services[i]
+        if slot.serial != review.entry.slot { continue }
+        if !slot.staged || slot.request != review.entry.request_id || slot.user != .Some(review.entry.user) {
+            fail .StaleSession
+        }
+        if slot.connection is .Some(id) {
+            if !review.matches_connection(id) { fail .StaleSession }
+        } else if review.entry.connection_digest is .Some(_) { fail .StaleSession }
+        return .Some(i)
+    }
+    fail .StaleSession
+}
+
+priv fn service_review_index(engine: LocalEngine, review: ServiceRecovery) -> u64 fails { LocalError } {
+    let user = service_user(engine, review.lease)?
+    if user != review.entry.user { fail .InvalidProfile }
+    let .Some(i) = saved_service(engine.state, user.user_id, review.entry.request_id) else { fail .UnknownItem }
+    if engine.state.service_replies[i] != review.entry || !unresolved_service(review.entry.phase) { fail .StaleSession }
+    i
+}
+
+priv fn reserve_service(mut engine: LocalEngine, lease: Receiver, entry: StoredServiceReply) fails { LocalError } {
+    if service_user(engine, lease)? != entry.user { fail .InvalidProfile }
+    if saved_service(engine.state, entry.user.user_id, entry.request_id) is .Some(_) { fail .AlreadyExists }
+    if engine.state.service_replies.len() + engine.state.retired_services.len() >= MAX_SERVICE_RECORDS {
+        fail .LimitExceeded
+    }
+    engine.state.service_replies.push(entry.clone())
+}
+
+/// Persist the reservation before returning any command for submission.
+/// An interrupted publication may leave a reservation without a submission.
+pub fn LocalStore.stage_service_reply(mut store: LocalStore, mut client: ClientDispatch, request: ServiceRequest,
+    response_json: str) -> (ServiceRecovery, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let command = client.service_command(store.engine, request, response_json)?
+    let i = service_slot(client, request)?
+    let lease = client.lease
+    let user = service_user(store.engine, lease)?
+    if client.services[i].user != .Some(user) { fail .InvalidProfile }
+    let entry = StoredServiceReply {
+        user, request_id: request.request.clone(), receiver: lease.serial, generation: lease.session.generation
+        slot: request.serial, command_digest: file_digest(command), connection_digest: .None, phase: .AwaitingResult
+    }
+    store.transaction { mut e => try reserve_service(mut e, lease, entry) }?
+    client.services[i].staged = true
+    (ServiceRecovery { lease, entry: move entry }, command)
+}
+
+priv fn accept_service(mut engine: LocalEngine, review: ServiceRecovery, connection: str) fails { LocalError } {
+    let i = service_review_index(engine, review)?
+    let digest = file_digest(connection)
+    if review.entry.phase != .AwaitingResult || service_connection_used(engine.state, digest) { fail .AlreadyExists }
+    engine.state.service_replies[i].connection_digest = .Some(move digest)
+    engine.state.service_replies[i].phase = .Accepted
+}
+
+/// Require the original formatted command and its paired synchronous
+/// response. A later receiver may record acceptance, never claim its notice.
+pub fn LocalStore.reconcile_service_reply(mut store: LocalStore, mut client: ClientDispatch, review: ServiceRecovery,
+    submitted: str, response: str) -> ServiceReplyResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let _ = service_review_index(store.engine, review)?
+    let slot = service_review_slot(client, review)?
+    if !review.matches_command(submitted) { fail .InvalidRequest }
+    let (outcome, id) = service_answer(client, store.engine, review.entry.connection_digest, response)?
+    if id is .Some(connection) {
+        store.transaction { mut e => try accept_service(mut e, review, connection) }?
+        if slot is .Some(i) { client.services[i].connection = .Some(connection.clone()) }
+    }
+    outcome
+}
+
+priv fn finish_saved_service(mut engine: LocalEngine, review: ServiceRecovery, sent: bool) fails { LocalError } {
+    let i = service_review_index(engine, review)?
+    if sent && (!review.original_receiver() || review.entry.phase != .Accepted) { fail .StaleSession }
+    engine.state.service_replies[i].phase = if sent { .SentNotice } else { .Abandoned }
+}
+
+/// Release local work explicitly. A reservation and any known connection
+/// remain retired. This never reports failed transmission or grants a retry.
+pub fn LocalStore.abandon_service_reply(mut store: LocalStore, mut client: ClientDispatch, review: ServiceRecovery)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let _ = service_review_index(store.engine, review)?
+    let slot = service_review_slot(client, review)?
+    store.transaction { mut e => try finish_saved_service(mut e, review, false) }?
+    if slot is .Some(i) { let _ = finish_service_slot(mut client, i)? }
+}
+
+/// Called only after dispatch has reserved capacity. The slot remains
+/// live until the sent observation is durable, including on commit failure.
+priv fn bind_service_notice(mut store: LocalStore, mut client: ClientDispatch, input: EventInput)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let i = sent_service_slot(client, store.engine, input.source, input.envelope)?
+    if client.services[i].staged {
+        let review = store.service_reply(input.source, client.services[i].request)?
+        if service_review_slot(client, review)? != .Some(i) { fail .StaleSession }
+        store.transaction { mut e => try finish_saved_service(mut e, review, true) }?
+    }
+    finish_service_slot(mut client, i)?
+}

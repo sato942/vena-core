@@ -18,13 +18,27 @@ pub enum MissingDirectEditResult {
     Replay { item: LocalItem }
 }
 
+@derive(Copy)
+priv enum LiveRecovery { Text, Link, Caption }
+
 pub fn PendingMissingDirectEdit.chat(pending: PendingMissingDirectEdit) -> LocalChat { pending.origin.chat }
 pub fn PendingMissingDirectEdit.item_id(pending: PendingMissingDirectEdit) -> i64 { pending.candidate.item_id }
 
-priv fn missing_edit_fields(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode,
-    prior: Option<EditContact>, limits: Option<AttachmentLimits>) -> (MessageRow, EditContact) fails { LocalError } {
+// With no local original, bind the contact and active user independently
+// of both the event and the subsequent item-info response.
+priv fn missing_direct_origin(engine: LocalEngine, receiver: Receiver, chat: LocalChat) -> MetadataRead fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let origin = engine.prepare_metadata(chat)?
+    let .Some(saved) = origin.reviewed else { fail .Unavailable }
+    let .Direct(peer) = saved.subject else { fail .Unauthorized }
+    if peer.status != .Active || peer.chat_deleted || peer.connection_status != .Some(.Ready) { fail .Unavailable }
+    origin
+}
+
+priv fn missing_direct_contact(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode, entry: std.json.DocNode,
+    prior: Option<EditContact>) -> EditContact fails { LocalError } {
     let identity = group_writer_result(engine, chat.session, result)?
-    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
     if entry.len() != 2 { fail .InvalidItem }
     let .Some(contact) = edit_contact(engine, chat, entry, prior)? else { fail .Unavailable }
     let .Direct(id) = chat.target else { fail .Unauthorized }
@@ -33,23 +47,38 @@ priv fn missing_edit_fields(engine: LocalEngine, chat: LocalChat, result: std.js
     let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
     let .Some(peer) = info.get("contact") else { fail .InvalidItem }
     if contact_record(chat.session, peer)?.connection_status != .Some(.Ready) { fail .Unavailable }
+    contact
+}
+
+priv fn missing_edit_fields(engine: LocalEngine, chat: LocalChat, result: std.json.DocNode,
+    prior: Option<EditContact>, limits: Option<AttachmentLimits>, live: bool) -> (MessageRow, EditContact) fails { LocalError } {
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let contact = missing_direct_contact(engine, chat, result, entry, prior)?
     let decoded = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
+    (missing_edit_body(engine, chat, entry, entry, decoded, limits, live)?, contact)
+}
+
+priv fn missing_edit_body(engine: LocalEngine, chat: LocalChat, wrapper: std.json.DocNode,
+    entry: std.json.DocNode, decoded: ClientItem, limits: Option<AttachmentLimits>, live: bool)
+    -> MessageRow fails { LocalError } {
     if decoded.chat != chat { fail .Unauthorized }
     if decoded.message_type != .Some("text") && decoded.message_type != .Some("link") {
-        return (missing_direct_media(engine, chat, entry, decoded, limits)?, contact)
+        return missing_direct_media(engine, chat, wrapper, entry, decoded, limits, live)?
     }
     let preview: Option<ReceivedLinkPreview> = .None
     if decoded.message_type == .Some("link") {
-        preview = .Some(item_preview(entry, decoded.item, AttachmentLimits { max_bytes: 0 })?)
+        let allowed = limits.unwrap_or(AttachmentLimits { max_bytes: 0 })
+        check_size(0, allowed)?
+        preview = .Some(item_preview(entry, decoded.item, allowed)?)
     }
-    let row = project_direct_content(decoded, .None, .Some(1), .Receive, .None, preview)?
+    let phase: Option<LiveText> = if live { .Some(.Active) } else { .None }
+    let row = project_direct_content(decoded, .None, .Some(1), .Receive, .None, preview, phase, true)?
     if row.forwarded is .Some(_) || row.editable || row.shared_msg_id is .None || (preview is .None && row.text.is_empty()) {
         fail .Unauthorized
     }
     if row.unread && row.timer is .Some(timer) && timer.delete_at is .Some(_) { fail .InvalidItem }
-    row.original_unseen = true
     validate_local_item(chat.target, row)?
-    (MessageRow { row: move row, job: .None }, contact)
+    MessageRow { row: move row, job: .None }
 }
 
 priv fn missing_edit_deadline(row: LocalItem, now_us: i64) fails { LocalError } {
@@ -58,10 +87,12 @@ priv fn missing_edit_deadline(row: LocalItem, now_us: i64) fails { LocalError } 
 
 // An existing recovered row can only confirm an identical result. A
 // subsequently read message keeps its local read marker and running clock.
-priv fn missing_edit_match(old: LocalItem, candidate: LocalItem) -> bool {
-    if !old.original_unseen || old.deleted_at is .Some(_) { return false }
+priv fn matches_recovery(old: LocalItem, candidate: LocalItem) -> bool {
+    if old.original_unseen != candidate.original_unseen || old.deleted_at is .Some(_) { return false }
     let expected = candidate.clone()
-    expected.edit_revision = old.edit_revision
+    // For an unknown original the independent read checks the entire log,
+    // including the current revision. Unedited items must still be at zero.
+    if candidate.original_unseen { expected.edit_revision = old.edit_revision }
     if old.viewed && candidate.unread {
         expected.viewed = true
         expected.unread = false
@@ -90,7 +121,7 @@ priv fn check_missing_edit(engine: LocalEngine, pending: PendingMissingDirectEdi
     for j in 0..stored.rows.len() {
         let row = stored.rows[j]
         if row.item_id == item.item_id {
-            if !missing_edit_match(row, item) { fail .AlreadyExists }
+            if !matches_recovery(row, item) { fail .AlreadyExists }
             missing_edit_deadline(row, now_us)?
             if pending.offer is .Some(job) && engine.file_transfer(chat, row.item_id)? != job { fail .StaleSession }
             existing = .Some(j)
@@ -107,19 +138,42 @@ priv fn check_missing_edit(engine: LocalEngine, pending: PendingMissingDirectEdi
 /// An invitation requires explicit bounds. It never implies consent.
 pub fn LocalEngine.prepare_missing_direct_edit(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
     now_us: i64, envelope: str, limits: Option<AttachmentLimits> = .None) -> PendingMissingDirectEdit fails { LocalError } {
-    partial_lease(engine, receiver, chat)?
-    if !(chat.target is .Direct(_)) { fail .Unsupported }
-    let origin = engine.prepare_metadata(chat)?
-    // There is no original row to anchor the claimed contact. Require
-    // an independent saved observation before accepting either envelope.
-    let .Some(saved) = origin.reviewed else { fail .Unavailable }
-    let .Direct(peer) = saved.subject else { fail .Unauthorized }
-    if peer.status != .Active || peer.chat_deleted || peer.connection_status != .Some(.Ready) { fail .Unavailable }
+    missing_direct_read(engine, receiver, chat, now_us, envelope, limits, .None)?
+}
+
+/// A recreated live item has both itemEdited and itemLive set. Require
+/// that exact combination again in the independent item-info result.
+pub fn LocalEngine.prepare_missing_live_text(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    now_us: i64, envelope: str) -> PendingMissingDirectEdit fails { LocalError } {
+    missing_direct_read(engine, receiver, chat, now_us, envelope, .None, .Some(.Text))?
+}
+
+pub fn LocalEngine.prepare_missing_live_link(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    now_us: i64, envelope: str) -> PendingMissingDirectEdit fails { LocalError } {
+    missing_direct_read(engine, receiver, chat, now_us, envelope, .None, .Some(.Link))?
+}
+
+/// The subscriber can recreate the body from an update alone. No
+/// transfer, file source or quote is established by that observation.
+pub fn LocalEngine.prepare_missing_live_caption(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    now_us: i64, envelope: str, limits: Option<AttachmentLimits> = .None) -> PendingMissingDirectEdit fails { LocalError } {
+    missing_direct_read(engine, receiver, chat, now_us, envelope, limits, .Some(.Caption))?
+}
+
+priv fn missing_direct_read(engine: LocalEngine, receiver: Receiver, chat: LocalChat, now_us: i64,
+    envelope: str, limits: Option<AttachmentLimits>, live: Option<LiveRecovery>) -> PendingMissingDirectEdit fails { LocalError } {
+    let origin = missing_direct_origin(engine, receiver, chat)?
     let doc = direct_document(envelope)?
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = scoped_result(doc.root(), chat.session, "chatItemUpdated")?
     if result.len() != 3 { fail .InvalidItem }
-    let (observed, contact) = missing_edit_fields(engine, chat, result, .None, limits)?
+    let (observed, contact) = missing_edit_fields(engine, chat, result, .None, limits, live is .Some(_))?
+    match live {
+        .Some(.Text) => { if observed.row.content != .Some(.Text) { fail .Unsupported } }
+        .Some(.Link) => { if observed.row.content != .Some(.Link) { fail .Unsupported } }
+        .Some(.Caption) => { if !direct_caption_item(observed.row) { fail .Unsupported } }
+        .None => {}
+    }
     let review = PendingMissingDirectEdit {
         receiver, origin: move origin, candidate: move observed.row, offer: move observed.job, limits
         contact, history: history_change(engine, chat)
@@ -139,8 +193,30 @@ pub fn PendingMissingDirectEdit.command_at(pending: PendingMissingDirectEdit, en
 pub fn LocalCommands.prepare_missing_direct_edit(commands: LocalCommands, engine: LocalEngine,
     chat: LocalChat, now_us: i64, envelope: str, text: str, limits: Option<AttachmentLimits> = .None)
     -> PendingMissingDirectEdit fails { LocalError } {
+    raw_missing_direct_read(commands, engine, chat, now_us, envelope, text, limits, .None)?
+}
+
+pub fn LocalCommands.prepare_missing_live_text(commands: LocalCommands, engine: LocalEngine,
+    chat: LocalChat, now_us: i64, envelope: str, text: str) -> PendingMissingDirectEdit fails { LocalError } {
+    raw_missing_direct_read(commands, engine, chat, now_us, envelope, text, .None, .Some(.Text))?
+}
+
+pub fn LocalCommands.prepare_missing_live_link(commands: LocalCommands, engine: LocalEngine,
+    chat: LocalChat, now_us: i64, envelope: str, text: str) -> PendingMissingDirectEdit fails { LocalError } {
+    raw_missing_direct_read(commands, engine, chat, now_us, envelope, text, .None, .Some(.Link))?
+}
+
+pub fn LocalCommands.prepare_missing_live_caption(commands: LocalCommands, engine: LocalEngine,
+    chat: LocalChat, now_us: i64, envelope: str, text: str, limits: Option<AttachmentLimits> = .None)
+    -> PendingMissingDirectEdit fails { LocalError } {
+    raw_missing_direct_read(commands, engine, chat, now_us, envelope, text, limits, .Some(.Caption))?
+}
+
+priv fn raw_missing_direct_read(commands: LocalCommands, engine: LocalEngine, chat: LocalChat, now_us: i64,
+    envelope: str, text: str, limits: Option<AttachmentLimits>, live: Option<LiveRecovery>)
+    -> PendingMissingDirectEdit fails { LocalError } {
     let body = raw_chat_body(commands, engine, chat, text, "/_get item info ", 128)?
-    let pending = engine.prepare_missing_direct_edit(commands.owner, chat, now_us, envelope, limits)?
+    let pending = missing_direct_read(engine, commands.owner, chat, now_us, envelope, limits, live)?
     if decimal_id(body)? != pending.item_id() { fail .Unauthorized }
     if pending.command_at(engine, now_us)? != text { fail .InvalidRequest }
     pending
@@ -150,7 +226,7 @@ pub fn LocalCommands.prepare_missing_direct_edit(commands: LocalCommands, engine
 // The caller has already matched the complete current item to the event.
 priv fn restore_edit_history(mut engine: LocalEngine, chat: LocalChat, i: u64, existing: Option<u64>,
     move row: LocalItem, result: std.json.DocNode, file: Option<FileTransfer> = .None,
-    limits: Option<AttachmentLimits> = .None) -> LocalItem fails { LocalError } {
+    limits: Option<AttachmentLimits> = .None, verify_only: bool = false) -> LocalItem fails { LocalError } {
     let .Some(info) = result.get("chatItemInfo") else { fail .InvalidItem }
     only_fields(info, ["itemVersions", "fileXftpServers"])?
     let _ = read_server_count(info, file)?
@@ -183,7 +259,7 @@ priv fn restore_edit_history(mut engine: LocalEngine, chat: LocalChat, i: u64, e
     if rich {
         // A recreated XMsgUpdate has no quote. A longer controller
         // history may include the original, but never infer its shape.
-        if row.received_quote is .Some(q) && (q.link_preview is .Some(_) || q.media is .Some(_)) { fail .InvalidItem }
+        if row.received_quote is .Some(q) && (q.link_preview is .Some(_) || q.media is .Some(_) || q.chat_link is .Some(_)) { fail .InvalidItem }
     }
     if group && rich { row.group_preview_origin = .Some(group_log_identity(row, log)?) }
     for n in 1..versions.len() {
@@ -202,6 +278,7 @@ priv fn restore_edit_history(mut engine: LocalEngine, chat: LocalChat, i: u64, e
     }
     validate_local_item(chat.target, row)?
     history_space(engine.state.chats[i], row.item_id, log.prior.len())?
+    if verify_only { return row }
     if file is .Some(job) {
         let _ = insert_file_batch(mut engine, i, chat.session, [row.clone()], [job.clone()])?
     } else {
@@ -226,9 +303,10 @@ pub fn LocalEngine.record_missing_direct_edit(mut engine: LocalEngine, pending: 
     }
     if result.len() != 4 { fail .InvalidItem }
     let chat = pending.chat()
-    let (observed, _) = missing_edit_fields(engine, chat, result, .Some(pending.contact), pending.limits)?
+    let (observed, _) = missing_edit_fields(engine, chat, result, .Some(pending.contact), pending.limits,
+        pending.candidate.is_live())?
     if observed.row != pending.candidate || observed.job != pending.offer { fail .StaleSession }
-    let saved = restore_edit_history(mut engine, chat, i, existing, move observed.row, result, observed.job)?
+    let saved = restore_edit_history(mut engine, chat, i, existing, move observed.row, result, observed.job, pending.limits)?
     if existing is .Some(_) { return .Success(.Replay(saved)) }
     .Success(.Inserted(saved))
 }

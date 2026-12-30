@@ -1,0 +1,168 @@
+namespace vena_core
+
+priv fn reactions_on_arrival() -> str {
+    let heart = reaction_count("❤", false, 1)
+    let check = reaction_count("✅", false, 1)
+    let text = with_counts(received_timed(9), "$check,$heart")
+    let link = with_counts(link_entry(11, SAMPLE_VIDEO, PREVIEW), heart)
+    let card = with_counts(address_entry(), check)
+    let file = with_counts(quoted_offer("rcvInvitation"), heart)
+    item_batch("$text,$card,$link,$file")
+}
+
+test "early peer counts enter with their direct messages without timestamps, local choices or extra offers" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, reactions_on_arrival())?
+    let result = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [9, 10, 11, 8] && result.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    for id in result.inserted {
+        let row = e.item(chat, id)?
+        assert row.reaction_revision == 0 && row.last_reaction_at is .None && row.unread
+        assert row.reactions.len() == (if id == 9 { 2 } else { 1 })
+        for count in row.reactions { assert !count.user_reacted && count.total == 1 }
+    }
+    assert e.next_direct_expiry(chat)? is .None && e.resolve_direct_quote(chat, 8)? == .Some(7)
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.item(chat, 11)?.link_preview is .Some(_)
+    let page = with_counts(address_details(), reaction_count("✅", false, 1))
+    assert e.decode_item_info(e.prepare_item_info(chat, 10)?, page)? is .Versions(_)
+    let request = e.review_received_reaction(r, chat, 10, 0)?
+    let peer = peer_reaction(address_entry(), "✅", true, reaction_count("✅", false, 1))
+    let confirm = e.prepare_received_reaction_check(request, 0, peer)?
+    assert e.record_received_reaction_check(confirm, 0, page)? is .Success(.Confirmed(_))
+    let undo = peer_reaction(address_entry(), "✅", false, "")
+    assert e.apply_received_reaction(request, 0, undo)? is .Applied { .. }
+    let access = ReactionAccess { chat, enabled: true }
+    let mine = e.prepare_reaction(access, 11, .Heart, true)?
+    let receipt = reaction_response(link_entry(11, SAMPLE_VIDEO, PREVIEW), "❤", true, reaction_count("❤", true, 2))
+    assert e.apply_reaction(access, mine, receipt)? is .Applied { .. }
+    assert e.mark_read_at(chat, [9], 21)? == 1
+    let before = e.state.clone()
+    let replay = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert replay.inserted.is_empty() && replay.replayed == result.inserted && replay.offers.is_empty()
+    assert e.state == before && e.next_direct_expiry(chat)? == .Some(30000021)
+    assert e.item(chat, 10)?.reactions.is_empty() && e.item(chat, 11)?.reactions[0].total == 2
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "incoming text accepts three peer choices in any order and refuses a conflicting initial snapshot" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let one = reaction_count("🚀", false, 1)
+    let two = reaction_count("😂", false, 1)
+    let three = reaction_count("👎", false, 1)
+    let entry = received_text(9, "first")
+    let initial = e.decode_event(r, item_batch(with_counts(entry, "$one,$two,$three")))?
+    assert e.record_direct_text(chat, initial)?.inserted == [9]
+    let reordered = e.decode_event(r, item_batch(with_counts(entry, "$three,$one,$two")))?
+    assert e.record_direct_text(chat, reordered)?.replayed == [9]
+    let saved = e.state.clone()
+    for counts in ["", "$one,$two", "$one,$two,$three,$three"] {
+        let page = with_counts(entry, counts)
+        let other = received_text(10, "second")
+        let bad = e.decode_event(r, item_batch("$other,$page"))?
+        assert (try e.record_direct_text(chat, bad)) is .Err(_)
+        assert e.state == saved
+    }
+    e.end_receive(r)?
+}
+
+test "initial counts cannot invent a user action, reuse either direction or cross contact permissions" {
+    let e = LocalEngine.new()
+    let chat = edit_fixture(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let one = reaction_count("❤", false, 1)
+    let two = reaction_count("🚀", false, 1)
+    let three = reaction_count("😢", false, 1)
+    let four = reaction_count("😂", false, 1)
+    let entry = with_counts(received_text(9, "early"), one)
+    let sibling = received_text(10, "second")
+    let deny = reaction_metadata("no", "always", true, false)
+    let saved = e.state.clone()
+    for bad in [entry.replace(one, reaction_count("❤", true, 1)), entry.replace(one, reaction_count("❤", true, 2)),
+        entry.replace(one, reaction_count("❤", false, 2)), entry.replace(one, "$one,$two,$three,$four"),
+        entry.replace(one, "$one,$one"), entry.replace("❤", "other"), entry.replace("fake-9", ""),
+        entry.replace("fake-9", "sent-ref"), entry.replace("fake-9", "fake-10"),
+        entry.replace(r#""itemSharedMsgId":"fake-9","#, ""), entry.replace(r#"{"contactId":42}"#, deny)] {
+        assert bad != entry
+        let event = e.decode_event(r, item_batch("$sibling,$bad"))?
+        assert (try e.record_direct_text(chat, event)) is .Err(_)
+        assert e.state == saved
+    }
+    let good = e.decode_event(r, item_batch(entry))?
+    record_initial(mut e, chat, direct_info_frame(deny))?
+    assert (try e.record_direct_text(chat, good)) is .Err(.Unauthorized)
+    assert (try e.item(chat, 9)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+}
+
+test "a live text update cannot discard an initial peer choice or assign it a reaction time" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let heart = reaction_count("❤", false, 1)
+    let first = with_counts(live_received("first", true), heart)
+    let event = e.decode_event(r, item_batch(first))?
+    assert e.record_direct_text(chat, event)?.inserted == [8]
+    let change = e.review_received_text(r, chat, 8, 1)?
+    let final = live_received("last", false)
+    assert (try e.apply_received_edit(change, 2, live_response(final))) is .Err(.InvalidItem)
+    assert e.apply_received_edit(change, 2, live_response(with_counts(final, heart)))? is .Updated(_)
+    let row = e.item(chat, 8)?
+    assert !row.is_live() && row.reaction_revision == 0 && row.last_reaction_at is .None
+    assert row.text == "last" && peer_reacted(row.reactions, .Heart)
+    assert (try e.record_direct_text(chat, event)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "early peer choices bind the supplied profile and active connection even for plain text" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let frame = missing_card(item_batch(with_counts(received_text(9, "first"), reaction_count("✅", false, 1))))
+    let event = e.decode_event(r, frame)?
+    let before = e.state.clone()
+    for bad in [frame.replace("agentUserId\":17", "agentUserId\":21"), frame.replace("connId\":11", "connId\":24")] {
+        assert bad != frame
+        if (try e.decode_event(r, bad)) is .Ok(wrong) {
+            assert (try e.record_direct_text(chat, wrong)) is .Err(_)
+        }
+        assert e.state == before
+    }
+    let changed = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":24")
+    record_initial(mut changed, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try changed.record_direct_text(chat, event)) is .Err(.StaleSession)
+    assert e.record_direct_text(chat, event)?.inserted == [9]
+    e.end_receive(r)?
+}
+
+test "single direct offers preserve later peer withdrawals and keep receipt separate across all file kinds" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let id: i64 = 10
+    for kind in [MsgContentTag.File, .Image, .Voice, .Video] {
+        id += 1
+        let entry = linked_media(incoming_media_entry(id, id + 90, kind), id)
+        let event = e.decode_event(r, item_batch(with_counts(entry, reaction_count("❤", false, 1))))?
+        let forged = e.decode_event(r, item_batch(with_counts(entry, reaction_count("❤", true, 1))))?
+        assert (try e.record_file_offer(forged, 0, FILE_LIMIT)) is .Err(.InvalidItem)
+        assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+        assert e.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [id]
+        let row = e.item(chat, id)?
+        assert row.reaction_revision == 0 && row.last_reaction_at is .None && row.reactions.len() == 1
+        let change = e.review_received_reaction(r, chat, id, 0)?
+        assert e.apply_received_reaction(change, 0, peer_reaction(entry, "❤", false, ""))? is .Applied { .. }
+        let saved = e.state.clone()
+        assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Replay(_)
+        assert e.record_direct_messages(chat, event, FILE_LIMIT)?.offers.is_empty()
+        assert e.state == saved && e.item(chat, id)?.reactions.is_empty() && e.file_transfer(chat, id)?.phase == .Offered
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

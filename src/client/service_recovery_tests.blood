@@ -1,0 +1,183 @@
+namespace vena_core
+
+priv fn stored_service_client(mut engine: LocalEngine) -> ClientDispatch fails { LocalError } {
+    if engine.current()? is .None {
+        let _ = engine.create_profile(7)?
+        let read = engine.prepare_user_read()?
+        let _ = engine.record_active_user(read, active_result(profile_user(SIMPLE_PROFILE)))?
+    }
+    let .Some(s) = engine.current()? else { fail .InvalidProfile }
+    let _ = engine.start(s, StartOptions { services: true })?
+    engine.start_dispatch(s)?
+}
+
+priv fn stored_service_request(id: str) -> str {
+    let extra = ",\"requestId\":\"$id\",\"signerKey\":\"synthetic-signer\",\"requestData\":{\"note\":\"synthetic-question\"}"
+    profile_frame("serviceRequest", SIMPLE_PROFILE, extra)
+}
+
+priv fn stored_acceptance(id: str) -> str {
+    profile_frame("serviceReplyAccepted", SIMPLE_PROFILE, ",\"connectionId\":\"$id\"")
+}
+
+priv const SERVICE_BODY: str = r#"{"answer":"synthetic-response","count":9007199254740993}"#
+
+test "stored service sends reserve once, check the exact submission and commit before dispatching a sent notice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-sent-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 661, key, .Create)?
+        defer LocalStore.release(move store)
+        let client = store.transaction { mut e => try stored_service_client(mut e) }?
+        let lease = client.receiver()
+        let input = delivery_input(lease, stored_service_request("r1"), 1)
+        let delivery = store.receive_event(mut client, input, { _, _ => .Continue })?
+        let .Service(request) = delivery.event.effect() else { fail LocalError.InvalidItem }
+        let (review, command) = store.stage_service_reply(mut client, request, SERVICE_BODY)?
+        assert command == r#"/_service_response 7 r1 {"answer": "synthetic-response", "count": 9007199254740993}"#
+        assert review.phase() == .AwaitingResult && review.request_id() == "r1" && review.original_receiver()
+        assert review.matches_command(command) && !review.matches_command(command.replace("r1", "r2"))
+        let saved = std.sys.Fs.read(path)?
+        assert (try store.stage_service_reply(mut client, request, SERVICE_BODY)) is .Err(.PendingWork)
+        assert (try client.service_command(store.engine, request, SERVICE_BODY)) is .Err(.PendingWork)
+        assert (try client.dismiss_service(request)) is .Err(.PendingWork)
+        let accepted = stored_acceptance("c1")
+        assert (try client.reconcile_service(store.engine, request, accepted)) is .Err(.PendingWork)
+        assert (try store.reconcile_service_reply(mut client, review, "different", accepted)) is .Err(.InvalidRequest)
+        for bad in [accepted.replace("agentUserId\":17", "agentUserId\":18"), SERVICE_ACCEPTED,
+            accepted.replace("c1", "c 1"), accepted.replace("\"result\":", "\"remoteHostId\":1,\"result\":"), SERVICE_SENT] {
+            assert (try store.reconcile_service_reply(mut client, review, command, bad)) is .Err(_)
+        }
+        assert store.reconcile_service_reply(mut client, review, command, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert store.reconcile_service_reply(mut client, review, command, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert saved == std.sys.Fs.read(path)?
+        client.pause(true)
+        assert store.reconcile_service_reply(mut client, review, command, accepted)? == .Accepted
+        assert (try store.abandon_service_reply(mut client, review)) is .Err(.StaleSession)
+        client.pause(false)
+        let confirmed = store.service_reply(lease, "r1")?
+        assert confirmed.phase() == .Accepted && confirmed.matches_connection("c1")
+        let checkpoint = std.sys.Fs.read(path)?
+        assert store.reconcile_service_reply(mut client, confirmed, command, accepted)? == .Replay
+        assert (try store.reconcile_service_reply(mut client, confirmed, command, stored_acceptance("c2"))) is .Err(.AlreadyExists)
+        assert (try client.service_sent(store.engine, lease, SERVICE_SENT)) is .Err(.PendingWork)
+        let notice = delivery_input(lease, SERVICE_SENT, 2)
+        let other = delivery_input(lease, SERVICE_SENT.replace("c1", "c2"), 2)
+        assert (try store.receive_event(mut client, other, { _, _ => .Continue })) is .Err(.UnknownItem)
+        assert checkpoint == std.sys.Fs.read(path)?
+        let sub = client.subscribe(store.engine, .Some("serviceReplySent"), 1)?
+        client.register(Handler { id: 1, route: .Event("serviceReplySent") })?
+        let calls: u64 = 0
+        let done = store.receive_event(mut client, notice, { event, _ =>
+            let .ServiceSent(id) = event.effect() else { return .Failed }
+            assert id == "r1"
+            calls += 1
+            .Failed
+        })?
+        assert calls == 1 && done.event.effect() is .ServiceSent(_)
+        assert store.service_reply(lease, "r1")?.phase() == .SentNotice
+        assert client.next_delivery(store.engine, sub)? is .Some(_)
+        assert (try store.receive_event(mut client, notice, { _, _ => .Continue })) is .Err(.UnknownItem)
+        assert (try store.receive_event(mut client, input, { _, _ => .Continue })) is .Err(_)
+        assert (try client.service_request(store.engine, stored_service_request("r1"))) is .Err(.AlreadyExists)
+        let json = std.json.encode(store.engine.state)
+        for secret in ["synthetic-signer", "synthetic-question", "synthetic-response", "/_service_response", "\"c1\""] {
+            assert !json.contains(secret)
+        }
+        assert store.finish_dispatch(mut client)?.services.is_empty()
+    }
+}
+
+test "copies of a dispatcher cannot bypass a service reservation or consume its notice under another request" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-copy-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 667, key, .Create)?
+        defer LocalStore.release(move store)
+        let client = store.transaction { mut e => try stored_service_client(mut e) }?
+        let r = client.receiver()
+        let one = client.service_request(store.engine, stored_service_request("r1"))?
+        let other = client.service_request(store.engine, stored_service_request("r2"))?
+        let earlier = client.clone()
+        let accepted = stored_acceptance("c1")
+        earlier.service_accepted(store.engine, other, accepted)?
+        let (review, command) = store.stage_service_reply(mut client, one, SERVICE_BODY)?
+        assert (try earlier.service_command(store.engine, one, SERVICE_BODY)) is .Err(.PendingWork)
+        assert (try earlier.reconcile_service(store.engine, one, stored_acceptance("c2"))) is .Err(.PendingWork)
+        assert store.reconcile_service_reply(mut client, review, command, accepted)? == .Accepted
+        let notice = delivery_input(r, SERVICE_SENT, 2)
+        assert (try store.receive_event(mut earlier, notice, { _, _ => .Continue })) is .Err(.PendingWork)
+        assert store.service_reply(r, "r1")?.phase() == .Accepted
+        let done = store.receive_event(mut client, notice, { _, _ => .Continue })?
+        let .ServiceSent(id) = done.event.effect() else { fail LocalError.InvalidItem }
+        assert id == "r1" && store.service_reply(r, id)?.phase() == .SentNotice
+        assert (try earlier.service_sent(store.engine, r, SERVICE_SENT)) is .Err(.PendingWork)
+        assert store.finish_dispatch(mut client)?.services.len() == 1
+    }
+}
+
+test "service recovery preserves uncertain and accepted work without matching a sent event on a new receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 662, key, .Create)?
+        let (stale, original) = {
+            errdefer LocalStore.release(move first)
+            let client = first.transaction { mut e => try stored_service_client(mut e) }?
+            let a = client.service_request(first.engine, stored_service_request("r1"))?
+            let b = client.service_request(first.engine, stored_service_request("r2"))?
+            let (one, command) = first.stage_service_reply(mut client, a, SERVICE_BODY)?
+            let (two, second) = first.stage_service_reply(mut client, b, SERVICE_BODY)?
+            assert first.reconcile_service_reply(mut client, two, second, stored_acceptance("c2"))? == .Accepted
+            let shutdown = first.finish_dispatch(mut client)?
+            assert shutdown.services.len() == 2 && shutdown.services[0].connection_id is .None
+            assert shutdown.services[1].connection_id == .Some("c2")
+            (one, command)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 662, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let client = opened.transaction { mut e => try stored_service_client(mut e) }?
+            let lease = client.receiver()
+            let late = stored_acceptance("c1")
+            assert (try opened.reconcile_service_reply(mut client, stale, original, late)) is .Err(.InvalidReceiver)
+            let reviews = opened.service_replies(lease)?
+            assert reviews.len() == 2 && !reviews[0].original_receiver() && !reviews[1].original_receiver()
+            assert reviews[0].phase() == .AwaitingResult && reviews[1].phase() == .Accepted
+            assert (try opened.reconcile_service_reply(mut client, reviews[0], original, stored_acceptance("c2"))) is .Err(.AlreadyExists)
+            assert opened.reconcile_service_reply(mut client, reviews[0], original, late)? == .Accepted
+            assert client.services.is_empty()
+            for connection in ["c1", "c2"] {
+                let input = delivery_input(lease, SERVICE_SENT.replace("c1", connection), 1)
+                assert (try opened.receive_event(mut client, input, { _, _ => .Continue })) is .Err(.UnknownItem)
+            }
+            let other = client.service_request(opened.engine, stored_service_request("another"))?
+            assert (try client.reconcile_service(opened.engine, other, late)) is .Err(.AlreadyExists)
+            let accepted = opened.service_reply(lease, "r1")?
+            assert accepted.matches_connection("c1") && !accepted.matches_connection("c2")
+            opened.abandon_service_reply(mut client, accepted)?
+            assert (try opened.abandon_service_reply(mut client, accepted)) is .Err(.StaleSession)
+            assert (try client.reconcile_service(opened.engine, other, late)) is .Err(.AlreadyExists)
+            let _ = opened.finish_dispatch(mut client)?
+        }
+        close_clean(move opened)?
+        let final_store = LocalStore.open(dir, 662, key, .Existing)?
+        defer LocalStore.release(move final_store)
+        let client = final_store.transaction { mut e => try stored_service_client(mut e) }?
+        let lease = client.receiver()
+        assert final_store.service_reply(lease, "r1")?.phase() == .Abandoned
+        assert final_store.service_reply(lease, "r2")?.phase() == .Accepted
+        assert (try client.service_request(final_store.engine, stored_service_request("r1"))) is .Err(.AlreadyExists)
+        let _ = final_store.finish_dispatch(mut client)?
+    }
+}

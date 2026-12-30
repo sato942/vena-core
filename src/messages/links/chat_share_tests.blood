@@ -1,0 +1,170 @@
+namespace vena_core
+
+priv const SHARE_PREFS: str = r#"{"timedMessages":{"allow":"yes"},"fullDelete":{"allow":"no"},"reactions":{"allow":"yes"},"voice":{"allow":"yes"},"files":{"allow":"always"},"calls":{"allow":"yes"},"sessions":{"allow":"no"},"commands":[]}"#
+priv const ADDRESS_SIG: str = r#","ownerSig":{"chatBinding":"demo-binding","ownerSig":"demo-signature"}"#
+priv const PUBLIC_SIG: str = r#","ownerSig":{"ownerId":"demo-creator","chatBinding":"demo-binding","ownerSig":"demo-signature"}"#
+
+priv fn share_reply(profile: str, card: str, text: str, signature: str) -> str {
+    let message = "{\"type\":\"chat\",\"text\":\"$text\",\"chatLink\":$card$signature}"
+    profile_frame("chatMsgContent", profile, ",\"msgContent\":$message")
+}
+
+priv fn address_reply(sig: str = "") -> str {
+    let user = "{\"displayName\":\"first\",\"fullName\":\"\",\"preferences\":$SHARE_PREFS}"
+    let card = "{\"type\":\"contact\",\"connLink\":\"sample-short\",\"business\":false,\"profile\":$user}"
+    share_reply(SIMPLE_PROFILE, card, "sample-short", sig)
+}
+
+priv fn channel_share_reply(info: str, signature: str = "") -> str fails { LocalError } {
+    let profile = channel_profile_text(info)?
+    let card = "{\"type\":\"group\",\"connLink\":\"demo-channel-link\",\"groupProfile\":$profile}"
+    share_reply(SIMPLE_PROFILE, card, "demo-channel-link", signature)
+}
+
+priv fn share_setup(mut engine: LocalEngine, info: str) -> LocalChat fails { LocalError } {
+    let room = peer_setup(mut engine, info, channel_rows())?
+    let dest = text_chat(room.session)
+    engine.register(dest, .None)?
+    let card = metadata_direct(30, "")
+    record_initial(mut engine, dest, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    default_address(mut engine, room.session)?
+    room
+}
+
+test "address sharing prepares the exact command and supplied content without sending or starting a timer" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let local = e.local_commands(r)?
+    let prior = e.state.clone()
+    let request = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    assert request.command(e)? == "/_share address @42"
+    let raw = local.review_share_command(e, .MyAddress, chat, "/_share address @42", FILE_LIMIT)?
+    assert raw.command(e)? == request.command(e)?
+    assert (try local.execute(mut e, request.command(e)?)) is .Err(.Unsupported)
+    for text in ["/share address @42", "/_share address @43", "/_share address @042", "/_share address #42",
+        "/_share address @42 ", "/_share address @42\n", "/_share chat content #42 @42"] {
+        assert (try local.review_share_command(e, .MyAddress, chat, text, FILE_LIMIT)) is .Err(.InvalidRequest)
+    }
+    for sig in ["", ADDRESS_SIG] {
+        let reply = address_reply(sig)
+        let .Success(prepared) = e.decode_chat_share(request, reply)? else { fail LocalError.InvalidItem }
+        let .Success(again) = e.decode_chat_share(raw, reply)? else { fail LocalError.InvalidItem }
+        let link = prepared.link(e)?
+        assert link.kind == .Contact(false) && link.display_name == "first" && link.matches_link("sample-short")
+        assert (link.unverified_owner is .Some(_)) == !sig.is_empty()
+        if link.unverified_owner is .Some(owner) { assert !owner.has_owner_id() }
+        assert link == again.link(e)?
+        let body = prepared.content(e, chat)?
+        assert body == again.content(e, chat)?
+        assert body.starts_with(r#"{"type": "chat", "text": "sample-short", "chatLink": {"type": "contact""#)
+        assert body.contains(r#""files": {"allow": "always"}"#) && !body.contains("ttl")
+        assert !body.contains("userId") && !body.contains("profileId") && !body.contains("simplex:/sample")
+        assert body.contains("demo-binding") == !sig.is_empty()
+        assert (try prepared.content(e, LocalChat { session: chat.session, target: .Direct(43) })) is .Err(.Unauthorized)
+    }
+    assert prior == e.state && e.history(read_page(chat, .Last(1)))?.items.is_empty()
+    assert e.file_jobs(chat)?.is_empty() && e.next_direct_expiry(chat)? is .None
+}
+
+test "address sharing expands the saved user preferences and matches the short link and business choice" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let s = chat.session
+    let update = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    let _ = e.apply_profile(update, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))?
+    let read = e.prepare_profile(s, .ShowAddress)?
+    let data = address_frame("userContactLink", RICH_PROFILE, r#"{"businessAddress":true}"#)
+    assert e.apply_profile(read, data)? is .Applied(_)
+    let r = e.begin_receive(s)?
+    let request = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    let expected = RICH_PROFILE.replace(r#""files":{"allow":"no"}"#,
+        r#""files":{"allow":"no"},"calls":{"allow":"yes"},"sessions":{"allow":"no"},"voice":{"allow":"yes"},"reactions":{"allow":"yes"},"fullDelete":{"allow":"no"}"#)
+    let card = "{\"type\":\"contact\",\"business\":true,\"profile\":$expected,\"connLink\":\"sample-short\"}"
+    let reply = share_reply(RICH_PROFILE, card, "sample-short", "")
+    let .Success(body) = e.decode_chat_share(request, reply)? else { fail LocalError.InvalidItem }
+    assert body.link(e)?.kind == .Contact(true)
+    assert body.content(e, chat)?.contains(r#""fullName": "\u00e9""#)
+    let prior = e.state.clone()
+    for bad in [reply.replace(expected, RICH_PROFILE), reply.replace("business\":true", "business\":false"),
+        reply.replace("ttl\":30", "ttl\":31"), reply.replace(expected, expected.replace("more", "other")),
+        reply.replace("files\":{\"allow\":\"no", "files\":{\"allow\":\"always"),
+        reply.replace(expected, expected.replace("peerType\":\"bot", "peerType\":\"agent")),
+        reply.replace("sample-short", "simplex:/sample")] {
+        assert bad != reply && (try e.decode_chat_share(request, bad)) is .Err(_)
+    }
+    assert prior == e.state
+}
+
+test "share decoding rejects substitutions and mixed envelopes and separates command and API failures" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let request = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    let original = e.state.clone()
+    let reply = address_reply(ADDRESS_SIG)
+    assert e.decode_chat_share(request, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_chat_share(request, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let refusal = profile_frame("chatCmdError", SIMPLE_PROFILE, r#","chatError":{"type":"errorStore","storeError":{"type":"other"}}"#)
+    assert e.decode_chat_share(request, refusal)? is .CommandError(.Store)
+    for bad in [reply.replace("userId\":7", "userId\":8"), reply.replace("agentUserId\":17", "agentUserId\":19"),
+        reply.replace("userContactId\":27", "userContactId\":26"), reply.replace("profileId\":37", "profileId\":33"),
+        reply.replace("activeUser\":true", "activeUser\":false"), reply.replace("first", "other"),
+        reply.replace("chatMsgContent", "newChatItems"), reply.replace("result\":", "remoteHostId\":1,\"result\":"),
+        reply.replace("result\":", "error\":{},\"result\":"), reply.replace("msgContent\":", "destination\":42,\"msgContent\":"),
+        reply.replace("chatLink\":", "preview\":{},\"chatLink\":"), reply.replace("business\":false", "business\":false,\"business\":true"),
+        reply.replace("sample-short", "wrong"), reply.replace("text\":\"sample-short", "text\":\"wrong"),
+        reply.replace("connLink\":\"sample-short", "connLink\":\"wrong"), reply.replace("contact\"", "invitation\""),
+        reply.replace(ADDRESS_SIG, PUBLIC_SIG), reply.replace("demo-binding", ""), reply.replace("demo-signature", " "),
+        reply.replace(SHARE_PREFS, "{}"), reply.replace("fullDelete", "unknown"), reply.replace("displayName\":\"first", "displayName\":\"new"),
+        refusal.replace("agentUserId\":17", "agentUserId\":19"), refusal.replace("chatError\":", "msgContent\":{},\"chatError\":")] {
+        assert bad != reply && bad != refusal
+        assert (try e.decode_chat_share(request, bad)) is .Err(_)
+    }
+    assert e.state == original
+}
+
+test "public group shares match the whole advertised profile and distinguish optional owner evidence" {
+    for kind in [PublicGroupKind.Channel, .Group] {
+        let e = LocalEngine.new()
+        let info = channel_info("owner")?
+        if kind == .Group { info = info.replace("channel\"", "group\"") }
+        let room = share_setup(mut e, info)?
+        let chat = text_chat(room.session)
+        let r = e.begin_receive(room.session)?
+        let local = e.local_commands(r)?
+        let prior = e.state.clone()
+        let request = e.prepare_chat_share(r, .PublicGroup(room), chat, FILE_LIMIT)?
+        let text = "/_share chat content #42 @42"
+        assert request.command(e)? == text
+        let raw = local.review_share_command(e, .PublicGroup(room), chat, text, FILE_LIMIT)?
+        for bad in ["/_share chat content @42 #42", "/_share chat content #42 @43", "/_share chat content #43 @42",
+            "/_share chat content #42(_support) @42", "/_share chat content #42  @42", "/_share address @42"] {
+            assert (try local.review_share_command(e, .PublicGroup(room), chat, bad, FILE_LIMIT)) is .Err(.InvalidRequest)
+        }
+        for sig in ["", PUBLIC_SIG] {
+            let frame = channel_share_reply(info, sig)?
+            let .Success(prepared) = e.decode_chat_share(request, frame)? else { fail LocalError.InvalidItem }
+            let .Success(again) = e.decode_chat_share(raw, frame)? else { fail LocalError.InvalidItem }
+            let link = prepared.link(e)?
+            assert link.kind == .PublicGroup { kind, identity: file_digest(PUBLIC_ID_A) }
+            assert link.matches_link("demo-channel-link") && link.display_name == "Room"
+            assert (link.unverified_owner is .Some(_)) == !sig.is_empty()
+            if link.unverified_owner is .Some(owner) { assert owner.matches_owner_id("demo-creator") }
+            assert prepared.content(e, chat)? == again.content(e, chat)?
+            assert prepared.content(e, chat)?.contains("sample-proof") && !prepared.content(e, chat)?.contains("memberRole")
+        }
+        let signed = channel_share_reply(info, PUBLIC_SIG)?
+        for bad in [signed.replace(PUBLIC_ID_A, PUBLIC_ID_B), signed.replace("demo-channel-link", "other"),
+            signed.replace("groupLink\":\"demo-channel-link", "groupLink\":\"different"), signed.replace("Room", "room"),
+            signed.replace("sample-proof", "new-proof"), signed.replace("sample-owner", "other"),
+            signed.replace("allowEmbedding\":false", "allowEmbedding\":true"), signed.replace("demo.invalid/page", "demo.invalid/else"),
+            signed.replace("demo-creator", "other-member"), signed.replace(PUBLIC_SIG, ADDRESS_SIG),
+            signed.replace("groupType\":", "otherType\":"), address_reply()] {
+            assert bad != signed && (try e.decode_chat_share(request, bad)) is .Err(_)
+        }
+        assert e.state == prior && !std.json.encode(e.state).contains("demo-signature")
+    }
+}

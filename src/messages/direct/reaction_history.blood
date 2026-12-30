@@ -1,0 +1,84 @@
+namespace vena_core
+
+/// Current requires the reviewed body. Saved scopes require a unique match
+/// in complete, stamped history for the selected kind of direct message.
+@derive(Copy, Eq)
+pub enum ReactionBodyScope { Current, SavedText, SavedLink, SavedCaption, SavedLive }
+
+priv fn saved_reaction_versions(engine: LocalEngine, read: PendingItemInfo, scope: ReactionBodyScope)
+    -> Vec<LocalTextVersion> fails { LocalError } {
+    if scope == .Current { return [] }
+    let row = read.reviewed
+    if row.edit_revision == 0 || row.original_unseen || (row.live_text is .Some(_)) != (scope == .SavedLive) {
+        fail .Unsupported
+    }
+    if scope == .SavedText && (row.content != .Some(.Text) || row.has_link || read.link_versions ||
+        read.file is .Some(_)) { fail .Unsupported }
+    // hasLink is a filter flag retained from the original. Either the
+    // current version or a known earlier version must have a real preview.
+    if scope == .SavedLink && !read.link_versions { fail .Unsupported }
+    if scope == .SavedCaption && (!direct_caption_item(row) || read.file is .None) { fail .Unsupported }
+    let versions = engine.text_versions(read.chat, row.item_id)?
+    if versions.len() != version_count(row)? { fail .Unavailable }
+    let bytes: u64 = 0
+    for version in versions {
+        if version.display_only || version.chat_link is .Some(_) { fail .Unsupported }
+        if version.stamp is .None { fail .Unavailable }
+        bytes += version.text.len()
+        if version.link_preview is .Some(preview) {
+            if scope != .SavedLink && scope != .SavedLive { fail .Unsupported }
+            bytes += preview.title.len() + preview.description.len()
+        }
+        if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    }
+    versions
+}
+
+// Reactions have no version ID. Compare the entire observed preview in
+// the original document so opaque number tokens retain their identity.
+// The observation decoder checks the candidate against the same event.
+priv fn reaction_version_review(review: ReactionReview, versions: Vec<LocalTextVersion>, result: std.json.DocNode)
+    -> ReactionReview fails { LocalError } {
+    let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
+    let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
+    let .Some(item) = details.get("chatItem") else { fail .InvalidItem }
+    let .Some(meta) = item.get("meta") else { fail .InvalidItem }
+    let body = file_text(meta, "itemText")?
+    let .Some(content) = item.get("content") else { fail .InvalidItem }
+    let .Some(message) = content.get("msgContent") else { fail .InvalidItem }
+    let preview: Option<ReceivedLinkPreview> = if file_text(message, "type")? == "link" {
+        .Some(read_link_preview(message, AttachmentLimits { max_bytes: 0 }, review.original.direction == .DirectReceived)?)
+    } else { .None }
+    let matched: Option<u64> = .None
+    for version in versions {
+        if version.text != body || version.link_preview != preview { continue }
+        if matched is .Some(_) { fail .InvalidItem }
+        matched = .Some(version.revision)
+    }
+    let .Some(revision) = matched else { fail .InvalidItem }
+    let prior = review.clone()
+    prior.original.text = body
+    prior.original.edit_revision = revision
+    if !direct_caption_item(prior.original) {
+        prior.original.content = if preview is .Some(_) { .Some(.Link) } else { .Some(.Text) }
+        prior.original.link_preview = preview
+    }
+    // Only revisions strictly before finalization are known to have been
+    // active. Finishing can leave the body (and hence its revision) intact.
+    // The sent countdown was suspended then. Keep the real deadline on
+    // the pending review, which still gates both command and application.
+    if review.original.live_text is .Some(.Finalized(last)) && revision < last {
+        prior.original.live_text = .Some(.Active)
+        if review.original.direction == .DirectSent && review.original.timer is .Some(timer) {
+            prior.original.timer = .Some(DirectTimer { ttl_seconds: timer.ttl_seconds })
+        }
+    }
+    prior
+}
+
+priv fn current_reaction_read(engine: LocalEngine, pending: PendingReceivedReactionCheck, now_us: i64)
+    -> (PendingItemInfo, u64, u64) fails { LocalError } {
+    let (read, i, j) = reaction_read(engine, pending.change, now_us, pending.forward)?
+    if saved_reaction_versions(engine, read, pending.scope)? != pending.versions { fail .StaleSession }
+    (read, i, j)
+}

@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [forwarding public link previews](independent.md#forwarding-public-link-previews). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [forwarding previews into public chats](independent.md#forwarding-previews-into-public-chats). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,633 passed on each platform | 1,633 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,595 passed on each platform | 1,595 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,639 passed on each platform | 1,639 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,601 passed on each platform | 1,601 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Public preview sources](../src/channels/public_preview_forward_tests.blood) add six tests to the 1,627-test baseline at `69226e0`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Public preview destinations](../src/channels/public_preview_destination_tests.blood) add six tests to the 1,633-test baseline at `d0a5e18`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -403,6 +403,7 @@ Twenty-three cases cover [direct attachment forwarding](independent.md#direct-at
 | [Recording public link previews](independent.md#recording-public-link-previews) | Checked channel, member and local identities, exact unfamiliar preview kinds, restricted destinations, mixed batches, restart, altered snapshots and ten interruptions. |
 | [Sending public link previews](independent.md#sending-public-link-previews) | Checked both public sender choices, raw commands, signing reports, hidden links, mixed and partial results, replay, restart and ten interruptions. |
 | [Forwarding public link previews](independent.md#forwarding-public-link-previews) | Checked public attribution, restricted destinations, exact unfamiliar content, partial copies, a second hop, original reads, restart and ten interruptions. |
+| [Forwarding previews into public chats](independent.md#forwarding-previews-into-public-chats) | Checked direct, group and public sources, first attribution, retained and stripped mentions, restricted targets, partial replies, damaged stores and ten interruptions. |
 | [Partial attachment storage](../src/files/attachment_partial_store_tests.blood) | Refusals, ambiguity and replay left the file unchanged. Reopened a timed job, completed it and retired both IDs. Ten simulated interruptions preserved row and job together or neither. |
 | [Timed incoming offers](../src/files/file_timing_tests.blood) | Checked delayed offers, first-read activation, refusal at the deadline, transient ownership, cancellation and completion across reopen. Ten interrupted read and cancellation transactions recovered both changes or neither. Expiry preserved 33 caller-supplied synthetic bytes. |
 

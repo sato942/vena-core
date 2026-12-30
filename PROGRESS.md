@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preparing structured first messages for contact and group connections](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking contact list and detail results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -65,7 +65,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **82% · 9/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
-- [x] Prepare [connections](docs/independent.md#connection-plans), check [supplied replies](src/connections/connection_results_tests.blood) and [prepared starts](src/connections/prepared_connection_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
+- [x] Prepare [connections](docs/independent.md#connection-plans) with optional [first messages](src/connections/connection_message_tests.blood), check [supplied replies](src/connections/connection_results_tests.blood) and [prepared starts](src/connections/prepared_connection_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
 - [x] Record [incoming batches](docs/independent.md#receiving-direct-batches) and reconcile [partial outcomes](docs/independent.md#partial-direct-results).
 - [x] Preserve [edit history](docs/independent.md#retained-edit-history) and check [delayed changes](docs/independent.md#checking-delayed-direct-edits).
@@ -128,7 +128,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Execute the [25 scoped raw history cases](src/commands/raw_commands_tests.blood), item reads and markers locally.
 - [x] Bind supported [raw message and group requests](docs/independent.md#local-raw-operations) to the same review as typed requests.
 - [x] Read [network settings as scoped snapshots](src/commands/raw_commands_tests.blood) without mutating the host.
-- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface, including the remaining forms beyond [canonical profile commands](src/commands/raw_profile_tests.blood) and [named group joins](docs/independent.md#joining-by-local-name).
+- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface, including the remaining forms beyond [canonical profile commands](src/commands/raw_profile_tests.blood), [prepared connections](src/connections/connection_message_tests.blood) and [named group joins](docs/independent.md#joining-by-local-name).
 - [x] Validate [configuration changes and rollback](src/commands/network_changes_tests.blood) and [server discovery](src/commands/user_servers_tests.blood) with supplied results.
 - [x] Model [pairing, denial, timeout and revocation](src/client/remote_pairing_tests.blood) locally and [discard the review on shutdown](src/client/remote_pairing_store_tests.blood).
 - [ ] Verify remote sessions and revocation with official peers.

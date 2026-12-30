@@ -523,6 +523,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 ## APIConnectPreparedContact
 
+Vena checks [structured first messages](../independent.md#prepared-connections) and exact raw commands before observing a start. A message event arrives separately.
+
 [L615](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L615) · Network usage interactive · `contactId: int` (int64) · `incognito: bool` · `msgContent_?: MsgContent` → [MsgContent](variants.md#msgcontent)
 
 `/_connect contact @{contactId}[ incognito=on?incognito][ json {json:msgContent_}]`
@@ -532,6 +534,8 @@ Returns [startedConnectionToContact](messages.md#response-startedconnectiontocon
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIConnectPreparedGroup
+
+Vena rejects a [first message](../../src/connections/connection_message_tests.blood) for a group already known to use relays. The pinned core ignores that field on the relay route.
 
 [L629](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L629) · Network usage interactive · `groupId: int` (int64) · `incognito: bool` · `ownerContact?: GroupOwnerContact` → [GroupOwnerContact](records.md#groupownercontact) · `msgContent_?: MsgContent` → [MsgContent](variants.md#msgcontent)
 

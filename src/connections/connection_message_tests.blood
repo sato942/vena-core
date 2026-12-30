@@ -1,0 +1,147 @@
+namespace vena_core
+
+priv fn first_content(body: str) -> PreparedOptions {
+    PreparedOptions { message_content: .Some(body.clone()) }
+}
+
+test "prepared contact and group commands serialize eight message kinds without granting file or share access" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let direct = text_chat(s)
+    let room = roster_room(s)
+    let before = e.state.clone()
+    for body in [WELCOME_TEXT, WELCOME_LINK, WELCOME_FILE, WELCOME_IMAGE, WELCOME_VIDEO, WELCOME_VOICE, WELCOME_CHAT, WELCOME_REPORT] {
+        let options = first_content(body)
+        let pending = e.prepare_connection(direct, options)?
+        let cmd = pending.command(e)?
+        let doc = direct_document(body)?
+        let fields = settings_json(doc.root())?
+        assert cmd == "/_connect contact @42 json $fields"
+        assert raw.review_prepared_connection(e, direct, options, cmd)?.command(e)? == cmd
+        options.incognito = true
+        options.owner = .Some(GroupOwnerContact { contact_id: 42, member_id: "owner" })
+        let group = e.prepare_connection(room, options)?
+        let line = group.command(e)?
+        assert line == "/_connect group #42 incognito=on contact=42 owner=owner json $fields"
+        assert raw.review_prepared_connection(e, room, options, line)?.command(e)? == line
+        assert (try raw.review_prepared_connection(e, room, options, line.replace("owner=owner", "owner=other"))) is .Err(.InvalidRequest)
+    }
+    assert e.file_jobs(direct)?.is_empty() && e.file_jobs(room)?.is_empty()
+    assert before == e.state
+    e.end_receive(r)?
+}
+
+test "prepared first message preserves Unicode, an opaque preview and the separate start and event channels" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let text = "hi\nΩ😀"
+    let plain = e.prepare_connection(chat, PreparedOptions { message: .Some(text.clone()) })?
+    let typed = e.prepare_connection(chat, first_content(r#"{"type":"text","text":"hi\nΩ😀"}"#))?
+    assert typed.command(e)? == plain.command(e)?
+    assert typed.command(e)? == r#"/_connect contact @42 json {"type": "text", "text": "hi\n\u03a9\ud83d\ude00"}"#
+    let options = first_content(reply_link(REACTION_OPAQUE))
+    assert (try e.prepare_connection(chat, options)) is .Err(.Unsupported)
+    options.preview_extension = .Some(EXTENSION_NEXT)
+    assert (try e.prepare_connection(chat, options)) is .Err(.InvalidRequest)
+    options.preview_extension = .Some(EXTENSION_OTHER_ORDER)
+    let p = e.prepare_connection(chat, options)?
+    let line = p.command(e)?
+    assert line.contains(r#""content": {"type": "audio", "data": [2.00, 9007199254740993, "opaque"]}"#)
+    let raw = e.local_commands(r)?
+    let reviewed = raw.review_prepared_connection(e, chat, options, line)?
+    for bad in [line.replace("2.00,", "2.0,"), line.replace("opaque", "other"), line.replace("@42", "@43"), "$line "] {
+        assert (try raw.review_prepared_connection(e, chat, options, bad)) is .Err(.InvalidRequest)
+    }
+    let start = contact_response("startedConnectionToContact", 42)
+    let message = item_batch(text_entry(8, text))
+    let before = e.state.clone()
+    assert e.decode_connection_start(typed, start)? is .Success(.Contact(_))
+    assert (try e.decode_connection_start(typed, message)) is .Err(.InvalidItem)
+    assert e.decode_event(r, message)?.items()[0].item.text == text
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    assert e.state == before
+    e.end_receive(r)?
+    let fresh = e.begin_receive(s)?
+    assert (try reviewed.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.decode_connection_start(reviewed, start)) is .Err(.InvalidReceiver)
+    assert p.command(e)? == line
+    e.end_receive(fresh)?
+}
+
+test "prepared message review rejects conflicting or unsupported fields and known relayed destinations" {
+    let e = LocalEngine.new()
+    let group = public_setup(mut e, channel_info("owner")?)?
+    let chat = text_chat(group.session)
+    let before = e.state.clone()
+    let options = first_content(WELCOME_TEXT)
+    options.message = .Some("test")
+    assert (try e.prepare_connection(chat, options)) is .Err(.InvalidRequest)
+    let redundant = first_content(WELCOME_LINK)
+    redundant.preview_extension = .Some(REACTION_OPAQUE)
+    assert (try e.prepare_connection(chat, redundant)) is .Err(_)
+    assert (try e.prepare_connection(chat, PreparedOptions { preview_extension: .Some(REACTION_OPAQUE) })) is .Err(.InvalidRequest)
+    for bad in [WELCOME_TEXT.replace("test", ""), WELCOME_TEXT.replace("test", "test\",\"extra\":1,\"text\":\"test"),
+        WELCOME_VOICE.replace("65", "-1"), WELCOME_VIDEO.replace("65", "2147483648"), WELCOME_IMAGE.replace("iVBORw0KGgo=", "AA=="),
+        WELCOME_FILE.replace("\"text\":", "\"filePath\":\"demo\",\"text\":"), WELCOME_REPORT.replace("other", "future"),
+        WELCOME_CHAT.replace("chatBinding", "other"), WELCOME_LINK.replace("demo.invalid", "two words"),
+        WELCOME_TEXT.replace("\"text\",\"text\"", "\"future\",\"text\"")] {
+        assert (try e.prepare_connection(chat, first_content(bad))) is .Err(_)
+    }
+    let huge = std.text.repeat(" ", MAX_TEXT_COMMAND_BYTES + 1)
+    assert (try e.prepare_connection(chat, first_content(huge))) is .Err(.LimitExceeded)
+    assert (try e.prepare_connection(group, first_content(WELCOME_TEXT))) is .Err(.Unsupported)
+    assert (try e.prepare_connection(group, PreparedOptions { message: .Some("test") })) is .Err(.Unsupported)
+    assert e.prepare_connection(group, PreparedOptions {})?.command(e)? == "/_connect group #42"
+    let card = public_welcome("channel")
+    let p = e.prepare_connection(chat, first_content(card))?
+    assert p.command(e)?.contains(PUBLIC_ID_A)
+    assert before == e.state
+    default_address(mut e, group.session)?
+    assert (try p.command(e)) is .Err(.StaleSession)
+}
+
+test "prepared first message and raw review expire on reopen without writing private command content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-first-message-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let options = first_content(reply_link(REACTION_OPAQUE))
+        options.preview_extension = .Some(REACTION_OPAQUE)
+        let first = LocalStore.open(dir, 725, key, .Create)?
+        let (p, raw, line) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try client_fixture(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            let chat = text_chat(s)
+            let typed = first.engine.prepare_connection(chat, options)?
+            let cmd = typed.command(first.engine)?
+            let current = first.engine.local_commands(r)?.review_prepared_connection(first.engine, chat, options, cmd)?
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            first.end_receive(r)?
+            (typed, current, cmd)
+        }
+        close_clean(move first)?
+        let reopened = LocalStore.open(dir, 725, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            let r = reopened.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try p.command(reopened.engine)) is .Err(.StaleSession)
+            assert (try raw.command(reopened.engine)) is .Err(.InvalidReceiver)
+            let fresh = reopened.engine.local_commands(r)?.review_prepared_connection(reopened.engine, text_chat(s), options, line)?
+            let reply = contact_response("startedConnectionToContact", 42)
+            assert reopened.engine.decode_connection_start(fresh, reply)? is .Success(.Contact(_))
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            reopened.end_receive(r)?
+        }
+        close_clean(move reopened)?
+    }
+}

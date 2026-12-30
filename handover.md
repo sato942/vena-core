@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Prepared starts recheck the user, target and optional group owner.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [structured first messages](#next-independent-task). Stage 4 live integration remains on hold.
+**Prepared connections accept structured first messages and exact raw reviews.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [contact lists and details](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Prepared start checks follow connection replies in `63366cd`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 389 sibling test files. Structured first messages follow the prepared start checks in `1f2bd28`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,326 | 1,326 |
-| Isolated SDK without relay code and sender or recipient state | 1,288 | 1,288 |
+| Full offline SDK including relay files | 1,330 | 1,330 |
+| Isolated SDK without relay code and sender or recipient state | 1,292 | 1,292 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [First messages](src/connections/connection_message_tests.blood) cover eight kinds, Unicode, opaque previews, receiver changes, relayed group limits and reopen. Start replies and message events remain separate.
 - [Prepared starts](src/connections/prepared_connection_tests.blood) preserve the supplied relay order. The complete reader checks each diagnostic and rejects a group start with only failures. Profile, contact, roster or owner changes invalidate the request. Reopening requires a new review.
 - [Connection replies](src/connections/connection_results_tests.blood) compare the active profile, incognito choice, pending connection fields and available link echoes. The complete reader requires all mandatory fields. A read after reopening needs the current session and leaves the saved bytes unchanged.
 - [Address previews](src/profiles/address_reply_tests.blood) preserve number spelling in typed, bot and raw settings. A reordered echo can replay without another update. [Ten interrupted replacements](src/profiles/address_reply_store_tests.blood) recovered the exact earlier or later object. A separate current address read reconciled both states.
@@ -75,13 +76,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Prepare structured first messages for contact and group connections.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check contact list and detail results against the active profile.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with the [contact and group command options](src/connections/prepared_connection.blood), [message validation](src/connections/link_welcome.blood) and [preview extensions](src/messages/links/received_link.blood).
+Start with [contact reads](src/contacts/contact_reads.blood), [connection result checks](src/connections/connection_results.blood) and [complete history fields](src/engine/history_complete.blood).
 
-1. Compare the two pinned prepared connection commands with supported message types. Keep plain text commands stable and validate all nested message fields.
-2. Preserve caller-reviewed preview extensions, chat cards and media descriptions. Keep file transfer, domain ownership and receipt separate from preparing the message.
-3. Check conflicting inputs, stale targets, optional group owners and restart. Distinguish the start response from a separate message event.
+1. Check the active user and each returned contact against the pinned declarations. Preserve the smaller projection for callers with partial observations.
+2. Validate optional connection statistics and custom profiles in a complete contact detail read. Keep supplied observations separate from registered chats and saved metadata.
+3. Exercise wrong users, malformed nested records, errors, multiple contacts, changed sessions and restart. Verify that reads leave the store untouched.
 
 ## Keep Stage 4 separate
 

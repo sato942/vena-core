@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-31 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [raw user commands](independent.md#raw-user-commands). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-31 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [implicit profile commands](independent.md#implicit-profile-commands). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,778 passed on each platform | 1,778 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,740 passed on each platform | 1,740 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,786 passed on each platform | 1,786 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,748 passed on each platform | 1,748 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Raw user comparisons](../src/commands/raw_users_tests.blood) add seven tests to the 1,771-test baseline at `1c81154`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Six implicit profile cases](../src/commands/raw_implicit_profile_tests.blood) and [two rename regressions](../src/profiles/profile_results_tests.blood) extend the 1,778-test baseline at `afa4a59`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -471,6 +471,7 @@ Twenty-eight cases cover [private support](independent.md#private-support) in or
 | [Named member actions](independent.md#named-member-actions) | Checked named approval, role changes, blocking and ordered removals against numeric commands. Compared a typed role change through the refresh. Rejected competing names, changed identities, mismatched options and stale receivers. |
 | [Named group invitations](independent.md#named-group-invitations) | Compared `/add` and `/a` with typed and numeric requests, errors, confirmation and reissue. Checked duplicate and unknown names, shared contact permissions and receiver replacement. Reconciled a staged numeric invitation after reopening and checked the refreshed member after a second reopen. |
 | [Raw user commands](independent.md#raw-user-commands) | Compared active and directory reads, creation, activation and removal against typed operations. Checked hidden users, explicit deletion choices, 160 Unicode characters, stale directories and survivor identities. Staged a selection, reconciled paired reads after restart and checked the result after a second reopen. |
+| [Implicit profile commands](independent.md#implicit-profile-commands) | Matched address, layout, reply, image, rename and acceptance aliases to the selected profile. At `afa4a59` a supplied rename from `first` to `second` kept local name `first`. Both typed and raw paths now reject this reply. [Domain regression](../src/profiles/user_domain_tests.blood) checks the refused old name and retained domain on a valid rename. Reopening preserved the accepted suffix. |
 
 Fifteen cases cover [member contacts](independent.md#member-contacts).
 

@@ -16,7 +16,7 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6683–6684 | Gap | Interactive relay users and bot syntax. |
 | 6685–6687 | Review | [User list and selection](../src/commands/raw_users_tests.blood) use a current read, numeric ID or visible local name and a separately supplied optional JSON credential. |
 | 6688–6692 | Gap | Receipt defaults. |
-| 6693–6696 | Review | [Profile commands](../src/commands/raw_profile_tests.blood) cover 6693 and 6695 with an explicit user. The implicit forms at 6694 and 6696 remain open. |
+| 6693–6696 | Review | [Explicit](../src/commands/raw_profile_tests.blood) and [implicit acceptance](independent.md#implicit-profile-commands) require the selected setting and a confirmation read. |
 | 6697–6705 | Gap | Hide, unhide, mute and client service changes. Reading a hidden profile does not implement these commands. |
 | 6706–6708 | Review | [Removal and active user](independent.md#raw-user-commands) check explicit consent, the SMP flag and survivor identities. `/user` and `/u` decode active-user results. |
 | 6709–6716 | Typed | [Local lifecycle](../src/engine/local_engine.blood) only. The two native starts use different defaults. There is no raw controller start or stop. |
@@ -127,12 +127,16 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 7013–7014 | Review | [Cancellation](../src/commands/raw_files.blood) accepts `/fcancel` and `/fc`. [Status](../src/files/file_status_tests.blood) accepts `/fstatus` and `/fs` for an active XFTP job. |
 | 7015 | Typed | [Contact via address](../src/connections/connections.blood) requires both numeric user and contact. |
 | 7016 | Gap | Connecting to the default contact. |
-| 7017–7022 | Review | [Address commands](../src/commands/raw_profile_tests.blood) check numeric create, delete and show at 7017, 7019 and 7021. Named or implicit counterparts at 7018, 7020 and 7022 remain open. |
+| 7017–7022 | Review | [Address commands](independent.md#implicit-profile-commands) cover create, delete and show, including `/ad`, `/da` and `/sa`. The extra link argument on numeric creation is unsupported. |
 | 7023–7024 | Gap | Short address and key rotation. |
-| 7025–7028 | Review | [Profile address and settings](../src/commands/raw_profile.blood) cover 7025 and 7027. Interactive profile address and auto-accept at 7026 and 7028 remain open. |
+| 7025–7028 | Review | [Profile address and settings](independent.md#implicit-profile-commands) include `/pa` and `/auto_accept`, an optional layout and exact reviewed replies. |
 | 7029–7030 | Gap | Contact acceptance or rejection by name, including `/ac` and `/rc`. |
 | 7031–7032 | Outside | Interactive Markdown and welcome display. |
-| 7033–7041 | Gap | Interactive image, profile, badge and bot command management. Profile JSON at 6807 has a different grammar. |
+| 7033 | Outside | Reading a profile image from a host path. |
+| 7034–7035 | Review | [Inline image and deletion](../src/commands/raw_implicit_profile_tests.blood) preserve other profile fields. |
+| 7036 | Gap | Show profile image. |
+| 7037 | Review | [Name and short description](independent.md#implicit-profile-commands) require the matching full profile with the full name cleared. |
+| 7038–7041 | Gap | Profile display, badge and bot command management. |
 | 7042–7065 | Gap | Individual feature toggles, layout and incognito. [Merged preferences](../src/chats/merged_preferences_tests.blood) evaluate settings without interpreting these shortcuts. |
 | 7066–7073 | Outside | Device settings, remote host administration and file operations. |
 | 7074–7080 | Typed and held | The [pairing model](../src/client/remote_pairing_tests.blood) formats a connection and code check at 7074 and 7077 and handles supplied observations. No raw remote sessions, discovery, controller list or remote control. |
@@ -146,6 +150,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Check profile and address aliases against independently selected sessions.
-2. Compare contact and group queries and metadata changes with the corresponding scoped requests.
+1. Compare contact and group list aliases with the numeric queries, including contact and search filters.
+2. Review metadata changes for the independently selected contact or group.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

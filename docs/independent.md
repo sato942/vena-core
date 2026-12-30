@@ -97,6 +97,21 @@ For auto-accept, pass the same flag to `pending.confirmation_command(engine, rec
 
 The default accepts reduced records. Both modes require the exact missing-address error before clearing a saved address. [Six tests](../src/profiles/complete_profile_tests.blood) cover typed and raw commands, partial notification counts, changed records, errors, replay, rejected writes and reopening a protected store.
 
+### Implicit profile commands
+
+Use [`review_implicit_profile`](../src/commands/raw_implicit_profile.blood) with an active receiver, the selected session, the intended `ProfileAction` and exact text. Inspect the resulting explicit request. Apply the response under the same receiver, including the second read for automatic acceptance.
+
+| Aliases | What must match |
+| --- | --- |
+| `/address` or `/ad`, `/show_address` or `/sa`, `/delete_address` or `/da` | Creation checks the optional `pq_ratchet` setting. The current observation must allow the requested operation. |
+| `/profile_address` or `/pa` | Choose `on` or `off` independently. Disabling address sharing clears the contact link and domain. |
+| `/set accept member contacts` or `/set accept group invitations` | The corresponding switch must match. A bare acknowledgement still requires a fresh directory. |
+| `/auto_accept` | Match the ratchet option, acceptance flag, business or incognito choice, layout and optional text or canonical JSON reply. The [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2560-L2562) preserves an omitted layout. Use `layout=default` to clear it. Unknown preview extensions require separate approval. |
+| `/profile` or `/p` followed by a name | The [update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3671-L3676) replaces the display name and short description and clears the full name. Keep all other fields. |
+| `/set profile image` or `/delete profile image` | Only the image may change. Use an inline PNG or JPG data URI with valid Base64 and matching file signature, up to 12,500 bytes. No file read occurs. |
+
+A rename allocates a [new local display name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Profiles.hs#L352-L367). The [allocation rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Shared.hs#L600-L622) accepts the new display name or that name followed by an underscore and a positive decimal suffix. [Result tests](../src/profiles/profile_results_tests.blood) check typed, numeric and implicit requests, an unchanged snapshot on rejection and the accepted suffix after reopening. [Alias tests](../src/commands/raw_implicit_profile_tests.blood) check preserved fields, exact options, errors, replay and receiver replacement.
+
 ### User domain changes
 
 Use [`ProfileAction.UserDomain`](../src/profiles/user_domain.blood) with a bare domain or `.None`. The [generated command](sdk-7.1.3/commands.md#apisetuserdomain) preserves spelling. The [name parser](https://github.com/simplex-chat/simplexmq/blob/71179c4d4e96893fbddc25770d279a0f52fc41f7/src/Simplex/Messaging/SimplexName.hs#L94-L126) requires a suffix and normalizes case. A new name needs a current address with short-link data. The [pinned core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1627-L1645) resolves the name and checks it against that link. Vena checks only the supplied response. No lookup runs here.

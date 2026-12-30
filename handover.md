@@ -2,11 +2,11 @@
 
 31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Raw user reviews](docs/independent.md#raw-user-commands) match user reads and changes to the reviewed directory, supplied credentials and explicit removal choices.** Next is [implicit profile and address commands](#next-independent-task). Stage 4 live integration remains on hold.
+**[Implicit profile commands](docs/independent.md#implicit-profile-commands) check the current account and preserve unrelated fields. Rename results now reject unrelated local names.** Next is [contact and group lists](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 269 implementation files and 474 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 270 implementation files and 475 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,778 | 1,778 |
-| Isolated SDK without relay code and sender or recipient state | 1,740 | 1,740 |
+| Full offline SDK including relay files | 1,786 | 1,786 |
+| Isolated SDK without relay code and sender or recipient state | 1,748 | 1,748 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Implicit profile reviews](src/commands/raw_implicit_profile_tests.blood) cover address aliases, layout, replies, acceptance, name and image changes. A reproduced rename bug at `afa4a59` allowed an unrelated local name. [Result tests](src/profiles/profile_results_tests.blood) now reject it and recover a valid suffix after restart.
 - [Raw user commands](src/commands/raw_users_tests.blood) compare the typed choices, preserve hidden identities and require independent consent for deletion. A staged selection survived two reopens without saving command text or credentials.
 - [Named invitation tests](src/commands/raw_named_invitation_tests.blood) cover `/add` and `/a` with the member default, shared contact permissions, result checks, reissue and recovery of the numeric request after restart.
 - [Named member actions](src/commands/raw_named_members_tests.blood) use a complete supplied roster to compare local names with ordered member IDs. The resulting numeric request keeps the original receiver and group revision.
@@ -150,13 +151,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check implicit profile and address commands against the active account.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Compare contact and group list commands with scoped reads.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [profile choices](src/profiles/profile_commands.blood) and [raw profile checks](src/commands/raw_profile.blood).
+Use the [parser map](docs/raw-coverage.md), [contact reads](src/contacts/contact_reads.blood) and [group observations](src/chats/metadata_reads.blood).
 
-1. Compare the address, profile address and automatic acceptance aliases with the numeric user commands.
-2. Check which profile fields each shorthand changes or clears. Preserve settings outside its scope.
-3. Exercise receiver replacement, stale profile observations, failure and replay. Record unsupported forms separately.
+1. Compare `/contacts`, `/groups` and `/gs` with the numeric queries. Keep the selected account, optional contact and search separate from the text.
+2. Require an unambiguous contact name and recheck the receiver and identity at decode.
+3. Compare supplied results and errors, including stale reads and replaced contacts. Then review metadata writes.
 
 ## Keep Stage 4 separate
 

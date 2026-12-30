@@ -1,0 +1,101 @@
+namespace vena_core
+
+priv fn same_profile_remainder(before: std.json.DocNode, after: std.json.DocNode, excluded: Vec<str>) fails { LocalError } {
+    let fields = before.fields()
+    while fields.next(before) is .Some(entry) {
+        let key = entry.key_str()
+        if excluded.contains(key) { continue }
+        let .Some(other) = after.get(key) else { fail .InvalidRequest }
+        if !same_fields(entry.value.to_value(), other.to_value()) { fail .InvalidRequest }
+    }
+    let updated = after.fields()
+    while updated.next(after) is .Some(entry) {
+        let key = entry.key_str()
+        if !excluded.contains(key) && before.get(key) is .None { fail .InvalidRequest }
+    }
+}
+
+priv fn implicit_profile_update(plan: PendingProfile, text: str) -> str fails { LocalError } {
+    let before = direct_document(plan.reviewed.profile)?
+    let desired = direct_document(expected_profile(plan)?)?
+    let next = desired.root()
+    if text.starts_with("/p ") || text.starts_with("/profile ") {
+        same_profile_remainder(before.root(), next, ["displayName", "fullName", "shortDescr"])?
+        if !contact_string(next, "fullName")?.is_empty() { fail .InvalidRequest }
+        let verb = if text.starts_with("/p ") { "/p" } else { "/profile" }
+        let name = contact_string(next, "displayName")?
+        group_display_name(name)?
+        let description: Option<str> = .None
+        if next.get("shortDescr") is .Some(_) { description = .Some(contact_string(next, "shortDescr")?) }
+        let body = profile_name_text(name, description, text.starts_with("$verb '"))?
+        return "$verb $body"
+    }
+    same_profile_remainder(before.root(), next, ["image"])?
+    if next.get("image") is .None { return "/delete profile image" }
+    let image = contact_string(next, "image")?
+    let _ = preview_digest(image, AttachmentLimits { max_bytes: 0, max_preview_bytes: 12500 })?
+    "/set profile image $image"
+}
+
+// Omission retains the previous layout. An explicit default clears it.
+// Resolve the optional operands from the approved settings in parser order.
+priv fn implicit_address_settings(plan: PendingProfile, settings: str, pq: Option<bool>, text: str)
+    -> str fails { LocalError } {
+    let .Available(address) = plan.reviewed.address else { fail .Unavailable }
+    let old = direct_document(address.settings)?
+    let doc = direct_document(settings)?
+    let node = doc.root()
+    let on = node.get("autoAccept") is .Some(_)
+    let line = "/auto_accept${ratchet_option(pq)} ${setting_switch(on)}"
+    if contact_flag(node, "businessAddress")? {
+        let .Some(accept) = node.get("autoAccept") else { fail .InvalidRequest }
+        if contact_flag(accept, "acceptIncognito")? { fail .InvalidRequest }
+        line.push(" business")
+    } else if node.get("autoAccept") is .Some(accept) {
+        let incognito = contact_flag(accept, "acceptIncognito")?
+        if incognito || text.starts_with("$line incognito=") { line.push(" incognito=${setting_switch(incognito)}") }
+    }
+    let layout = if node.get("chatLayout") is .Some(_) { contact_string(node, "chatLayout")? } else { "default" }
+    let previous = if old.root().get("chatLayout") is .Some(_) { contact_string(old.root(), "chatLayout")? } else { "default" }
+    if layout != previous || text.starts_with("$line layout=") { line.push(" layout=$layout") }
+    if node.get("autoReply") is .Some(reply) {
+        if !on { fail .InvalidRequest }
+        if text.starts_with("$line text ") && contact_string(reply, "type")? == "text" {
+            line.push(" text ")
+            line.push(contact_string(reply, "text")?)
+        } else {
+            line.push(" json ${settings_json(reply, true)?}")
+        }
+    }
+    line
+}
+
+/// Compare the implicit form to the active profile and a caller-selected
+/// operation. The pending request exposes the explicit numeric command.
+pub fn LocalCommands.review_implicit_profile(commands: LocalCommands, engine: LocalEngine, session: HistorySession,
+    action: ProfileAction, text: str, preview_extension: Option<str> = .None) -> PendingProfile fails { LocalError } {
+    raw_session_scope(commands, engine, session, text)?
+    let plan = engine.prepare_profile(session, action, preview_extension)?
+    let expected = match action {
+        .ShowAddress => if text == "/sa" { "/sa" } else { "/show_address" }
+        .DeleteAddress => if text == "/da" { "/da" } else { "/delete_address" }
+        .CreateAddress(pq) => {
+            let verb = if text == "/ad" || text.starts_with("/ad ") { "/ad" } else { "/address" }
+            "$verb${ratchet_option(pq)}"
+        }
+        .ProfileAddress(enable) => {
+            let verb = if text.starts_with("/pa ") { "/pa" } else { "/profile_address" }
+            "$verb ${setting_switch(enable)}"
+        }
+        .AutoAccept { kind, enabled } => {
+            let target = if kind == .MemberContacts { "member contacts" } else { "group invitations" }
+            "/set accept $target ${setting_switch(enabled)}"
+        }
+        .AddressSettings { settings, pq_ratchet } => implicit_address_settings(plan, settings, pq_ratchet, text)?
+        .Update(_) => implicit_profile_update(plan, text)?
+        .UserDomain(_) => fail .Unsupported
+    }
+    if text != expected { fail .InvalidRequest }
+    plan.receiver = .Some(commands.owner)
+    plan
+}

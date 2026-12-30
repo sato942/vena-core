@@ -1,0 +1,214 @@
+namespace vena_core
+
+priv fn implicit_case(e: LocalEngine, r: Receiver, action: ProfileAction, text: str, frame: str) fails { LocalError } {
+    let raw = e.local_commands(r)?
+    let s = r.session
+    let a = e.clone()
+    let b = e.clone()
+    let reviewed = raw.review_implicit_profile(e, s, action, text)?
+    let typed = e.prepare_profile(s, action)?
+    let numeric = typed.command(e)?
+    assert reviewed.command(e)? == numeric
+    assert raw.review_profile_command(e, s, action, numeric)?.command(e)? == numeric
+    assert (try raw.execute(mut a, text)) is .Err(.Unsupported)
+    assert a.apply_profile(reviewed, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert a.state == b.state
+    let first = a.apply_profile(reviewed, frame)?
+    let second = b.apply_profile(typed, frame)?
+    assert first == second && a.state == b.state
+    assert a.apply_profile(reviewed, frame)? == b.apply_profile(typed, frame)?
+    assert a.state == b.state
+    a.end_receive(r)?
+    let next = a.begin_receive(s)?
+    assert (try a.apply_profile(reviewed, frame)) is .Err(.InvalidReceiver)
+    assert (try a.apply_profile(reviewed, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+    a.end_receive(next)?
+}
+
+test "implicit address creation and exposure preserve the chosen account and ratchet option" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for text in ["/sa", "/show_address"] { implicit_case(e, r, .ShowAddress, text, ADDRESS_ABSENT)? }
+    let read = raw.review_implicit_profile(e, s, .ShowAddress, "/sa")?
+    assert e.apply_profile(read, ADDRESS_ABSENT)? == .Applied(.None)
+    for verb in ["/ad", "/address"] {
+        implicit_case(e, r, .CreateAddress(.None), verb, address_creation())?
+        implicit_case(e, r, .CreateAddress(.Some(true)), "$verb pq_ratchet=on", address_creation())?
+        implicit_case(e, r, .CreateAddress(.Some(false)), "$verb pq_ratchet=off", address_creation())?
+        assert (try raw.review_implicit_profile(e, s, .CreateAddress(.None), "$verb pq_ratchet=off")) is .Err(.InvalidRequest)
+        assert (try raw.review_implicit_profile(e, s, .CreateAddress(.Some(false)), verb)) is .Err(.InvalidRequest)
+    }
+    default_address(mut e, s)?
+    let linked = r#"{"displayName":"first","fullName":"","contactLink":"sample-short"}"#
+    for text in ["/pa on", "/profile_address on"] {
+        implicit_case(e, r, .ProfileAddress(true), text, changed_frame(SIMPLE_PROFILE, linked, ""))?
+        assert (try raw.review_implicit_profile(e, s, .ProfileAddress(false), text)) is .Err(.InvalidRequest)
+    }
+    let stale = raw.review_implicit_profile(e, s, .DeleteAddress, "/da")?
+    let add = raw.review_implicit_profile(e, s, .ProfileAddress(true), "/pa on")?
+    let _ = e.apply_profile(add, changed_frame(SIMPLE_PROFILE, linked, ""))?
+    assert (try stale.command(e)) is .Err(.StaleSession)
+    for text in ["/pa off", "/profile_address off"] {
+        implicit_case(e, r, .ProfileAddress(false), text, changed_frame(linked, SIMPLE_PROFILE, ""))?
+    }
+    for text in ["/da", "/delete_address"] {
+        implicit_case(e, r, .DeleteAddress, text, profile_frame("userContactLinkDeleted", SIMPLE_PROFILE, ""))?
+    }
+    for bad in ["/_delete_address 7", "/delete_address 7", "/da ", "/da\n/users", "/pa off"] {
+        assert (try raw.review_implicit_profile(e, s, .DeleteAddress, bad)) is .Err(.InvalidRequest)
+    }
+    let other = HistorySession { user_id: 8, generation: s.generation }
+    assert (try raw.review_implicit_profile(e, other, .ShowAddress, "/sa")) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "implicit acceptance switches keep the selected kind through the confirmation read" {
+    for kind in [AutoAcceptKind.MemberContacts, AutoAcceptKind.GroupInvitations] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let raw = e.local_commands(r)?
+        let members = kind == .MemberContacts
+        let name = if members { "member contacts" } else { "group invitations" }
+        let opposite = if members { "group invitations" } else { "member contacts" }
+        let action = ProfileAction.AutoAccept { kind, enabled: true }
+        let text = "/set accept $name on"
+        let p = raw.review_implicit_profile(e, s, action, text)?
+        assert p.command(e)? == "/_set accept $name 7 on"
+        for bad in ["/set accept $opposite on", "/set accept $name off", "/set accept $name 7 on", "$text "] {
+            assert (try raw.review_implicit_profile(e, s, action, bad)) is .Err(.InvalidRequest)
+        }
+        let old = profile_user(SIMPLE_PROFILE)
+        let updated = if members { accept_member_user() }
+            else { old.replace("autoAcceptGroupInvitations\":false", "autoAcceptGroupInvitations\":true") }
+        assert e.apply_profile(p, USER_REMOVED_OK)? == .VerifyAutoAccept
+        assert (try e.confirm_auto_accept(p, USER_REMOVED_OK, accept_roster(old))) is .Err(.InvalidProfile)
+        let copy = e.clone()
+        copy.end_receive(r)?
+        assert (try copy.confirm_auto_accept(p, USER_REMOVED_OK, accept_roster(updated))) is .Err(.InvalidReceiver)
+        assert e.confirm_auto_accept(p, USER_REMOVED_OK, accept_roster(updated))? == .Applied(.None)
+        assert e.confirm_auto_accept(p, USER_REMOVED_OK, accept_roster(updated))? == .Replay(.None)
+        let off = raw.review_implicit_profile(e, s, .AutoAccept { kind, enabled: false }, "/set accept $name off")?
+        assert e.confirm_auto_accept(off, USER_REMOVED_OK, accept_roster(old))? == .Applied(.None)
+        e.end_receive(r)?
+    }
+}
+
+test "implicit profile edits clear full name while preserving preferences and unrelated fields" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let p = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    let _ = e.apply_profile(p, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let next = RICH_PROFILE.replace("é", "").replace("demo", "Good day")
+    for line in ["/p first Good day", "/profile 'first' Good day"] {
+        implicit_case(e, r, .Update(next.clone()), line, changed_frame(RICH_PROFILE, next, ""))?
+        for bad in [next.replace("\"fullName\":\"\"", "\"fullName\":\"é\""), next.replace("30", "60"),
+            next.replace("Good day", "demo"), next.replace("bot", "human"),
+            next.replace("{\"displayName\"", "{\"description\":\"changed\",\"displayName\""), SIMPLE_PROFILE] {
+            assert (try raw.review_implicit_profile(e, s, .Update(bad.clone()), line)) is .Err(_)
+        }
+    }
+    let cleared = RICH_PROFILE.replace("é", "").replace(",\"shortDescr\":\"demo\"", "")
+    implicit_case(e, r, .Update(cleared.clone()), "/p first", changed_frame(RICH_PROFILE, cleared, ""))?
+    for bad in ["/p", "/p first demo", "/p first ", "/profile first\n/u"] {
+        assert (try raw.review_implicit_profile(e, s, .Update(cleared.clone()), bad)) is .Err(_)
+    }
+    let renamed = cleared.replace("first", "New Name")
+    let action = ProfileAction.Update(renamed)
+    let plan = raw.review_implicit_profile(e, s, action, "/profile 'New Name'")?
+    assert plan.command(e)? == e.prepare_profile(s, action)?.command(e)?
+    assert (try raw.review_implicit_profile(e, s, action, "/profile New Name")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "profile image aliases only change the supplied image and reject file paths" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let png = "data:image/png;base64,iVBORw0KGgo="
+    let image = SIMPLE_PROFILE.replace("{", "{\"image\":\"$png\",")
+    let line = "/set profile image $png"
+    let result = changed_frame(SIMPLE_PROFILE, image, "")
+    implicit_case(e, r, .Update(image.clone()), line, result)?
+    assert (try raw.review_implicit_profile(e, s, .Update(image.clone()), "/set profile image file sample.png")) is .Err(.InvalidRequest)
+    assert (try raw.review_implicit_profile(e, s, .Update(image.replace("first", "other")), line)) is .Err(.InvalidRequest)
+    let bad = image.replace("iVBORw0KGgo=", "AAAA")
+    assert (try raw.review_implicit_profile(e, s, .Update(bad), line.replace("iVBORw0KGgo=", "AAAA"))) is .Err(.InvalidItem)
+    let plan = raw.review_implicit_profile(e, s, .Update(image.clone()), line)?
+    let _ = e.apply_profile(plan, result)?
+    implicit_case(e, r, .Update(SIMPLE_PROFILE), "/delete profile image", changed_frame(image, SIMPLE_PROFILE, ""))?
+    assert (try raw.review_implicit_profile(e, s, .Update(image), "/delete profile image")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+priv fn implicit_settings(e: LocalEngine, r: Receiver, settings: str, text: str, pq: Option<bool> = .None) fails { LocalError } {
+    let action = ProfileAction.AddressSettings { settings: settings.clone(), pq_ratchet: pq }
+    implicit_case(e, r, action, text, address_frame("userContactLinkUpdated", SIMPLE_PROFILE, settings))?
+}
+
+test "implicit auto accept keeps layout on omission and distinguishes clearing from changing it" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let read = raw.review_implicit_profile(e, s, .ShowAddress, "/sa")?
+    let _ = e.apply_profile(read, address_frame("userContactLink", SIMPLE_PROFILE, MENU_SETTINGS))?
+    let retained = r#"{"businessAddress":false,"chatLayout":"terminal"}"#
+    implicit_settings(e, r, retained, "/auto_accept off")?
+    implicit_settings(e, r, retained, "/auto_accept off layout=terminal")?
+    implicit_settings(e, r, retained.replace("terminal", "classic"), "/auto_accept off layout=classic")?
+    implicit_settings(e, r, DEFAULT_SETTINGS, "/auto_accept off layout=default")?
+    let clear = ProfileAction.AddressSettings { settings: DEFAULT_SETTINGS, pq_ratchet: .None }
+    for bad in ["/auto_accept off", "/auto_accept on layout=default", "/auto_accept off layout=terminal",
+        "/auto_accept off layout=default text hello", "/auto_accept pq_ratchet=off off layout=default"] {
+        assert (try raw.review_implicit_profile(e, s, clear, bad)) is .Err(.InvalidRequest)
+    }
+    let ordinary = r#"{"businessAddress":false,"autoAccept":{"acceptIncognito":false},"chatLayout":"terminal"}"#
+    implicit_settings(e, r, ordinary, "/auto_accept on")?
+    implicit_settings(e, r, ordinary, "/auto_accept pq_ratchet=off on incognito=off layout=terminal", .Some(false))?
+    let business = ordinary.replace("businessAddress\":false", "businessAddress\":true")
+    implicit_settings(e, r, business, "/auto_accept pq_ratchet=on on business", .Some(true))?
+    let hidden = ProfileAction.AddressSettings { settings: ordinary.replace("Incognito\":false", "Incognito\":true"), pq_ratchet: .None }
+    assert (try raw.review_implicit_profile(e, s, hidden, "/auto_accept on incognito=on")) is .Err(.Unauthorized)
+    let disabled = reply_action(WELCOME_IMAGE)
+    assert (try raw.review_implicit_profile(e, s, disabled, "/auto_accept off layout=default")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "implicit address replies compare text, canonical JSON and independently approved preview numbers" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let base = r#"{"businessAddress":false,"autoAccept":{"acceptIncognito":false},"autoReply":"#
+    let simple = r#"{"type":"text","text":"hello"}"#
+    let settings = "$base$simple}"
+    implicit_settings(e, r, settings, "/auto_accept on text hello")?
+    implicit_settings(e, r, settings, r#"/auto_accept on json {"type": "text", "text": "hello"}"#)?
+    let voice = r#"/auto_accept on layout=terminal json {"type": "voice", "text": "welcome", "duration": 5}"#
+    implicit_settings(e, r, MENU_SETTINGS, voice)?
+    let action = ProfileAction.AddressSettings { settings: MENU_SETTINGS, pq_ratchet: .None }
+    for bad in [voice.replace("5", "4"), voice.replace("terminal", "classic"), voice.replace("welcome", "other"),
+        "/auto_accept on layout=terminal text welcome", "/auto_accept on layout=terminal", "$voice "] {
+        assert (try raw.review_implicit_profile(e, s, action, bad)) is .Err(.InvalidRequest)
+    }
+    let message = reply_link(REACTION_OPAQUE)
+    let rich = ProfileAction.AddressSettings { settings: "$base$message}", pq_ratchet: .None }
+    let json = settings_json(direct_document(message)?.root(), true)?
+    let line = "/auto_accept on json $json"
+    assert (try raw.review_implicit_profile(e, s, rich, line)) is .Err(.Unsupported)
+    assert (try raw.review_implicit_profile(e, s, rich, line, .Some(EXTENSION_NEXT))) is .Err(.InvalidRequest)
+    let checked = raw.review_implicit_profile(e, s, rich, line, .Some(REACTION_OPAQUE))?
+    let typed = e.prepare_profile(s, rich, .Some(REACTION_OPAQUE))?
+    assert checked.reply_preview(e)? == typed.reply_preview(e)? && checked.command(e)? == typed.command(e)?
+    let altered = line.replace("2.00,", "2.0,")
+    assert altered != line
+    assert (try raw.review_implicit_profile(e, s, rich, altered, .Some(REACTION_OPAQUE))) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}

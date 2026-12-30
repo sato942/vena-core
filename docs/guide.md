@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,778 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,740 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,786 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,748 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -329,6 +329,8 @@ For a client or bot, [ProfileSync.for_creation](../src/client/client_profile.blo
 For [recovery across restart](independent.md#recovering-a-user-change), stage a creation, selection or approved removal with the store before submitting it. The local session stops. Use `pending_user_change` and fresh `/user` and `/users` responses to resolve the intent. A hidden-only roster leaves the selection empty. The store never resubmits a command.
 
 Use [record_active_user](../src/profiles/profile_state.blood) to save a reviewed profile. [Profile operations](independent.md#profiles-and-addresses) reconcile supplied changes, address settings, auto-accept and bot setup. Changes survive reopen. The snapshot omits password material. A prepared command stays in memory.
+
+Use `commands.review_implicit_profile(engine, session, action, text)` to match [profile and address aliases](independent.md#implicit-profile-commands). Supply the full intended action, even for a short command. Review the numeric command the method returns through `pending.command(engine)`. Keep the receiver through confirmation.
 
 For [address auto-replies](independent.md#address-auto-replies), put one structured message in `BotOptions.welcome_content` and call `next_bot_setup` after each supplied result. Raw `prepare_address_settings(engine, session, pq_ratchet, text)` takes the JSON from a canonical command. `review_profile_command(engine, session, action, text)` checks the whole command against a separately selected action. Keep the receiver active until the result and any confirmation have been applied. The address snapshot retains the complete reply. Older readers that lack support for these reply types can reject the snapshot even at schema 34.
 

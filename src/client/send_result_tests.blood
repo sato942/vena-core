@@ -1,0 +1,161 @@
+namespace vena_core
+
+priv fn result_ids(result: SendResult) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for entry in result.items { ids.push(entry.item.item_id) }
+    ids
+}
+
+test "send result checks all saved user identifiers and the contact connection before returning any items" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let first = timed_entry(text_entry(18, "first"))
+    let second = timed_entry(text_entry(8, "last"))
+    let both = item_batch("$first,$second")
+    let frame = missing_card(both)
+    let prior = e.state.clone()
+    assert result_ids(e.decode_send(chat, frame)?) == [18, 8]
+    for bad in [both, frame.replace("agentUserId\":17", "agentUserId\":18"), frame.replace("userContactId\":27", "userContactId\":28"),
+        frame.replace("profileId\":37", "profileId\":38"), frame.replace("activeUser\":true", "activeUser\":false"),
+        frame.replace("userId\":7", "userId\":1")] {
+        assert bad != frame && (try e.decode_send(chat, bad)) is .Err(.WrongUser)
+    }
+    let contact = metadata_direct(30, "")
+    let replaced = second.replace(DIRECT, "{\"type\":\"direct\",\"contact\":$contact}").replace("connId\":11", "connId\":12")
+    for bad in [missing_card(item_batch("$first,$replaced")), frame.replace("profileId\":5", "profileId\":6"),
+        frame.replace("contactId\":42", "contactId\":43"), frame.replace("chatDeleted\":false", "chatDeleted\":true")] {
+        assert bad != frame && (try e.decode_send(chat, bad)) is .Err(.WrongTarget)
+    }
+    assert (try e.decode_send(chat, frame.replace("showNtfs\":true", "showNtfs\":1"))) is .Err(.Malformed)
+    assert prior == e.state
+}
+
+test "plain text and partial reconciliation enforce the same profile, contact and saved timer" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_text(chat, ["first", "last"])?
+    let first = timed_entry(text_entry(18, "first"))
+    let last = timed_entry(text_entry(8, "last"))
+    let frame = missing_card(item_batch("$first,$last"))
+    let part = missing_card(item_batch(last))
+    let prior = e.state.clone()
+    for input in [frame.clone(), part.clone()] {
+        for bad in [input.replace("agentUserId\":17", "agentUserId\":18"), input.replace("userContactId\":27", "userContactId\":28"),
+            input.replace("profileId\":37", "profileId\":38"), input.replace("connId\":11", "connId\":12"),
+            input.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":20"), input.replace("\"result\":", "\"extra\":0,\"result\":"),
+            input.replace(profile_user(SIMPLE_PROFILE), "{\"userId\":7,\"activeUser\":true}")] {
+            assert bad != input && (try e.apply_text(p, bad)) is .Err(_)
+            if input == part { assert (try e.reconcile_text(r, p, bad, STORE_EVENT)) is .Err(_) }
+        }
+    }
+    assert e.apply_text(p, part)? is .Incomplete { .. }
+    assert e.state == prior
+    let replaced = e.clone()
+    let card = metadata_direct(30, "").replace("connId\":11", "connId\":12")
+    record_initial(mut replaced, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$card"))?
+    assert (try p.command(replaced)) is .Err(.StaleSession)
+    assert (try replaced.apply_text(p, frame)) is .Err(.StaleSession)
+    assert (try replaced.reconcile_text(r, p, part, STORE_EVENT)) is .Err(.StaleSession)
+    let all = e.clone()
+    assert all.apply_text(p, frame)? == .Accepted(result_ids(e.decode_send(chat, frame)?))
+    let ids = result_ids(e.decode_send(chat, part)?)
+    assert e.reconcile_text(r, p, part, STORE_EVENT)? == .Applied { item_ids: ids.clone(), missing_indexes: [0], errors: [.Store] }
+    assert e.reconcile_text(r, p, part, STORE_EVENT)? == .Replay { item_ids: ids, missing_indexes: [0], errors: [.Store] }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "send result distinguishes command refusals, API errors and ambiguous response envelopes" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let first = text_entry(8, "one")
+    let frame = missing_card(item_batch(first))
+    let user = profile_user(SIMPLE_PROFILE)
+    let scoped = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$user,\"chatError\":")
+    let prior = e.state.clone()
+    assert (try e.decode_send(chat, MUTATION_COMMAND_ERROR)) is .Err(.CommandError(.Store))
+    assert (try e.decode_send(chat, scoped)) is .Err(.CommandError(.Store))
+    assert (try e.decode_send(chat, scoped.replace("profileId\":37", "profileId\":38"))) is .Err(.WrongUser)
+    assert (try e.decode_send(chat, MUTATION_API_ERROR)) is .Err(.ApiError(.Agent))
+    assert (try e.decode_send(chat, frame.replace("newChatItems", "chatItemUpdated"))) is .Err(.UnexpectedResult)
+    assert (try e.decode_send(chat, frame.replace("\"result\":", "\"remoteHostId\":1,\"result\":"))) is .Err(.RemoteHost)
+    for invalid in [frame.replace("\"result\":", "\"unexpected\":1,\"result\":"),
+        frame.replace("\"chatItems\":", "\"chatError\":{},\"chatItems\":"),
+        frame.replace("\"chatInfo\":", "\"other\":{},\"chatInfo\":"),
+        scoped.replace("\"chatError\":", "\"chatItems\":[],\"chatError\":"),
+        MUTATION_API_ERROR.replace("\"error\":", "\"result\":{},\"error\":")] {
+        assert (try e.decode_send(chat, invalid)) is .Err(.Malformed)
+    }
+    assert e.state == prior
+}
+
+test "send result preserves helper order for rich batches and distinguishes empty lists from partial publication" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let pending = e.prepare_messages(a, share_inputs(share), FILE_LIMIT, .None, .Some(LIVE_NOW))?
+    let body = share.content(e, chat)?
+    let full = mixed_share_result(body)
+    let partial = mixed_share_result(body, true)
+    let empty = missing_card(item_batch(""))
+    let prior = e.state.clone()
+    let result = e.decode_send(chat, full)?
+    assert result.chat == chat && result_ids(result) == [11, 12, 10, 8]
+    assert result.items[0].message_type == .Some("text") && result.items[1].message_type == .Some("chat")
+    assert result.items[2].message_type == .Some("link") && result.items[3].message_type == .Some("file")
+    assert result_ids(e.decode_send(chat, partial)?) == [12, 10, 8]
+    assert e.decode_send(chat, empty)?.items.is_empty()
+    assert e.apply_messages(a, pending, empty, .Some(LIVE_NOW))? == .Incomplete { requested: 4, returned: 0 }
+    assert e.apply_messages(a, pending, partial, .Some(LIVE_NOW))? == .Incomplete { requested: 4, returned: 3 }
+    assert e.state == prior
+    let .Accepted(batch) = e.apply_messages(a, pending, full, .Some(LIVE_NOW))? else { fail LocalError.InvalidItem }
+    assert result_ids(e.decode_send(chat, full)?) == batch.item_ids && e.file_jobs(chat)?.len() == 1
+    assert e.apply_messages(a, pending, full, .Some(LIVE_NOW))? is .Replay(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "send result rejects item, file and shared ID collisions but preserves the order of received observations" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let one = sent_link_entry(8)
+    let next = sent_link_entry(9)
+    let file = media_entry(10, 91, "sndStored")
+    let other = media_entry(11, 91, "sndStored")
+    let repeated = item_batch("$one,$next,$one")
+    let mixed = item_batch("$one,${received_entry("hello")}")
+    let prior = e.state.clone()
+    assert (try e.decode_send(chat, repeated)) is .Err(.Malformed)
+    assert (try e.decode_send(chat, item_batch("$file,$other"))) is .Err(.Malformed)
+    assert (try e.decode_send(chat, item_batch("$one,$next").replace("fake-9", "fake-8"))) is .Err(.Malformed)
+    assert (try e.decode_send(chat, mixed)) is .Err(.WrongTarget)
+    assert (try e.decode_send(chat, item_batch(text_entry(7, "other")))) is .Err(.WrongTarget)
+    let event = e.decode_event(r, repeated)?
+    let items = event.items()
+    assert items.len() == 3 && items[0].item.item_id == 8 && items[1].item.item_id == 9 && items[2].item.item_id == 8
+    assert e.decode_event(r, mixed)?.items()[1].message_type == .Some("text")
+    assert e.state == prior
+    let p = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+    let frame = item_batch(one)
+    assert e.apply_messages(a, p, frame)? is .Accepted(_)
+    assert (try e.decode_send(chat, frame.replace("fake-8", "new"))) is .Err(.WrongTarget)
+    assert (try e.decode_send(chat, frame.replace("itemId\":8", "itemId\":9"))) is .Err(.Malformed)
+    e.end_receive(r)?
+    assert (try e.decode_event(r, frame)) is .Err(.StaleSession)
+    assert result_ids(e.decode_send(chat, frame)?) == [8]
+    // Local removal forgets a row without establishing retirement.
+    e.delete_item(chat, 8)?
+    assert result_ids(e.decode_send(chat, frame)?) == [8] && (try e.item(chat, 8)) is .Err(.UnknownItem)
+    let timed = e.prepare_messages(a, [.Link(sample_direct_link())], FILE_LIMIT, .Some(30))?
+    let ack = item_batch(timed_sent_link(8))
+    assert e.apply_messages(a, timed, ack)? is .Accepted(_)
+    assert e.expire_direct(chat, LIVE_NOW + 30000000)? == [8]
+    assert (try e.decode_send(chat, ack)) is .Err(_)
+    assert (try e.decode_send(chat, ack.replace("fake-8", "different"))) is .Err(.WrongTarget)
+    validate_state(e.state)?
+}

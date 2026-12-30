@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**60% overall · 50 of 83 milestones verified** · 30 December 2026
+**61% overall · 51 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking direct send results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preserving unfamiliar preview content in prepared welcome messages](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -63,7 +63,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 5. Direct conversations
 
-**73% · 8/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
+**82% · 9/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
 - [x] Prepare [connections](docs/independent.md#connection-plans) and reconcile supplied [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
@@ -73,7 +73,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Create, edit, forward and remove [local notes](docs/independent.md#local-notes).
 - [x] Forward rich links [between direct chats](docs/independent.md#forwarding-direct-links) and [into ordinary groups](docs/independent.md#forwarding-direct-links-into-ordinary-groups).
 - [x] Forward rich links [from ordinary groups into direct chats and ordinary groups](docs/independent.md#forwarding-rich-links-from-ordinary-groups) with author, mention, [replay and recovery checks](src/messages/forwarding/group_source_link_store_tests.blood).
-- [ ] Extend [live direct text](docs/independent.md#live-direct-text), [links](docs/independent.md#live-direct-links), [preview extensions](docs/independent.md#direct-preview-extensions), [captions](docs/independent.md#live-direct-attachment-captions), [sent](docs/independent.md#sending-a-prepared-share) and [received chat links](docs/independent.md#received-direct-chat-links), [rendered](docs/independent.md#rendered-chat-link-quotes) and [full quotes](docs/independent.md#full-chat-link-quotes), [direct card forwards](docs/independent.md#forwarding-direct-chat-cards), [original lookups](docs/independent.md#originals-of-forwarded-cards), [incoming forwards](docs/independent.md#incoming-forwarded-cards), [card replies](docs/independent.md#direct-card-replies), [mixed card batches](docs/independent.md#mixed-direct-batches-with-cards), [card timers](docs/independent.md#direct-card-timers), [card reactions](src/messages/links/chat_reaction_tests.blood), [deletion](docs/independent.md#deleting-direct-chat-cards), [card edits](docs/independent.md#direct-chat-card-edits), [initial live cards](docs/independent.md#initial-live-chat-cards), [live replacements](docs/independent.md#live-direct-card-edits), [edit recovery](docs/independent.md#recovering-direct-card-edits), [missing live cards](docs/independent.md#recovering-live-chat-cards), [item details](docs/independent.md#direct-chat-card-details), [delayed reaction checks](docs/independent.md#checking-delayed-direct-reactions), [multiple peer choices](docs/independent.md#checking-several-delayed-reactions), [reactions while composing](docs/independent.md#reactions-while-composing), [reactions on earlier text](docs/independent.md#reactions-on-earlier-text), [earlier cards](docs/independent.md#reactions-on-earlier-chat-cards), [earlier live cards](src/messages/links/live_card_reaction_tests.blood), [earlier previews, captions and drafts](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts), [forwarded copies](docs/independent.md#reactions-on-forwarded-copies), [reactions on arrival](docs/independent.md#reactions-on-arrival) and [recovery of missing messages](docs/independent.md#recovering-messages-from-peer-reactions) to cover the remaining rich content, live edits and out-of-order reconciliation in the [independent queue](PLAN.md#remaining-work-independent-of-stage-4).
+- [x] Reconcile rich direct messages and live edits in local history. Tested [text](docs/independent.md#live-direct-text), [links](docs/independent.md#direct-preview-extensions), [captions](docs/independent.md#live-direct-attachment-captions), [cards](docs/independent.md#live-direct-card-edits), [missing originals](docs/independent.md#recovering-live-chat-cards), [earlier versions](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts), [delayed reactions](src/messages/links/live_card_reaction_tests.blood), [ordered results](src/client/send_result_tests.blood) and [mixed batch replay after restart](src/messages/links/share_batch_store_tests.blood).
 - [ ] Exchange invitations and messages with an official peer, with each side acting as inviter.
 - [ ] Confirm exactly one recipient history item after offline delivery, reconnect and interruption during a send.
 

@@ -1245,7 +1245,9 @@ The [core send path](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 ### Supplied envelopes
 
-[LocalEngine.decode_send](../src/client/client_events.blood) accepts a [newChatItems response](sdk-7.1.3/messages.md#response-newchatitems) for one registered chat. An empty batch is valid. Every returned item must carry outgoing message content. This read-only path returns a `SendResult` without applying the stricter pending-request checks above.
+[LocalEngine.decode_send](../src/client/client_events.blood) reads a [newChatItems response](sdk-7.1.3/messages.md#response-newchatitems) for one registered chat. It checks the active user and all four identity fields when a profile is saved. Each entry must be outgoing. Item and file IDs must be distinct. Direct entries must agree with the saved contact and connection. A shared ID cannot move to another row or revive a retired message. A command refusal gives `HistoryError.CommandError`, and an outer error gives `HistoryError.ApiError`.
+
+The [read-only helper](../src/client/send_result_tests.blood) preserves the supplied order, including empty lists. Only a pending request supplies the expected count and content. Plain direct text checks the profile, contact revision and any known timer on full and partial acceptance. A repeated observation after [reopen](../src/messages/links/share_batch_store_tests.blood) cannot itself add rows or file jobs.
 
 `LocalEngine.decode_event` requires the active `Receiver` and reads 41 ordinary [event tags](sdk-7.1.3/events.md). Two tags feed the waiters. `contactConnected` resolves a registered direct chat. `newChatItems` can mix registered scopes, incoming and outgoing items and system records. A bad item rejects the whole batch. `ClientEvent.tag`, `payload`, `items` and `item` expose the validated event or selected projections. The nested message text may differ from the preview. The shared batch decoder rejects envelopes that also supply a single item or an error list.
 

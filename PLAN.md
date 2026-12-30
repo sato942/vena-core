@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Direct preview extensions](docs/independent.md#direct-preview-extensions) preserve caller-supplied content through ordinary and live edits. The next task checks [send results](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Direct send results](docs/independent.md#supplied-envelopes) now check the active profile, contact and item identities. The next task covers [welcome previews](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,303 | 1,303 |
-| Isolated SDK without relay code or sender/recipient state | 1,265 | 1,265 |
+| Offline SDK including relay files | 1,308 | 1,308 |
+| Isolated SDK without relay code or sender/recipient state | 1,270 | 1,270 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check direct send results against the active profile.** Compare the [pinned send helper](docs/sdk-7.1.3/helpers.md) with [response and event decoding](src/client/client_events.blood).
+**Preserve unfamiliar preview content in prepared welcome messages.** Start with the [contact plan](src/connections/link_preparation.blood) and [welcome checks](src/connections/link_welcome.blood).
 
-1. Match the full bound user identity and registered chat in read-only send results. Reject extra envelope fields and conflicting item identities before returning a batch.
-2. Compare ordered helper results with local application for complete, partial and empty lists. Exercise direct text, media, cards and web previews with the pinned response and error variants.
-3. Keep event order and duplicate observations separate from command results. Check stale receivers, mixed scopes and replay after reopening.
+1. Check the contact plan and supplied welcome against the original JSON, including a separately reviewed preview extension. Keep the existing checks for known content.
+2. Match the result in both direct and business chats. Preserve unfamiliar number tokens, reject changed fields and keep file access separate.
+3. Check stale plans, receiver changes and restart. Apply the same review to address replies in the following change.
 
 ### Later local work
 
@@ -40,13 +40,12 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 
 | Order | Remaining local work | Demonstration |
 | --- | --- | --- |
-| 1 · Stages 5–6 | Extend rich content, live edits and out-of-order reconciliation beyond the [covered direct cases](#5-direct-conversations). | Compare response variants, helper returns and event order. Reject stale changes, mixed scopes and repeated effects after reopen. |
-| 2 · Stages 3 and 6 | Cover remaining profile, address, share, welcome, domain and contact variants. | Exercise concurrent changes, partial sends, repeated synchronization and recovery from uncertain results. Treat domain claims as supplied observations. |
-| 3 · Stage 6 | Validate remaining nested event, group and transfer records. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
-| 4 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
-| 5 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
-| 6 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
-| 7 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
+| 1 · Stages 3 and 6 | Cover remaining profile, address, share, welcome, domain and contact variants. | Exercise concurrent changes, partial sends, repeated synchronization and recovery from uncertain results. Treat domain claims as supplied observations. |
+| 2 · Stage 6 | Validate remaining nested event, group and transfer records. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
+| 3 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
+| 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
+| 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
+| 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
 As each family lands, update the [capability map](docs/compatibility.md#capability-map) against the [pinned inventory](docs/python-sdk-7.1.3.json). Record command formatting, local execution, decoding, restart and peer observations separately. Check all referenced tags and raw aliases before closing a family. Keep unsupported variants and missing providers visible.
 
@@ -145,7 +144,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Delayed reactions](docs/independent.md#checking-delayed-direct-reactions) require a separate current item, including [multiple peer choices](docs/independent.md#checking-several-delayed-reactions) and [live drafts](docs/independent.md#reactions-while-composing). [Early peer counts](docs/independent.md#reactions-on-arrival) can arrive with a new message. [Earlier rich bodies](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts) need complete stamped history. [Forwarded copies](docs/independent.md#reactions-on-forwarded-copies) require the current original. [Recovery of a missing received item](docs/independent.md#recovering-messages-from-peer-reactions) requires a separate current read and an explicit decision. [Earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) need an exact, unique match across a fully stamped history. For [earlier live cards](src/messages/links/live_card_reaction_tests.blood), the event must also match the earlier phase and timer. A rendered gap or missing original cannot establish that match.
 
-Remaining cases include richer content, live edits and out-of-order changes. Invitation exchange, recipient history and reconnect in both roles await the [peer demonstration](#first-peer-demonstration).
+[Supplied send results](src/client/send_result_tests.blood) preserve item order and distinguish empty, partial and full batches from repeated event observations. Plain text application also checks the saved contact, profile and timer. The remaining Stage 5 milestones require invitation exchange, recipient history and reconnect in both roles during the [peer demonstration](#first-peer-demonstration).
 
 ### 6. Client and bot behavior
 

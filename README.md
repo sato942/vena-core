@@ -24,7 +24,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**60% overall · 50 of 83 milestones verified** · 30 December 2026
+**61% overall · 51 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
@@ -32,7 +32,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 | [2. Blood dependencies](PROGRESS.md#2-blood-dependencies) | 4/6 | 67% |
 | [3. Local engine and recovery](PROGRESS.md#3-local-engine-and-recovery) | 7/8 | 88% |
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
-| [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 8/11 | 73% |
+| [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 9/11 | 82% |
 | [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 5/9 | 56% |
 | [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 7/11 | 64% |
 | [8. Files and media](PROGRESS.md#8-files-and-media) | 4/9 | 44% |
@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Direct web previews](docs/independent.md#direct-preview-extensions) can carry an unfamiliar content type through ordinary and live edits. The caller supplies the original object. Saved history retains its fingerprint.
+[Direct send results](docs/independent.md#supplied-envelopes) preserve item order and check the saved user and contact. Both remaining direct conversation milestones need an official peer.
 
-**Next up** · [Check direct send results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Preserve unfamiliar preview content in prepared welcome messages](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

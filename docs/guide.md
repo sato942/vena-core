@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,303 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,265 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,308 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,270 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -217,6 +217,8 @@ For [asynchronous polling](independent.md#polling-a-supplied-source), use `clien
 ## Receive text and track attachments
 
 For a [received group forward](independent.md#received-group-attribution), inspect `LocalItem.forwarded`. A `GroupLink` report exposes the display name, optional group kind and whether a member was reported. `GroupName` preserves a name alone. `GroupReference` represents a reported group with no original item ID. Copies keep the report. None of these forms permits an original lookup or joins a group. Use the journal for attributed file offers and approve receipt separately.
+
+Use [`decode_send`](independent.md#supplied-envelopes) for an ordered, read-only result from one registered chat. It checks the saved profile and direct contact. An empty list is valid. Only the pending operation can identify incomplete work or replay. `HistoryError.CommandError` identifies a command refusal and `HistoryError.ApiError` identifies an outer API error.
 
 Use an active `Receiver` with `decode_event`. Apply a single direct chat's incoming text batch with [`record_direct_text`](../src/messages/direct/incoming_text.blood). A new message can already carry [peer reactions](independent.md#reactions-on-arrival). Read them from the row and keep the event time unknown until a separate reaction change supplies it. A timed unread item gets its deadline on `mark_read_at`. Use `next_direct_expiry` to schedule `expire_direct` for one chat. To process the active profile, start a [direct expiry worker](independent.md#running-direct-expiry) with `DirectExpiryWorker.new(session)`. Cancel and join its task before closing the store. A supplied contact can also [select a default TTL](../src/messages/direct/direct_preferences.blood). [Received replies](independent.md#received-replies) keep their own quote even when the source is absent. For an [edit or deletion](independent.md#received-text-changes), use `review_received_text` before applying the event.
 

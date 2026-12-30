@@ -140,15 +140,74 @@ priv fn client_items(engine: LocalEngine, session: HistorySession, result: std.j
     items
 }
 
-/// A local response is never evidence of a peer receipt.
+priv fn check_send_contact(engine: LocalEngine, chat: LocalChat, node: std.json.DocNode,
+    mut seen: Option<EditContact>) fails { LocalError } {
+    observe_link_contact(mut seen, edit_contact(engine, chat, node, .None)?)?
+}
+
+// The response and event share a tag. A synchronous result belongs to
+// one command and cannot repeat a row or change its local identity.
+priv fn check_send_items(engine: LocalEngine, chat: LocalChat, stored: StoredChat, result: std.json.DocNode,
+    items: Vec<ClientItem>) fails { HistoryError } {
+    let list = required(result, "chatItems")?
+    let nodes = list.elems()
+    let ids: Map<i64, u64> = Map.new()
+    let files: Map<i64, bool> = Map.new()
+    let contact: Option<EditContact> = .None
+    for i in 0..items.len() {
+        let .Some(node) = nodes.next(list) else { fail .Malformed }
+        event_size(node, 2)?
+        if chat.target is .Direct(_) {
+            check_send_contact(engine, chat, node, mut contact) catch { _ => fail .WrongTarget }
+        }
+        let id = items[i].item.item_id
+        if ids.contains(id) { fail .Malformed }
+        ids.insert(id, i)
+        let record = required(node, "chatItem")?
+        if record.get("file") is .Some(file) {
+            let file_id = number(file, "fileId")?
+            if files.contains(file_id) { fail .Malformed }
+            files.insert(file_id, true)
+        }
+    }
+    if !(chat.target is .Direct(_)) || items.is_empty() { return }
+    check_link_identities(stored, items) catch { _ => fail .Malformed }
+    for id in stored.retired_ids {
+        if ids.contains(id) { fail .WrongTarget }
+    }
+    for old in stored.rows {
+        if ids.lookup(old.item_id) is .Some(i) {
+            let .Some(meta) = items[i].item.record.get_view("meta") else { fail .Malformed }
+            let shared = shared_id(meta, "itemSharedMsgId") catch { _ => fail .Malformed }
+            if old.direction != .DirectSent || shared != old.shared_msg_id { fail .WrongTarget }
+        }
+    }
+}
+
+/// Decode the ordered items without changing history or claiming delivery.
+/// Only the pending operation can identify partial or repeated success.
 pub fn LocalEngine.decode_send(engine: LocalEngine, chat: LocalChat, text: str) -> SendResult fails { HistoryError } {
     check_running(engine, chat.session) catch { _ => fail .StaleSession }
-    let _ = locate_chat(engine, chat) catch { _ => fail .WrongTarget }
+    let index = locate_chat(engine, chat) catch { _ => fail .WrongTarget }
     let doc = client_document(text)?
-    let result = client_result(doc.root(), chat.session)?
-    if is_group(chat.target) || chat.target is .Local(_) { metadata_user(engine, chat.session, result) catch { _ => fail .WrongUser } }
-    if discriminator(result)? != "newChatItems" { fail .UnexpectedResult }
-    SendResult { chat, items: client_items(engine, chat.session, result, .Some(chat.target))? }
+    let root = doc.root()
+    if root.get("remoteHostId") is .Some(_) { fail .RemoteHost }
+    event_size(root, 1)?
+    let result = client_envelope(root)?
+    let tag = discriminator(result)?
+    if tag != "newChatItems" && tag != "chatCmdError" { fail .UnexpectedResult }
+    if result.get("user") is .Some(user) {
+        check_history_user(user, chat.session)?
+        metadata_user(engine, chat.session, result) catch { _ => fail .WrongUser }
+    } else if tag == "newChatItems" { fail .Malformed }
+    if tag == "chatCmdError" {
+        event_size(result, if result.get("user") is .Some(_) { 3 } else { 2 })?
+        fail .CommandError(error_kind(required(result, "chatError")?)?)
+    }
+    event_size(result, 3)?
+    let items = client_items(engine, chat.session, result, .Some(chat.target))?
+    check_send_items(engine, chat, engine.state.chats[index], result, items)?
+    SendResult { chat, items }
 }
 
 /// Caller selects the event path at the receive boundary. The wire tag

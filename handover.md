@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Direct sends and edits support supplied preview extensions.** The store writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task checks [send results](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct sends check the active profile and contact.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [welcome previews](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 387 sibling test files. Preview extensions follow mixed card batches in `8c8f3ec`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Send result checks follow preview extensions in `5b36192`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,303 | 1,303 |
-| Isolated SDK without relay code and sender or recipient state | 1,265 | 1,265 |
+| Full offline SDK including relay files | 1,308 | 1,308 |
+| Isolated SDK without relay code and sender or recipient state | 1,270 | 1,270 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Send results](src/client/send_result_tests.blood) distinguish caller-supplied acknowledgments, refusals, API errors and repeated events. Plain direct text checks the saved contact revision and expected timer before full or partial acceptance. [Restart](src/messages/links/share_batch_store_tests.blood) preserves the difference between observing a batch and replaying it.
 - [Direct preview extensions](docs/independent.md#direct-preview-extensions) use caller-supplied content. [Tests](src/messages/links/preview_extension_tests.blood) cover number tokens, earlier drafts, delayed reactions and partial responses. [Reopen](src/messages/links/preview_extension_store_tests.blood) retains the fingerprint. Migration from schema 36 leaves received and forwarded previews without a local composition record.
 - [Mixed card batches](docs/independent.md#mixed-direct-batches-with-cards) check each reviewed source, one optional quote and the entire response order. [Partial results](src/messages/links/share_batch_tests.blood) need a unique match. [Store tests](src/messages/links/share_batch_store_tests.blood) cover replay after progress and 20 simulated interruptions.
 - [Direct card timers](docs/independent.md#direct-card-timers) require known contact timing and explicit approval. [Tests](src/messages/links/share_timer_tests.blood) cover live finalization, separate source and reply clocks, stale approvals and restart.
@@ -70,13 +71,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check direct send results against the active profile.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Preserve unfamiliar preview content in prepared welcome messages.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with the [client boundary](src/client/client_events.blood), [event validation](src/client/event_observations.blood), [existing tests](src/client/client_events_tests.blood) and [pinned helper](docs/sdk-7.1.3/helpers.md).
+Start with [welcome matching](src/connections/link_welcome.blood), [plan preparation](src/connections/link_preparation.blood) and [extension identity](src/messages/links/received_link.blood).
 
-1. Match the full bound user identity and registered chat in read-only send results. Reject extra envelope fields and conflicting item identities before returning a batch.
-2. Compare ordered helper results with local application for complete, partial and empty lists. Exercise direct text, media, cards and web previews with the pinned response and error variants.
-3. Keep event order and duplicate observations separate from command results. Check stale receivers, mixed scopes and replay after reopening.
+1. Check the contact plan and supplied welcome against the original JSON, including a separately reviewed preview extension. Keep the existing checks for known content.
+2. Match the result in both direct and business chats. Preserve unfamiliar number tokens, reject changed fields and keep file access separate.
+3. Check stale plans, receiver changes and restart. Apply the same review to address replies in the following change.
 
 ## Keep Stage 4 separate
 

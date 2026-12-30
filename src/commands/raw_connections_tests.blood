@@ -1,0 +1,244 @@
+namespace vena_core
+
+priv fn raw_connection_pair(e: LocalEngine, r: Receiver, intent: ConnectionIntent, line: str, answer: str) fails { LocalError } {
+    let raw = e.local_commands(r)?
+    let s = r.session
+    let read = raw.review_connection(e, s, intent, line)?
+    assert read.command(e)? == e.connection_command(s, intent)?
+    let .Success(expected) = e.decode_complete_connection(s, intent, answer)? else { fail LocalError.InvalidItem }
+    let .Success(observed) = read.decode(e, answer, true)? else { fail LocalError.InvalidItem }
+    assert observed == expected && read.decode(e, answer)? is .Success(_)
+    assert read.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert read.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let changed = answer.replace("profileId\":37", "profileId\":38")
+    assert changed != answer && (try read.decode(e, changed)) is .Err(_)
+    let copy = e.clone()
+    assert (try raw.execute(mut copy, line)) is .Err(.Unsupported)
+    copy.end_receive(r)?
+    let fresh = copy.begin_receive(s)?
+    assert (try read.command(copy)) is .Err(.InvalidReceiver)
+    assert (try read.decode(copy, answer)) is .Err(.InvalidReceiver)
+    assert (try read.decode(copy, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    copy.end_receive(fresh)?
+}
+
+test "raw invitations never interpret a missing target or discarded incognito flag as approval" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let target = ConnectionIntent.OpenTarget { target: "short", incognito: false }
+    for flag in [true, false] {
+        let create = ConnectionIntent.CreateInvitation(flag)
+        let reply = complete_pending_reply("invitation", flag)
+        let verbs: Vec<str> = if flag { ["/connect incognito", "/connect i", "/c i", "/c incognito", "/_connect 7 incognito=on"] }
+            else { ["/connect", "/c", "/_connect 7", "/_connect 7 incognito=off"] }
+        for text in verbs {
+            raw_connection_pair(e, r, create, text, reply)?
+            assert (try raw.review_connection(e, s, .CreateInvitation(!flag), text)) is .Err(.InvalidRequest)
+            assert (try raw.review_connection(e, s, target, text)) is .Err(.InvalidRequest)
+        }
+        for bad in ["/connect ", "/c short", "/_connect 07", "/_connect 7 simplex:/example", "/connect\n/u",
+            "/c i short", "/_connect 8 incognito=on", "/connect incognito=on"] {
+            assert (try raw.review_connection(e, s, create, bad)) is .Err(.InvalidRequest)
+        }
+    }
+    for verb in ["/c", "/connect"] {
+        raw_connection_pair(e, r, target, "$verb short", complete_pending_reply("sentConfirmation"))?
+        assert (try raw.review_connection(e, s, target, "$verb other")) is .Err(.InvalidRequest)
+        assert (try raw.review_connection(e, s, target, "$verb incognito short")) is .Err(.InvalidRequest)
+        for token in ["i", "incognito", "", "a b"] {
+            let input = ConnectionIntent.OpenTarget { target: token.clone(), incognito: false }
+            assert (try raw.review_connection(e, s, input, "$verb $token")) is .Err(.InvalidRequest)
+        }
+    }
+    let private = ConnectionIntent.OpenTarget { target: "short", incognito: true }
+    assert (try raw.review_connection(e, s, private, "/c i short")) is .Err(.Unsupported)
+    let typed = raw.review_connection(e, s, target, "/c short")?
+    assert (try typed.decode(e, complete_pending_reply("invitation"))) is .Err(.InvalidItem)
+    assert (try typed.decode(e, complete_pending_reply("sentConfirmation").replace("short", "other"))) is .Err(.InvalidItem)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "numeric connection reviews require the full link, short token and separate first-message route" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let reply = complete_pending_reply("sentConfirmation")
+    for flag in [true, false] {
+        let intent = ConnectionIntent.OpenPrepared { full: "simplex:/example", short: .Some("short"), incognito: flag }
+        let line = e.connection_command(s, intent)?
+        raw_connection_pair(e, r, intent, line, complete_pending_reply("sentConfirmation", flag))?
+        raw_connection_pair(e, r, intent, line, complete_pending_reply("sentInvitation", flag))?
+        let checked = raw.review_connection(e, s, intent, line)?
+        let bad = complete_pending_reply("sentConfirmation", flag).replace("short", "other")
+        assert (try checked.decode(e, bad)) is .Err(.InvalidItem)
+        let off = "/_connect 7 incognito=off simplex:/example short"
+        if flag { assert (try raw.review_connection(e, s, intent, off)) is .Err(.InvalidRequest) }
+        else { raw_connection_pair(e, r, intent, off, reply)? }
+        for wrong in [line.replace("short", "other"), line.replace(" short", ""), line.replace("example", "other"),
+            line.replace(" 7", " 9"), "$line text unexpected", "/connect simplex:/example"] {
+            assert (try raw.review_connection(e, s, intent, wrong)) is .Err(.InvalidRequest)
+        }
+    }
+    let bare = ConnectionIntent.OpenPrepared { full: "simplex:/example", short: .None, incognito: false }
+    let single = raw.review_connection(e, s, bare, "/_connect 7 simplex:/example")?
+    assert (try single.decode(e, reply)) is .Err(.InvalidItem)
+    let start = ConnectionIntent.PreparedContact { contact_id: 42, incognito: false }
+    assert (try raw.review_connection(e, s, start, "/_connect contact @42")) is .Err(.Unsupported)
+    let reject = ConnectionIntent.Reject { request_id: 1, notify: false }
+    assert (try raw.review_connection(e, s, reject, "/_reject 1")) is .Err(.Unsupported)
+    e.end_receive(r)?
+}
+
+test "address connection reviews retain the contact revision across result and error handling" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let s = chat.session
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let intent = ConnectionIntent.ViaAddress { contact_id: 42, incognito: false }
+    let fields = "\"contact\":${read_contact_example()?}"
+    let reply = connection_answer("sentInvitationToContact", fields)
+    for line in ["/_connect contact 7 42", "/_connect contact 7 incognito=off 42"] {
+        raw_connection_pair(e, r, intent, line, reply)?
+    }
+    let private = ConnectionIntent.ViaAddress { contact_id: 42, incognito: true }
+    let hidden = connection_answer("sentInvitationToContact", "$fields,\"customUserProfile\":$LINK_PROFILE")
+        .replace("\"connId\":11", "\"connId\":11,\"customUserProfileId\":9")
+    raw_connection_pair(e, r, private, "/_connect contact 7 incognito=on 42", hidden)?
+    let read = raw.review_connection(e, s, intent, "/_connect contact 7 42")?
+    for bad in ["/_connect contact @42", "/_connect contact 7 49", "/_connect contact 9 42", "/_connect contact 7 incognito=on 42"] {
+        assert (try raw.review_connection(e, s, intent, bad)) is .Err(.InvalidRequest)
+    }
+    let person = metadata_direct(30, "")
+    record_initial(mut e, chat, connection_answer("contactInfo", "\"contact\":$person"))?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try read.decode(e, reply)) is .Err(.StaleSession)
+    assert (try read.decode(e, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "raw plan review keeps resolution and owner fields fixed and expires on receiver replacement" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let details = ",\"contactSLinkData_\":{\"profile\":$LINK_PROFILE,\"business\":false}"
+    let receipt = plan_variant("contactAddress", "ok", "$details$OWNER_VERIFIED")
+    let plain = e.prepare_connection_plan(s, "short", .AllGroups)?
+    let signed = plain.with_owner_signature(e, PLAN_ROOT)?
+    let line = signed.command(e)?
+    let bound = raw.review_connection_plan(e, signed, line)?
+    let original = raw.review_connection_plan(e, plain, plain.command(e)?)?
+    assert (try original.with_owner_signature(e, PLAN_ROOT)) is .Err(.InvalidRequest)
+    assert (try raw.review_connection_plan(e, plain, line)) is .Err(.InvalidRequest)
+    for wrong in [plain.command(e)?, line.replace("short", "other"), line.replace("7 ", "9 "),
+        line.replace("resolve=allGroups", "resolve=never"), line.replace("demo-binding", "changed"),
+        line.replace("demo-signature", "different"), "$line "] {
+        assert (try raw.review_connection_plan(e, signed, wrong)) is .Err(.InvalidRequest)
+    }
+    let .Observed(plan) = e.decode_connection_plan(bound, receipt)? else { fail LocalError.InvalidItem }
+    assert plan.owner_report == .Some(.ReportedVerified)
+    assert (try e.prepare_link_chat(bound, receipt, .None)) is .Err(.Unsupported)
+    assert e.decode_connection_plan(bound, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.state == before
+    e.end_receive(r)?
+    let fresh = e.begin_receive(s)?
+    assert (try bound.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.decode_connection_plan(bound, receipt)) is .Err(.InvalidReceiver)
+    assert (try e.decode_connection_plan(bound, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+    assert (try e.local_commands(fresh)?.review_connection_plan(e, bound, line)) is .Err(.InvalidReceiver)
+    assert e.decode_connection_plan(signed, receipt)? is .Observed(_)
+    e.end_receive(fresh)?
+}
+
+test "a reviewed name plan still requires the exact supplied domain and original receiver" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_name_plan(s, "Shop.INVALID", .AllGroups)?
+    let line = typed.command(e)?
+    let checked = raw.review_name_plan(e, typed, line)?
+    let frame = named_plan(named_contact("shop.invalid"), SHOP_NAME, CHANNEL_NAME).replace(LINK_USER, profile_user(SIMPLE_PROFILE))
+    let .Reported { name, .. } = e.decode_name_plan(checked, frame)? else { fail LocalError.InvalidItem }
+    assert name.domain == "shop.invalid" && name.kind == .Contact
+    assert (try raw.review_name_plan(e, typed, line.replace("Shop.INVALID", "shop.invalid"))) is .Err(.InvalidRequest)
+    assert (try e.decode_name_plan(checked, frame.replace("shop.invalid", "other.invalid"))) is .Err(_)
+    assert (try checked.with_owner_signature(e, PLAN_ROOT)) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+    assert (try checked.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.decode_name_plan(checked, frame)) is .Err(.InvalidReceiver)
+    assert (try e.decode_name_plan(checked, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+}
+
+test "raw contact preparation carries its receiver into complete reads and the welcome observation" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let plan = e.prepare_connection_plan(s, "short", .Unknown)?
+    let reviewed = raw.review_connection_plan(e, plan, plan.command(e)?)?
+    let full = complete_link_user(welcome_plan(WELCOME_TEXT, "CON"))
+    let typed = e.prepare_link_chat(plan, full, .None, .None, true)?
+    let derived = e.prepare_link_chat(reviewed, full, .None, .None, true)?
+    let line = typed.command(e)?
+    let a = raw.review_link_preparation(e, typed, line)?
+    let b = raw.review_link_preparation(e, derived, line)?
+    let page = prepared_direct_frame("CON", true)?
+    let limits = AttachmentLimits { max_bytes: 0 }
+    for wrong in [line.replace("contact 7", "contact 8"), line.replace("short", "alternate"),
+        line.replace("demo", "another"), line.replace("test", "other"), "$line "] {
+        assert wrong != line && (try raw.review_link_preparation(e, typed, wrong)) is .Err(.InvalidRequest)
+    }
+    let before = e.state.clone()
+    for input in [a, b, derived] {
+        assert input.command(e)? == line
+        assert e.decode_prepared_chat(input, page)? is .Success(_)
+        assert (try e.decode_prepared_chat(input, page.replace("profileId\":37", "profileId\":38"))) is .Err(_)
+        assert input.welcome_preview(e)? is .None && input.welcome_card(e, limits)? is .None
+        let copy = e.clone()
+        copy.end_receive(r)?
+        let fresh = copy.begin_receive(s)?
+        assert (try input.command(copy)) is .Err(.InvalidReceiver)
+        assert (try input.welcome_preview(copy)) is .Err(.InvalidReceiver)
+        assert (try input.welcome_card(copy, limits)) is .Err(.InvalidReceiver)
+        assert (try copy.decode_prepared_chat_details(input, page)) is .Err(.InvalidReceiver)
+        assert (try copy.decode_prepared_chat(input, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+        assert (try copy.local_commands(fresh)?.review_link_preparation(copy, input, line)) is .Err(.InvalidReceiver)
+        copy.end_receive(fresh)?
+    }
+    assert e.state == before
+    e.end_receive(r)?
+    assert (try e.prepare_link_chat(reviewed, full, .None, .None, true)) is .Err(.InvalidReceiver)
+    assert e.decode_prepared_chat(typed, page)? is .Success(_)
+}
+
+test "group preparation review compares all link operands and does not grant registration" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let plan = e.prepare_connection_plan(s, "short", .Never)?
+    let checked = raw.review_connection_plan(e, plan, "/_connect plan 7 short resolve=never")?
+    let details = ",\"groupSLinkInfo_\":{\"direct\":true,\"groupRelays\":[]},\"groupSLinkData_\":{\"groupProfile\":$LINK_PROFILE}"
+    let frame = plan_variant("groupLink", "ok", details)
+    let preparation = e.prepare_link_chat(checked, frame, .Some(true))?
+    let line = preparation.command(e)?
+    let pending = raw.review_link_preparation(e, preparation, line)?
+    for mismatch in [line.replace("group 7", "contact 7"), line.replace("short ", "short direct=off "),
+        line.replace("example", "other"), line.replace("demo", "another"), line.replace(": ", ":")] {
+        assert mismatch != line && (try raw.review_link_preparation(e, preparation, mismatch)) is .Err(.InvalidRequest)
+    }
+    let answer = prepared_page(true, false)
+    let .Success(page) = e.decode_prepared_chat(pending, answer)? else { fail LocalError.InvalidItem }
+    assert page.target == .Group(49)
+    assert (try e.prepare_metadata(LocalChat { session: s, target: page.target })) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    assert (try e.decode_prepared_chat(pending, answer)) is .Err(.InvalidReceiver)
+}

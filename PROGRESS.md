@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [comparing connection commands and link plans with independent connection choices](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [matching named group and member information requests to the saved roster](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -128,7 +128,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Execute the [25 scoped raw history cases](src/commands/raw_commands_tests.blood), item reads and markers locally.
 - [x] Bind supported [raw message and group requests](docs/independent.md#local-raw-operations) to the same review as typed requests.
 - [x] Read [network settings as scoped snapshots](src/commands/raw_commands_tests.blood) without mutating the host.
-- [ ] Reconcile remaining reachable [parser forms](docs/sdk-7.1.3/raw.md) with typed operations. The [branch map](docs/raw-coverage.md) accounts for all 405 alternatives. [Users](src/commands/raw_users_tests.blood), [profiles](src/commands/raw_implicit_profile_tests.blood), [lists](src/commands/raw_lists_tests.blood), [metadata](src/commands/raw_metadata_tests.blood), [files](src/commands/raw_files_tests.blood), [groups](src/commands/raw_group_receiver_tests.blood) and [private support](src/groups/support/support_receiver_tests.blood) have scoped comparisons. [Remaining aliases and arguments](docs/raw-coverage.md#what-still-needs-comparison) stay open.
+- [ ] Reconcile remaining reachable [parser forms](docs/sdk-7.1.3/raw.md) with typed operations. The [branch map](docs/raw-coverage.md) accounts for all 405 alternatives. [Users](src/commands/raw_users_tests.blood), [profiles](src/commands/raw_implicit_profile_tests.blood), [lists](src/commands/raw_lists_tests.blood), [metadata](src/commands/raw_metadata_tests.blood), [connections](src/commands/raw_connections_tests.blood), [files](src/commands/raw_files_tests.blood), [groups](src/commands/raw_group_receiver_tests.blood) and [private support](src/groups/support/support_receiver_tests.blood) have scoped comparisons. [Remaining aliases and arguments](docs/raw-coverage.md#what-still-needs-comparison) stay open.
 - [x] Validate [configuration changes and rollback](src/commands/network_changes_tests.blood) and [server discovery](src/commands/user_servers_tests.blood) with supplied results.
 - [x] Model [pairing, denial, timeout and revocation](src/client/remote_pairing_tests.blood) locally and [discard the review on shutdown](src/client/remote_pairing_store_tests.blood).
 - [ ] Verify remote sessions and revocation with official peers.

@@ -219,6 +219,12 @@ The [checks](../src/chats/preference_refresh_tests.blood) cover timing, full del
 
 The [pinned parser](sdk-7.1.3/raw.md#ambiguous-routes) can turn an omitted target into invitation creation. Empty and whitespace-bearing tokens fail, as do bare option tokens in a target. The [generated commands](sdk-7.1.3/syntax.md#differences-to-retain) omit the incognito flag on `Connect` and the notify flag on rejection. Requests for those guarantees fail explicitly.
 
+### Raw connection commands
+
+Choose a `ConnectionIntent` independently of the input to [`review_connection`](../src/commands/raw_connections.blood). Both `/connect` and `/c` alone mean an invitation. An invitation can request incognito with `i` or `incognito`. A target needs a separate token and the generated target command cannot request incognito. The [numeric forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6967-L6979) distinguish an invitation from a full link with an optional short link. The contact address form also checks the registered direct chat and its revision. An explicit `incognito=off` matches an approved default. Use the separate prepared connection review for an existing prepared contact or group.
+
+Call `review_connection_plan`, `review_name_plan` or `review_link_preparation` with the corresponding typed request. Approve the resolution mode, signature, link details and any first message before comparing the exact command. A reviewed plan cannot take a new signature. The [tests](../src/commands/raw_connections_tests.blood) replace the receiver between planning, reading a welcome and preparing a chat. The original receiver must still be current, including on error replies. No supplied result registers a chat.
+
 ### Connection plans
 
 Call [`prepare_connection_plan(session, target, mode)`](../src/connections/connection_plan.blood) on a running engine. The command uses `resolve=allGroups`, `resolve=never` or no suffix for `Unknown`. Use `decode_connection_plan` with its own supplied response. The requested token must match an echoed full or short link exactly. The decoder separates a nested plan error, a command error and an outer API error.

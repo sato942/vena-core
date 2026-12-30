@@ -104,12 +104,12 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6963–6964 | Gap | Interactive group quotes, including whitespace alternatives. |
 | 6965 | Review | [Contact list](../src/commands/raw_lists.blood) checks the numeric user. |
 | 6966 | Review | [Bare `/contacts`](independent.md#raw-contact-and-group-lists) supports both reduced and complete observations. |
-| 6967–6969 | Typed | [Link plan](../src/connections/connection_plan.blood) and [preparation](../src/connections/link_preparation.blood) require the reviewed link and session. |
+| 6967–6969 | Review | [Link and name plans and preparation](independent.md#raw-connection-commands) compare the exact typed command, including any signature and message. |
 | 6970–6971 | Gap | Changing the user on a prepared contact or group. |
 | 6972–6973 | Review | [Prepared connections](../src/connections/connection_message_tests.blood) compare destination, options and optional content with the reviewed request. |
-| 6974–6975 | Typed | [Invitation or full link](../src/connections/connections.blood) depends on the presence of the link argument. |
+| 6974–6975 | Review | [Numeric connection review](../src/commands/raw_connections.blood) requires a separate choice of invitation or full link and the approved incognito mode. |
 | 6976–6977 | Gap | Changing incognito or user on a pending connection. |
-| 6978–6979 | Typed | [Connection commands](../src/connections/connections.blood) can format a target. Bare invitation, shorthand and implicit options lack a general raw review. |
+| 6978–6979 | Review | [Invitation and target aliases](../src/commands/raw_connections_tests.blood) compare `/connect` and `/c`. Only an invitation accepts `i` or `incognito` here. |
 | 6980 | Held | Independent contact domain verification. |
 | 6981 | Review | [Group domain reports](../src/channels/channel_queries_tests.blood) validate supplied data. No domain lookup occurs. |
 
@@ -126,7 +126,7 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
 | 7012 | Gap | Marking a file for later receipt. It cannot authorize an immediate download. |
 | 7013–7014 | Review | [Cancellation](../src/commands/raw_files.blood) accepts `/fcancel` and `/fc`. [Status](../src/files/file_status_tests.blood) accepts `/fstatus` and `/fs` for an active XFTP job. |
-| 7015 | Typed | [Contact via address](../src/connections/connections.blood) requires both numeric user and contact. |
+| 7015 | Review | [Contact via address](../src/commands/raw_connections.blood) binds the account, contact revision and incognito choice. |
 | 7016 | Gap | Connecting to the default contact. |
 | 7017–7022 | Review | [Address commands](independent.md#implicit-profile-commands) cover create, delete and show, including `/ad`, `/da` and `/sa`. The extra link argument on numeric creation is unsupported. |
 | 7023–7024 | Gap | Short address and key rotation. |
@@ -151,6 +151,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare connection and link commands, including optional first messages and choices made before reading the input.
-2. Check supported group and member lookups and the remaining named command arguments.
+1. Compare numeric and named queries for one group or member with the saved roster and the supplied reply.
+2. Check optional name prefixes and the remaining named command arguments against the pinned grammar.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

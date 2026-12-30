@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,796 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,758 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,803 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,765 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -341,6 +341,8 @@ For [contact and group lists](independent.md#raw-contact-and-group-lists), use `
 Use [contact detail and metadata commands](independent.md#raw-metadata-commands) for a registered chat. `commands.review_contact_info(engine, chat, text)` returns a read. `review_contact_preferences`, `review_custom_data` and `review_custom_merge` take the approved values separately. Pair the initial custom data acknowledgement with a matching contact or group observation before trusting the result.
 
 Use `PreparedOptions.message` for plain text or `message_content` for a complete JSON message when calling `engine.prepare_connection(chat, options)`. Supply `preview_extension` only for an unfamiliar link preview. A group known to use relays cannot take a first message here. `commands.review_prepared_connection(engine, chat, options, text)` checks the exact command and requires the same receiver for the result.
+
+For an invitation, unprepared target, full link or contact address, pass a separate `ConnectionIntent` to `commands.review_connection(engine, session, intent, text)`. Use the returned review for `command(engine)` and `decode(engine, envelope)`. For [link planning and preparation](independent.md#raw-connection-commands), compare the command with the typed plan before decoding a result.
 
 Call `engine.decode_complete_connection_start(pending, envelope)` for the full [prepared start](independent.md#prepared-connections), including each relay member and its optional diagnostic. `decode_connection_start` accepts reduced fields. Rebuild the request after a profile, target, roster or owner change. Start results leave local history unchanged.
 

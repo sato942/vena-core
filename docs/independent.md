@@ -736,13 +736,21 @@ The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/976469
 
 `Inserted` saves the row and supplied versions together. The earliest observed body starts at revision one with a required stamp. `original_unseen` stays true through subsequent [ordered changes](#received-group-edits) and [delayed updates](#checking-delayed-group-edits). Only the current version has a mention map. An exact `Replay` preserves a later local read. A changed stamp or earlier body fails. See the [identity and history cases](../src/messages/edits/missing_group_edit_tests.blood) and [reopen and interruption cases](../src/messages/edits/missing_group_edit_store_tests.blood).
 
-This path accepts non-live ordinary group text, [rich links](#recovering-group-link-edits) and [attachment captions](#recovering-group-captions). It rejects deleted items, quotes, forwards, signed observations, public posts and private threads. [Timed edits](../src/messages/groups/received_timer_tests.blood) need matching lifetimes in both observations. Expiry retires the local ID and the received message’s author and shared identity. Local history maintenance cancels outstanding recovery in that chat. A fresh event and matching read after maintenance can insert a row again, subject to the saved item, message and file retirements. Neither supplied record proves delivery or the original wording.
+This path accepts non-live ordinary group text, [rich links](#recovering-group-link-edits) and [attachment captions](#recovering-group-captions). For an active edited item, use the recovery path for [text](#recovering-live-group-text), [links](#recovering-live-group-previews) or [captions](#recovering-live-group-captions). Vena rejects deleted items, quotes, forwards, signed observations, public posts and private threads. [Timed edits](../src/messages/groups/received_timer_tests.blood) need matching lifetimes in both observations. Expiry retires the local ID and the received message’s author and shared identity. Local history maintenance cancels outstanding recovery in that chat. A fresh event and matching read after maintenance can insert a row again, subject to the saved item, message and file retirements. Neither supplied record proves delivery or the original wording.
 
 ### Recovering live group text
 
 A [recreated live item](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2329-L2341) has both `itemLive` and `itemEdited` set. Use [`prepare_missing_live_group_text(chat, id, event)`](../src/messages/edits/missing_group_edit.blood) on the engine. The raw form takes `engine, chat, event, text` on the current receiver's commands. Pair the result with `record_missing_group_edit(pending, reply)`. Both observations must show the active edited text and agree on the original sender, mentions, shared ID and read state.
 
 The first supplied stamp stays at revision one. Later [live changes](#receiving-live-group-text) keep `itemEdited` true through finalization. [Recovery tests](../src/messages/groups/missing_live_group_tests.blood) check stale reads, later versions, current mentions, a running timer after reopen, replay under a different item number and ten simulated interruptions. A late copy of the missing original cannot replace the recovered item.
+
+### Recovering live group captions
+
+An [update without an original](#group-edits-without-a-local-original) can include a media caption without an invitation. Use [`prepare_missing_live_group_caption(chat, id, event, limits)`](../src/messages/edits/missing_group_edit.blood). The raw form takes `engine, chat, event, text, limits`. Supply an optional bound for the preview. Call `record_missing_group_edit` with a separate item result.
+
+Require both live and edited flags, the same sender, references, media kind, preview, duration, read state and timer. Neither observation can contain a file. The recovered item has no destination or transfer and cannot authorize a download. Its earliest supplied stamp stays at revision one. Finishing the caption keeps the edited flag. A local read starts any timer.
+
+[Tests](../src/messages/edits/missing_live_group_caption_tests.blood) cover all four media kinds, substitution, delayed versions, empty captions, restart and rejection of a retired message under another item number. [Ten interrupted writes](../src/messages/groups/missing_live_group_tests.blood) check the recovered video and history together.
 
 ### Recovering live group previews
 

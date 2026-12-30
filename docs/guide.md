@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,611 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,573 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,615 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,577 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -370,7 +370,7 @@ For [live group text](independent.md#sending-live-group-text), start with `prepa
 
 For [live group captions](independent.md#sending-live-group-captions), call `prepare_live_attachment` with one approved file and no quote. Use `prepare_live_group_caption` while composing and `prepare_group_caption` to finish. Supply the original media, current mentions and a trusted clock on every edit.
 
-For [received live captions](independent.md#receiving-live-group-captions), call `record_group_messages` with one offer or `record_file_offer` at index zero. The offer stays pending until you make a separate receipt decision. Use `record_group_edit` for an ordered change and `prepare_group_edit_check` for a delayed one.
+For [received live captions](independent.md#receiving-live-group-captions), call `record_group_messages` with one offer or `record_file_offer` at index zero. The offer stays pending until you make a separate receipt decision. Use `record_group_edit` for an ordered change and `prepare_group_edit_check` for a delayed one. If the original is missing, use [`prepare_missing_live_group_caption`](independent.md#recovering-live-group-captions) followed by a separate item read. The recovered caption has no transfer.
 
 Private support uses its own scope and permissions. [Restricted links](independent.md#restricted-group-links) are checked against the sending role, message text, supplied formatting and hyperlink destinations. [Web links in public posts and forwards](independent.md#web-links-in-forwards-and-public-posts) may require the original formatted segments in addition to the link flag. [Received edits](independent.md#web-links-in-received-edits) preserve the original link flag. Supply the formatting for each replacement and newly observed version.
 

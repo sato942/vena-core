@@ -1,0 +1,188 @@
+namespace vena_core
+
+priv fn unseen_group_draft(info: str, kind: MsgContentTag, caption: str, active: bool = true) -> str {
+    live_entry(unseen_caption(info, kind, caption), active)
+}
+
+test "missing live group captions recover all four media kinds without creating file jobs" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let entry = unseen_group_draft(info, kind, "caption")
+        let event = e.decode_event(r, group_change(entry))?
+        let read = e.prepare_missing_live_group_caption(chat, id, event)?
+        let command = read.command(e)?
+        assert command == "/_get item info #42 $id"
+        let raw = e.local_commands(r)?.prepare_missing_live_group_caption(e, chat, event, command, .Some(FILE_LIMIT))?
+        let display = if kind == .Voice { "voice message (01:05); caption" } else { "caption" }
+        let reply = recreated_detail(entry, display)
+        assert (try e.prepare_missing_live_group_text(chat, id, event)) is .Err(.Unsupported)
+        assert (try e.prepare_missing_live_group_link(chat, id, event)) is .Err(.Unsupported)
+        assert (try e.prepare_missing_group_edit(chat, id, event)) is .Err(_)
+        let .Success(.Inserted(row)) = e.record_missing_group_edit(raw, reply)? else { fail LocalError.InvalidItem }
+        assert row.original_unseen && row.is_live() && row.item_edited() && row.edit_revision == 1
+        let .Some(media) = row.caption_media else { fail LocalError.InvalidItem }
+        assert media.kind == kind && row.text == display && !requires_file_job(row)
+        let first = e.text_versions(chat, id)?[0]
+        assert first.revision == 1 && first.stamp is .Some(VersionStamp { version_id: 16, .. })
+        assert (try check_receipt(e, r, chat, id, .Approve)) is .Err(_)
+        assert (try e.group_forward_access(chat, chat, 1, true, [id], support_batch(entry))) is .Err(_)
+        assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+        let next = e.decode_event(r, group_change(unseen_group_draft(info, kind, "")))?
+        let .Updated(blank) = e.record_group_edit(chat, id, next)? else { fail LocalError.InvalidItem }
+        assert blank.edit_revision == 2 && blank.item_edited() && blank.is_live()
+        let finish = e.decode_event(r, group_change(unseen_group_draft(info, kind, "", false)))?
+        let .Updated(done) = e.record_group_edit(chat, id, finish)? else { fail LocalError.InvalidItem }
+        assert done.live_text == .Some(.Finalized(2)) && done.item_edited() && done.caption_media == row.caption_media
+        assert e.record_group_edit(chat, id, finish)? is .Replay(_)
+        let edit = e.decode_event(r, group_change(unseen_group_draft(info, kind, "next", false)))?
+        assert e.record_group_edit(chat, id, edit)? is .Updated(_)
+        let history = e.text_versions(chat, id)?
+        assert history.len() == 3 && history[2] == first && history[1].text == blank.text
+        assert (try read.command(e)) is .Err(.AlreadyExists)
+    }
+    assert e.file_jobs(chat)?.is_empty() && !std.json.encode(e.state).contains(PREVIEW)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing live group captions require exact media references and paired evidence without an offer" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let entry = live_entry(caption_without_file(mention_offer(info, .Video), 13), true)
+    let event = e.decode_event(r, group_change(entry))?
+    let raw = e.local_commands(r)?
+    let line = "/_get item info #42 13"
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try raw.prepare_missing_live_group_caption(e, chat, event, line, .Some(small))) is .Err(.LimitExceeded)
+    assert (try raw.prepare_missing_live_group_caption(e, chat, event, "$line ")) is .Err(_)
+    let check = raw.prepare_missing_live_group_caption(e, chat, event, line)?
+    let reply = recreated_detail(entry, "@Old")
+    let before = e.state.clone()
+    let attached = live_entry(edited_note(mention_offer(info, .Video)), true)
+    for bad in [attached.clone(), entry.replace("itemLive\":true", "itemLive\":false"),
+        entry.replace("itemEdited\":true", "itemEdited\":false"), entry.replace("demo-token-17", "other"),
+        entry.replace("itemSharedMsgId", "absent")] {
+        let invalid = e.decode_event(r, group_change(bad))?
+        assert bad != entry && (try e.prepare_missing_live_group_caption(chat, 13, invalid, .Some(FILE_LIMIT))) is .Err(_)
+    }
+    for bad in [reply.replace(entry, attached), reply.replace("demo-token-17", "other"), reply.replace("file-13", "other"),
+        reply.replace("duration\":20", "duration\":19"), reply.replace(PREVIEW, "data:image/jpeg;base64,/9j/"),
+        reply.replace("itemLive\":true", "itemLive\":false"), reply.replace("itemEdited\":true", "itemEdited\":false"),
+        reply.replace(mention_key("Old", 18, "New"), mention_key("Old", 19, "New")),
+        reply.replace("fileXftpServers\":[]", "fileXftpServers\":[\"unexpected\"]")] {
+        assert bad != reply && (try e.record_missing_group_edit(check, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("Other"))?
+    assert (try e.record_missing_group_edit(check, reply)) is .Err(.StaleSession)
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("New"))?
+    let fresh = e.decode_event(r, group_change(entry))?
+    let current = e.prepare_missing_live_group_caption(chat, 13, fresh)?
+    assert e.record_missing_group_edit(current, reply)? is .Success(.Inserted(_))
+    let wrong = e.decode_event(r, group_change(attached))?
+    assert (try e.record_group_edit(chat, 13, wrong)) is .Err(_)
+    assert e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn unseen_caption_sequence(info: str, active: bool) -> str {
+    let first = note_version(10, "caption", "2026-01-01T00:00:00Z")
+    let middle = note_media_version(12, .Video, "", "2026-01-01T00:00:02Z")
+    let head = note_version(14, "third", "2026-01-01T00:00:01Z")
+    profile_observation(info_response(unseen_group_draft(info, .Video, "third", active), "$head,$middle,$first"))
+}
+
+test "missing live group captions retain a delayed empty version and its media across finalization" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let head = unseen_group_draft(info, .Video, "third")
+    let event = e.decode_event(r, group_change(head))?
+    let read = e.prepare_missing_live_group_caption(chat, 13, event)?
+    let reply = unseen_caption_sequence(info, true)
+    let middle = note_media_version(12, .Video, "", "2026-01-01T00:00:02Z")
+    let before = e.state.clone()
+    for bad in [reply.replace("VersionId\":10", "VersionId\":12"), reply.replace("VersionId\":14", "VersionId\":11"),
+        reply.replace(middle, middle.replace("duration\":20", "duration\":21")),
+        reply.replace(middle, middle.replace(PREVIEW, "data:image/jpg;base64,/9j/")),
+        reply.replace("itemVersionTs\":\"2026-01-01T00:00:00Z", "itemVersionTs\":\"2026-01-01T00:00:01Z")] {
+        assert bad != reply && (try e.record_missing_group_edit(read, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    let versions = e.text_versions(chat, 13)?
+    assert versions.len() == 3 && versions[1].text.is_empty() && versions[2].revision == 1
+    let late = e.decode_event(r, group_change(unseen_group_draft(info, .Video, "")))?
+    assert (try e.record_group_edit(chat, 13, late)) is .Err(.PendingWork)
+    let review = e.prepare_group_edit_check(chat, 13, late)?
+    assert e.record_group_edit_check(review, reply)? is .Success(.Superseded(_))
+    let finish = e.decode_event(r, group_change(unseen_group_draft(info, .Video, "third", false)))?
+    let check = e.prepare_group_edit_check(chat, 13, finish)?
+    let detail = unseen_caption_sequence(info, false)
+    let .Success(.Updated(row)) = e.record_group_edit_check(check, detail)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(3)) && row.item_edited() && row.original_unseen
+    assert versions == e.text_versions(chat, 13)? && e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "missing live group captions survive reopen without a transfer and retire at first read expiry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missing-live-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let entry = incoming_group_timer(unseen_group_draft(info, .Voice, ""))
+        let frame = group_change(entry)
+        let reply = recreated_detail(entry, "voice message (01:05)")
+        let first = LocalStore.open(dir, 909, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            let read = first.engine.prepare_missing_live_group_caption(chat, 14, event)?
+            assert first.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+            assert first.transaction { mut e => try e.mark_read_at(chat, [14], LIVE_NOW) }? == 1
+            first.end_receive(r)?
+            read
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 909, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let _ = second.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try second.record_missing_group_edit(old, reply)) is .Err(.InvalidReceiver)
+            let event = second.engine.decode_event(r, frame)?
+            let review = second.engine.prepare_missing_live_group_caption(chat, 14, event)?
+            assert second.record_missing_group_edit(review, reply)? is .Success(.Replay(_))
+            let final = group_change(already_read_timer(unseen_group_draft(info, .Voice, "end", false)))
+            let finish = second.engine.decode_event(r, final)?
+            let .Updated(row) = second.record_group_edit(chat, 14, finish)? else { fail LocalError.InvalidItem }
+            assert row.viewed && !row.unread && row.live_text == .Some(.Finalized(2)) && row.item_edited()
+            assert second.engine.next_group_expiry(chat)? == .Some(GROUP_DUE)
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 909, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        let _ = last.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+        assert last.engine.file_jobs(chat)?.is_empty()
+        let history = last.engine.text_versions(chat, 14)?
+        assert history.len() == 2 && history[1].text == "voice message (01:05)" && history[0].text == "voice message (01:05); end"
+        assert last.expire_group(chat, GROUP_DUE)? == [14]
+        let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+        let again = last.engine.decode_event(r, frame.replace("itemId\":14", "itemId\":19"))?
+        assert (try last.engine.prepare_missing_live_group_caption(chat, 19, again)) is .Err(.AlreadyExists)
+        last.end_receive(r)?
+    }
+}

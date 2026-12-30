@@ -1,0 +1,119 @@
+namespace vena_core
+
+priv fn share_store_batch(e: LocalEngine, r: Receiver, a: AttachmentAccess, partial: bool)
+    -> (PendingMessages, str) fails { LocalError } {
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let pending = e.prepare_messages(a, share_inputs(share), FILE_LIMIT, .None, .Some(LIVE_NOW))?
+    (pending, mixed_share_result(share.content(e, a.chat)?, partial))
+}
+
+test "mixed direct shares reopen with the correct quote and job and reject stale and conflicting replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let now: Option<i64> = .Some(LIVE_NOW)
+        for partial in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-mixed-share-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let first = LocalStore.open(dir, 745, key, .Create)?
+            let (old, frame, rows) = {
+                errdefer LocalStore.release(move first)
+                let chat = first.transaction { mut e => try reply_setup(mut e) }?
+                let a = file_access(chat)
+                let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                let (p, response) = share_store_batch(first.engine, r, a, partial)?
+                let before = std.sys.Fs.read(path)?
+                assert (try first.apply_messages(a, p, response.replace("demo-binding", "changed"), now)) is .Err(_)
+                if partial {
+                    assert first.apply_messages(a, p, response, now)? == .Incomplete { requested: 4, returned: 3 }
+                    assert before == std.sys.Fs.read(path)?
+                    let .Applied { batch, missing_indexes, .. } = first.reconcile_messages(r, a, p, response, STORE_EVENT, now)?
+                        else { fail LocalError.InvalidItem }
+                    assert batch.item_ids == [12, 10, 8] && missing_indexes == [0]
+                } else {
+                    assert before == std.sys.Fs.read(path)?
+                    assert first.apply_messages(a, p, response, now)? is .Accepted(_)
+                }
+                let progress = send_progress(9, 33)
+                assert (try first.transaction { mut e => try e.observe_file(r, chat, 8, .Event, progress) }) is .Err(.InvalidItem)
+                assert first.transaction { mut e => try e.observe_file(r, chat, 8, .Event, missing_card(progress)) }?
+                first.end_receive(r)?
+                (p, response, first.engine.history(read_page(chat, .Last(5)))?.items)
+            }
+            close_clean(move first)?
+            let next = LocalStore.open(dir, 745, key, .Existing)?
+            {
+                errdefer LocalStore.release(move next)
+                let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                let a = file_access(chat)
+                let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+                let (p, response) = share_store_batch(next.engine, r, a, partial)?
+                let prior = std.sys.Fs.read(path)?
+                assert response == frame && (try next.apply_messages(a, old, frame, now)) is .Err(.StaleSession)
+                if partial { assert next.reconcile_messages(r, a, p, frame, STORE_EVENT, now)? is .Replay { .. } }
+                else { assert next.apply_messages(a, p, frame, now)? is .Replay(_) }
+                assert (try next.apply_messages(a, p, frame.replace("demo-signature", "other"), now)) is .Err(_)
+                assert next.engine.history(read_page(chat, .Last(5)))?.items == rows && next.engine.resolve_direct_quote(chat, 12)? == .Some(7)
+                assert next.engine.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 9, total: 33 })
+                assert std.sys.Fs.read(path)? == prior
+                next.end_receive(r)?
+            }
+            close_clean(move next)?
+        }
+    }
+}
+
+test "mixed direct shares publish every accepted row and file job together through twenty interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let now: Option<i64> = .Some(LIVE_NOW)
+        for partial in [false, true] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 746, key, .Create)?
+                    let (prior, next) = {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try reply_setup(mut e) }?
+                        let a = file_access(chat)
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let (p, response) = share_store_batch(store.engine, r, a, partial)?
+                        let old = store.engine.state.clone()
+                        let expected = store.engine.clone()
+                        if partial { assert expected.reconcile_messages(r, a, p, response, STORE_EVENT, now)? is .Applied { .. } }
+                        else { assert expected.apply_messages(a, p, response, now)? is .Accepted(_) }
+                        assert expected.resolve_direct_quote(chat, 12)? == .Some(7) && expected.file_jobs(chat)?.len() == 1
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let fault = if partial {
+                            let .Err(error) = try store.reconcile_messages(r, a, p, response, STORE_EVENT, now)
+                                else { fail LocalError.InvalidStore }
+                            error
+                        } else {
+                            let .Err(error) = try store.apply_messages(a, p, response, now) else { fail LocalError.InvalidStore }
+                            error
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        if fault == LocalError.CommitUncertain {
+                            uncertain += 1
+                            assert (try store.apply_messages(a, p, response, now)) is .Err(.CommitUncertain)
+                        } else { assert fault == LocalError.StoreFailure }
+                        (old.chats.clone(), expected.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 746, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == next { committed += 1 }
+                    else { assert opened.engine.state.chats == prior }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

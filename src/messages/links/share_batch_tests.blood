@@ -1,0 +1,166 @@
+namespace vena_core
+
+priv fn mixed_share(share: PreparedChatShare, quote: Option<i64> = .None) -> MessageInput {
+    .Share { share: share.clone(), quoted_item_id: quote }
+}
+
+priv fn share_inputs(share: PreparedChatShare) -> Vec<MessageInput> {
+    [mixed_text("start"), mixed_share(share, .Some(7)), .Link(sample_direct_link()), .Attachment(media_input(.File))]
+}
+
+priv fn mixed_share_result(body: str, partial: bool = false) -> str {
+    let start = if partial { "" } else { "${timed_entry(text_entry(11, "start"))}," }
+    let card = share_reply_entry(12, "sample-short", body, SOURCE_QUOTE)
+    let link = timed_sent_link(10)
+    let file = timed_entry(media_entry(8, 91, "sndStored"))
+    missing_card(item_batch("$start$card,$link,$file"))
+}
+
+test "mixed direct shares require separate raw approvals and install ordered cards, previews and files together" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let inputs = share_inputs(share)
+    let now: Option<i64> = .Some(LIVE_NOW)
+    let body = share.content(e, chat)?
+    let before = e.state.clone()
+    assert (try e.prepare_messages(a, inputs, FILE_LIMIT, .None)) is .Err(.InvalidRequest)
+    let request = e.prepare_messages(a, inputs, FILE_LIMIT, .None, now)?
+    let line = request.command(e, a, now)?
+    assert line.starts_with("/_send @42 json [") && line.contains("\"msgContent\": $body, \"mentions\": {}, \"quotedItemId\": 7")
+    assert (try request.command(e, a)) is .Err(.InvalidRequest)
+    assert (try raw.prepare_messages(e, a, line, [media_input(.File)], FILE_LIMIT)) is .Err(.Unsupported)
+    let checked = raw.review_share_batch(e, a, inputs, FILE_LIMIT, .None, line, now)?
+    for bad in [line.replace(" json ", " live=on json "), line.replace("demo-binding", "other"),
+        line.replace("demo.bin", "other.bin"), line.replace("Id\": 7", "Id\": 8"), line.replace("@42", "@43")] {
+        assert bad != line && (try raw.review_share_batch(e, a, inputs, FILE_LIMIT, .None, bad, now)) is .Err(.InvalidRequest)
+    }
+    let frame = mixed_share_result(body)
+    assert (try e.apply_messages(a, request, frame)) is .Err(.InvalidRequest)
+    assert e.apply_messages(a, checked, MUTATION_API_ERROR, now)? is .ApiError(.Agent)
+    for bad in [frame.replace("demo-signature", "other"), frame.replace("sample-short", "different"),
+        frame.replace("always", "no"), frame.replace("source", "another"), frame.replace("share-12", "original"),
+        frame.replace("ttl\":30", "ttl\":31"), frame.replace("demo.bin", "other.bin"), frame.replace("Title", "other"),
+        frame.replace("profileId\":5", "profileId\":6"), frame.replace(profile_user(SIMPLE_PROFILE), r#"{"userId":7,"activeUser":true}"#)] {
+        assert frame != bad && (try e.apply_messages(a, checked, bad, now)) is .Err(_)
+    }
+    assert e.state == before
+    let batch = SentBatch { item_ids: [11, 12, 10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.apply_messages(a, checked, frame, now)? == .Accepted(batch.clone())
+    assert e.apply_messages(a, request, frame, now)? == .Replay(batch)
+    assert e.resolve_direct_quote(chat, 12)? == .Some(7) && e.item(chat, 12)?.chat_link is .Some(_)
+    assert e.item(chat, 10)?.link_preview is .Some(_) && e.file_jobs(chat)?.len() == 1
+    assert !std.json.encode(e.state).contains("demo-signature")
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "mixed direct shares distinguish signatures and quote positions in partial results and reject ambiguous repeats" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let one = reviewed_share(e, r, .MyAddress, address_reply())?
+    let two = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let first = timed_entry(sent_share_entry(11, "sample-short", one.content(e, chat)?))
+    let last = timed_entry(sent_share_entry(12, "sample-short", two.content(e, chat)?))
+    let short = missing_card(item_batch(last))
+    let request = e.prepare_messages(a, [mixed_share(one), mixed_share(two)], FILE_LIMIT, .None)?
+    let twice = e.prepare_messages(a, [mixed_share(two), mixed_share(two)], FILE_LIMIT, .None)?
+    let prior = e.state.clone()
+    assert e.apply_messages(a, request, short)? == .Incomplete { requested: 2, returned: 1 }
+    assert (try e.apply_messages(a, request, missing_card(item_batch("$last,$first")))) is .Err(.InvalidItem)
+    assert (try e.apply_messages(a, request, missing_card(item_batch("$first,$last")).replace("share-11", "share-12"))) is .Err(_)
+    assert e.reconcile_messages(r, a, twice, short, STORE_EVENT)? is .Ambiguous { .. }
+    assert e.state == prior
+    let .Applied { batch, missing_indexes, .. } = e.reconcile_messages(r, a, request, short, STORE_EVENT)?
+        else { fail LocalError.InvalidItem }
+    assert batch.item_ids == [12] && missing_indexes == [0]
+    let access = ReactionAccess { chat, enabled: true }
+    let change = e.prepare_reaction_at(access, 12, .Heart, true, 0)?
+    let reply = missing_card(reaction_response(last, "❤", true, reaction_count("❤", true, 1)))
+    assert e.apply_reaction(access, change, reply)? is .Applied { .. }
+    let reacted = e.state.clone()
+    let now: Option<i64> = .Some(LIVE_NOW)
+    let pair = e.prepare_messages(a, [mixed_share(two, .Some(7)), mixed_share(two)], FILE_LIMIT, .None, now)?
+    assert (try e.reconcile_messages(r, a, pair, short, STORE_EVENT)) is .Err(.InvalidRequest)
+    let .Replay { missing_indexes: missing, .. } = e.reconcile_messages(r, a, pair, short, STORE_EVENT, now)?
+        else { fail LocalError.InvalidItem }
+    assert missing == [0] && e.state == reacted
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "mixed direct shares check both card sources and apply one explicit timer across all successes" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let one = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let two = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let inputs: Vec<MessageInput> = [mixed_share(one), mixed_text("next"), mixed_share(two)]
+    assert (try e.prepare_messages(file_access(room), inputs, FILE_LIMIT, .None)) is .Err(.Unsupported)
+    let request = e.prepare_messages(a, inputs, FILE_LIMIT, .Some(12))?
+    let line = request.command(e, a)?
+    assert line.starts_with("/_send @42 ttl=12 json [")
+    let revised = e.clone()
+    let inspect = revised.prepare_group_link(room, .Inspect)?
+    let _ = revised.apply_group_link(inspect, link_frame(info, owner_link(), false))?
+    assert (try request.command(revised, a)) is .Err(.StaleSession)
+    assert (try revised.apply_messages(a, request, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    let rotated = e.clone()
+    let read = rotated.prepare_profile(chat.session, .ShowAddress)?
+    let link = address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS).replace("sample-short", "rotated")
+    let _ = rotated.apply_profile(read, link)?
+    assert (try request.command(rotated, a)) is .Err(.StaleSession)
+    assert (try rotated.apply_messages(a, request, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    let first = timed_entry(sent_share_entry(11, "sample-short", one.content(e, chat)?))
+    let next = timed_entry(text_entry(10, "next"))
+    let last = timed_entry(sent_share_entry(12, "demo-channel-link", two.content(e, chat)?))
+    let frame = missing_card(item_batch("$first,$next,$last").replace("ttl\":30", "ttl\":12").replace("00:00:30Z", "00:00:12Z"))
+    let before = e.state.clone()
+    for bad in [frame.replace("demo-creator", "different"), frame.replace("itemTimed\":{\"ttl\":12", "itemTimed\":{\"ttl\":30")] {
+        assert frame != bad && (try e.apply_messages(a, request, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.apply_messages(a, request, frame)? is .Accepted(_)
+    for id in [10i64, 11, 12] { assert e.item(chat, id)?.timer is .Some(t) && t.ttl_seconds == 12 }
+    e.end_receive(r)?
+    let later = e.begin_receive(chat.session)?
+    assert (try request.command(e, a)) is .Err(.InvalidReceiver)
+    assert (try e.apply_messages(a, request, frame)) is .Err(.InvalidReceiver)
+    e.end_receive(later)?
+    validate_state(e.state)?
+}
+
+test "mixed direct shares recheck quotes on neighboring messages through read, expiry and deletion" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let source = received_source()
+    source.timer = .Some(DirectTimer { ttl_seconds: 30 })
+    let _ = e.append(chat, source)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let share = reviewed_share(e, r, .MyAddress, address_reply())?
+    let quote = DirectText { text: "reply", quoted_item_id: .Some(7) }
+    let now: Option<i64> = .Some(LIVE_NOW)
+    assert (try e.prepare_messages(a, [.Text(quote.clone()), mixed_share(share, .Some(7))], FILE_LIMIT, .None, now)) is .Err(.InvalidRequest)
+    let pending = e.prepare_messages(a, [.Text(quote), mixed_share(share)], FILE_LIMIT, .None, now)?
+    let short = share_receipt(12, "sample-short", share.content(e, chat)?)
+    assert e.mark_read_at(chat, [7], LIVE_NOW)? == 1
+    let at = LIVE_NOW + 30000000
+    assert e.apply_messages(a, pending, short, .Some(at - 1))? is .Incomplete { .. }
+    assert (try pending.command(e, a, .Some(at))) is .Err(.Unauthorized)
+    assert (try e.reconcile_messages(r, a, pending, short, STORE_EVENT, .Some(at))) is .Err(.Unauthorized)
+    assert e.expire_direct(chat, at)? == [7]
+    assert (try e.apply_messages(a, pending, short, now)) is .Err(.UnknownItem)
+    assert (try e.item(chat, 12)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Direct card sends and replies accept an optional TTL.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [mixed direct batches with cards](#next-independent-task). Stage 4 live integration remains on hold.
+**Mixed direct batches accept reviewed cards.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task covers [unfamiliar preview content](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 383 sibling test files. Timer overrides follow direct card replies in `84d7b8f`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 385 sibling test files. Mixed card batches follow the timer work in `85ec5e3`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,291 | 1,291 |
-| Isolated SDK without relay code and sender or recipient state | 1,253 | 1,253 |
+| Full offline SDK including relay files | 1,297 | 1,297 |
+| Isolated SDK without relay code and sender or recipient state | 1,259 | 1,259 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Mixed card batches](docs/independent.md#mixed-direct-batches-with-cards) check each reviewed source, one optional quote and the entire response order. [Partial results](src/messages/links/share_batch_tests.blood) need a unique match. [Store tests](src/messages/links/share_batch_store_tests.blood) cover replay after progress and 20 simulated interruptions.
 - [Direct card timers](docs/independent.md#direct-card-timers) require known contact timing and explicit approval. [Tests](src/messages/links/share_timer_tests.blood) cover live finalization, separate source and reply clocks, stale approvals and restart.
 - [Direct card replies](docs/independent.md#direct-card-replies) require a current clock, the reviewed share and a rendered quote. An edited reply resolves its quote using the original reply type. [Restart checks](src/messages/links/share_reply_store_tests.blood) cover replay, source removal and twenty interrupted writes.
 - [Incoming forwarded cards](docs/independent.md#incoming-forwarded-cards) retain group reports across direct copies. Only an unknown origin becomes a reference to the immediate contact when forwarded again. [Storage tests](src/messages/forwarding/received_card_forward_store_tests.blood) cover changed reports and ten publication cuts.
@@ -68,13 +69,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Send prepared cards in mixed direct batches.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Send direct links with unfamiliar preview content.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [batch composition](src/messages/message_batch.blood), [share checks](src/messages/links/share_send.blood), [results](src/messages/message_results.blood) and [partial reconciliation](src/files/attachment_partial.blood).
+Start with [outgoing links](src/messages/links/outgoing_link.blood), [received preview identity](src/messages/links/received_link.blood), [raw composition](src/commands/raw_messages.blood) and [batch results](src/messages/message_results.blood).
 
-1. Mix reviewed cards with text, links and approved attachments in one direct chat. Recheck the sources, timer, receiver, destination and any single quote. Exclude live multi-sends.
-2. Compare full card content and attribution, including signatures and identical displays. Require separate approvals for typed and raw commands.
-3. Check ordered partial results, ambiguity, replay, stale requests, restart and interruption. Publish accepted rows and file jobs together.
+1. Accept an explicitly supplied preview object on an ordinary or live direct send. Keep a history fingerprint insufficient for composing a message.
+2. Preserve unknown fields, array order and exact number tokens in the canonical command. Check the typed and raw forms, preview limits, duplicates, and known variants.
+3. Match returned content before saving complete or partial batches. Check replay, restart and interrupted publication without storing the original object.
 
 ## Keep Stage 4 separate
 

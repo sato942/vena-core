@@ -1,0 +1,74 @@
+namespace vena_core
+
+priv struct ReviewedCard {
+    request: PendingChatShare
+    observed: ReceivedChatLink
+    body: std.json.Value
+    quoted_item_id: Option<i64>
+}
+
+priv fn put_share_body(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat, fields: str,
+    quoted: Option<i64>) fails { LocalError } {
+    if !builder.reviewed.is_empty() { builder.out.push_str(", ") }
+    builder.out.push_str(r#"{"msgContent": "#)
+    builder.out.push_str(fields)
+    builder.out.push_str(r#", "mentions": {}"#)
+    finish_message(mut builder, engine, chat, .Chat, quoted)?
+}
+
+priv fn add_message_share(mut builder: MessageBuilder, engine: LocalEngine, chat: LocalChat, share: PreparedChatShare,
+    quoted: Option<i64>, limits: AttachmentLimits) fails { LocalError } {
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let fields = share.content(engine, chat)?
+    let doc = direct_document(fields)?
+    // The batch may have a smaller image allowance than the original review.
+    let observed = read_chat_link(doc.root(), limits, chat.session.user_id)?
+    if observed != share.observed { fail .InvalidItem }
+    put_share_body(mut builder, engine, chat, fields, quoted)?
+    builder.shares = true
+    builder.reviewed.push(.Share(ReviewedCard {
+        request: share.request.clone(), observed, body: doc.to_value(), quoted_item_id: quoted
+    }))
+}
+
+priv fn check_share_clock(engine: LocalEngine, chat: LocalChat, id: i64, now: Option<i64>) fails { LocalError } {
+    let .Some(clock) = now else { fail .InvalidRequest }
+    // A local read can start the clock without changing the quotation.
+    let source = engine.item(chat, id)?
+    if source.timer is .Some(timer) && timer.delete_at is .Some(at) && clock >= at { fail .Unauthorized }
+}
+
+priv fn check_share_contact(engine: LocalEngine, chat: LocalChat, node: std.json.DocNode) fails { LocalError } {
+    if node.len() != 2 { fail .InvalidItem }
+    let .Some(contact) = supplied_direct_contact(engine, chat, node)? else { fail .InvalidItem }
+    let saved = engine.saved_contact(chat)?
+    if contact.status != .Active || contact.chat_deleted || contact.connection_id != saved.connection_id ||
+        contact.connection_status != saved.connection_status || contact.timing != saved.timing { fail .StaleSession }
+}
+
+priv fn batch_share_row(chat: LocalChat, entry: ClientItem, node: std.json.DocNode, source: Option<TextQuote>,
+    limits: AttachmentLimits) -> MessageRow fails { LocalError } {
+    if entry.chat != chat || entry.item.direction != .DirectSent { fail .InvalidItem }
+    let link = item_chat_link(node, entry.item, limits, chat.session.user_id)?
+    let .Some(item) = node.get("chatItem") else { fail .InvalidItem }
+    let .Some(content) = item.get("content") else { fail .InvalidItem }
+    let .Some(body) = content.get("msgContent") else { fail .InvalidItem }
+    let row = project_direct_content(entry, source, .None, .Send, .None, .None, .None, false, .Some(link))?
+    MessageRow { row, job: .None, card_body: .Some(body.to_value()) }
+}
+
+priv fn matches_batch_share(expected: ReviewedCard, actual: MessageRow) -> bool {
+    let .Some(card) = actual.row.chat_link else { return false }
+    let .Some(body) = actual.card_body else { return false }
+    let quoted: Option<i64> = if actual.row.quote is .Some(q) { .Some(q.item_id) } else { .None }
+    actual.job is .None && expected.quoted_item_id == quoted &&
+        (try check_card_identity(expected.observed, card)) is .Ok(_) && same_fields(expected.body, body)
+}
+
+priv fn check_batch_refusal(engine: LocalEngine, pending: PendingMessages, root: std.json.DocNode) fails { LocalError } {
+    let session = pending.access.chat.session
+    if pending.share_history is .Some(_) {
+        let .Some(snapshot) = engine.profile_snapshot(session)? else { fail .InvalidProfile }
+        check_share_refusal(engine, session, root, snapshot)?
+    } else { check_command_refusal(engine, session, root)? }
+}

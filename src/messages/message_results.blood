@@ -20,10 +20,12 @@ pub enum MessageBatchResult {
 priv struct MessageRow {
     row: LocalItem
     job: Option<FileTransfer>
+    card_body: Option<std.json.Value> = .None
 }
 
 priv fn matches_message(expected: ReviewedMessage, actual: MessageRow) -> bool {
     match expected {
+        .Share(card) => matches_batch_share(card, actual)
         .Text(message) => actual.job is .None && actual.row.content == .Some(.Text) && text_matches(message, actual.row)
         .Link { message, preview } => actual.job is .None && actual.row.link_preview is .Some(observed) &&
             observed == preview && text_matches(message, actual.row)
@@ -53,6 +55,12 @@ priv fn message_rows(engine: LocalEngine, pending: PendingMessages, result: std.
     -> (Vec<MessageRow>, Vec<u64>) fails { LocalError } {
     let chat = pending.access.chat
     metadata_user(engine, chat.session, result)?
+    let shares = pending.share_history is .Some(_)
+    if shares {
+        let .Some(snapshot) = engine.profile_snapshot(chat.session)? else { fail .InvalidProfile }
+        let .Some(user) = result.get("user") else { fail .InvalidProfile }
+        let _ = checked_profile_user(snapshot, user, snapshot.profile)?
+    }
     if result.len() != 3 { fail .InvalidItem }
     let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
     if !list.is_array() || list.len() > pending.reviewed.len() { fail .InvalidItem }
@@ -67,7 +75,7 @@ priv fn message_rows(engine: LocalEngine, pending: PendingMessages, result: std.
     } else { pending.quote is .Some(q) && (q.source.row.link_preview is .Some(_) || q.source.row.chat_link is .Some(_)) }
     // The same pass checks the contact, quoted preview bounds and
     // shared IDs for a live attachment, even without a link preview.
-    let previews: Map<i64, ReceivedLinkPreview> = if links || pending.live_history is .Some(_) {
+    let previews: Map<i64, ReceivedLinkPreview> = if links || shares || pending.live_history is .Some(_) {
         let direction: HistoryDirection = if chat.target is .Group(_) { .GroupSent } else { .DirectSent }
         batch_link_previews(engine, chat, list, entries, pending.limits, direction)?
     } else { Map.new() }
@@ -78,9 +86,16 @@ priv fn message_rows(engine: LocalEngine, pending: PendingMessages, result: std.
     let items: Map<i64, bool> = Map.new()
     let files: Map<i64, bool> = Map.new()
     let next: u64 = 0
+    let nodes = list.elems()
     for entry in entries {
-        let observed = project_message(engine, entry, pending.limits, source, previews.lookup(entry.item.item_id),
-            pending.live_history is .Some(_))?
+        let .Some(node) = nodes.next(list) else { fail .InvalidItem }
+        if shares { check_share_contact(engine, chat, node)? }
+        let observed = if shares && entry.message_type == .Some("chat") {
+            batch_share_row(chat, entry, node, source, pending.limits)?
+        } else {
+            project_message(engine, entry, pending.limits, source, previews.lookup(entry.item.item_id),
+                pending.live_history is .Some(_))?
+        }
         bind_group_edit(engine, entry, mut observed.row, pending.group, observed.job)?
         if chat.target is .Group(_) && observed.row.link_preview is .Some(_) {
             bind_sent_group_preview(engine, entry, mut observed.row)?
@@ -133,14 +148,14 @@ priv fn commit_messages(mut engine: LocalEngine, index: u64, session: HistorySes
 }
 
 pub fn LocalEngine.apply_messages(mut engine: LocalEngine, access: AttachmentAccess, pending: PendingMessages,
-    response: str) -> MessageBatchResult fails { LocalError } {
-    let i = check_messages(engine, access, pending)?
+    response: str, now_us: Option<i64> = .None) -> MessageBatchResult fails { LocalError } {
+    let i = check_messages(engine, access, pending, now_us)?
     let session = access.chat.session
     let doc = direct_document(response)?
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = direct_result(doc.root(), session, "newChatItems") catch {
         DirectFailure.Command(kind) => {
-            check_command_refusal(engine, session, doc.root())?
+            check_batch_refusal(engine, pending, doc.root())?
             return .CommandError(kind)
         }
         DirectFailure.Api(kind) => return .ApiError(kind)
@@ -153,7 +168,8 @@ pub fn LocalEngine.apply_messages(mut engine: LocalEngine, access: AttachmentAcc
     commit_messages(mut engine, i, session, move rows)?
 }
 
-pub fn LocalStore.apply_messages(mut store: LocalStore, access: AttachmentAccess, pending: PendingMessages, response: str)
+pub fn LocalStore.apply_messages(mut store: LocalStore, access: AttachmentAccess, pending: PendingMessages, response: str,
+    now_us: Option<i64> = .None)
     -> MessageBatchResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
-    store.transaction { mut e => try e.apply_messages(access, pending, response) }?
+    store.transaction { mut e => try e.apply_messages(access, pending, response, now_us) }?
 }

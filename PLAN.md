@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Direct card timers](docs/independent.md#direct-card-timers) now support an explicit lifetime. The next task is [mixed batches with cards](#next-change).
+**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Mixed direct batches](docs/independent.md#mixed-direct-batches-with-cards) accept reviewed cards alongside text, previews and files. The next task covers [unfamiliar preview content](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,291 | 1,291 |
-| Isolated SDK without relay code or sender/recipient state | 1,253 | 1,253 |
+| Offline SDK including relay files | 1,297 | 1,297 |
+| Isolated SDK without relay code or sender/recipient state | 1,259 | 1,259 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Send prepared cards in mixed direct batches.** Extend [mixed sends](docs/independent.md#mixed-message-batches) under the [pinned batch rules](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5073-L5082).
+**Send direct links with unfamiliar preview content.** Extend [outgoing links](docs/independent.md#outgoing-direct-links) under the [pinned LinkContent rules](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L265-L280).
 
-1. Mix reviewed cards with text, links and approved attachments in one direct chat. Recheck the sources, timer, receiver, destination and any single quote. Exclude live multi-sends.
-2. Compare full card content and attribution, including signatures and identical displays. Require separate approvals for typed and raw commands.
-3. Check ordered partial results, ambiguity, replay, stale requests, restart and interruption. Publish accepted rows and file jobs together.
+1. Accept an explicitly supplied preview object on an ordinary or live direct send. Keep a history fingerprint insufficient for composing a message.
+2. Preserve unknown fields, array order and exact number tokens in the canonical command. Check the typed and raw forms, preview limits, duplicates, and known variants.
+3. Match returned content before saving complete or partial batches. Check replay, restart and interrupted publication without storing the original object.
 
 ### Later local work
 
@@ -141,7 +141,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate. [Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish an existing text or link. A card-only change creates a version even when the displayed text stays the same.
 
-[Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Ordinary and live replies](docs/independent.md#direct-card-replies) preserve a rendered quote after subsequent edits. [Card timers](docs/independent.md#direct-card-timers) allow an explicit lifetime under the current policy. [Initial live cards](docs/independent.md#initial-live-chat-cards) defer a sent deadline and preserve received reactions. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display. [Missing originals](docs/independent.md#recovering-direct-card-edits) start with a stamped observation at revision one. [Live recovery](docs/independent.md#recovering-live-chat-cards) accepts a paired update or an explicitly reviewed reaction.
+[Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Mixed batches](docs/independent.md#mixed-direct-batches-with-cards) check each review, disambiguate partial responses and commit successful items and transfers together. [Ordinary and live replies](docs/independent.md#direct-card-replies) preserve a rendered quote after subsequent edits. [Card timers](docs/independent.md#direct-card-timers) allow an explicit lifetime under the current policy. [Initial live cards](docs/independent.md#initial-live-chat-cards) defer a sent deadline and preserve received reactions. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display. [Missing originals](docs/independent.md#recovering-direct-card-edits) start with a stamped observation at revision one. [Live recovery](docs/independent.md#recovering-live-chat-cards) accepts a paired update or an explicitly reviewed reaction.
 
 [Delayed reactions](docs/independent.md#checking-delayed-direct-reactions) require a separate current item, including [multiple peer choices](docs/independent.md#checking-several-delayed-reactions) and [live drafts](docs/independent.md#reactions-while-composing). [Early peer counts](docs/independent.md#reactions-on-arrival) can arrive with a new message. [Earlier rich bodies](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts) need complete stamped history. [Forwarded copies](docs/independent.md#reactions-on-forwarded-copies) require the current original. [Recovery of a missing received item](docs/independent.md#recovering-messages-from-peer-reactions) requires a separate current read and an explicit decision. [Earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) need an exact, unique match across a fully stamped history. For [earlier live cards](src/messages/links/live_card_reaction_tests.blood), the event must also match the earlier phase and timer. A rendered gap or missing original cannot establish that match.
 

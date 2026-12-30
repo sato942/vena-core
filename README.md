@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Direct card replies](docs/independent.md#direct-card-replies) quote the original text or file name. An ordinary or live reply keeps that snapshot after the source changes.
+[Direct card timers](docs/independent.md#direct-card-timers) can use the contact default or an explicit lifetime when both sides allow it. A live message starts its expiry countdown when finalized.
 
-**Next up** · [Support per-message timers on direct card sends](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Send prepared cards in mixed direct batches](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

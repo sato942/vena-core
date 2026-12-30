@@ -1,0 +1,167 @@
+namespace vena_core
+
+priv fn seven_second_share(entry: str) -> str {
+    timed_entry(entry).replace("ttl\":30", "ttl\":7").replace("T00:00:30Z", "T00:00:07Z")
+}
+
+test "direct card timers reopen without extending a deadline or inheriting it on a suspended live draft" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-card-ttl-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 747, key, .Create)?
+        let (old, frame, live) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try reply_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let share = reviewed_share(store.engine, r, .MyAddress, address_reply(ADDRESS_SIG))?
+            let body = share.content(store.engine, chat)?
+            let timed = store.engine.prepare_share_send(chat, share, .Some(7))?
+            let sent = missing_card(item_batch(seven_second_share(sent_share_entry(8, "sample-short", body))))
+            assert store.apply_share_send(timed, sent)? == .Accepted([8])
+            let draft = store.engine.prepare_share_reply(chat, share, 7, LIVE_NOW, true, .Some(12))?
+            let entry = share_reply_entry(9, "sample-short", body, SOURCE_QUOTE, true).replace("ttl\":30", "ttl\":12")
+            let start = missing_card(item_batch(entry))
+            assert store.apply_share_send_at(draft, LIVE_NOW, start)? == .Accepted([9])
+            store.end_receive(r)?
+            (timed, sent, start)
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 747, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let share = reviewed_share(second.engine, r, .MyAddress, address_reply(ADDRESS_SIG))?
+            let timed = second.engine.prepare_share_send(chat, share, .Some(7))?
+            let draft = second.engine.prepare_share_reply(chat, share, 7, LIVE_NOW, true, .Some(12))?
+            let prior = std.sys.Fs.read(path)?
+            assert (try second.apply_share_send(old, frame)) is .Err(.InvalidReceiver)
+            assert (try second.apply_share_send(timed, frame.replace("00:00:07Z", "00:00:08Z"))) is .Err(.AlreadyExists)
+            assert second.apply_share_send(timed, frame)? == .Replay([8])
+            assert second.apply_share_send_at(draft, LIVE_NOW, live)? == .Replay([9])
+            assert prior == std.sys.Fs.read(path)?
+            assert second.expire_direct(chat, LIVE_NOW + 7000000)? == [8]
+            assert second.engine.item(chat, 9)?.timer == .Some(DirectTimer { ttl_seconds: 12 })
+            assert second.engine.next_direct_expiry(chat)? is .None
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 747, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+        assert (try last.engine.item(chat, 8)) is .Err(.UnknownItem)
+        assert last.engine.item(chat, 9)?.is_live() && last.engine.resolve_direct_quote(chat, 9)? == .Some(7)
+        assert last.engine.next_direct_expiry(chat)? is .None
+    }
+}
+
+test "direct card timers require explicit raw approval and matching receipts even with a saved default" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let share = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let body = share.content(e, chat)?
+    let entry = sent_share_entry(8, "demo-channel-link", body)
+    let good = missing_card(item_batch(seven_second_share(entry)))
+    let p = e.prepare_share_send(chat, share, .Some(7))?
+    let line = p.command(e)?
+    assert line == "/_send @42 ttl=7 json [{\"msgContent\": $body, \"mentions\": {}}]"
+    let checked = raw.review_share_send(e, chat, share, line, .Some(7))?
+    assert (try raw.review_share_send(e, chat, share, line)) is .Err(.InvalidRequest)
+    assert (try raw.review_share_send(e, chat, share, line, .Some(30))) is .Err(.InvalidRequest)
+    assert (try raw.review_share_send(e, chat, share, line.replace("ttl=7", "ttl=07"), .Some(7))) is .Err(.InvalidRequest)
+    for seconds in [0i64, -1, std.i64.MAX] {
+        assert (try e.prepare_share_send(chat, share, .Some(seconds))) is .Err(.InvalidRequest)
+        assert (try e.prepare_live_share_send(chat, share, .Some(seconds))) is .Err(.InvalidRequest)
+    }
+    let prior = e.state.clone()
+    let inherited = e.prepare_share_send(chat, share)?
+    assert (try e.apply_share_send(inherited, good)) is .Err(.InvalidItem)
+    for wrong in [entry.clone(), timed_entry(entry), live_timer(entry).replace("ttl\":30", "ttl\":7")] {
+        assert (try e.apply_share_send(checked, missing_card(item_batch(wrong)))) is .Err(_)
+    }
+    assert prior == e.state
+    assert e.apply_share_send(checked, good)? == .Accepted([8])
+    assert e.apply_share_send(p, good)? == .Replay([8])
+    assert e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 7000000)
+    assert e.expire_direct(chat, LIVE_NOW + 6999999)?.is_empty()
+    assert e.expire_direct(chat, LIVE_NOW + 7000000)? == [8]
+    assert (try e.apply_share_send(p, good)) is .Err(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct card timers leave live replies and unquoted shares suspended until the matching finalization" {
+    for quoted in [true, false] {
+        let e = LocalEngine.new()
+        let chat = reply_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+        let body = share.content(e, chat)?
+        let initial = sent_share_entry(8, "sample-short", body)
+        let entry = if quoted { quoted_file_entry(initial, SOURCE_QUOTE) } else { initial.clone() }
+        let start = live_timer(live_entry(entry, true)).replace("ttl\":30", "ttl\":7")
+        let finish = seven_second_share(live_entry(entry, false))
+        let typed = if quoted { e.prepare_share_reply(chat, share, 7, LIVE_NOW, true, .Some(7))? }
+            else { e.prepare_live_share_send(chat, share, .Some(7))? }
+        let line = typed.command_at(e, LIVE_NOW)?
+        assert line.starts_with("/_send @42 live=on ttl=7 json ") && line.contains("quotedItemId") == quoted
+        let parsed = if quoted {
+            assert (try raw.review_share_reply(e, chat, share, 7, LIVE_NOW, line, true)) is .Err(.InvalidRequest)
+            raw.review_share_reply(e, chat, share, 7, LIVE_NOW, line, true, .Some(7))?
+        } else {
+            assert (try raw.review_live_share_send(e, chat, share, line)) is .Err(.InvalidRequest)
+            raw.review_live_share_send(e, chat, share, line, .Some(7))?
+        }
+        let premature = missing_card(item_batch(live_entry(seven_second_share(entry), true)))
+        assert (try e.apply_share_send_at(parsed, LIVE_NOW, premature)) is .Err(_)
+        assert e.apply_share_send_at(parsed, LIVE_NOW, missing_card(item_batch(start)))? == .Accepted([8])
+        assert e.item(chat, 8)?.timer == .Some(DirectTimer { ttl_seconds: 7 }) && e.next_direct_expiry(chat)? is .None
+        let edit = e.prepare_share_edit(chat, 8, share, LIVE_NOW)?
+        let bad = finish.replace("ttl\":7", "ttl\":30")
+        assert (try e.apply_edit_at(edit, LIVE_NOW, missing_card(live_response(bad)))) is .Err(_)
+        assert e.apply_edit_at(edit, LIVE_NOW, missing_card(live_response(finish)))? is .Updated(_)
+        assert e.expire_direct(chat, LIVE_NOW + 7000000)? == [8]
+        assert e.item(chat, 7)?.text == "source"
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "direct card timers keep a reply separate from its source and invalidate changed policy reviews" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let source = received_source()
+    source.timer = .Some(DirectTimer { ttl_seconds: 30 })
+    let _ = e.append(chat, source)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply())?
+    let body = share.content(e, chat)?
+    let p = e.prepare_share_reply(chat, share, 7, LIVE_NOW, false, .Some(7))?
+    let line = p.command_at(e, LIVE_NOW)?
+    assert line.starts_with("/_send @42 ttl=7 json ") && line.contains("quotedItemId")
+    let parsed = raw.review_share_reply(e, chat, share, 7, LIVE_NOW, line, false, .Some(7))?
+    let entry = quoted_file_entry(sent_share_entry(8, "sample-short", body), SOURCE_QUOTE)
+    let frame = missing_card(item_batch(seven_second_share(entry)))
+    let changed = e.clone()
+    let contact = metadata_direct(60, "")
+    record_initial(mut changed, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$contact"))?
+    assert (try p.command_at(changed, LIVE_NOW)) is .Err(.StaleSession)
+    assert (try changed.apply_share_send_at(parsed, LIVE_NOW, frame)) is .Err(_)
+    assert e.mark_read_at(chat, [7], LIVE_NOW)? == 1
+    assert e.apply_share_send_at(parsed, LIVE_NOW, frame)? == .Accepted([8])
+    assert e.expire_direct(chat, LIVE_NOW + 7000000)? == [8]
+    assert e.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

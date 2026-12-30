@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Profile limits](docs/independent.md#profile-event-sizes) now count control escapes and retained fields.** Next is [moderation](#next-independent-task). Stage 4 live integration remains on hold.
+**[Moderation commands](docs/independent.md#group-moderation) now require a shared message ID and current authority.** Next are [moderation results](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 244 implementation files and 416 sibling test files. Profile size checks follow business owner updates in `562e318`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 245 implementation files and 417 sibling test files. Moderation preparation follows profile size checks in `a8a9f6b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **54/83 (65%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **8/11** after creation recovery, relay request checks, account-specific links and business profile changes. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,463 | 1,463 |
-| Isolated SDK without relay code and sender or recipient state | 1,425 | 1,425 |
+| Full offline SDK including relay files | 1,470 | 1,470 |
+| Isolated SDK without relay code and sender or recipient state | 1,432 | 1,432 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Moderation preparation](src/groups/moderation_tests.blood) covers typed and raw commands, equal roles, own sends, authorless channel posts and stale reviews. Reopening requires a new review. Preparing the command leaves stored history unchanged.
 - [Profile size cases](src/profiles/profile_size_tests.blood) reproduce a compact group event that looked like 14,694 bytes but needed 14,702. They cover the corrected boundary, alternate ranges, retained domains and partial access checks. Measurements use source rules and synthetic data.
 - [Business owner commands](src/groups/business_update_tests.blood) check both parties and the member’s declared version range. [Recovery](src/groups/business_update_store_tests.blood) covers replay, a lost result, reopening and ten interrupted writes. The notification comparison conveys no delivery evidence.
 - [Business profile refresh](src/groups/business_profile_tests.blood) rejects customer substitution and conversion to an ordinary group. Both were reproduced on the schema 39 writer. [Reopen and migration](src/groups/business_profile_store_tests.blood) cover unresolved legacy groups and ten interrupted list changes.
@@ -98,13 +99,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Align group moderation with the pinned role and message rules.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check full and partial group moderation results against the reviewed messages.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [group roles](src/groups/group_roles.blood), [existing cases](src/groups/group_roles_tests.blood) and [the deletion command](docs/sdk-7.1.3/commands.md#apideletememberchatitem).
+Start with [moderation review](src/groups/moderation.blood), [the result shape](docs/sdk-7.1.3/messages.md#response-chatitemsdeleted) and [direct deletion](src/messages/direct/direct_delete.blood).
 
-1. Compare shared message identity, sender direction and equal roles with the pinned controller. Keep private support scopes separate.
-2. Check typed and raw batches for changed roles, missing IDs, withheld authors, replacement rows and stale reviews.
-3. Check supplied deletion results, partial responses and reopening independently. Leave signing, relay behavior and peer deletion unverified.
+1. Match the user, group, author, shared ID, content and order of every returned item. Keep missing rows unresolved.
+2. Distinguish a marked message from a moderated replacement using the saved group preference and the returned actor. Reject crossed support and channel records.
+3. Exercise replay, stale results and reopening. Keep supplied results, durable changes and peer deletion separate.
 
 ## Keep Stage 4 separate
 

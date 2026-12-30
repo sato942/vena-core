@@ -1,0 +1,176 @@
+namespace vena_core
+
+priv fn moderation_row(id: i64, direction: HistoryDirection) -> LocalItem {
+    let row = local_row(id, direction, direction != .GroupSent)
+    row.shared_msg_id = .Some("demo-message-$id")
+    row
+}
+
+test "moderation accepts peers of equal rank and own sends only at moderator rank or above" {
+    let e = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut e)?)
+    let _ = e.append(roster.chat, moderation_row(1, .GroupReceived(17)))?
+    let _ = e.append(roster.chat, moderation_row(2, .GroupReceived(18)))?
+    let _ = e.append(roster.chat, moderation_row(3, .GroupReceived(19)))?
+    let _ = e.append(roster.chat, moderation_row(4, .GroupSent))?
+    for role in [GroupRole.Relay, .Observer, .Author, .Member, .Moderator, .Admin, .Owner] {
+        roster.actor.role = role
+        if rank(role) < rank(.Moderator) {
+            for id in [1i64, 2, 3, 4] { assert (try roster.prepare(e, .Moderate, [id])) is .Err(.Unauthorized) }
+            continue
+        }
+        let action = roster.prepare(e, .Moderate, [4, 3, 1])?
+        assert action.command(e, roster)? == "/_delete member item #42 4,3,1"
+        if role == .Moderator {
+            assert (try roster.prepare(e, .Moderate, [4, 2])) is .Err(.Unauthorized)
+        } else {
+            assert roster.prepare(e, .Moderate, [2])?.command(e, roster)? == "/_delete member item #42 2"
+        }
+    }
+    roster.members[1].role = .Owner
+    let _ = roster.prepare(e, .Moderate, [2])?
+}
+
+test "moderation requires a shared ID and a current named author in the exact conversation" {
+    let e = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut e)?)
+    let group = roster.chat
+    let _ = e.append(group, local_row(1, .GroupReceived(17), true))?
+    let _ = e.append(group, local_row(2, .GroupSent, false))?
+    let _ = e.append(group, moderation_row(3, .GroupReceived(17)))?
+    for id in [1i64, 2] { assert (try roster.prepare(e, .Moderate, [3, id])) is .Err(.Unavailable) }
+    for id in [20i64, 21, 22] {
+        let _ = e.append(group, moderation_row(id, .GroupReceived(id)))?
+        assert (try roster.prepare(e, .Moderate, [id])) is .Err(.Unauthorized)
+    }
+    let _ = e.append(group, moderation_row(4, .GroupReceived(80)))?
+    assert (try roster.prepare(e, .Moderate, [4])) is .Err(.UnknownItem)
+    let _ = e.append(group, moderation_row(5, .ChannelReceived))?
+    assert (try roster.prepare(e, .Moderate, [5])) is .Err(.Unauthorized)
+    roster.actor.role = .Owner
+    roster.channel = true
+    assert (try roster.prepare(e, .Moderate, [5])) is .Err(.Unavailable)
+    roster.chat = private_thread(group.session)
+    assert (try roster.prepare(e, .Moderate, [3])) is .Err(.Unauthorized)
+}
+
+test "moderation rejects a duplicate shared message only within the same author namespace" {
+    let e = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut e)?)
+    let first = moderation_row(1, .GroupReceived(17))
+    let second = moderation_row(2, .GroupReceived(19))
+    second.shared_msg_id = first.shared_msg_id.clone()
+    let _ = e.append(roster.chat, first)?
+    let _ = e.append(roster.chat, second)?
+    let review = roster.prepare(e, .Moderate, [1, 2])?
+    let duplicate = first.clone()
+    duplicate.item_id = 3
+    let _ = e.append(roster.chat, duplicate)?
+    assert (try review.command(e, roster)) is .Err(.AlreadyExists)
+    assert (try roster.prepare(e, .Moderate, [3, 1])) is .Err(.AlreadyExists)
+    assert (try roster.prepare(e, .Moderate, [1])) is .Err(.AlreadyExists)
+    let _ = roster.prepare(e, .Moderate, [2])?
+}
+
+test "moderation rejects changed roles and exact row reinsertion even at a reused trusted revision" {
+    let e = LocalEngine.new()
+    let roster = sample_roster(client_fixture(mut e)?)
+    let first = moderation_row(1, .GroupReceived(17))
+    let _ = e.append(roster.chat, first)?
+    let action = roster.prepare(e, .Moderate, [1])?
+    roster.members[0].role = .Observer
+    assert (try action.command(e, roster)) is .Err(.StaleSession)
+    roster.members[0].role = .Member
+    e.delete_item(roster.chat, 1)?
+    let _ = e.append(roster.chat, first)?
+    assert (try action.command(e, roster)) is .Err(.StaleSession)
+    let _ = roster.prepare(e, .Moderate, [1])?
+}
+
+test "only a current owner can moderate a captured channel post without identifying the relay as its author" {
+    for role in ["owner", "admin", "moderator", "observer"] {
+        let e = LocalEngine.new()
+        let info = channel_info(role)?
+        let group = public_setup(mut e, info)?
+        let r = e.begin_receive(group.session)?
+        let _ = e.record_public_posts(r, group, [7], support_batch(public_source(info)), FILE_LIMIT)?
+        let roster = e.saved_roster(group)?
+        let raw = e.local_commands(r)?
+        let text = "/_delete member item #42 7"
+        if role != "owner" {
+            assert (try roster.prepare(e, .Moderate, [7])) is .Err(.Unauthorized)
+            assert (try raw.prepare_group_action(e, group, text)) is .Err(.Unauthorized)
+            e.end_receive(r)?
+            continue
+        }
+        let action = roster.prepare(e, .Moderate, [7])?
+        let checked = raw.prepare_group_action(e, group, text)?
+        assert checked.command(e, roster)? == action.command(e, roster)?
+        e.end_receive(r)?
+        assert (try checked.command(e, roster)) is .Err(.InvalidReceiver)
+        assert action.command(e, roster)? == text
+    }
+}
+
+test "moderation of relayed group posts rechecks the member, the original sender and the saved roster" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?.replace("channel\"", "group\"")
+    let room = public_setup(mut e, info)?
+    let r = e.begin_receive(room.session)?
+    let named = origin_text(info, false).replace(roster_row(17), chat_peer(true))
+    let sent = origin_text(info, true)
+    let _ = e.record_public_posts(r, room, [7, 8], support_batch("$named,$sent"), FILE_LIMIT)?
+    let roster = e.saved_roster(room)?
+    let review = roster.prepare(e, .Moderate, [8, 7])?
+    assert review.command(e, roster)? == "/_delete member item #42 8,7"
+    let changed = channel_rows().replace(chat_peer(true), chat_peer(true).replace("memberRole\":\"member", "memberRole\":\"owner"))
+    assert changed != channel_rows()
+    let _ = refresh_support(mut e, room.session, info, changed)?
+    let current = e.saved_roster(room)?
+    assert (try review.command(e, current)) is .Err(.StaleSession)
+    assert (try current.prepare(e, .Moderate, [7])) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}
+
+test "moderation rechecks the captured author after restart and leaves the snapshot untouched during preparation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-moderation-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("moderator", GROUP_SIMPLE)?
+        let first = LocalStore.open(dir, 1055, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, roster_row(17)) }?
+            let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+            let event = first.engine.decode_event(r, support_batch(origin_text(info, false)))?
+            let _ = first.record_group_messages(room, event, FILE_LIMIT)?
+            first.end_receive(r)?
+            assert first.engine.item(room, 7)?.group_edit_origin is .Some(_)
+            first.engine.saved_roster(room)?.prepare(first.engine, .Moderate, [7])?
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 1055, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let room = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let roster = second.engine.saved_roster(room)?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try prior.command(second.engine, roster)) is .Err(.StaleSession)
+            let reviewed = roster.prepare(second.engine, .Moderate, [7])?
+            assert reviewed.command(second.engine, roster)? == "/_delete member item #42 7"
+            assert bytes == std.sys.Fs.read(path)?
+            let other = second.engine.clone()
+            let index = locate_chat(other, room)?
+            let .Some(saved) = other.state.chats[index].roster else { fail LocalError.InvalidItem }
+            let changed = saved.clone()
+            changed.members[0].fingerprint = file_digest("different-member")
+            other.state.chats[index].roster = .Some(move changed)
+            assert (try reviewed.command(other, roster)) is .Err(_)
+        }
+        close_clean(move second)?
+    }
+}

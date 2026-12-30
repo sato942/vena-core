@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,463 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,425 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,470 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,432 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -393,6 +393,8 @@ For [sent group item details](independent.md#ordinary-group-item-details), use `
 For a channel or relayed public group, [prepare a full profile or access-only replacement](independent.md#channel-profile-updates) against a fresh owner review. The full profile must include the same public ID, kind and link. Omitted access fields are cleared. Use `apply_group_profile` for the supplied result or `mark_group_profile_uncertain` for a lost reply. A reported domain match does not verify the domain locally.
 
 For a registered public group, [prepare_roster](../src/groups/roster_reads.blood) builds a reviewed request. Pass the matching `groupMembers` envelope to `record_roster`. Use `saved_roster` to prepare an action and `saved_member` to inspect a member. [Member results](../src/groups/member_results.blood) distinguish reported and omitted targets. A `RosterRefresh` event or a successful member-change result requires a new list before another action.
+
+For [moderation](independent.md#group-moderation), call `roster.prepare(engine, .Moderate, ids)` and then `action.command(engine, current_roster)`. Use the public group chat and local item IDs. Each item must also carry a shared message ID. A raw command prepared through `prepare_group_action` depends on its receiver until submission.
 
 For a new channel, call [prepare_public_group_creation](../src/channels/public_group_creation.blood) with the profile, incognito choice and selected relay IDs. A complete supplied result registers only the public chat. A failed batch returns [per-relay observations](../src/channels/relay_attempts.blood) without registering a chat. A missing reply requires reconciliation before retrying.
 

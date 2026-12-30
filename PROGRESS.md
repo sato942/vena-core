@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [aligning group moderation with the pinned role and message rules](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking full and partial group moderation results against the reviewed messages](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -103,7 +103,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
 - [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).
 - [x] Reconcile unresolved creation and relay requests, account-specific links and business profile variants. [Creation recovery](src/groups/creation_recovery_tests.blood) and [interrupted writes](src/groups/creation_interruption_tests.blood) cover ordinary and public groups. [Related relay requests](src/channels/related_relay_tests.blood) require new evidence. [Owner and relay links](src/channels/relay_account_link_tests.blood) use separate reviews. [Business profile reads](src/groups/business_profile_tests.blood) retain both identities. [Owner edits](src/groups/business_update_tests.blood) cover both member version branches and [recovery](src/groups/business_update_store_tests.blood). [Profile sizes](src/profiles/profile_size_tests.blood) include the configured range and UTF-8 escapes.
-- [ ] Resolve remaining moderation cases and later invitations on established contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood).
+- [ ] Resolve remaining moderation cases and later invitations on established contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood). [Moderation commands](src/groups/moderation_tests.blood) now check authority and message identity.
 - [ ] Verify domains, sender identity and post signing with independent evidence.
 - [ ] Confirm delivery, withheld content and privacy separately for each peer role.
 

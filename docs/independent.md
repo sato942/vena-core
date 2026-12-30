@@ -148,6 +148,17 @@ A [group card](sdk-7.1.3/records.md#msgchatlink_group) contains the connection l
 
 [Prepared pages](../src/connections/welcome_card_tests.blood) and [address updates](../src/profiles/address_card_tests.blood) compare the full message independently of object key order. A changed claim or nested profile fails even if the visible text is identical. [Reopening](../src/connections/welcome_card_store_tests.blood) preserves the configured address reply and expires the prepared review. No link is followed or ownership verified.
 
+## Raw contact and group lists
+
+Use [`review_contacts` or `review_groups`](../src/commands/raw_lists.blood) with an active receiver. Inspect the numeric request with `command`. Pass the paired response to `decode`. Both steps recheck the current account and receiver. A list can contain unregistered chats and grants no access to them.
+
+- `/contacts` and `/_contacts 7` select the same list for user 7. Pass `true` as the third argument to `decode` for full User and Contact checks.
+- `/gs @'Chosen Name' room` and `/groups @'Chosen Name' room` match `/_groups 7 @42 room` when the supplied user and contact match. Supply the optional contact and search independently. The contact must remain current. Named queries require a unique contact name.
+
+**A group list cannot prove shared membership.** The [command handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3350-L3354) resolves a contact name and forwards the ID. The [pinned store](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L1078-L1093) ignores that argument and searches group names and descriptions for the current user. The reply does not echo the search. Vena retains supplied order and leaves pairing to the caller.
+
+[Tests](../src/commands/raw_lists_tests.blood) cover changed names, unknown metadata, ambiguous names, replaced receivers, exact searches, complete contact records and supplied refusals. A command error can omit the user. A supplied user must match the current account, including its known profile identity.
+
 ## Chat metadata and custom data
 
 1. Call [`prepare_metadata(chat)`](../src/chats/metadata_reads.blood) on a registered direct chat or public group. Use `read.command(engine)` and pass the supplied `contactInfo` or `groupsList` to `record_metadata(read, envelope)` on the engine or store. `engine.chat_metadata(chat)` returns the reviewed projection. `engine.saved_contact(chat)` returns a contact for the current session.

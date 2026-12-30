@@ -1,0 +1,157 @@
+namespace vena_core
+
+test "contact queries keep the original receiver, projected and complete modes and list order" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let s = chat.session
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let row = read_contact_example()?
+    let next = row.replace(":42,", ":49,").replace(":42}", ":49}").replace("connId\":11", "connId\":12")
+        .replace("profileId\":5", "profileId\":9")
+    let full = connection_answer("contactsList", "\"contacts\":[$next,$row]")
+    let reduced = connection_answer("contactsList", "\"contacts\":[${contact_entry(42)}]")
+    let .Success(expected) = e.decode_complete_contacts(s, full)? else { fail LocalError.InvalidItem }
+    let .Success(projected) = e.decode_contacts(s, reduced)? else { fail LocalError.InvalidItem }
+    let before = e.state.clone()
+    for text in ["/contacts", "/_contacts 7"] {
+        let read = raw.review_contacts(e, s, text)?
+        assert read.command(e)? == e.contacts_command(s)?
+        let .Success(records) = read.decode(e, full, true)? else { fail LocalError.InvalidItem }
+        assert records == expected && records[0].chat.target == .Direct(49)
+        assert (try e.contact_info_command(records[0].chat)) is .Err(.Unauthorized)
+        let .Success(rows) = read.decode(e, reduced)? else { fail LocalError.InvalidItem }
+        assert rows == projected && (try read.decode(e, reduced, true)) is .Err(_)
+        assert (try read.decode(e, full.replace("profileId\":37", "profileId\":99"))) is .Err(.InvalidProfile)
+        assert (try read.decode(e, full.replace("connId\":12", "connId\":11"), true)) is .Err(.InvalidItem)
+        assert read.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert read.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+        assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        let copy = e.clone()
+        copy.end_receive(r)?
+        let replacement = copy.begin_receive(s)?
+        assert (try read.command(copy)) is .Err(.InvalidReceiver)
+        assert (try read.decode(copy, full)) is .Err(.InvalidReceiver)
+        assert (try read.decode(copy, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+        copy.end_receive(replacement)?
+    }
+    for bad in ["/_contacts 9", "/_contacts 07", "/contacts 7", "/contacts ", "/contacts\n/u", "/groups"] {
+        assert (try raw.review_contacts(e, s, bad)) is .Err(.InvalidRequest)
+    }
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "group query aliases check contact and search separately without implying shared membership" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let contact = text_chat(s)
+    let person = invite_person().replace("\"local\"", "\"Chosen Name\"")
+    record_initial(mut e, contact, direct_info_frame(person))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let room = metadata_group("")
+    let other = room.replace("groupId\":42", "groupId\":41")
+    let list = group_list("$other,$room")
+    let .Success(expected) = e.decode_groups(s, list)? else { fail LocalError.InvalidItem }
+    let cases: Vec<(Option<i64>, Option<str>, str)> = [
+        (.None, .None, ""),
+        (.None, .Some("demo room"), " demo room"),
+        (.Some(42), .None, " @'Chosen Name'"),
+        (.Some(42), .Some("room"), " @'Chosen Name' room"),
+        (.Some(42), .Some("_%"), " @'Chosen Name' _%")
+    ]
+    for (id, search, suffix) in cases {
+        let command = e.groups_command(s, id, search)?
+        for text in [command.clone(), "/groups$suffix", "/gs$suffix"] {
+            let read = raw.review_groups(e, s, id, search, text)?
+            assert read.command(e)? == command
+            let .Success(items) = read.decode(e, list)? else { fail LocalError.InvalidItem }
+            assert items == expected && items[0].chat.target == .Group(41)
+            assert (try e.prepare_metadata(items[0].chat)) is .Err(.Unauthorized)
+            assert (try read.decode(e, list.replace(other, room))) is .Err(.InvalidItem)
+            assert (try read.decode(e, list.replace("userId\":7", "userId\":8"))) is .Err(_)
+            assert read.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert read.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        }
+    }
+    for bad in ["/gs @42 room", "/groups @Chosen Name room", "/groups @alias room", "/gs @test room",
+        "/groups @'Chosen Name'", "/gs @'Chosen Name' Room", "/gs room", "/_groups 7 @43 room",
+        "/_groups 9 @42 room", "/_groups 7 @042 room", "/gs @'Chosen Name' room\n/u"] {
+        assert (try raw.review_groups(e, s, .Some(42), .Some("room"), bad)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_groups(e, s, .None, .Some("@42"), "/groups @42")) is .Err(.InvalidRequest)
+    assert (try raw.review_groups(e, s, .Some(43), .None, "/_groups 7 @43")) is .Err(.Unauthorized)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "named group queries expire on name collision, contact changes and receiver replacement" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let text = "/gs @local"
+    assert (try raw.review_groups(e, s, .Some(42), .None, text)) is .Err(.Unavailable)
+    let initial = raw.review_groups(e, s, .Some(42), .None, "/_groups 7 @42")?
+    let person = invite_person()
+    record_initial(mut e, text_chat(s), direct_info_frame(person))?
+    assert (try initial.command(e)) is .Err(.StaleSession)
+    let read = raw.review_groups(e, s, .Some(42), .None, text)?
+    let numeric = raw.review_groups(e, s, .Some(42), .None, "/_groups 7 @42")?
+    let frame = group_list("")
+    let copy = e.clone()
+    copy.end_receive(r)?
+    let next = copy.begin_receive(s)?
+    for result in [frame.clone(), MUTATION_API_ERROR, MUTATION_COMMAND_ERROR] {
+        assert (try read.decode(copy, result)) is .Err(.InvalidReceiver)
+        assert (try numeric.decode(copy, result)) is .Err(.InvalidReceiver)
+    }
+    copy.end_receive(next)?
+    let other = LocalChat { session: s, target: .Direct(44) }
+    e.register(other, .None)?
+    assert (try read.decode(e, frame)) is .Err(.Unavailable)
+    record_initial(mut e, other, direct_info_frame(duplicate_named_contact()))?
+    assert (try read.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.AlreadyExists)
+    assert (try raw.review_groups(e, s, .Some(42), .None, text)) is .Err(.AlreadyExists)
+    assert numeric.decode(e, frame)? is .Success(_)
+    let changed = person.replace("\"local\"", "\"renamed\"")
+    record_initial(mut e, text_chat(s), direct_info_frame(changed))?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try numeric.decode(e, frame)) is .Err(.StaleSession)
+    assert (try raw.review_groups(e, s, .Some(42), .None, text)) is .Err(.InvalidRequest)
+    let fresh = raw.review_groups(e, s, .Some(42), .None, "/groups @renamed")?
+    assert fresh.decode(e, frame)? is .Success(_)
+    e.end_receive(r)?
+}
+
+test "group and contact list refusals require the current account when supplied" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let s = chat.session
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let groups = raw.review_groups(e, s, .None, .None, "/groups")?
+    let contacts = raw.review_contacts(e, s, "/contacts")?
+    let user = profile_user(SIMPLE_PROFILE)
+    let reply = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$user,\"chatError\":")
+    assert contacts.decode(e, reply)? is .CommandError(.Store)
+    assert groups.decode(e, reply)? is .CommandError(.Store)
+    let bad = reply.replace("profileId\":37", "profileId\":39")
+    assert bad != reply
+    assert (try contacts.decode(e, bad)) is .Err(.InvalidProfile)
+    assert (try groups.decode(e, bad)) is .Err(.InvalidProfile)
+    assert (try e.decode_groups(s, bad)) is .Err(.InvalidProfile)
+    let metadata = e.prepare_metadata(chat)?
+    assert (try e.record_metadata(metadata, bad)) is .Err(.InvalidProfile)
+    assert e.record_metadata(metadata, reply)? == .CommandError(.Store)
+    let extra = reply.replace("\"chatError\":", "\"groups\":[],\"chatError\":")
+    assert (try groups.decode(e, extra)) is .Err(.InvalidItem)
+    let action = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    let _ = e.apply_profile(action, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))?
+    assert (try contacts.decode(e, reply)) is .Err(.StaleSession)
+    assert (try groups.decode(e, reply)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}

@@ -91,8 +91,8 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6933–6937 | Gap | Deleting and clearing a chat or folder by name. |
 | 6938 | Review | [Named roster](../src/commands/raw_named_groups_tests.blood) accepts `/members` and `/ms` for a separately selected group. Returns visible saved rows only. |
 | 6939 | Review | [Private thread list](../src/groups/support/support_receiver_tests.blood) checks the group name, original receiver and member scope. |
-| 6940 | Typed | [Group list](../src/chats/metadata_reads.blood) takes a user, optional contact and search. |
-| 6941 | Gap | Named `/groups` or `/gs`. |
+| 6940 | Review | [Numeric group list](independent.md#raw-contact-and-group-lists) checks the user, optional contact and search. The pinned store ignores the contact ID. |
+| 6941 | Review | [Named group lists](../src/commands/raw_lists_tests.blood) check `/groups` or `/gs` and an optional contact by local name. |
 | 6942 | Review | [Numeric group profile](../src/commands/raw_group_profiles_tests.blood) matches the registered group. |
 | 6943–6944 | Gap | Interactive rename and display. |
 | 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) resolves a unique local group. |
@@ -101,8 +101,8 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. |
 | 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
 | 6963–6964 | Gap | Interactive group quotes, including whitespace alternatives. |
-| 6965 | Typed | [Contacts](../src/contacts/contact_reads.blood) selects a numeric user. |
-| 6966 | Gap | Bare contact listing. |
+| 6965 | Review | [Contact list](../src/commands/raw_lists.blood) checks the numeric user. |
+| 6966 | Review | [Bare `/contacts`](independent.md#raw-contact-and-group-lists) supports both reduced and complete observations. |
 | 6967–6969 | Typed | [Link plan](../src/connections/connection_plan.blood) and [preparation](../src/connections/link_preparation.blood) require the reviewed link and session. |
 | 6970–6971 | Gap | Changing the user on a prepared contact or group. |
 | 6972–6973 | Review | [Prepared connections](../src/connections/connection_message_tests.blood) compare destination, options and optional content with the reviewed request. |
@@ -150,6 +150,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare contact and group list aliases with the numeric queries, including contact and search filters.
-2. Review metadata changes for the independently selected contact or group.
+1. Check named and numeric contact information, the requested preferences and custom data for the independently selected chat.
+2. Compare connection and link commands, including optional first messages and choices made before reading the input.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

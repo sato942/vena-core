@@ -1,0 +1,215 @@
+namespace vena_core
+
+priv fn incoming_group_timer(text: str, seconds: i64 = 30) -> str {
+    text.replace("\"itemText\":", "\"itemTimed\":{\"ttl\":$seconds},\"itemText\":")
+}
+
+priv fn already_read_timer(text: str) -> str {
+    incoming_group_timer(text).replace("\"ttl\":30},\"itemText\":",
+        "\"ttl\":30,\"deleteAt\":\"2026-01-01T00:00:30Z\"},\"itemText\":").replace("rcvNew", "rcvRead")
+}
+
+priv fn group_timer_frame(info: str) -> str {
+    let text = incoming_group_timer(origin_text(info, false), 10)
+    let file = incoming_group_timer(group_edit_offer(info, .File, "caption"))
+    let link = incoming_group_timer(room_preview(info, 10, "look"))
+    support_batch("$text,$file,$link")
+}
+
+test "received group timer uses each sender TTL and a single first read across text links and files" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, group_timer_frame(info))?
+    let result = e.record_group_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [7, 11, 10] && result.offers == [AttachmentId { item_id: 11, file_id: 101 }]
+    assert e.item(chat, 10)?.link_preview is .Some(_)
+    assert e.item(chat, 7)?.timer == .Some(DirectTimer { ttl_seconds: 10 })
+    assert e.next_group_expiry(chat)? is .None
+    let ids = result.inserted
+    let raw = e.local_commands(r)?
+    let line = "/_read chat items #42 7,11,10"
+    let before = e.state.clone()
+    assert (try raw.execute(mut e, line)) is .Err(.InvalidRequest)
+    assert (try e.mark_read_at(chat, ids, std.i64.MAX - 20000000)) is .Err(.LimitExceeded)
+    assert e.state == before
+    let copy = e.clone()
+    assert raw.execute_at(mut e, line, GROUP_EDIT_TIME)? is .Read(3)
+    assert copy.mark_read_at(chat, ids, GROUP_EDIT_TIME)? == 3 && copy.state == e.state
+    assert e.mark_read_at(chat, ids, GROUP_EDIT_TIME + 1)? == 0
+    assert e.next_group_expiry(chat)? == .Some(GROUP_EDIT_TIME + 10000000)
+    assert e.record_group_messages(chat, event, FILE_LIMIT)?.replayed == ids
+    assert e.record_file_offer(event, 1, FILE_LIMIT)? is .Replay(_)
+    assert copy.state == e.state
+    assert e.expire_group(chat, GROUP_DUE - 1)? == [7]
+    assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    assert (try e.expire_group(chat, GROUP_DUE)) is .Err(.PendingWork)
+    assert e.item(chat, 11)?.timer == .Some(DirectTimer { ttl_seconds: 30, delete_at: .Some(GROUP_DUE) })
+    assert e.file_transfer(chat, 11)?.phase == .Offered
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "received group timer checks enabled timing, author, read state, shared ID and roster on every capture" {
+    for allowed in [true, false] {
+        let e = LocalEngine.new()
+        let info = if allowed { timed_room()? } else { owned_group(GROUP_SIMPLE, "Room", true)? }
+        let (chat, r) = missing_group_setup(mut e, info)?
+        let text = origin_text(info, false)
+        let file = group_edit_offer(info, .File, "caption")
+        let offer = e.decode_event(r, support_batch(incoming_group_timer(file)))?
+        let all = e.decode_event(r, group_timer_frame(info))?
+        if allowed {
+            for entry in [incoming_group_timer(text).replace("rcvNew", "rcvRead"),
+                incoming_group_timer(text).replace("\"itemSharedMsgId\":\"file-7\",", ""),
+                already_read_timer(text).replace("rcvRead", "rcvNew"),
+                incoming_group_timer(text).replace("demo-token-17", "other")] {
+                let event = e.decode_event(r, support_batch(entry))?
+                assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(_)
+            }
+            assert refresh_support(mut e, chat.session, info, mention_roster("New"))? == .Unchanged
+            assert refresh_support(mut e, chat.session, info, roster_row(17))? == .Applied
+            assert (try e.record_file_offer(offer, 0, FILE_LIMIT)) is .Err(.StaleSession)
+            assert (try e.record_group_messages(chat, all, FILE_LIMIT)) is .Err(.StaleSession)
+        } else {
+            assert (try e.record_file_offer(offer, 0, FILE_LIMIT)) is .Err(.Unsupported)
+            assert (try e.record_group_messages(chat, all, FILE_LIMIT)) is .Err(.Unsupported)
+        }
+        assert e.file_jobs(chat)?.is_empty() && e.next_group_expiry(chat)? is .None
+        let fresh = e.decode_event(r, support_batch(text))?
+        assert e.record_group_messages(chat, fresh, FILE_LIMIT)?.inserted == [7]
+        assert e.item(chat, 7)?.timer is .None
+        e.end_receive(r)?
+    }
+}
+
+test "received group timer preserves the deadline on an edit and blocks recovery under a new item number" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let members = "${roster_row(17)},${roster_row(18)}"
+    let chat = peer_setup(mut e, info, members)?
+    let r = e.begin_receive(chat.session)?
+    let entry = origin_text(info, false)
+    let first = e.decode_event(r, support_batch(incoming_group_timer(entry)))?
+    let _ = e.record_group_messages(chat, first, FILE_LIMIT)?
+    let late = e.decode_event(r, incoming_group_timer(incoming_group_update(info, "first")))?
+    assert e.mark_read_at(chat, [7], GROUP_EDIT_TIME)? == 1
+    assert (try e.record_group_edit(chat, 7, late)) is .Err(.StaleSession)
+    let changed = already_read_timer(incoming_group_update(info, "first"))
+    let bad = e.decode_event(r, changed.replace("00:00:30Z", "00:00:31Z"))?
+    assert (try e.record_group_edit(chat, 7, bad)) is .Err(.InvalidItem)
+    let edit = e.decode_event(r, changed)?
+    assert e.record_group_edit(chat, 7, edit)? is .Updated(_)
+    assert e.item(chat, 7)?.text == "first" && e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert e.expire_group(chat, GROUP_DUE)? == [7]
+    let renumbered = entry.replace("itemId\":7", "itemId\":70")
+    for item in [renumbered.clone(), incoming_group_timer(renumbered)] {
+        let replay = e.decode_event(r, support_batch(item))?
+        assert (try e.record_group_messages(chat, replay, FILE_LIMIT)) is .Err(.AlreadyExists)
+    }
+    let missing = e.decode_event(r, incoming_group_update(info, "again").replace("itemId\":7", "itemId\":70"))?
+    assert (try e.prepare_missing_group_edit(chat, 70, missing)) is .Err(.AlreadyExists)
+    let other = e.decode_event(r, support_batch(incoming_group_timer(renumbered.replace(roster_row(17), roster_row(18)))))?
+    assert e.record_group_messages(chat, other, FILE_LIMIT)?.inserted == [70]
+    assert e.item(chat, 70)?.direction == .GroupReceived(18)
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "received group timer blocks expired downloads and allows a delayed unread transfer without resetting the clock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-receipt-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let destination = FileDestination { directory: temp.path().clone(), leaf: "save.bin" }
+        let e = LocalEngine.new()
+        let info = timed_room()?
+        let (chat, r) = missing_group_setup(mut e, info)?
+        let entry = incoming_group_timer(group_edit_offer(info, .File, "caption"))
+        let offer = e.decode_event(r, support_batch(entry))?
+        assert (try offer.file_offer(e, 0)) is .Err(.Unsupported)
+        assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+        assert e.mark_read_at(chat, [11], GROUP_EDIT_TIME)? == 1
+        assert (try e.receive_into(r, chat, 11, .Approve, destination, .None)) is .Err(.InvalidRequest)
+        assert (try e.receive_into_at(r, chat, 11, .Approve, destination, .None, GROUP_DUE)) is .Err(.Unauthorized)
+        let _ = e.receive_into_at(r, chat, 11, .Approve, destination, .None, GROUP_DUE - 1)?
+        let field = "\"fileSource\":{\"filePath\":${std.json.encode(destination_path(destination)?)}},\"fileStatus\":"
+        let complete = entry.replace("rcvInvitation", "rcvComplete").replace("\"fileStatus\":", field)
+        let status = e.prepare_file_status(r, chat, 11)?
+        let reply = xftp_snapshot(complete, profile_user(SIMPLE_PROFILE))
+        assert (try e.apply_file_status(status, reply.replace("ttl\":30},\"itemText", "ttl\":31},\"itemText"))) is .Err(.InvalidItem)
+        assert e.apply_file_status(status, reply)? == .Applied
+        assert e.next_group_expiry(chat)? == .Some(GROUP_DUE) && !e.item(chat, 11)?.unread
+        assert e.expire_group(chat, GROUP_DUE)? == [11]
+        let again = entry.replace("fileId\":101", "fileId\":102").replace("itemId\":11", "itemId\":12")
+        let duplicate = e.decode_event(r, support_batch(again))?
+        assert (try e.record_file_offer(duplicate, 0, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert !std.sys.Fs.exists(destination_path(destination)?)?
+        e.end_receive(r)?
+    }
+}
+
+test "received group timer keeps the first observed deadline and the transfer on an edited group caption" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let entry = already_read_timer(group_edit_offer(info, .Video, "start"))
+    let offer = e.decode_event(r, support_batch(entry))?
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert e.mark_read_at(chat, [13], 12)? == 0
+    let job = e.file_transfer(chat, 13)?
+    let frame = group_change(already_read_timer(edited_note(group_edit_offer(info, .Video, "changed"))))
+    let event = e.decode_event(r, frame)?
+    assert e.record_group_edit(chat, 13, event)? is .Updated(_)
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert e.file_transfer(chat, 13)? == job && job.phase == .Offered
+    assert e.item(chat, 13)?.text == "changed"
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "received group timer binds missing edits to a separate read and retires the original shared ID" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, incoming_group_timer(incoming_group_update(info, "first")))?
+    let read = e.prepare_missing_group_edit(chat, 7, event)?
+    let reply = incoming_group_timer(missing_group_reply(info))
+    assert (try e.record_missing_group_edit(read, missing_group_reply(info))) is .Err(.StaleSession)
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+    assert e.mark_read_at(chat, [7], 2)? == 1
+    assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+    assert e.next_group_expiry(chat)? == .Some(30000002)
+    assert e.expire_group(chat, 30000002)? == [7]
+    assert (try read.command(e)) is .Err(.StaleSession)
+    let later = e.decode_event(r, incoming_group_timer(incoming_group_update(info, "again")).replace("itemId\":7", "itemId\":8"))?
+    assert (try e.prepare_missing_group_edit(chat, 8, later)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "received group timer preserves a moderation record through first read and clears it on expiry" {
+    for redact in [true, false] {
+        let e = LocalEngine.new()
+        let flags = if redact { r#","fullDelete":{"enable":"on"}"# } else { "" }
+        let info = support_actor("moderator", send_profile("\"timedMessages\":{\"enable\":\"on\",\"ttl\":30}$flags"))?
+        let (chat, r) = received_group_setup_timed(mut e, info)?
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [7])?
+        let reply = moderation_response(incoming_group_timer(moderation_text_pair(info, false, redact)?))
+        let _ = e.apply_moderation(action, reply)?
+        assert e.mark_read_at(chat, [7], GROUP_EDIT_TIME)? == 1
+        assert e.saved_moderation(chat, 7)? is .Some(_)
+        validate_state(e.state)?
+        assert e.expire_group(chat, GROUP_DUE)? == [7]
+        validate_state(e.state)?
+        e.end_receive(r)?
+    }
+}
+
+priv fn received_group_setup_timed(mut e: LocalEngine, info: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let frame = support_batch(incoming_group_timer(origin_text(info, false)))
+    let event = e.decode_event(r, frame) catch { _ => fail .InvalidItem }
+    let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+    (chat, r)
+}

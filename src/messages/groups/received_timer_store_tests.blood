@@ -1,0 +1,184 @@
+namespace vena_core
+
+test "received group timer reopens with an unread offer then a running deadline and a retired author" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-incoming-timer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let first = LocalStore.open(dir, 892, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, group_timer_frame(info))?
+            let _ = first.record_group_messages(chat, event, FILE_LIMIT)?
+            first.end_receive(r)?
+        }
+        close_clean(move first)?
+        let read = LocalStore.open(dir, 892, key, .Existing)?
+        {
+            errdefer LocalStore.release(move read)
+            let chat = roster_room(read.transaction { mut e => try startup(mut e) }?)
+            assert read.engine.next_group_expiry(chat)? is .None
+            assert read.engine.file_transfer(chat, 11)?.phase == .Offered
+            let r = read.transaction { mut e => try e.begin_receive(chat.session) }?
+            let destination = FileDestination { directory: dir.clone(), leaf: "unapproved.bin" }
+            assert (try read.receive_into_at(r, chat, 11, .Approve, destination, .None, GROUP_EDIT_TIME)) is .Err(.Unavailable)
+            assert read.engine.file_transfer(chat, 11)?.phase == .Offered
+            read.end_receive(r)?
+            assert read.transaction { mut e => try e.mark_read_at(chat, [7, 10, 11], GROUP_EDIT_TIME) }? == 3
+        }
+        close_clean(move read)?
+        let expire = LocalStore.open(dir, 892, key, .Existing)?
+        {
+            errdefer LocalStore.release(move expire)
+            let chat = roster_room(expire.transaction { mut e => try startup(mut e) }?)
+            assert expire.engine.next_group_expiry(chat)? == .Some(GROUP_EDIT_TIME + 10000000)
+            assert expire.expire_group(chat, GROUP_DUE - 1)? == [7]
+            assert (try expire.expire_group(chat, GROUP_DUE)) is .Err(.PendingWork)
+            let stored = expire.engine.state.chats[locate_chat(expire.engine, chat)?]
+            assert stored.retired_group.len() == 1 && stored.retired_group[0] is .Some(_)
+            assert !std.json.encode(stored).contains("file-7")
+        }
+        close_clean(move expire)?
+        let next = LocalStore.open(dir, 892, key, .Existing)?
+        defer LocalStore.release(move next)
+        let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+        let list = next.engine.prepare_roster(chat)?
+        let _ = next.transaction { mut e => try e.record_roster(list, peer_list(info, mention_roster("New"))) }?
+        let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+        let late = next.engine.decode_event(r, incoming_group_update(info, "late").replace("itemId\":7", "itemId\":17"))?
+        assert (try next.engine.prepare_missing_group_edit(chat, 17, late)) is .Err(.AlreadyExists)
+        let replay = next.engine.decode_event(r, group_timer_frame(info))?
+        assert (try next.record_group_messages(chat, replay, FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert next.engine.next_group_expiry(chat)? == .Some(GROUP_DUE)
+        assert next.engine.file_transfer(chat, 11)?.phase == .Offered
+        next.end_receive(r)?
+    }
+}
+
+test "schema 44 validates group retirement counts and migrates prior sent IDs without claiming a sender" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-retire-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(893)
+        let info = timed_room()?
+        let chat = peer_setup(mut e, info, roster_row(17))?
+        let i = locate_chat(e, chat)?
+        let a = file_access(chat)
+        let send = e.prepare_messages(a, [mixed_text("soon")], FILE_LIMIT, .None)?
+        let _ = e.apply_messages(a, send, timed_group_batch(info, item_batch(text_entry(11, "soon"))))?
+        assert e.expire_group(chat, GROUP_DUE)? == [11]
+        let old = before_group_retirement(std.json.encode(e.state).replace(r#","retired_group":[null]"#, ""))
+            .replace("\"version\":$LOCAL_SCHEMA", "\"version\":43")
+        publish_snapshot(path, 893, key.expose_bytes(), old)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 893, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 893, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let saved = migrated.engine.state.chats[i]
+            assert saved.retired_ids == [11] && saved.retired_group.len() == 1 && saved.retired_group[0] is .None
+        }
+        close_clean(move migrated)?
+        let r = e.begin_receive(chat.session)?
+        let event = e.decode_event(r, support_batch(incoming_group_timer(origin_text(info, false))))?
+        let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+        let active = std.json.encode(e.state)
+        let _ = e.mark_read_at(chat, [7], GROUP_EDIT_TIME)?
+        assert e.expire_group(chat, GROUP_DUE)? == [7]
+        e.end_receive(r)?
+        let encoded = std.json.encode(e.state)
+        let .Some(digest) = e.state.chats[i].retired_group[1] else { fail LocalError.InvalidItem }
+        for bad in [encoded.replace(digest, "invalid"), encoded.replace("retired_group", "other"),
+            encoded.replace("null,\"$digest\"", "\"$digest\",\"$digest\""), encoded.replace("null,\"$digest\"", "null"),
+            encoded.replace("\"$digest\"", "123"), active.replace("\"ttl_seconds\":30", "\"ttl_seconds\":31"),
+            active.replace("\"retired_group\":[null]", "\"retired_group\":[\"$digest\"]"),
+            before_group_retirement(active.replace(r#","retired_group":[null]"#, "")).replace("\"version\":$LOCAL_SCHEMA", "\"version\":43")] {
+            assert bad != encoded && bad != active
+            publish_snapshot(path, 893, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 893, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ReceivedTimerWrite { Insert, Read, Expire }
+
+priv fn write_received_timer(mut store: LocalStore, step: ReceivedTimerWrite, chat: LocalChat, event: ClientEvent)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    match step {
+        .Insert => { let _ = store.record_group_messages(chat, event, FILE_LIMIT)? }
+        .Read => { let _ = store.transaction { mut e => try e.mark_read_at(chat, [7, 10, 11], GROUP_EDIT_TIME) }? }
+        .Expire => { let _ = store.expire_group(chat, GROUP_DUE - 1)? }
+    }
+}
+
+test "received group timer interrupts intake first read and expiry with all three item types" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        for step in [ReceivedTimerWrite.Insert, .Read, .Expire] {
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 894, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let (chat, r) = store.transaction { mut e => try missing_group_setup(mut e, info) }?
+                        let event = store.engine.decode_event(r, group_timer_frame(info))?
+                        if step != .Insert { write_received_timer(mut store, .Insert, chat, event)? }
+                        if step == .Expire { write_received_timer(mut store, .Read, chat, event)? }
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try write_received_timer(mut store, step, chat, event)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        match outcome {
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try write_received_timer(mut store, step, chat, event)) is .Err(.CommitUncertain)
+                            }
+                            .Err(.StoreFailure) => {}
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 894, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                    let stored = next.engine.state.chats[locate_chat(next.engine, chat)?]
+                    let inserted = !stored.rows.is_empty()
+                    let read = next.engine.next_group_expiry(chat)? is .Some(_)
+                    let expired = !stored.retired_ids.is_empty()
+                    assert inserted == (stored.files.len() == 1)
+                    assert stored.rows.len() == (if expired { 2 } else if inserted { 3 } else { 0 })
+                    assert expired == (stored.retired_group.len() == 1 && stored.retired_group[0] is .Some(_))
+                    for item in stored.rows {
+                        assert item.unread != read && item.viewed == read
+                        let .Some(t) = item.timer else { fail LocalError.InvalidStore }
+                        assert read == (t.delete_at is .Some(_))
+                    }
+                    match step {
+                        .Insert => { assert !read && !expired; if inserted { advanced += 1 } }
+                        .Read => { assert inserted && !expired; if read { advanced += 1 } }
+                        .Expire => { assert inserted && read; if expired { advanced += 1 } }
+                    }
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

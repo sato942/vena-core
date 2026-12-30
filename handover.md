@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Timed ordinary group batches](docs/independent.md#timed-ordinary-group-sends) now cover file sends and expiry.** Next is [received group timers](#next-independent-task). Stage 4 live integration remains on hold.
+**[Received group timers](docs/independent.md#received-group-timers) now survive replay and restart.** Next is [timed forwarding into ordinary groups](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 254 implementation files and 430 sibling test files. The previous storage schema is at `e32b325`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 255 implementation files and 432 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,524 | 1,524 |
-| Isolated SDK without relay code and sender or recipient state | 1,486 | 1,486 |
+| Full offline SDK including relay files | 1,534 | 1,534 |
+| Isolated SDK without relay code and sender or recipient state | 1,496 | 1,496 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Incoming timers](src/messages/groups/received_timer_tests.blood) match sender lifetimes and first reads. [Recovery tests](src/messages/groups/received_timer_store_tests.blood) include 30 interrupted writes. Both platforms [migrated the previous writer](docs/local-engine.md#conversion-to-schema-44) and reopened a newly expired item’s retirement record.
 - [Group timer tests](src/messages/groups/group_timer_tests.blood) cover default and explicit timing, raw messages, caption edits and moderation. [Recovery](src/messages/groups/group_timer_store_tests.blood) includes 20 interrupted writes and staged replay. Earlier schema 43 readers can reject a timed group row or retired group ID.
 - [File status tests](src/files/file_status_tests.blood) check positional results, destination identity, progress markers and a cancellation reset. [Reopen and interruption tests](src/files/file_status_store_tests.blood) exercise two restarts and 20 interrupted writes. Status alone cannot attribute an incoming cancellation.
 - [Attachment reservations](src/files/submission_tests.blood) protect source sizes, paths, media limits, quotes and roster scope. [Recovery checks](docs/local-engine.md#conversion-to-schema-43) cover a previous upload job and the next batch. Forty interruptions exercised staging, complete and partial acceptance and abandonment.
@@ -101,18 +102,18 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 43](docs/local-engine.md#conversion-to-schema-43) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–42 explicitly. An old display cannot establish a card identity.
+- [Schema 44](docs/local-engine.md#conversion-to-schema-44) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–43 explicitly. An old display cannot establish a card identity.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Handle received timers on ordinary group messages and file offers.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support timed forwarding into ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [group intake](src/messages/groups/incoming_group_messages.blood), [timer validation](src/messages/groups/group_timer.blood), [first read](src/engine/local_history.blood) and [file timing](src/files/file_timing.blood).
+Start with [destination review](src/messages/forwarding/direct_forward.blood), [planning](src/messages/forwarding/forward_plan.blood), [results](src/messages/forwarding/forward_results.blood) and [group policy](src/messages/groups/group_send.blood).
 
-1. Check the incoming TTL against the pinned group rules and the reviewed sender. Keep public and private support scopes separate.
-2. Start the deadline on the first read. Preserve it across replay, edits and transfer events. Reject expired downloads and protect unfinished transfers.
-3. Verify restart, interruptions and late observations. Keep retired messages from returning through missing-original recovery.
+1. Check the pinned forward command and the destination’s permissions. Resolve its default or requested lifetime independently of the source.
+2. Require the same returned deadline for each forwarded row, including partial file batches. Recheck actor, settings and both chats before applying the result.
+3. Exercise restart, interrupted saves and expiry while a forwarded file is still active.
 
 ## Keep Stage 4 separate
 
@@ -123,7 +124,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed se
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-43) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-44) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

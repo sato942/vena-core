@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 43](docs/local-engine.md#conversion-to-schema-43) preserves unresolved attachment submissions. Older stores require explicit migration. [Timed ordinary group sends](docs/independent.md#timed-ordinary-group-sends) keep their original deadline across restarts.
+[Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired [received group messages](docs/independent.md#received-group-timers) from returning after restart. Older stores require explicit migration.
 
-**Next up** · [Handle received timers on ordinary group messages and file offers](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support timed forwarding into ordinary groups](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

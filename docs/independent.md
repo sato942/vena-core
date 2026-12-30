@@ -960,13 +960,15 @@ Use the [same three steps](#reactions-on-earlier-text) with the scope that match
 | --- | --- |
 | [`.SavedLink`](../src/messages/links/reaction_link_history_tests.blood) | Text and the full observed preview, or text alone for a known plain-text revision. A title change can distinguish two identical displays. A switch to plain text can leave the original `hasLink` filter flag intact. Vena checks the saved URI and image fingerprints without opening anything. |
 | [`.SavedCaption`](../src/messages/edits/reaction_caption_history_tests.blood) | The earlier caption on the same file, image, video or voice message. Any preview, duration and the current transfer state must agree. The check cannot accept an invitation or advance a transfer. |
-| [`.SavedLive`](../src/messages/direct/live_reaction_history_tests.blood) | A known revision of live text, a live preview or a live caption. A revision before the finish must be active. The finish revision must be finalized. A later ordinary edit must be marked edited. |
+| [`.SavedLive`](../src/messages/direct/live_reaction_history_tests.blood) | A known revision of live text, preview, caption or [chat card](#reactions-on-earlier-chat-cards). A revision before the finish must be active. The finish revision must be finalized. A later ordinary edit must be marked edited. |
 
 [Finalizing](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2578-L2593) can keep the same body. After that, Vena declines an active claim on the finish revision. An earlier active outgoing draft can show a TTL without a deadline. The current deadline still applies to the command and result. An incoming event must preserve the current read state.
 
 ### Reactions on earlier chat cards
 
-Use `.SavedCard` as the final argument of [`prepare_received_reaction_batch`](../src/messages/direct/reaction_batch.blood) for a complete stamped direct history containing a card. The raw review takes the same argument after the item-info command. For an event about the current message alone, the default stays `.Current`.
+Use `.SavedCard` as the final argument of [`prepare_received_reaction_batch`](../src/messages/direct/reaction_batch.blood) for a complete stamped non-live direct history containing a card. The raw review takes the same argument after the item-info command. For an event about the current message alone, the default stays `.Current`.
+
+For an active or finalized draft use `.SavedLive`. The event must identify one card with the correct phase and timer. A revision strictly before the finish was active, with no running outgoing deadline. A finalization that keeps the same body cannot prove a separate earlier active version at that revision. The [current read](../src/messages/links/live_card_reaction_tests.blood) must show the latest body, deadline and every saved stamp. [Restart](../src/messages/links/live_card_reaction_store_tests.blood) and [interruption checks](../src/messages/direct/live_interruption_tests.blood) preserve them when reaction counts change.
 
 [Version matching](../src/messages/direct/reaction_history.blood) compares the display, message kind and complete card, including the profile, link and unverified owner fields. A plain text or web preview revision in the same history must match its own content. No timestamp can select one of two identical bodies. A missing original, missing stamp or projected display leaves this review unavailable.
 

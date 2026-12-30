@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Direct chat cards](docs/independent.md#initial-live-chat-cards) support live sends, edits and [recovery after a missed original](docs/independent.md#recovering-live-chat-cards). A separate item read checks the supplied card and version history.
+[Delayed reactions](docs/independent.md#reactions-on-earlier-chat-cards) can match an earlier live card when the saved history identifies one version. The latest body and deadline stay intact.
 
-**Next up** · [Match delayed reactions to earlier live cards](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Forward chat cards between direct chats](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

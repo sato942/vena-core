@@ -1,0 +1,60 @@
+namespace vena_core
+
+/// Start a single live text. A default lifetime stays off the command
+/// and the returned timer has no deadline while the author is writing.
+pub fn LocalEngine.prepare_live_group_text(engine: LocalEngine, chat: LocalChat, message: DirectText,
+    ttl: Option<i64> = .None) -> PendingTextBatch fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    if message.quoted_item_id is .Some(_) { fail .Unsupported }
+    if ttl is .Some(seconds) {
+        let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
+    }
+    let policy = group_send_policy(engine, chat, .None, true, ttl)?
+    let batch = build_text(engine, chat, [message.clone()], ttl, .None, .None, true)?
+    finish_group_text(move batch, move policy)?
+}
+
+pub fn LocalCommands.prepare_live_group_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str) -> PendingTextBatch fails { LocalError } {
+    let tail = raw_chat_body(commands, engine, chat, text, "/_send ", MAX_TEXT_COMMAND_BYTES)?
+    let rest = tail.strip_prefix("live=on ") catch { _ => fail .InvalidRequest }
+    let (messages, ttl) = raw_group_text_options(rest)?
+    if messages.len() != 1 { fail .InvalidRequest }
+    let batch = engine.prepare_live_group_text(chat, messages[0], ttl)?
+    if batch.command(engine)? != text { fail .InvalidRequest }
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}
+
+/// Continue a live group message. Use prepare_group_edit to finish it.
+pub fn LocalEngine.prepare_live_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, text: str,
+    mentions: Vec<GroupMention>, now_us: i64) -> PendingTextEdit fails { LocalError } {
+    group_body_edit(engine, chat, id, text, .None, mentions, now_us, true)?
+}
+
+priv fn validate_live_group(row: LocalItem, phase: LiveText) fails { LocalError } {
+    if row.group_edit_origin is .None || row.direction != .GroupSent || !row.viewed || row.original_unseen ||
+        row.content != .Some(.Text) || row.link_preview is .Some(_) || row.group_preview_origin is .Some(_) {
+        fail .InvalidItem
+    }
+    if phase is .Finalized(revision) && revision > row.edit_revision { fail .InvalidItem }
+    if row.is_live() && row.deleted_at is .Some(_) { fail .InvalidItem }
+    if row.timer is .Some(timer) && timer.delete_at is .Some(at) && at < direct_deadline(timer, row.created_at)? {
+        fail .InvalidItem
+    }
+}
+
+// A live update rewrites mentions even if the visible content did not
+// change. Only a body change adds a version. A clock on a final result
+// can start the saved timer but cannot replace its original TTL.
+priv fn update_live_group(mut row: LocalItem, edit: PendingTextEdit, entry: std.json.DocNode) fails { LocalError } {
+    row.forward_mentions = edit.binding.clone()
+    if edit.keep_live { return }
+    row.live_text = .Some(.Finalized(row.edit_revision))
+    let .Some(timer) = row.timer else { return }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    let .Some(final_timer) = direct_timer(meta.to_value())? else { fail .InvalidItem }
+    if final_timer.ttl_seconds != timer.ttl_seconds || final_timer.delete_at is .None { fail .InvalidItem }
+    row.timer = .Some(final_timer)
+}

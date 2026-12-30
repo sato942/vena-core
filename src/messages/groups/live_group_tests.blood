@@ -1,0 +1,278 @@
+namespace vena_core
+
+priv fn live_group_entry(info: str, text: str, live: bool) -> str {
+    live_entry(group_edit_entry(info, text, false), live)
+}
+
+priv fn start_group_text(mut e: LocalEngine, info: str, timed: bool) -> LocalChat fails { LocalError } {
+    let chat = peer_setup(mut e, info, mention_roster("New"))?
+    let send = e.prepare_live_group_text(chat, DirectText { text: "mine" })?
+    let item = live_group_entry(info, "mine", true)
+    let reply = support_batch(if timed { live_timer(item) } else { item })
+    assert !send.command(e)?.contains("ttl=")
+    assert e.apply_text(send, reply)? == .Accepted([8])
+    assert e.apply_text(send, reply)? == .Replay([8])
+    chat
+}
+
+test "live group text requires a single editable original and an exact raw receiver" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let chat = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let send = e.prepare_live_group_text(chat, addressed_text(18))?
+    let line = r#"/_send #42 live=on json [{"msgContent": {"type": "text", "text": "Hi @New!"}, "mentions": {"New": 18}}]"#
+    assert send.command(e)? == line
+    let parsed = raw.prepare_live_group_text(e, chat, line)?
+    let payload = line.split_once(" json [")?.after.strip_suffix("]")?
+    for bad in [line.replace(" live=on", ""), line.replace("#42", "#42(_support)"), "$line ",
+        line.replace(payload, "$payload, $payload"), line.replace("live=on", "live=off"), line.replace("18", "91")] {
+        assert (try raw.prepare_live_group_text(e, chat, bad)) is .Err(_)
+    }
+    let item = live_entry(editable_group_entry(addressed_entry(info, 8, 18), false), true)
+    let reply = support_batch(item)
+    let before = e.state.clone()
+    for bad in [reply.replace("true,\"itemEdited\"", "false,\"itemEdited\""), reply.replace("\"itemLive\":true,", ""),
+        reply.replace("itemEdited\":false", "itemEdited\":true"), reply.replace("editable\":true", "editable\":false"),
+        reply.replace("itemSharedMsgId", "missing"), reply.replace("demo-token-18", "other"),
+        reply.replace("demo-creator", "wrong"), support_batch(live_timer(item)), support_batch("$item,$item")] {
+        assert bad != reply && (try e.apply_text(parsed, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_text(parsed, reply)? == .Accepted([8])
+    let original = e.item(chat, 8)?
+    assert original.is_live() && !original.item_edited() && original.editable
+    let change = e.prepare_live_group_edit(chat, 8, "Hi @New!", [pick_mention("New", 19)], LIVE_NOW)?
+    let update = r#"/_update item #42 8 live=on json {"msgContent": {"type": "text", "text": "Hi @New!"}, "mentions": {"New": 19}}"#
+    assert change.command_at(e, LIVE_NOW)? == update
+    let exact = raw.prepare_edit(e, chat, update, LIVE_NOW)?
+    let other = live_entry(editable_group_entry(addressed_entry(info, 8, 19), false), true)
+    assert (try e.apply_edit(exact, group_change(item))) is .Err(_)
+    let .Updated(next) = e.apply_edit(exact, group_change(other))? else { fail LocalError.InvalidItem }
+    assert next.forward_mentions != original.forward_mentions && next.edit_revision == 0 && next.is_live()
+    assert e.apply_edit(change, group_change(other))? is .Replay(_)
+    e.end_receive(r)?
+    assert (try e.apply_edit(exact, group_change(other))) is .Err(.InvalidReceiver)
+    assert (try e.apply_text(parsed, reply)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "live group text stores only body changes and checks the final phase on replay and version reads" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let chat = start_group_text(mut e, info, false)?
+    let next = e.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)?
+    let first = live_group_entry(info, "new", true)
+    let result = group_change(first)
+    assert (try next.command(e)) is .Err(.InvalidRequest)
+    assert (try next.command_at(e, LIVE_NOW + 86400000000)) is .Err(.Unauthorized)
+    let before = e.state.clone()
+    assert e.apply_edit(next, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_edit(next, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [result.replace("itemEdited\":false", "itemEdited\":true"), result.replace("itemLive\":true", "itemLive\":false"),
+        result.replace("file-8", "file-9"), result.replace("chatItemUpdated", "chatItemNotChanged"),
+        result.replace("hasLink\":false", "hasLink\":true"), result.replace("demo-creator", "wrong")] {
+        assert bad != result && (try e.apply_edit(next, bad)) is .Err(_)
+        assert e.state == before
+    }
+    let .Updated(active) = e.apply_edit(next, result)? else { fail LocalError.InvalidItem }
+    assert active.edit_revision == 1 && !active.item_edited() && active.is_live()
+    assert e.apply_edit(next, result)? is .Replay(_)
+    let read = e.prepare_group_item_info(chat, 8)?
+    let details = group_versions(first, "new")
+    assert e.record_group_item_info(read, details)? is .Success(_)
+    let history = e.text_versions(chat, 8)?
+    let finish = e.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)?
+    let final = group_change(live_group_entry(info, "new", false))
+    assert (try e.apply_edit(finish, result)) is .Err(_)
+    let .Updated(done) = e.apply_edit(finish, final)? else { fail LocalError.InvalidItem }
+    assert done.live_text == .Some(.Finalized(1)) && !done.item_edited() && e.text_versions(chat, 8)? == history
+    assert e.apply_edit(finish, final)? is .Replay(_)
+    assert (try e.apply_edit(next, result)) is .Err(_)
+    assert (try e.record_group_item_info(read, details)) is .Err(_)
+    assert (try e.prepare_live_group_edit(chat, 8, "late", [], LIVE_NOW)) is .Err(.Unsupported)
+    let edit = e.prepare_group_edit(chat, 8, "after", [], LIVE_NOW)?
+    let later = group_change(live_entry(group_edit_entry(info, "after", true), false))
+    let .Updated(changed) = e.apply_edit(edit, later)? else { fail LocalError.InvalidItem }
+    assert changed.edit_revision == 2 && changed.item_edited() && !changed.is_live()
+    assert e.text_versions(chat, 8)?.len() == 3
+    validate_state(e.state)?
+}
+
+test "live group text binds the original TTL across preference changes and starts expiry only on finish" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = start_group_text(mut e, info, true)?
+    assert e.next_group_expiry(chat)? is .None && e.expire_group(chat, GROUP_DUE)?.is_empty()
+    assert (try e.saved_roster(chat)?.prepare(e, .Moderate, [8])) is .Err(.PendingWork)
+    let old = e.prepare_live_group_edit(chat, 8, "draft", [], LIVE_NOW)?
+    let next = owned_group(GROUP_SIMPLE, "Room", true)?
+    let _ = refresh_support(mut e, chat.session, next, mention_roster("New"))?
+    assert (try old.command_at(e, LIVE_NOW)) is .Err(_)
+    let edit = e.prepare_live_group_edit(chat, 8, "draft", [], LIVE_NOW)?
+    let body = live_group_entry(next, "draft", true)
+    assert (try e.apply_edit(edit, group_change(timed_entry(body)))) is .Err(_)
+    assert e.apply_edit(edit, group_change(live_timer(body)))? is .Updated(_)
+    let finish = e.prepare_group_edit(chat, 8, "final", [], LIVE_NOW)?
+    let entry = live_group_entry(next, "final", false)
+    let reply = group_change(timed_entry(entry))
+    let before = e.state.clone()
+    for bad in [group_change(entry), group_change(live_timer(entry)), reply.replace("\"ttl\":30", "\"ttl\":31"),
+        reply.replace("2026-01-01T00:00:30Z", "1970-01-01T00:00:30Z"),
+        reply.replace("itemLive\":false", "itemLive\":true"), reply.replace("itemEdited\":false", "itemEdited\":true")] {
+        assert bad != reply && (try e.apply_edit(finish, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_edit(finish, reply)? is .Updated(_)
+    assert e.apply_edit(finish, reply)? is .Replay(_)
+    assert (try e.apply_edit(finish, reply.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+    assert e.item(chat, 8)?.live_text == .Some(.Finalized(2)) && e.text_versions(chat, 8)?.len() == 3
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    let _ = e.saved_roster(chat)?.prepare(e, .Moderate, [8])?
+    assert e.expire_group(chat, GROUP_DUE - 1)?.is_empty()
+    assert e.expire_group(chat, GROUP_DUE)? == [8]
+    assert (try e.apply_edit(finish, reply)) is .Err(_)
+    validate_state(e.state)?
+}
+
+test "live group text checks role links TTL override and sender identity before accepting a result" {
+    let e = LocalEngine.new()
+    let info = support_actor("author", send_profile(r#""simplexLinks":{"enable":"off"},"timedMessages":{"enable":"on","ttl":60}"#))?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let body = DirectText { text: "mine" }
+    assert (try e.prepare_live_group_text(chat, body, .Some(0))) is .Err(.InvalidRequest)
+    assert (try e.prepare_live_group_text(chat, DirectText { text: "mine", quoted_item_id: .Some(7) })) is .Err(.Unsupported)
+    assert (try e.prepare_live_group_text(chat, DirectText { text: "simplex:/invitation#demo" })) is .Err(.Unauthorized)
+    let send = e.prepare_live_group_text(chat, body, .Some(30))?
+    let line = send.command(e)?
+    assert line.starts_with("/_send #42 live=on ttl=30 json ")
+    let r = e.begin_receive(chat.session)?
+    let p = e.local_commands(r)?.prepare_live_group_text(e, chat, line)?
+    let entry = live_group_entry(info, "mine", true)
+    let reply = support_batch(live_timer(entry))
+    for bad in [reply.replace("\"ttl\":30", "\"ttl\":60"), support_batch(timed_entry(entry)),
+        support_batch(supplied_target(live_timer(entry), "simplex:/")), support_batch(entry)] {
+        assert bad != reply && (try e.apply_text(p, bad)) is .Err(_)
+    }
+    assert e.apply_text(p, reply)? == .Accepted([8])
+    assert (try e.prepare_live_group_edit(chat, 8, "https://example.invalid/g#demo", [], LIVE_NOW)) is .Err(.Unauthorized)
+    let edit = e.prepare_live_group_edit(chat, 8, "next", [], LIVE_NOW)?
+    let forged = group_change(supplied_target(live_timer(live_group_entry(info, "next", true)), "simplex:/"))
+    assert (try e.apply_edit(edit, forged)) is .Err(_)
+    e.end_receive(r)?
+    let observer = support_actor("observer", GROUP_SIMPLE)?
+    let _ = refresh_support(mut e, chat.session, observer, roster_row(17))?
+    assert (try edit.command_at(e, LIVE_NOW)) is .Err(_)
+    assert (try e.prepare_live_group_text(chat, body)) is .Err(.Unauthorized)
+    assert (try e.prepare_group_edit(chat, 8, "next", [], LIVE_NOW)) is .Err(.Unauthorized)
+    assert e.item(chat, 8)?.text == "mine"
+    validate_state(e.state)?
+}
+
+test "live group text reopens on both sides of finalization and rejects a changed origin or TTL" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-group-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let first = LocalStore.open(dir, 897, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try start_group_text(mut e, info, true) }?
+            let change = first.engine.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)?
+            assert first.apply_edit(change, group_change(live_timer(live_group_entry(info, "new", true))))? is .Updated(_)
+            let i = locate_chat(first.engine, chat)?
+            let broken = first.engine.state.clone()
+            broken.chats[i].rows[0].timer = .Some(DirectTimer { ttl_seconds: 31 })
+            assert (try validate_state(broken)) is .Err(.InvalidStore)
+            broken.chats[i].rows[0].timer = .None
+            broken.chats[i].rows[0].live_text = .None
+            assert (try validate_state(broken)) is .Err(.InvalidStore)
+            first.engine.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)?
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 897, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert second.engine.item(chat, 8)?.is_live() && second.engine.next_group_expiry(chat)? is .None
+            let reply = group_change(timed_entry(live_group_entry(info, "new", false)))
+            assert (try second.apply_edit(old, reply)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)) is .Err(.Unavailable)
+            let _ = second.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+            let finish = second.engine.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)?
+            assert second.apply_edit(finish, reply)? is .Updated(_)
+            let path = "$dir/vena.snapshot"
+            let saved = std.sys.Fs.read(path)?
+            assert second.apply_edit(finish, reply)? is .Replay(_)
+            assert saved == std.sys.Fs.read(path)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 897, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        let row = last.engine.item(chat, 8)?
+        assert !row.is_live() && !row.item_edited() && row.edit_revision == 1
+        assert (try last.engine.text_versions(chat, 8)) is .Err(.Unavailable)
+        let _ = last.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+        assert last.engine.text_versions(chat, 8)?[1].text == "mine"
+        assert last.expire_group(chat, GROUP_DUE)? == [8]
+    }
+}
+
+test "live group text interrupted updates and finalization recover one complete state" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        for finish in [false, true] {
+            let sent = live_group_entry(info, "new", !finish)
+            let reply = group_change(if finish { timed_entry(sent) } else { live_timer(sent) })
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 898, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try start_group_text(mut e, info, true) }?
+                        let change = if finish { store.engine.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)? }
+                            else { store.engine.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)? }
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let .Err(err) = try store.apply_edit(change, reply) else { fail LocalError.InvalidStore }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && prior == store.engine.state
+                        if err == .CommitUncertain {
+                            uncertain += 1
+                            assert (try store.apply_edit(change, reply)) is .Err(.CommitUncertain)
+                        } else { assert err == .StoreFailure }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 898, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                    let row = next.engine.item(chat, 8)?
+                    assert (try next.engine.text_versions(chat, 8)) is .Err(.Unavailable)
+                    let _ = next.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+                    let versions = next.engine.text_versions(chat, 8)?
+                    if row.text == "new" {
+                        advanced += 1
+                        assert row.edit_revision == 1 && versions.len() == 2 && versions[1].text == "mine"
+                        assert row.is_live() != finish
+                    } else { assert row.text == "mine" && row.is_live() && row.edit_revision == 0 && versions.len() == 1 }
+                    assert !row.item_edited()
+                    let deadline: Option<i64> = if row.is_live() { .None } else { .Some(GROUP_DUE) }
+                    assert next.engine.next_group_expiry(chat)? == deadline
+                    assert row.timer == .Some(DirectTimer { ttl_seconds: 30, delete_at: deadline })
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

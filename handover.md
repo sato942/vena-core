@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Received group edits](docs/independent.md#web-links-in-received-edits) check visible web links in the current item and newly supplied history.** Next is [live text in ordinary groups](#next-independent-task). Stage 4 live integration remains on hold.
+**[Sent live group text](docs/independent.md#sending-live-group-text) supports updates and finalization with an optional timer.** Next is [receiving live group text](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 256 implementation files and 437 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 257 implementation files and 438 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,563 | 1,563 |
-| Isolated SDK without relay code and sender or recipient state | 1,525 | 1,525 |
+| Full offline SDK including relay files | 1,569 | 1,569 |
+| Isolated SDK without relay code and sender or recipient state | 1,531 | 1,531 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Live group sends](src/messages/groups/live_group_tests.blood) cover single-item commands, changes to mentions, finalization, active timers, restart and twenty interrupted writes.
 - [Received web changes](src/messages/links/group_web_edit_tests.blood) check the original link flag, a delayed middle version, voice captions and file consent after restart.
 - [Restricted web link cases](src/messages/links/group_web_link_tests.blood) exercise public text and files, group and note copies, independent file approval, partial results and replay after restart.
 - [Restricted link cases](src/messages/links/restricted_link_tests.blood) reproduce and close a gap at `c8d05c2` where a supplied hyperlink could conceal a connection target. A rejected replay left the reopened snapshot unchanged.
@@ -112,13 +113,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Support live text in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Receive live text in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [group sends](src/messages/groups/group_send.blood), [edits](src/messages/edits/group_edit.blood), [timers](src/messages/groups/group_timer.blood) and the [direct live model](src/messages/direct/live_text.blood).
+Start with [group intake](src/messages/groups/incoming_group_messages.blood), [received edits](src/messages/edits/received_group_edit.blood), [group timers](src/messages/groups/group_timer.blood) and [live sends](src/messages/groups/live_group.blood).
 
-1. Check the pinned command and event shapes. Bind a single live send to the current author, roster and group permissions.
-2. Keep the live flag, body revision, edited flag and timer separate. Check unchanged finalization and later edits.
-3. Exercise replay, delayed and missing originals, stale membership and protected recovery. Keep received and sent evidence separate.
+1. Check the pinned subscriber against a supplied live original and ordered updates. Require the original sender, receiver and shared ID.
+2. Check mentions and edit flags, read timing, unchanged finalization and later edits. Preserve the original timer when a read already started it.
+3. Verify replay, stale events and recovery after restart. Treat delayed changes and missing originals as separate evidence.
 
 ## Keep Stage 4 separate
 

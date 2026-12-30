@@ -93,6 +93,8 @@ A `LocalStore` is a linear value. The application must close it, retry a refused
 
 A disposable build at `6fa296b` wrote a 3,433-byte schema 43 snapshot with a retired sent item and an active timed upload. Windows and Debian each opened a separate copy. `.Existing` required migration and left the bytes unchanged. `.Migrate` retained the upload and deadline. After a received message was read and expired, reopening preserved the upload and both retirement entries. [Recovery tests](../src/messages/groups/received_timer_store_tests.blood) also cover interrupted publication.
 
+[Live group text](independent.md#sending-live-group-text) uses the existing schema 44 phase and version fields. The edit identity binds the live origin and original TTL. Earlier builds cannot open a store containing a live group row. [Restart tests](../src/messages/groups/live_group_tests.blood) check both sides of finalization. Version reads require a fresh roster even when the item is visible. Twenty simulated interruptions recovered the prior or complete next state.
+
 ### Conversion to schema 43
 
 Each chat gains a completed submission counter and an optional [file reservation](independent.md#recovering-attachment-submissions). The [validator](../src/files/submission_state.blood) checks the next serial, user, target, profile revision, access revision, counts and digests. Older chats start with a zero counter and no reservation. Existing rows and file jobs retain their previous meaning.

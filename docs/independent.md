@@ -1231,6 +1231,14 @@ The [format reader](../src/engine/item_format.blood) checks the SDK's [inline fo
 
 These checks validate the supplied structure. They do not rerender Markdown, open links, check host ownership or grant membership from a formatted mention. Unknown formatting tags are rejected for this pinned version.
 
+### Deletion and forwarding records
+
+The [marker reader](../src/engine/item_markers.blood) checks [deletions](sdk-7.1.3/variants.md#cideleted) against the chat containing the item. A `deleted` marker must name that chat type. The [core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L1299-L1321) restricts blocking and moderation to group items. A moderator must carry a member ID in the same group, including inside either support scope. An optional deletion time must parse. These checks establish neither the moderator’s role nor a local deletion.
+
+A [forward origin](sdk-7.1.3/variants.md#ciforwardedfrom) may be unknown, a contact, a group or a group link. The reader checks the declared fields, direction, name and any supplied IDs. Group records use optional `sharedMsgId_`. Group links require `sharedMsgId`, a link token and a public group ID. Origin IDs can be missing or refer to a different chat. [Local intake](../src/messages/forwarding/remote_origin.blood) separately checks whether a report is admissible. No link is opened.
+
+[Marker tests](../src/engine/item_markers_tests.blood) cover all five scopes, missing source IDs, cross-group moderation and malformed records inside mixed pages, batches and updates.
+
 ### Reaction counts in history and events
 
 The [count reader](../src/engine/item_reactions.blood) requires all three [CIReactionCount fields](sdk-7.1.3/records.md#cireactioncount). A count must be a positive signed 64-bit integer and `userReacted` must be a boolean. The [core queries](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3393-L3418) group rows by reaction. Vena rejects repeated emoji after decoding JSON escapes. It preserves distinct opaque records without comparing their contents.
@@ -1243,7 +1251,7 @@ Item counts and [reaction events](../src/client/event_observations.blood) accept
 
 The [shared reader](../src/engine/item_metadata.blood) requires an RFC 3339 `itemTs` and keeps its original offset and fractional digits. Vena also reads partial controller projections. The [full SDK record](sdk-7.1.3/records.md#cimeta) requires creation and update times and several flags that projections may omit. Supplied times must parse and all eight flag fields must be booleans. Shared IDs must be nonempty and bounded. A forwarding member ID must fit the nonnegative signed 64-bit range.
 
-A supplied [timer](sdk-7.1.3/records.md#citimed) needs a positive integer lifetime in seconds that fits Vena’s microsecond duration. An optional deletion time must parse. Only local intake can check the read clock, expiry and expected lifetime. The reader accepts the declared [signature reports](sdk-7.1.3/variants.md#msgverified) without authenticating a key. Forward origins and deletion records still need separate checks.
+A supplied [timer](sdk-7.1.3/records.md#citimed) needs a positive integer lifetime in seconds that fits Vena’s microsecond duration. An optional deletion time must parse. Only local intake can check the read clock, expiry and expected lifetime. The reader accepts the declared [signature reports](sdk-7.1.3/variants.md#msgverified) without authenticating a key. [Forward origins and deletion markers](#deletion-and-forwarding-records) have separate scope and field checks.
 
 [Metadata tests](../src/engine/item_metadata_tests.blood) exercise all five chat scopes, partial fields, mixed batches and update events. A failed decode leaves the session and history unchanged.
 

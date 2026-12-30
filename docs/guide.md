@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,210 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,172 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,213 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,175 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -95,7 +95,7 @@ test "check a supplied private history page" {
 }
 ```
 
-The [decoder tests](../src/engine/history_tests.blood) exercise empty and populated pages for all 25 pairs. `HistoryResponse.Page` preserves nested private records, statistics and optional navigation. A declared `chatCmdError` returns `CommandError`. An outer error fails with `HistoryError.ApiError`. Decoding alone never changes stored history. [Shared chat cards](independent.md#chat-cards-in-history-and-events) in messages and quotes must pass the nested checks before the decoder returns any item. [Quotes](independent.md#quote-identity-in-history-and-events) require a send time. Their identifiers and direction may be absent. [Item metadata checks](independent.md#item-metadata-in-history-and-events) preserve the supplied timestamp and leave omitted flags absent. [Reaction counts](independent.md#reaction-counts-in-history-and-events) must have positive totals and distinct emoji.
+The [decoder tests](../src/engine/history_tests.blood) exercise empty and populated pages for all 25 pairs. `HistoryResponse.Page` preserves nested private records, statistics and optional navigation. A declared `chatCmdError` returns `CommandError`. An outer error fails with `HistoryError.ApiError`. Decoding alone never changes stored history. [Shared chat cards](independent.md#chat-cards-in-history-and-events) in messages and quotes must pass the nested checks before the decoder returns any item. [Quotes](independent.md#quote-identity-in-history-and-events) require a send time. Their identifiers and direction may be absent. [Item metadata checks](independent.md#item-metadata-in-history-and-events) preserve the supplied timestamp and leave omitted flags absent. [Reaction counts](independent.md#reaction-counts-in-history-and-events) must have positive totals and distinct emoji. [Deletion and forwarding checks](independent.md#deletion-and-forwarding-records) distinguish the destination from the original chat.
 
 ## Execute a local history query
 

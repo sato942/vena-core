@@ -1,0 +1,103 @@
+namespace vena_core
+
+priv fn marked_item(item: str, marker: str) -> str {
+    with_item_fields(item, "\"itemDeleted\":$marker")
+}
+
+priv fn forwarded_item(item: str, origin: str) -> str {
+    with_item_fields(item, "\"itemForwarded\":$origin")
+}
+
+test "deletion markers bind the chat kind and moderator identity across all five history scopes" {
+    let chats = targets()
+    let pages = infos()
+    let moderator = r#"{"type":"moderated","byGroupMember":{"groupId":42,"groupMemberId":19}}"#
+    let scopes = ["direct", "group", "local", "group", "group"]
+    for i in 0..chats.len() {
+        let scope = scopes[i]
+        let dir = match chats[i] {
+            .Direct(_) => r#"{"type":"directRcv"}"#
+            .Local(_) => r#"{"type":"localRcv"}"#
+            _ => r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#
+        }
+        let raw = RECEIVED.replace("DIRECTION", dir)
+        let req = request(chats[i])
+        let deleted = "{\"type\":\"deleted\",\"chatType\":\"$scope\"}"
+        let marker = marked_item(raw, deleted)
+        assert req.decode(test_session(), api_chat(pages[i], "[$marker]", STATS, ""))? is .Page(_)
+        let wrong = marked_item(raw, deleted.replace(scope, if scope == "direct" { "group" } else { "direct" }))
+        assert (try req.decode(test_session(), api_chat(pages[i], "[$wrong]", STATS, ""))) is .Err(.WrongTarget)
+        for kind in [moderator.clone(), r#"{"type":"blocked"}"#, r#"{"type":"blockedByAdmin"}"#] {
+            let dated = kind.replace("\"type\":", "\"deletedTs\":\"2026-01-01T01:00:00+01:00\",\"type\":")
+            let item = marked_item(raw, dated)
+            let frame = api_chat(pages[i], "[$item]", STATS, "")
+            if scope == "group" {
+                assert req.decode(test_session(), frame)? is .Page(_)
+                assert (try req.decode(test_session(), frame.replace("2026-01-01T01", "2026-04-31T01"))) is .Err(.Malformed)
+            } else { assert (try req.decode(test_session(), frame)) is .Err(.WrongTarget) }
+        }
+        if scope == "group" {
+            let other = marked_item(raw, moderator.replace("groupId\":42", "groupId\":43"))
+            assert (try req.decode(test_session(), api_chat(pages[i], "[$other]", STATS, ""))) is .Err(.WrongTarget)
+            for bad in [moderator.replace("groupMemberId", "memberId"), moderator.replace(":19", ":-1"),
+                moderator.replace("byGroupMember", "member"), moderator.replace("moderated", "blocked")] {
+                let invalid = marked_item(raw, bad)
+                assert (try req.decode(test_session(), api_chat(pages[i], "[$invalid]", STATS, ""))) is .Err(.Malformed)
+            }
+        }
+    }
+}
+
+test "forwarding records allow detached contact and group IDs without granting a lookup" {
+    let raw = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let contact = r#"{"type":"contact","chatName":"source","msgDir":"snd"}"#
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let saved = e.state.clone()
+    for origin in [r#"{"type":"unknown"}"#, contact.clone(), contact.replace("{", "{\"contactId\":9007199254740993,"),
+        contact.replace("{", "{\"chatItemId\":7,"), REPORTED_NAME, REPORTED_GROUP, REPORTED_LINK,
+        REPORTED_GROUP.replace("{", "{\"chatItemId\":7,\"memberId\":\"member\","), REPORTED_LINK.replace("rcv", "snd")] {
+        let item = forwarded_item(raw, origin)
+        let entry = item_entry(DIRECT, item)
+        let result = request(.Direct(42)).decode(test_session(), api_chat(DIRECT, "[$item]", STATS, ""))?
+        assert result is .Page(_) && e.decode_event(r, item_batch(entry))?.items.len() == 1
+        assert e.state == saved
+    }
+    e.end_receive(r)?
+}
+
+test "mixed pages and events reject malformed forward origins and deletion records before exposing a prefix" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let saved = e.state.clone()
+    let req = request(.Direct(42))
+    let raw = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let first = item_entry(DIRECT, raw)
+    let last = raw.replace("itemId\":71", "itemId\":72")
+    let contact = r#"{"type":"contact","chatName":"source","msgDir":"rcv","contactId":52,"chatItemId":7}"#
+    let deleted = r#"{"type":"deleted","chatType":"direct","deletedTs":"2026-01-01T00:00:00Z"}"#
+    let rows: Vec<str> = []
+    for bad in [contact.replace("contactId", "groupId"), contact.replace(":52", ":-1"), contact.replace(":7", ":7.5"),
+        contact.replace("source", ""), contact.replace("rcv", "other"), contact.replace("chatName", "name"),
+        REPORTED_LINK.replace("sharedMsgId", "sharedMsgId_"), REPORTED_GROUP.replace("sharedMsgId_", "sharedMsgId"),
+        REPORTED_GROUP.replace("groupType\":\"group", "groupType\":\"other"), REPORTED_LINK.replace(PUBLIC_ID_B, "invalid"),
+        REPORTED_LINK.replace("reported-member", ""), REPORTED_LINK.replace("reported-link", "bad link"),
+        r#"{"type":"unknown","contactId":42}"#] {
+        rows.push(forwarded_item(last, bad))
+    }
+    for bad in [deleted.replace("2026-01-01", "2026-02-29"), deleted.replace("chatType", "chat"),
+        deleted.replace("deletedTs", "foreign"), "{}"] {
+        rows.push(marked_item(last, bad))
+    }
+    for row in rows {
+        let frame = api_chat(DIRECT, "[$raw,$row]", STATS, "")
+        let entry = item_entry(DIRECT, row)
+        assert (try req.decode(test_session(), frame)) is .Err(.Malformed)
+        assert (try e.decode_event(r, item_batch("$first,$entry"))) is .Err(.Malformed)
+        assert (try e.decode_event(r, edit_envelope("chatItemUpdated", entry))) is .Err(.Malformed)
+        assert e.state == saved
+    }
+    e.end_receive(r)?
+}

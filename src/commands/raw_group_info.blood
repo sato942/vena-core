@@ -1,0 +1,101 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum GroupInfoView { Info, Profile, Description }
+
+pub struct PendingGroupInfo {
+    priv read: MetadataRead
+    priv view: GroupInfoView
+    priv named: bool
+}
+
+/// The three native reads return groupInfo with distinct response tags.
+/// Keep the saved projection and never expose the complete membership.
+pub fn LocalEngine.prepare_group_info(engine: LocalEngine, chat: LocalChat, view: GroupInfoView = .Info)
+    -> PendingGroupInfo fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let pending = PendingGroupInfo { read: engine.prepare_metadata(chat)?, view, named: view != .Info }
+    let _ = pending.command(engine)?
+    pending
+}
+
+pub fn PendingGroupInfo.command(pending: PendingGroupInfo, engine: LocalEngine) -> str fails { LocalError } {
+    check_metadata_read(engine, pending.read)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    if pending.named { check_group_lookup(engine, pending.read)? }
+    if pending.view == .Info { return "/_info ${pending.read.chat.target.command_arg()}" }
+    let name = command_name_token(data.local_name, false)?
+    let verb = if pending.view == .Profile { "/group_profile" } else { "/show welcome" }
+    let command = "$verb #$name"
+    if command.len() > 24576 { fail .LimitExceeded }
+    command
+}
+
+pub fn LocalCommands.review_group_info(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    view: GroupInfoView, text: str) -> PendingGroupInfo fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    let pending = engine.prepare_group_info(chat, view)?
+    pending.read.raw_owner = .Some(commands.owner)
+    if text == pending.command(engine)? { return pending }
+    pending.named = true
+    if view == .Info {
+        named_group_command(engine, pending.read, text, "/info", "/i")?
+    } else {
+        let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+        let verb = if view == .Description { "/show welcome" } else if text.starts_with("/gp ") { "/gp" } else { "/group_profile" }
+        let prefix = if text.starts_with("$verb #") { "$verb #" } else { "$verb " }
+        let name = command_name_token(data.local_name, text.starts_with("$prefix'"))?
+        if text != "$prefix$name" { fail .InvalidRequest }
+    }
+    pending
+}
+
+pub fn PendingGroupInfo.decode(pending: PendingGroupInfo, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<ChatMetadata> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let tag = match pending.view {
+        .Info => "groupInfo"
+        .Profile => "groupProfile"
+        .Description => "groupDescription"
+    }
+    let session = pending.read.chat.session
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, session, doc.root(), true)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    only_fields(result, ["type", "user", "groupInfo"])?
+    connection_user(engine, session, result, true)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let _ = observed_group_info(info) catch { _ => fail .InvalidItem }
+    complete_group_fields(user, info) catch { _ => fail .InvalidItem }
+    match_group_info(pending.read, info)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    .Success(data.clone())
+}
+
+/// Compare the name in a matching member list and in the eventual detail
+/// reply. Visibility and masking still come from the numeric member read.
+pub fn LocalCommands.review_named_member_info(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    member_id: i64, text: str, roster_envelope: str) -> PendingGroupMemberInfo fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    let pending = engine.prepare_group_member_info(chat, member_id)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    let verb = if text.starts_with("/i #") { "/i" } else { "/info" }
+    let group = command_name_token(data.local_name, text.starts_with("$verb #'"))?
+    let body = text.strip_prefix("$verb #$group ") catch { _ => fail .InvalidRequest }
+    let names = member_command_names(engine, chat, roster_envelope)?
+    let .Some(name) = names.lookup(member_id) else { fail .Unauthorized }
+    let prefix = if body.starts_with("@") { "@" } else { "" }
+    let token = command_name_token(name, body.starts_with("$prefix'"))?
+    if body != "$prefix$token" { fail .InvalidRequest }
+    pending.raw_owner = .Some(commands.owner)
+    pending.local_name = .Some(name.clone())
+    let _ = pending.command(engine)?
+    pending
+}

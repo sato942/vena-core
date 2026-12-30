@@ -1,0 +1,200 @@
+namespace vena_core
+
+test "group information and display aliases require the exact saved group and reply type" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?.replace("localDisplayName\":\"Room", "localDisplayName\":\"Our Room")
+    let room = peer_setup(mut e, info, full_page_peer())?
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    let before = e.state.clone()
+    let cases: Vec<(GroupInfoView, str, str, str)> = [
+        (.Info, "/_info #42", "/_info #42", "groupInfo"),
+        (.Info, "/i #'Our Room'", "/_info #42", "groupInfo"),
+        (.Info, "/info #'Our Room'", "/_info #42", "groupInfo"),
+        (.Profile, "/group_profile #'Our Room'", "/group_profile #'Our Room'", "groupProfile"),
+        (.Profile, "/gp 'Our Room'", "/group_profile #'Our Room'", "groupProfile"),
+        (.Description, "/show welcome 'Our Room'", "/show welcome #'Our Room'", "groupDescription"),
+        (.Description, "/show welcome #'Our Room'", "/show welcome #'Our Room'", "groupDescription")
+    ]
+    for (view, line, canonical, tag) in cases {
+        let query = raw.review_group_info(e, room, view, line)?
+        let typed = e.prepare_group_info(room, view)?
+        assert query.command(e)? == canonical && typed.command(e)? == canonical
+        for kind in ["groupInfo", "groupProfile", "groupDescription"] {
+            let frame = connection_answer(kind, "\"groupInfo\":$info")
+            if kind == tag {
+                let .Success(data) = query.decode(e, frame)? else { fail LocalError.InvalidItem }
+                let .Success(other) = typed.decode(e, frame)? else { fail LocalError.InvalidItem }
+                assert data.local_name == "Our Room" && data.display_name == "Room"
+                assert data == other && e.chat_metadata(room)? == .Some(data)
+            } else { assert (try query.decode(e, frame)) is .Err(.InvalidItem) }
+        }
+        assert query.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert query.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    }
+    assert before == e.state
+}
+
+test "single group reads reject substituted identity and unapproved actions" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let room = peer_setup(mut e, info, full_page_peer())?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let q = raw.review_group_info(e, room, .Info, "/i #Room")?
+    for bad in ["/_info #41", "/_info #042", "/info #42", "/i @Room", "/info Room", "/i #Room peer",
+        "/i #Room\n/_quit", "/_info #42 17", "/gp Room", "/_get group link data #42"] {
+        assert (try raw.review_group_info(e, room, .Info, bad)) is .Err(_)
+    }
+    assert (try raw.review_group_info(e, room, .Profile, "/gp Room New")) is .Err(.InvalidRequest)
+    assert (try raw.review_group_info(e, room, .Description, "/delete welcome #Room")) is .Err(.InvalidRequest)
+    assert (try raw.review_group_info(e, private_thread(room.session), .Info, "/i #Room")) is .Err(.Unauthorized)
+    let frame = connection_answer("groupInfo", "\"groupInfo\":$info")
+    let denied = connection_answer("chatCmdError", r#""chatError":{"type":"errorStore","storeError":{"type":"other"}}"#)
+    assert q.decode(e, denied)? is .CommandError(.Store)
+    assert (try q.decode(e, denied.replace("userId\":7", "userId\":8"))) is .Err(_)
+    for bad in [frame.replace("userId\":7", "userId\":8"), frame.replace("groupId\":42", "groupId\":43"),
+        frame.replace("Room", "Renamed"), frame.replace("demo-creator", "replacement"),
+        frame.replace("profileId\":98", "profileId\":97"), frame.replace("indexInGroup\":1,", ""),
+        connection_answer("groupInfo", "\"groupInfo\":$info,\"extra\":1")] {
+        assert bad != frame && (try q.decode(e, bad)) is .Err(_)
+    }
+}
+
+test "named member detail matches local names on both the roster and detail, including self" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let peer = detailed_peer().replace("localDisplayName\":\"local", "localDisplayName\":\"A, B")
+    let room = peer_setup(mut e, info, peer)?
+    let list = peer_list(info, peer)
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let frame = member_detail_frame(info, peer, true)
+    let numeric = raw.prepare_group_member_info(e, room, "/_info #42 17")?
+    let .Success(typed) = e.decode_group_member_info(numeric, frame)? else { fail LocalError.InvalidItem }
+    for text in ["/info #Room @'A, B'", "/i #'Room' 'A, B'", "/info #Room 'A, B'"] {
+        let q = raw.review_named_member_info(e, room, 17, text, list)?
+        assert q.command(e)? == numeric.command(e)?
+        let .Success(result) = e.decode_group_member_info(q, frame)? else { fail LocalError.InvalidItem }
+        assert result == typed && result.display_name == "test" && result.local_name == "A, B"
+        assert (try e.decode_group_member_info(q, frame.replace("A, B", "Other"))) is .Err(.StaleSession)
+    }
+    let own = raw.review_named_member_info(e, room, 3, "/i #Room alias", list)?
+    let me = member_detail_frame(info, support_actor_row(info)?, false)
+    assert own.command(e)? == "/_info #42 3" && e.decode_group_member_info(own, me)? is .Success(_)
+    let renamed = me.replace("alias", "another")
+    assert (try e.decode_group_member_info(own, renamed)) is .Err(.StaleSession)
+    for bad in ["/i #Room @test", "/i #Room @alias", "/info #Room @A, B", "/i Room 'A, B'",
+        "/i #Room @'A, B' ", "/i #Room 17", "/i #Room @'A, B'\n/_quit"] {
+        assert (try raw.review_named_member_info(e, room, 17, bad, list)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_named_member_info(e, room, 17, "/i #Room alias", list.replace("A, B", "alias"))) is .Err(.InvalidItem)
+    assert (try raw.review_named_member_info(e, room, 17, "/i #Room @'A, B'", peer_list(info, ""))) is .Err(.StaleSession)
+    assert e.state == before
+}
+
+test "group information rechecks name uniqueness, roster replacement and raw receiver on errors" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let peer = full_page_peer()
+    let room = peer_setup(mut e, info, peer)?
+    let list = peer_list(info, peer)
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let numeric = raw.review_group_info(e, room, .Info, "/_info #42")?
+    let named = raw.review_group_info(e, room, .Profile, "/gp Room")?
+    let member = raw.review_named_member_info(e, room, 17, "/info #Room peer", list)?
+    let other = via_room(room.session)
+    e.register(other, .None)?
+    assert (try named.command(e)) is .Err(.Unavailable)
+    let second = info.replace("groupId\":42", "groupId\":43").replace("demo-creator", "other-creator")
+    let _ = e.record_roster(e.prepare_roster(other)?, peer_list(second, ""))?
+    assert numeric.command(e)? == "/_info #42"
+    assert (try named.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.AlreadyExists)
+    assert (try e.decode_group_member_info(member, MUTATION_API_ERROR)) is .Err(.AlreadyExists)
+    let _ = e.record_roster(e.prepare_roster(other)?, peer_list(second.replace("Room", "Other"), ""))?
+    assert member.command(e)? == "/_info #42 17"
+    let changed = e.clone()
+    let rows = peer_list(info, peer.replace("memberRole\":\"member", "memberRole\":\"observer"))
+    let _ = changed.record_roster(changed.prepare_roster(room)?, rows)?
+    assert (try named.decode(changed, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    assert e.decode_group_member_info(member, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try changed.decode_group_member_info(member, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    let _ = e.begin_receive(room.session)?
+    assert (try named.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    assert (try numeric.decode(e, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+    assert (try e.decode_group_member_info(member, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+}
+
+test "named channel member lookups preserve withholding and hide unlisted subscribers" {
+    let info = detailed_channel("member")?
+    let peer = detailed_peer()
+    let hidden = named_member_row(16, "Subscriber").replace("memberRole\":\"member", "memberRole\":\"observer")
+    let rows = "$peer,$hidden"
+    let e = LocalEngine.new()
+    let room = peer_setup(mut e, info, rows)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let list = peer_list(info, rows)
+    let q = raw.review_named_member_info(e, room, 17, "/i #Room @local", list)?
+    let frame = member_detail_frame(info, peer, true)
+    let .Success(result) = e.decode_group_member_info(q, frame)? else { fail LocalError.InvalidItem }
+    assert result.withheld && result.connection_stats is .None && result.member.contact_id is .None
+    assert (try raw.review_named_member_info(e, room, 16, "/i #Room @Subscriber", list)) is .Err(.UnknownItem)
+}
+
+test "named information requests expire on reopen and fresh reads leave the store unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-info-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = full_page_group()?
+        let row = full_page_peer()
+        let list = peer_list(info, row)
+        let first = LocalStore.open(dir, 1141, key, .Create)?
+        let (previous_group, previous_member) = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, row) }?
+            let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = first.engine.local_commands(r)?
+            let group = raw.review_group_info(first.engine, room, .Info, "/i #Room")?
+            let member = raw.review_named_member_info(first.engine, room, 17, "/i #Room peer", list)?
+            first.end_receive(r)?
+            (move group, move member)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 1141, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let room = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = next.engine.local_commands(r)?
+            let before = std.sys.Fs.read(path)?
+            let frame = connection_answer("groupInfo", "\"groupInfo\":$info")
+            let detail = member_detail_frame(info, row, false)
+            assert (try previous_group.decode(next.engine, frame)) is .Err(.StaleSession)
+            assert (try next.engine.decode_group_member_info(previous_member, detail)) is .Err(.InvalidReceiver)
+            let initial = raw.review_group_info(next.engine, room, .Info, "/info #Room")?
+            assert initial.decode(next.engine, frame)? is .Success(_)
+            // Support and mention reviews are session-only. A supplied list
+            // cannot install them as a side effect of looking up a member.
+            assert (try raw.review_named_member_info(next.engine, room, 17, "/i #Room peer", list)) is .Err(.StaleSession)
+            assert std.sys.Fs.read(path)? == before
+            let refresh = next.engine.prepare_roster(room)?
+            assert next.transaction { mut e => try e.record_roster(refresh, list) }? == .Applied
+            assert (try initial.decode(next.engine, frame)) is .Err(.StaleSession)
+            let refreshed = std.sys.Fs.read(path)?
+            let group = raw.review_group_info(next.engine, room, .Info, "/info #Room")?
+            let member = raw.review_named_member_info(next.engine, room, 17, "/info #Room @peer", list)?
+            assert group.decode(next.engine, frame)? is .Success(_)
+            assert next.engine.decode_group_member_info(member, detail)? is .Success(_)
+            assert std.sys.Fs.read(path)? == refreshed
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+    }
+}

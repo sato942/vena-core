@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Connection reviews](docs/independent.md#raw-connection-commands) keep invitations separate from link targets and carry the original receiver through planning and preparation. Next is [group and member information](#next-change).
+**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Group and member queries](docs/independent.md#group-information-commands) check the requested view, saved group, membership and local names. Session-only roster details require a fresh review after restart. Next is [optional name prefixes](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,803 | 1,803 |
-| Isolated SDK without relay code or sender/recipient state | 1,765 | 1,765 |
+| Offline SDK including relay files | 1,809 | 1,809 |
+| Isolated SDK without relay code or sender/recipient state | 1,771 | 1,771 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Match named group and member information requests to the saved roster.** Use the [parser map](docs/raw-coverage.md), [member details](src/groups/member_info.blood) and [name checks](src/commands/raw_named_members.blood).
+**Check optional prefixes in named group commands against the pinned parser.** Use the [parser map](docs/raw-coverage.md), [group commands](src/commands/raw_groups.blood) and [member actions](src/commands/raw_named_members.blood).
 
-1. Check the numeric and named forms for one group or member against the pinned parser and its reply tags.
-2. Match the chosen group and member to the current local names. Reject ambiguous names and stale receivers, including on error replies.
-3. Compare supplied replies with the saved membership and keep unverified fields out of local state.
+1. Check where the pinned parser makes `#` or `@` optional. Keep required prefixes on information, blocking and link commands.
+2. Compare prefixed and unprefixed forms for independently selected groups, roles, contacts and ordered member IDs. Preserve quoting and local suffixes.
+3. Verify stale receivers, duplicate names and changed rosters still invalidate the request. Check the resulting commands and stored effects.
 
 ### Later local work
 
@@ -188,7 +188,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [User commands](docs/independent.md#raw-user-commands) use a current read or directory. Selection and removal require an idle receiver. Only an independently approved removal can reach the survivor check. [List queries](docs/independent.md#raw-contact-and-group-lists) preserve the caller’s contact argument and search. The pinned query ignores the contact ID, so a returned group cannot prove shared membership. [Metadata changes](docs/independent.md#raw-metadata-commands) bind the original receiver to the contact or group and the independently selected values. [Connection commands](docs/independent.md#raw-connection-commands) check the selected route, link, incognito setting and any signature before preparation.
 
-[Canonical](src/commands/raw_profile.blood) and [implicit profile and address commands](docs/independent.md#implicit-profile-commands), [group changes and named joins](src/commands/raw_groups.blood) including `/join` and `/j` with optional mute, [group profiles](src/commands/raw_group_profiles.blood), [links](src/commands/raw_group_links.blood), [support operations](src/groups/support/support_change.blood) and [channel queries](src/channels/channel_queries.blood) prepare typed requests. [Member contact commands](src/commands/raw_member_chat.blood) reserve changes before returning command text. [Support requests](src/groups/support/support_receiver_tests.blood) require the original receiver through result handling. [Group reviews](src/commands/raw_group_receiver_tests.blood) check the original receiver on replay and uncertain changes, including additions derived from a public group lookup. Named [rosters and departures](docs/independent.md#named-rosters-and-leaving), [member changes](docs/independent.md#named-member-actions) and [invitations](docs/independent.md#named-group-invitations) check the selected group and all applicable participants.
+[Canonical](src/commands/raw_profile.blood) and [implicit profile and address commands](docs/independent.md#implicit-profile-commands), [group changes and named joins](src/commands/raw_groups.blood) including `/join` and `/j` with optional mute, [group profiles](src/commands/raw_group_profiles.blood), [links](src/commands/raw_group_links.blood), [support operations](src/groups/support/support_change.blood) and [channel queries](src/channels/channel_queries.blood) prepare typed requests. [Member contact commands](src/commands/raw_member_chat.blood) reserve changes before returning command text. [Support requests](src/groups/support/support_receiver_tests.blood) require the original receiver through result handling. [Group reviews](src/commands/raw_group_receiver_tests.blood) check the original receiver on replay and uncertain changes, including additions derived from a public group lookup. Named [rosters and departures](docs/independent.md#named-rosters-and-leaving), [member changes](docs/independent.md#named-member-actions) and [invitations](docs/independent.md#named-group-invitations) check the selected group and all applicable participants. [Group information commands](docs/independent.md#group-information-commands) distinguish group, profile, description and individual member replies.
 
 [Network changes and rollback](src/commands/network_changes.blood) and [server discovery](src/commands/user_servers.blood) compare supplied observations without changing host settings. [Controller pairing](src/client/remote_pairing.blood) applies supplied responses and events to a local review. Code approval, denial, timeout and revocation grant no device access. [Shutdown](src/client/remote_pairing_store_tests.blood) discards that review.
 

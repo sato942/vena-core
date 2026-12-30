@@ -2,11 +2,11 @@
 
 31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Connection reviews](docs/independent.md#raw-connection-commands) keep invitations separate from link targets and carry the original receiver through planning and preparation.** Next is [group and member information](#next-independent-task). Stage 4 live integration remains on hold.
+**[Group and member queries](docs/independent.md#group-information-commands) check the requested view, saved group, membership and local names. Session-only roster details require a fresh review after restart.** Next is [optional name prefixes](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 273 implementation files and 478 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 274 implementation files and 479 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,803 | 1,803 |
-| Isolated SDK without relay code and sender or recipient state | 1,765 | 1,765 |
+| Full offline SDK including relay files | 1,809 | 1,809 |
+| Isolated SDK without relay code and sender or recipient state | 1,771 | 1,771 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Group and member reads](src/commands/raw_group_info_tests.blood) match local names and separate information, profile and welcome replies. After reopening a group with session-only support details, refresh its roster explicitly before named member lookup.
 - [Connection command tests](src/commands/raw_connections_tests.blood) distinguish invitations, targets, full links and contact addresses. Link plans and preparation keep the approved options and receiver through supplied results.
 - [Raw metadata](src/commands/raw_metadata_tests.blood) checks numeric and named contact info, preferences and exact custom data. Both change paths validate supplied error identities. A contact’s empty object and a group’s large integer survived reopening independently.
 - [List reviews](src/commands/raw_lists_tests.blood) bind account, contact revision and receiver. At `b66a2ab`, group-list and direct metadata errors accepted a mismatched profile ID. Both now check the error’s account. The pinned group query ignores the optional contact ID.
@@ -154,13 +155,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Match named group and member information requests to the saved roster.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check optional prefixes in named group commands against the pinned parser.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [member details](src/groups/member_info.blood) and [name checks](src/commands/raw_named_members.blood).
+Use the [parser map](docs/raw-coverage.md), [group commands](src/commands/raw_groups.blood) and [member actions](src/commands/raw_named_members.blood).
 
-1. Check the numeric and named forms for one group or member against the pinned parser and its reply tags.
-2. Match the chosen group and member to the current local names. Reject ambiguous names and stale receivers, including on error replies.
-3. Compare supplied replies with the saved membership and keep unverified fields out of local state.
+1. Check where the pinned parser makes `#` or `@` optional. Keep required prefixes on information, blocking and link commands.
+2. Compare prefixed and unprefixed forms for independently selected groups, roles, contacts and ordered member IDs. Preserve quoting and local suffixes.
+3. Verify stale receivers, duplicate names and changed rosters still invalidate the request. Check the resulting commands and stored effects.
 
 ## Keep Stage 4 separate
 

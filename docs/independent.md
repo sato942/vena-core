@@ -2045,9 +2045,23 @@ The [role parser](sdk-7.1.3/syntax.md#role-and-scope-limits) accepts five of sev
 
 [Member contacts](#member-contacts) use the public group's actor and member list. Formation of a direct connection requires a separate decision.
 
+### Group information commands
+
+Select a registered group before calling [`review_group_info`](../src/commands/raw_group_info.blood). The native [information commands](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6874-L6880) and [display commands](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6943-L6949) have different response tags. These reads are outside the generated Python helpers.
+
+| Selected view | Accepted examples | Required reply |
+| --- | --- | --- |
+| `.Info` | `/_info #42`, `/info #Room`, `/i #Room` | `groupInfo` |
+| `.Profile` | `/group_profile #Room`, `/gp Room` | `groupProfile` |
+| `.Description` | `/show welcome #Room`, `/show welcome Room` | `groupDescription` |
+
+A named lookup requires a unique local name. The information view yields the numeric command. Profile and description reads use the canonical named form. The full supplied user and group must match the stored identity and metadata. A read returns the saved projection without installing changes. Refreshing a group from a remote link remains on hold.
+
 ### Group member details
 
 Use [`prepare_group_member_info(chat, member_id)`](../src/groups/member_info.blood) with a reviewed group. The matching raw form takes the same chat and [`/_info #42 17`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6874). Raw reads retain the receiver lease. This numeric lookup is a native command outside the generated Python helpers.
+
+For `/info #Room @peer` or `/i #Room peer`, supply the selected member ID and a matching `groupMembers` envelope to `review_named_member_info`. The [core looks up the local name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L2936-L2939) within the account and group. Compare the list and detail names, including for the actor. [Tests](../src/commands/raw_group_info_tests.blood) check quoted names, ambiguity, withholding and stale receivers. After reopening a group with session-only support or mention details, call `record_roster` with a fresh review before relying on those details. A lookup alone leaves the snapshot unchanged.
 
 Supply a [`groupMemberInfo` reply](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1999-L2002) to `engine.decode_group_member_info(pending, envelope)`. The account, group, actor and listed member must agree with the saved review. The [list excludes the local actor](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L1261-L1266), so a self lookup compares the returned member with the entire membership in the same reply.
 

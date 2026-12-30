@@ -73,6 +73,8 @@ The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 [Named roster and leave commands](../independent.md#named-rosters-and-leaving) require a separately selected group. `/members` and `/ms` use the saved roster. `/leave` and `/l` prepare a departure for later confirmation.
 
+[Group information and member commands](../independent.md#group-information-commands) distinguish `/_info #42` from `/_info #42 17` and `/i #Room` from `/i #Room peer`. The member prefix `@` is optional. `/gp` and `/show welcome` expect separate reply tags.
+
 [Named member actions](../independent.md#named-member-actions) match approval, role changes, blocking and removal to the independently selected numeric operation. Each local name must agree with the supplied list for the current roster.
 
 [Named invitations](../independent.md#named-group-invitations) use `/add` or `/a` with the group and contact local names. The role defaults to member. Vena prepares the corresponding numeric invitation after checking both selected identities.

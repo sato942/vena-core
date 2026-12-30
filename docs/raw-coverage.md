@@ -75,9 +75,10 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6870–6871 | Held | Reconnect one server or all servers. |
 | 6872–6873 | Gap | Chat and member settings. |
 | 6874 | Review | [Group member details](../src/groups/member_info_tests.blood) require both group and member ID. |
-| 6875–6876 | Gap | Single group info and group link data. A group list is a different request. |
+| 6875 | Review | [Single group information](independent.md#group-information-commands) checks `groupInfo` against the registered group. |
+| 6876 | Held | Updating group data from a link requires an independent remote lookup. |
 | 6877 | Review | [Preference refresh](../src/chats/preference_refresh_tests.blood) or [member contact inspection](../src/commands/raw_member_chat_tests.blood) with a matching direct target. [Direct info](independent.md#raw-metadata-commands) checks a supplied observation without saving it. |
-| 6878–6879 | Gap | Interactive group and member info. |
+| 6878–6879 | Review | [Named information tests](../src/commands/raw_group_info_tests.blood) check `/info` and `/i`, local group names and an optional member with or without `@`. |
 | 6880 | Review | [Contact details](independent.md#raw-metadata-commands) by local name with `/info` or `/i` and optional `@`. |
 | 6881–6908 | Held | Queue details, switching, synchronization, security codes and connection enablement. |
 | 6909–6918 | Outside | Interactive help topics and shortcuts. |
@@ -95,9 +96,11 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6940 | Review | [Numeric group list](independent.md#raw-contact-and-group-lists) checks the user, optional contact and search. The pinned store ignores the contact ID. |
 | 6941 | Review | [Named group lists](../src/commands/raw_lists_tests.blood) check `/groups` or `/gs` and an optional contact by local name. |
 | 6942 | Review | [Numeric group profile](../src/commands/raw_group_profiles_tests.blood) matches the registered group. |
-| 6943–6944 | Gap | Interactive rename and display. |
+| 6943 | Gap | Interactive group rename. |
+| 6944 | Review | [Group profile display](independent.md#group-information-commands) requires a `groupProfile` reply. |
 | 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) resolves a unique local group. |
-| 6946–6949 | Gap | Interactive description and welcome setters, deletion and display. |
+| 6946–6948 | Gap | Interactive description and welcome changes or deletion. |
+| 6949 | Review | [Welcome display](independent.md#group-information-commands) requires a `groupDescription` reply. |
 | 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
 | 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. |
 | 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
@@ -151,6 +154,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare numeric and named queries for one group or member with the saved roster and the supplied reply.
-2. Check optional name prefixes and the remaining named command arguments against the pinned grammar.
+1. Check which prefixes are optional for named group and member operations. Compare mixed lists with the approved IDs.
+2. Compare named creation, rename and welcome changes with separately chosen group profiles.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

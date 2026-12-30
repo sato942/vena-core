@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Incoming forwarded cards](docs/independent.md#incoming-forwarded-cards) preserve a reported group separately from the shared profile. The report grants no access to another chat.
+[Direct card replies](docs/independent.md#direct-card-replies) quote the original text or file name. An ordinary or live reply keeps that snapshot after the source changes.
 
-**Next up** · [Send a reviewed card as a direct reply](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support per-message timers on direct card sends](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -1,21 +1,22 @@
 namespace vena_core
 
-/// One unquoted share from a prior chatMsgContent review. The command
+/// One share from a prior chatMsgContent review. The command
 /// cannot add a file, override the contact timer or change destination.
 pub struct PendingShareSend {
     priv share: PreparedChatShare
     priv history: u64
     priv ttl: Option<i64>
     priv live: bool
+    priv quote: Option<MessageQuote>
+    priv command_text: str
 }
 
-priv fn share_send_text(chat: LocalChat, fields: str, live: bool) -> str fails { LocalError } {
-    let builder = start_messages(chat, 1, .None, .None, live)?
-    builder.out.push_str(r#"{"msgContent": "#)
-    builder.out.push_str(fields)
-    builder.out.push_str(r#", "mentions": {}}]"#)
-    if builder.out.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
-    builder.out.to_str() catch { _ => fail .InvalidRequest }
+/// Reply with a reviewed card. The quote carries only the source display.
+pub fn LocalEngine.prepare_share_reply(engine: LocalEngine, chat: LocalChat, share: PreparedChatShare,
+    quoted_item_id: i64, now_us: i64, live: bool = false) -> PendingShareSend fails { LocalError } {
+    let pending = prepare_single_share(engine, chat, share, live, .Some(quoted_item_id))?
+    let _ = check_share_send(engine, pending, .Some(now_us))?
+    pending
 }
 
 pub fn LocalEngine.prepare_share_send(engine: LocalEngine, chat: LocalChat, share: PreparedChatShare)
@@ -29,29 +30,59 @@ pub fn LocalEngine.prepare_live_share_send(engine: LocalEngine, chat: LocalChat,
     prepare_single_share(engine, chat, share, true)?
 }
 
-priv fn prepare_single_share(engine: LocalEngine, chat: LocalChat, share: PreparedChatShare, live: bool)
+priv fn prepare_single_share(engine: LocalEngine, chat: LocalChat, share: PreparedChatShare, live: bool,
+    quoted: Option<i64> = .None)
     -> PendingShareSend fails { LocalError } {
-    let _ = share_send_text(chat, share.content(engine, chat)?, live)?
+    let fields = share.content(engine, chat)?
+    let builder = start_messages(chat, 1, .None, .None, live)?
+    builder.out.push_str(r#"{"msgContent": "#)
+    builder.out.push_str(fields)
+    builder.out.push_str(r#", "mentions": {}"#)
+    finish_message(mut builder, engine, chat, .Chat, quoted)?
+    builder.out.push_str("]")
+    let command_text = builder.out.to_str() catch { _ => fail .InvalidRequest }
     let stored = engine.state.chats[locate_chat(engine, chat)?]
     check_saved_timing(engine, chat, stored)?
     let (ttl, known) = direct_send_timing(stored, .None)?
     if !known { fail .Unavailable }
-    PendingShareSend { share: share.clone(), history: history_change(engine, chat), ttl, live }
+    PendingShareSend { share: share.clone(), history: history_change(engine, chat), ttl, live, quote: builder.quote, command_text }
 }
 
-priv fn check_share_send(engine: LocalEngine, pending: PendingShareSend) -> u64 fails { LocalError } {
+priv fn check_share_send(engine: LocalEngine, pending: PendingShareSend, now: Option<i64>) -> u64 fails { LocalError } {
     let request = pending.share.request
     check_share_scope(engine, request)?
     let chat = request.destination.chat
     if history_change(engine, chat) != pending.history { fail .StaleSession }
     let index = locate_chat(engine, chat)?
     check_saved_timing(engine, chat, engine.state.chats[index])?
+    if pending.quote is .Some(q) {
+        let .Some(clock) = now else { fail .InvalidRequest }
+        let id = q.source.row.item_id
+        if review_message_quote(engine, chat, id, .Chat)? != q.source { fail .InvalidItem }
+        // A local read can start the clock without changing the quotation.
+        let source = engine.item(chat, id)?
+        if source.timer is .Some(timer) && timer.delete_at is .Some(at) && clock >= at { fail .Unauthorized }
+    }
     index
 }
 
 pub fn PendingShareSend.command(pending: PendingShareSend, engine: LocalEngine) -> str fails { LocalError } {
-    let _ = check_share_send(engine, pending)?
-    share_send_text(pending.share.request.destination.chat, pending.share.fields, pending.live)?
+    let _ = check_share_send(engine, pending, .None)?
+    pending.command_text.clone()
+}
+
+pub fn PendingShareSend.command_at(pending: PendingShareSend, engine: LocalEngine, now_us: i64) -> str fails { LocalError } {
+    let _ = check_share_send(engine, pending, .Some(now_us))?
+    pending.command_text.clone()
+}
+
+pub fn LocalCommands.review_share_reply(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    share: PreparedChatShare, quoted_item_id: i64, now_us: i64, text: str, live: bool = false)
+    -> PendingShareSend fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    let pending = engine.prepare_share_reply(chat, share, quoted_item_id, now_us, live)?
+    if text != pending.command_at(engine, now_us)? { fail .InvalidRequest }
+    pending
 }
 
 pub fn LocalCommands.review_share_send(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
@@ -88,7 +119,9 @@ priv fn sent_share_row(engine: LocalEngine, pending: PendingShareSend, node: std
     let expected = direct_document(share.fields)?
     if link != share.observed || !same_fields(expected.to_value(), message.to_value()) { fail .InvalidItem }
     let phase: Option<LiveText> = if pending.live { .Some(.Active) } else { .None }
-    let row = project_direct_content(entry, .None, .None, .Send, .None, .None, phase, false, .Some(link))?
+    let source: Option<TextQuote> = if pending.quote is .Some(q) { .Some(q.source.snapshot.clone()) } else { .None }
+    let row = project_direct_content(entry, source, .None, .Send, .None, .None, phase, false, .Some(link))?
+    if row.quote != source { fail .InvalidItem }
     if row.timer is .Some(timer) {
         if pending.ttl != .Some(timer.ttl_seconds) { fail .InvalidItem }
     } else if pending.ttl is .Some(_) { fail .InvalidItem }
@@ -100,7 +133,17 @@ priv fn sent_share_row(engine: LocalEngine, pending: PendingShareSend, node: std
 /// owner signature nor delivery to another client has been verified.
 pub fn LocalEngine.apply_share_send(mut engine: LocalEngine, pending: PendingShareSend, envelope: str)
     -> TextBatchResult fails { LocalError } {
-    let index = check_share_send(engine, pending)?
+    apply_reviewed_share(mut engine, pending, .None, envelope)?
+}
+
+pub fn LocalEngine.apply_share_send_at(mut engine: LocalEngine, pending: PendingShareSend, now_us: i64, envelope: str)
+    -> TextBatchResult fails { LocalError } {
+    apply_reviewed_share(mut engine, pending, .Some(now_us), envelope)?
+}
+
+priv fn apply_reviewed_share(mut engine: LocalEngine, pending: PendingShareSend, now: Option<i64>, envelope: str)
+    -> TextBatchResult fails { LocalError } {
+    let index = check_share_send(engine, pending, now)?
     let chat = pending.share.request.destination.chat
     let .Some(snapshot) = engine.profile_snapshot(chat.session)? else { fail .InvalidProfile }
     let doc = direct_document(envelope)?
@@ -142,4 +185,9 @@ pub fn LocalEngine.apply_share_send(mut engine: LocalEngine, pending: PendingSha
 pub fn LocalStore.apply_share_send(mut store: LocalStore, pending: PendingShareSend, envelope: str)
     -> TextBatchResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
     store.transaction { mut engine => try engine.apply_share_send(pending, envelope) }?
+}
+
+pub fn LocalStore.apply_share_send_at(mut store: LocalStore, pending: PendingShareSend, now_us: i64, envelope: str)
+    -> TextBatchResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_share_send_at(pending, now_us, envelope) }?
 }

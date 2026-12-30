@@ -1,0 +1,148 @@
+namespace vena_core
+
+priv fn share_reply_entry(id: i64, token: str, body: str, quote: str, live: bool = false) -> str {
+    let entry = quoted_file_entry(sent_share_entry(id, token, body), quote)
+    if live { return live_timer(live_entry(entry, true)) }
+    timed_entry(entry)
+}
+
+priv fn reply_setup(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let _ = e.append(chat, received_source())?
+    chat
+}
+
+test "direct share replies require a reviewed quote and clock on typed and raw commands for ordinary and live cards" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let _ = e.append(chat, received_source())?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let address = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let public = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let id: i64 = 7
+    for live in [false, true] {
+        for share in [address.clone(), public.clone()] {
+            id += 1
+            let token = if id % 2 == 0 { "sample-short" } else { "demo-channel-link" }
+            let body = share.content(e, chat)?
+            let mode = if live { " live=on" } else { "" }
+            let line = "/_send @42$mode json [{\"msgContent\": $body, \"mentions\": {}, \"quotedItemId\": 7}]"
+            let request = e.prepare_share_reply(chat, share, 7, LIVE_NOW, live)?
+            assert request.command_at(e, LIVE_NOW)? == line && (try request.command(e)) is .Err(.InvalidRequest)
+            let checked = raw.review_share_reply(e, chat, share, 7, LIVE_NOW, line, live)?
+            assert (try raw.review_share_send(e, chat, share, line)) is .Err(.InvalidRequest)
+            assert (try raw.review_share_reply(e, chat, share, 7, LIVE_NOW, line, !live)) is .Err(.InvalidRequest)
+            for bad in [line.replace("@42", "@43"), line.replace("Id\": 7", "Id\": 8"), line.replace("demo-binding", "different"),
+                line.replace("mentions", "fileSource"), line.replace(" json ", " ttl=30 json ")] {
+                assert bad != line && (try raw.review_share_reply(e, chat, share, 7, LIVE_NOW, bad, live)) is .Err(.InvalidRequest)
+            }
+            let entry = share_reply_entry(id, token, body, SOURCE_QUOTE, live)
+            let frame = missing_card(item_batch(entry))
+            let prior = e.state.clone()
+            assert (try e.apply_share_send(request, frame)) is .Err(.InvalidRequest)
+            assert e.apply_share_send_at(request, LIVE_NOW, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            for bad in [frame.replace("original", "other"), frame.replace("source", "other"), frame.replace("directRcv", "directSnd"),
+                frame.replace("1.234567", "1.234568"), frame.replace("itemId\":7", "itemId\":3"),
+                frame.replace("demo-signature", "other"), frame.replace(SOURCE_QUOTE, address_quote()),
+                frame.replace(",\"quotedItem\":$SOURCE_QUOTE", ""), frame.replace("ttl\":30", "ttl\":31")] {
+                assert bad != frame && (try e.apply_share_send_at(checked, LIVE_NOW, bad)) is .Err(_)
+            }
+            assert prior == e.state
+            assert e.apply_share_send_at(checked, LIVE_NOW, frame)? == .Accepted([id])
+            assert e.apply_share_send_at(request, LIVE_NOW, frame)? == .Replay([id])
+            let row = e.item(chat, id)?
+            assert row.is_live() == live && row.chat_link is .Some(card) && card.matches_link(token)
+            assert row.quote is .Some(q) && q.text == "source" && e.resolve_direct_quote(chat, id)? == .Some(7)
+            let detail = missing_card(info_response(entry, card_version(id, body)))
+            assert e.decode_item_info(e.prepare_item_info(chat, id)?, detail)? is .Versions(_)
+            if live {
+                let finish = e.prepare_share_edit(chat, id, share, LIVE_NOW)?
+                let end = live_entry(share_reply_entry(id, token, body, SOURCE_QUOTE), false)
+                let .Updated(done) = e.apply_edit_at(finish, LIVE_NOW, missing_card(live_response(end)))?
+                    else { fail LocalError.InvalidItem }
+                assert done.quote == row.quote && done.live_text == .Some(.Finalized(0))
+            }
+        }
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct share replies render a card as text while retaining its full identity during approval and after editing the reply" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let event = e.decode_event(r, missing_card(item_batch(address_entry())))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let body = share.content(e, chat)?
+    let send = e.prepare_share_reply(chat, share, 10, LIVE_NOW)?
+    let entry = share_reply_entry(8, "sample-short", body, rendered_chat_quote())
+    let frame = missing_card(item_batch(entry))
+    assert (try e.apply_share_send_at(send, LIVE_NOW, frame.replace(rendered_chat_quote(), address_quote()))) is .Err(_)
+    assert e.apply_share_send_at(send, LIVE_NOW, frame)? == .Accepted([8])
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10)
+    let row = e.item(chat, 8)?
+    assert row.quote is .Some(q) && q.text == "display" && q.chat_link is .None
+    let edit = e.prepare_edit_at(chat, 8, "plain", LIVE_NOW)?
+    let plain = r#"{"type":"text","text":"plain"}"#
+    let result = edited_note(share_reply_entry(8, "plain", plain, rendered_chat_quote()))
+    assert e.apply_edit_at(edit, LIVE_NOW, missing_card(live_response(result)))? is .Updated(_)
+    assert e.resolve_direct_quote(chat, 8)? == .Some(10) && e.item(chat, 8)?.quote == row.quote
+    let review = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, LIVE_NOW)?
+    let update = edited_note(address_entry().replace("Dana Lee", "Dana B"))
+    assert e.apply_received_edit(review, LIVE_NOW, missing_card(live_response(update)))? is .Updated(_)
+    assert (try send.command_at(e, LIVE_NOW)) is .Err(.InvalidItem)
+    assert (try e.apply_share_send_at(send, LIVE_NOW, frame)) is .Err(.InvalidItem)
+    e.delete_item(chat, 10)?
+    assert e.resolve_direct_quote(chat, 8)? is .None && e.item(chat, 8)?.quote == row.quote
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct share replies render empty file captions with the file name without accepting an offer" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let offer = inbound_media("rcvInvitation").replace("caption", "")
+    let event = e.decode_event(r, missing_card(item_batch(offer)))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.offers.len() == 1
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let quote = sent_quote(8, r#"{"type":"text","text":"demo.bin"}"#).replace("directSnd", "directRcv")
+    let send = e.prepare_share_reply(chat, share, 8, LIVE_NOW)?
+    let frame = missing_card(item_batch(share_reply_entry(9, "sample-short", share.content(e, chat)?, quote)))
+    assert (try e.apply_share_send_at(send, LIVE_NOW, frame.replace("demo.bin", ""))) is .Err(_)
+    assert e.apply_share_send_at(send, LIVE_NOW, frame)? == .Accepted([9])
+    assert e.item(chat, 9)?.quote is .Some(q) && q.text == "demo.bin" && q.media is .None
+    assert e.file_transfer(chat, 8)?.phase == .Offered && e.file_jobs(chat)?.len() == 1
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct share replies recheck a deadline started by a read and never reuse a removed or expired source" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let source = received_source()
+    source.timer = .Some(DirectTimer { ttl_seconds: 30 })
+    let _ = e.append(chat, source)?
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply())?
+    let send = e.prepare_share_reply(chat, share, 7, LIVE_NOW)?
+    let frame = missing_card(item_batch(share_reply_entry(8, "sample-short", share.content(e, chat)?, SOURCE_QUOTE)))
+    assert e.mark_read_at(chat, [7], LIVE_NOW)? == 1
+    let deadline = LIVE_NOW + 30000000
+    let _ = send.command_at(e, deadline - 1)?
+    assert (try send.command_at(e, deadline)) is .Err(.Unauthorized)
+    assert (try e.apply_share_send_at(send, deadline, frame)) is .Err(.Unauthorized)
+    assert (try e.prepare_share_reply(chat, share, 7, deadline)) is .Err(.Unauthorized)
+    assert e.expire_direct(chat, deadline)? == [7]
+    assert (try send.command_at(e, deadline)) is .Err(_)
+    assert (try e.item(chat, 8)) is .Err(.UnknownItem)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Incoming forwarded cards preserve the report separately from the card.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [sending a reviewed card as a reply](#next-independent-task). Stage 4 live integration remains on hold.
+**Prepared cards can now reply to a direct message.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [per-message timers on cards](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 380 sibling test files. Incoming forwarded cards follow original lookups in `15ba04a`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 382 sibling test files. Quoted card sends follow incoming forwarded cards in `0659e35`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,281 | 1,281 |
-| Isolated SDK without relay code and sender or recipient state | 1,243 | 1,243 |
+| Full offline SDK including relay files | 1,287 | 1,287 |
+| Isolated SDK without relay code and sender or recipient state | 1,249 | 1,249 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Direct card replies](docs/independent.md#direct-card-replies) require a current clock, the reviewed share and a rendered quote. An edited reply resolves its quote using the original reply type. [Restart checks](src/messages/links/share_reply_store_tests.blood) cover replay, source removal and twenty interrupted writes.
 - [Incoming forwarded cards](docs/independent.md#incoming-forwarded-cards) retain group reports across direct copies. Only an unknown origin becomes a reference to the immediate contact when forwarded again. [Storage tests](src/messages/forwarding/received_card_forward_store_tests.blood) cover changed reports and ten publication cuts.
 - [Original lookups for forwarded cards](docs/independent.md#originals-of-forwarded-cards) check the current source and the synthetic copy version. A quoted source can lose its joined ID only after matching retirement. [Reaction checks](src/messages/forwarding/forward_card_store_tests.blood) change only the copy and require a fresh review after restart.
 - [Direct card forwarding](docs/independent.md#forwarding-direct-chat-cards) compares complete profiles, preserves the first attribution and drops owner claims except for sent messages copied in their own chat. [Mixed file batches](src/messages/forwarding/forward_media_store_tests.blood) have separate complete and partial interruption checks.
@@ -66,13 +67,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Send a reviewed card as a direct reply.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support per-message timers on direct card sends.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [prepared share sends](src/messages/links/share_send.blood), [direct quotes](src/messages/direct/direct_quotes.blood) and the [pinned rendering rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L373-L400).
+Start with [share review](src/messages/links/share_send.blood), [contact timing](src/messages/direct/direct_preferences.blood) and the [pinned timer selection](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L180-L192).
 
-1. Bind a prepared address or public group share and a saved quote source to the same direct destination. Require the rendered text or file name in the returned quote.
-2. Compare typed and raw commands, ordinary and live replies, source edits, expiry, substitutions and replay.
-3. Check that the quote and card recover together after interrupted writes and reopen. Keep subsequent source changes separate from the saved reply.
+1. Accept an explicit TTL only with a current contact policy that allows timing. Preserve the inherited default when no override is requested.
+2. Check the exact typed and raw command for unquoted shares, replies and live sends. Verify that the returned TTL matches and a live deadline starts only at finalization.
+3. Exercise stale policy reviews, replay, expiry and reopen. Keep the source quote's timer independent of the reply.
 
 ## Keep Stage 4 separate
 

@@ -1,0 +1,113 @@
+namespace vena_core
+
+/// A supplied new voice item can already be accepted by the controller.
+/// Observe that transfer under its receiver without recording consent,
+/// creating a file job or returning another receive command.
+pub struct InlineVoice {
+    priv owner: Receiver
+    priv scope: MetadataRead
+    priv history: u64
+    priv row: LocalItem
+    priv job: FileTransfer
+}
+
+pub fn InlineVoice.phase(voice: InlineVoice) -> FilePhase { voice.job.phase }
+pub fn InlineVoice.item_id(voice: InlineVoice) -> i64 { voice.row.item_id }
+pub fn InlineVoice.file_id(voice: InlineVoice) -> i64 { voice.job.file_id }
+pub fn InlineVoice.chat(voice: InlineVoice) -> LocalChat { voice.scope.chat }
+
+priv fn check_inline_voice(voice: InlineVoice, engine: LocalEngine) fails { LocalError } {
+    local_scope(engine, voice.owner)?
+    check_metadata_read(engine, voice.scope)?
+    let chat = voice.chat()
+    if history_change(engine, chat) != voice.history { fail .StaleSession }
+    check_transient_id(engine, chat.session, voice.file_id())?
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    if stored.retired_ids.contains(voice.item_id()) || (try find_row(stored, voice.item_id())) is .Ok(_) {
+        fail .AlreadyExists
+    }
+    if chat.target is .Group(_) {
+        group_read_authority(engine, chat)?
+        match_group_edit_origin(engine, chat, voice.row, .Some(voice.job.clone()))?
+        check_retired_group_message(stored, voice.row)?
+    } else if voice.row.shared_msg_id is .Some(shared) {
+        let ids: Map<str, i64> = Map.new()
+        let retired: Map<str, bool> = Map.new()
+        ids.insert(shared.clone(), voice.item_id())
+        retired.insert(file_digest(shared), true)
+        check_link_owners(stored, ids, retired)?
+    }
+}
+
+priv fn inline_voice_permissions(engine: LocalEngine, chat: LocalChat, row: LocalItem, record: std.json.DocNode)
+    fails { LocalError } {
+    if group_update_links(engine, chat, row, true)? { return }
+    check_formatted_connections(false, record)?
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    check_web_report(record, meta)?
+}
+
+pub fn ClientEvent.inline_voice(event: ClientEvent, engine: LocalEngine, index: u64, limits: AttachmentLimits)
+    -> InlineVoice fails { LocalError } {
+    check_event_access(engine, event)?
+    if event.tag != "newChatItems" { fail .Unsupported }
+    let entry = event.item(index)?
+    let chat = entry.chat
+    if !(chat.target is .Direct(_) | .Group(_)) || event.targets != [chat.target] { fail .Unsupported }
+    let (row, job) = project_attachment(entry, false, false, limits, .None, false, false, true)?
+    if row.timer is .Some(_) || row.forwarded is .Some(_) || row.shared_msg_id is .None { fail .Unsupported }
+    let info = direct_document(entry.chat_info.encode())?
+    let doc = direct_document(entry.item.record.encode())?
+    let record = doc.root()
+    if chat.target is .Group(_) {
+        check_group_message_scope(engine, chat, event)?
+        let envelope = direct_document(event.envelope)?
+        if envelope.root().len() != 1 { fail .InvalidItem }
+        let result = direct_result(envelope.root(), chat.session, "newChatItems") catch { _ => fail .InvalidItem }
+        if result.len() != 3 { fail .InvalidItem }
+        let _ = group_writer_result(engine, chat.session, result)?
+        if engine.chat_metadata(chat)? is .Some(data) && data.public_group is .Some(_) {
+            let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+            row.public_post = .Some(observe_public_post(engine, chat, row.direction, meta)?)
+        }
+        bind_group_record(engine, entry, mut row, .Some(job.clone()), info.root(), record)?
+        inline_voice_permissions(engine, chat, row, record)?
+    } else {
+        check_transfer_info(engine, chat, info.root())?
+        check_direct_intake(engine, chat, event)?
+        check_stored_item(record, entry.item, row, .Some(job.clone()))?
+    }
+    let review = InlineVoice {
+        owner: event.owner, scope: engine.prepare_metadata(chat)?, history: history_change(engine, chat)
+        row: move row, job: move job
+    }
+    check_inline_voice(review, engine)?
+    review
+}
+
+pub fn InlineVoice.observe(mut voice: InlineVoice, engine: LocalEngine, receiver: Receiver, envelope: str)
+    -> bool fails { LocalError } {
+    if receiver != voice.owner { fail .InvalidReceiver }
+    check_inline_voice(voice, engine)?
+    let chat = voice.chat()
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = client_result(doc.root(), chat.session) catch { _ => fail .InvalidItem }
+    metadata_user(engine, chat.session, result)?
+    let tag = file_text(result, "type")?
+    if tag != "rcvFileComplete" && tag != "rcvFileSndCancelled" { fail .Unsupported }
+    if engine.complete_events { complete_transfer_event(engine, receiver, doc.root(), result, false, .None)? }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    if chat.target is .Direct(_) { check_direct_fields(direct_record(entry, chat)?, voice.row)? }
+    check_transfer_entry(engine, chat, entry, voice.row, voice.job, tag)?
+    if chat.target is .Group(_) {
+        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+        inline_voice_permissions(engine, chat, voice.row, record)?
+    }
+    let job = voice.job.clone()
+    observe_received(mut job, receiver, chat, voice.row.direction, .Event, result, true)?
+    validate_transfer(job, voice.row)?
+    if voice.job == job { return false }
+    voice.job = move job
+    true
+}

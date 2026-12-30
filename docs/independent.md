@@ -2234,6 +2234,14 @@ A [saved receipt](../src/files/file_actions.blood) requires the caller’s appro
 
 [Five cases](../src/files/inline_offer_tests.blood) check both receipt paths, mismatched destinations, command and event cancellation, refusal, replay and two reopens. A reported completion leaves the disposable destination absent. These checks use supplied records and do not transfer bytes.
 
+### Already accepted inline voice
+
+The pinned [receive policy](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2532-L2540) can start an inline voice transfer immediately. The [first item](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2037-L2056) then reports `rcvAccepted` and a destination. Use [`event.inline_voice(engine, index, limits)`](../src/files/inline_voice.blood) on that supplied item. This path covers unencrypted SMP voice originals with a shared message ID, without a timer or forwarding. It checks the media limits and, for groups, the observed sender, permissions and link policy.
+
+Keep the review with that receiver. Pass a supplied [completion or sender cancellation](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L1366-L1404) to `observe`. A change returns true and a matching repeat returns false. Cancellation must identify the sender and receiver modes as `sent`. A different destination, media identity or conflicting result fails. The review retains a fingerprint of the path, issues no receive command and creates no consent, history row or file job.
+
+[Six tests](../src/files/inline_voice_tests.blood) cover direct chats, ordinary groups, public authors, anonymous channel posts, complete events and a disposable store. Reopening requires a fresh observation. These reports establish no local file creation or delivery.
+
 ### Standalone XFTP upload redirects
 
 The pinned [upload command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3738-L3743) creates a transfer without a chat item. These are [native declarations](sdk-7.1.3/core-index.md), outside the generated Python command set. Review the exact unencrypted source, byte count and caller limit using [`prepare_standalone_upload`](../src/files/standalone_upload.blood). For raw preparation use the same inputs with `local_commands(receiver)` and the exact `/_upload` text. Neither path reads the source.

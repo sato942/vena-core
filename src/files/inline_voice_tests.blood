@@ -1,0 +1,188 @@
+namespace vena_core
+
+priv fn accepted_voice(offer: str) -> str {
+    offer.replace("\"XFTP\"", "\"SMP\"").replace("rcvInvitation", "rcvAccepted")
+        .replace("\"fileStatus\":", r#""fileSource":{"filePath":"selected/voice.bin"},"fileStatus":"#)
+}
+
+priv fn direct_voice_entry() -> str {
+    accepted_voice(linked_media(incoming_media_entry(14, 104, .Voice), 14))
+}
+
+priv fn voice_finish(entry: str) -> str {
+    let done = entry.replace("rcvAccepted", "rcvComplete")
+    transfer_frame("rcvFileComplete", "\"chatItem\":$done")
+}
+
+priv fn voice_cancel(entry: str) -> str {
+    let status = REPORT_ACTIVE.replace("approved.bin", "selected/voice.bin")
+    let meta = inline_metadata(status).replace("\"offer\"", "\"sent\"").replace("fileId\":91", "fileId\":104")
+    let cancelled = entry.replace("rcvAccepted", "rcvCancelled")
+    transfer_frame("rcvFileSndCancelled", "$meta,\"chatItem\":$cancelled")
+}
+
+test "an already accepted direct voice transfer ends without a new request file job or path in history" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let chat = text_chat(s)
+    let entry = direct_voice_entry()
+    let event = e.decode_event(r, item_batch(entry))?
+    let before = e.state.clone()
+    assert (try event.file_offer(e, 0)) is .Err(_)
+    assert (try e.record_file_offer(event, 0, FILE_LIMIT)) is .Err(_)
+    let voice = event.inline_voice(e, 0, FILE_LIMIT)?
+    assert voice.chat() == chat && voice.file_id() == 104 && voice.item_id() == 14 && voice.phase() == .Accepted
+    let done = voice_finish(entry)
+    for bad in [done.replace("fileId\":104", "fileId\":107"), done.replace("selected/", "other/"),
+        done.replace("file-14", "wrong"), done.replace("duration\":65", "duration\":66"),
+        done.replace("caption", "changed"), done.replace("fileSize\":33", "fileSize\":34"),
+        done.replace("rcvComplete", "rcvAccepted"), done.replace("SMP", "XFTP"),
+        done.replace("userId\":7", "userId\":8"), done.replace("rcvFileComplete", "rcvFileAccepted")] {
+        assert bad != done && (try voice.observe(e, r, bad)) is .Err(_)
+        assert voice.phase() == .Accepted
+    }
+    assert voice.observe(e, r, done)? && voice.phase() == .Completed
+    assert !voice.observe(e, r, done)?
+    assert (try voice.observe(e, r, voice_cancel(entry))) is .Err(_)
+    assert e.state == before && e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    assert (try voice.observe(e, r, done)) is .Err(.InvalidReceiver)
+}
+
+test "inline voice accepts only an SMP voice original with duration identity and a reported source" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let entry = direct_voice_entry()
+    let voice = e.decode_event(r, item_batch(entry))?
+    let small = AttachmentLimits { max_bytes: 32 }
+    assert (try voice.inline_voice(e, 0, small)) is .Err(.LimitExceeded)
+    assert (try e.decode_event(r, item_batch(entry.replace("file-14", "")))) is .Err(.Malformed)
+    for bad in [entry.replace("SMP", "XFTP"), entry.replace(r#","itemSharedMsgId":"file-14""#, ""), entry.replace("duration\":65", "duration\":64"),
+        entry.replace("rcvAccepted", "rcvInvitation"), entry.replace("rcvAccepted", "rcvComplete"),
+        entry.replace(r#""fileSource":{"filePath":"selected/voice.bin"},"#, ""),
+        accepted_voice(linked_media(incoming_media_entry(14, 104, .Video), 14))] {
+        let event = e.decode_event(r, item_batch(bad))?
+        assert bad != entry && (try event.inline_voice(e, 0, FILE_LIMIT)) is .Err(_)
+    }
+    let review = voice.inline_voice(e, 0, FILE_LIMIT)?
+    let stop = voice_cancel(entry)
+    for bad in [stop.replace("\"sent\"", "\"offer\""), stop.replace("fileInline\":\"sent", "fileInline\":\"offer"),
+        stop.replace("rcvFileInline\":\"sent", "rcvFileInline\":\"offer"),
+        stop.replace("selected/voice.bin", "other.bin"), stop.replace("normal", "roster"),
+        stop.replace("rcvFileInline\":\"sent\"", "other\":true")] {
+        assert bad != stop && (try review.observe(e, r, bad)) is .Err(_)
+        assert review.phase() == .Accepted
+    }
+    assert review.observe(e, r, stop)? && review.phase() == .SenderCancelled
+    assert !review.observe(e, r, stop)?
+    assert (try review.observe(e, r, voice_finish(entry))) is .Err(_)
+}
+
+test "inline voice checks the original public author or anonymous channel and the observed roster" {
+    for named in [true, false] {
+        let e = LocalEngine.new()
+        let info = missing_public_room(named)?
+        let group = public_setup(mut e, info)?
+        let r = e.begin_receive(group.session)?
+        let entry = accepted_voice(public_edit_offer(info, .Voice, "caption", named))
+        let event = e.decode_event(r, support_batch(entry))?
+        let voice = event.inline_voice(e, 0, FILE_LIMIT)?
+        assert voice.chat() == group && voice.phase() == .Accepted
+        let done = profile_observation(voice_finish(entry))
+        let wrong = if named { done.replace(chat_peer(true), channel_peer(22, "admin")) }
+            else { done.replace("verified", "signedNoKey") }
+        assert wrong != done && (try voice.observe(e, r, wrong)) is .Err(_)
+        assert voice.observe(e, r, done)? && !voice.observe(e, r, done)?
+        assert e.file_jobs(group)?.is_empty()
+        let observer = chat_peer(true).replace("\"memberRole\":\"member\"", "\"memberRole\":\"observer\"")
+        let _ = refresh_support(mut e, group.session, info, channel_rows().replace(chat_peer(true), observer))?
+        assert (try voice.observe(e, r, done)) is .Err(.StaleSession)
+        assert (try event.inline_voice(e, 0, FILE_LIMIT)) is .Err(.StaleSession)
+    }
+}
+
+test "ordinary inline voice checks the sending role voice permission and hidden targets on both observations" {
+    for allow in [false, true] {
+        let e = LocalEngine.new()
+        let mode = if allow { "on" } else { "off" }
+        let fields = "\"voice\":{\"enable\":\"$mode\"},\"simplexLinks\":{\"enable\":\"off\"}"
+        let info = support_actor("owner", send_profile(fields))?
+        let group = peer_setup(mut e, info, roster_row(17))?
+        let r = e.begin_receive(group.session)?
+        let entry = accepted_voice(group_edit_offer(info, .Voice, "caption"))
+        let event = e.decode_event(r, support_batch(entry))?
+        if !allow {
+            assert (try event.inline_voice(e, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+            continue
+        }
+        let masked = supplied_target(entry, CANDIDATE_HOST_LINK)
+        let wrong = e.decode_event(r, support_batch(masked))?
+        assert (try wrong.inline_voice(e, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+        let voice = event.inline_voice(e, 0, FILE_LIMIT)?
+        assert (try voice.observe(e, r, profile_observation(voice_finish(masked)))) is .Err(.Unauthorized)
+        let finish = profile_observation(voice_finish(entry))
+        assert voice.observe(e, r, finish)? && !voice.observe(e, r, finish)?
+        assert voice.phase() == .Completed && e.file_jobs(group)?.is_empty()
+    }
+}
+
+test "a complete inline voice event preserves its owner and yields to an existing chat file identity" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s, true)?
+    let entry = complete_media(direct_voice_entry())
+    let frame = full_event_batch(entry)
+    let event = e.decode_event(r, frame)?
+    let voice = event.inline_voice(e, 0, FILE_LIMIT)?
+    let final_item = entry.replace("rcvAccepted", "rcvComplete")
+    let done = connection_answer("rcvFileComplete", "\"chatItem\":$final_item")
+    assert (try voice.observe(e, r, voice_finish(direct_voice_entry()))) is .Err(_)
+    assert voice.observe(e, r, done)? && !voice.observe(e, r, done)?
+    let rival = complete_media(inbound_media("rcvInvitation").replace("fileId\":91", "fileId\":104"))
+    let offer = e.decode_event(r, full_event_batch(rival))?
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    assert (try voice.observe(e, r, done)) is .Err(_)
+    assert (try event.inline_voice(e, 0, FILE_LIMIT)) is .Err(_)
+    assert e.file_transfer(chat, 8)?.phase == .Offered
+    validate_state(e.state)?
+}
+
+test "reopening requires fresh inline voice observations without persisting an unsolicited path or transfer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-inline-voice-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = direct_voice_entry()
+        let done = voice_finish(entry)
+        let store = LocalStore.open(dir, 930, key, .Create)?
+        let (old, prior) = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let event = store.engine.decode_event(r, item_batch(entry))?
+            let voice = event.inline_voice(store.engine, 0, FILE_LIMIT)?
+            assert !std.json.encode(store.engine.state).contains("voice.bin")
+            store.end_receive(r)?
+            (r, voice)
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 930, key, .Existing)?
+        defer LocalStore.release(move next)
+        let s = next.transaction { mut e => try startup(mut e) }?
+        let r = next.transaction { mut e => try e.begin_receive(s) }?
+        assert (try prior.observe(next.engine, old, done)) is .Err(.InvalidReceiver)
+        assert (try prior.observe(next.engine, r, done)) is .Err(.InvalidReceiver)
+        let bytes = std.sys.Fs.read("$dir/vena.snapshot")?
+        let fresh = next.engine.decode_event(r, item_batch(entry))?
+        let current = fresh.inline_voice(next.engine, 0, FILE_LIMIT)?
+        assert current.observe(next.engine, r, done)?
+        assert next.engine.file_jobs(text_chat(s))?.is_empty()
+        assert bytes == std.sys.Fs.read("$dir/vena.snapshot")?
+        next.end_receive(r)?
+    }
+}

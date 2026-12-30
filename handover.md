@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Complete event records](docs/independent.md#complete-event-records) check users, chats and items before callbacks or roster changes.** The next task covers [file transfer events](#next-independent-task). Stage 4 live integration remains on hold.
+**[Complete transfer events](docs/independent.md#complete-transfer-events) check supplied descriptions and reports against the current file job.** The next task covers [message filters](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 236 implementation files and 397 sibling test files. Complete event checks follow prepared chat validation in `bad25fb`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 237 implementation files and 398 sibling test files. Transfer checks follow complete event records in `436c407`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,374 | 1,374 |
-| Isolated SDK without relay code and sender or recipient state | 1,336 | 1,336 |
+| Full offline SDK including relay files | 1,381 | 1,381 |
+| Isolated SDK without relay code and sender or recipient state | 1,343 | 1,343 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Complete transfer tests](src/files/transfer_records_tests.blood) cover temporary and journaled offers, send and receive reports, agent errors, descriptor changes and replay. After reopen a changed destination or description left stored bytes and callbacks untouched. Matching progress survived a second reopen without creating the destination file.
 - [Complete event records](src/client/event_complete_tests.blood) exercise mixed messages, private support, reactions, both sides of deletions, contact requests, group updates and service requests. The stream can resume after a rejected status. A rejected membership leaves the protected snapshot and subscriber queue unchanged.
 - [Complete prepared chats](src/connections/complete_preparation_tests.blood) check the plan user, new contact settings, host and channel welcomes, empty pages, errors and fresh reviews on reopen. Preparation leaves registration and store bytes unchanged.
 - [Complete profile results](src/profiles/complete_profile_tests.blood) cover partial notifications, preference expansion, every user in a confirmation roster and malformed absence reports. Rejected changes left snapshot bytes unchanged.
@@ -84,13 +85,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Validate nested transfer descriptions, progress and error events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Compare message filter assertions and Unicode matching with the pinned client.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [transfer observations](src/files/file_events.blood), [event record checks](src/client/event_complete.blood) and the [pinned file records](docs/sdk-7.1.3/records.md#rcvfiletransfer).
+Start with [pattern search](src/client/client_dispatch.blood), [current examples](src/client/client_pattern_search_tests.blood) and the [client reference](docs/sdk-7.1.3/client.md).
 
-1. Trace receipt and send observations through the file journal, direct observation and event dispatch. Compare file descriptions, transfer status and optional item records with the pinned SDK.
-2. Require complete transfer metadata on receivers that request it. Check identifiers, types, counters and error details before publishing changes. Keep redirects, inline transfers and unsupported modes explicit.
-3. Compare projected and complete observations, including stale or contradictory reports. Verify rejected events preserve journal state, stored bytes and callbacks.
+1. Trace text selection, command matching and pattern search through the pinned client and the Blood matcher. Keep exact text and pattern filters distinct.
+2. Check strict and final-line anchors, escaped literals, mixed alternatives, character classes and Unicode boundaries. Preserve the original text and reject unsupported syntax at registration.
+3. Compare standalone matching with registered handlers, including command fallback, malformed filters and mixed batches. Record any remaining dialect differences.
 
 ## Keep Stage 4 separate
 

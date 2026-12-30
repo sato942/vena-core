@@ -1,0 +1,143 @@
+namespace vena_core
+
+// Transfer records describe observations. No path, descriptor or key from
+// the envelope is used to perform a transfer or to approve relays.
+priv fn transfer_text(node: std.json.DocNode, key: str) -> str fails { LocalError } {
+    let value = file_text(node, key)?
+    if value.is_empty() { fail .InvalidItem }
+    value
+}
+
+priv fn transfer_description(node: std.json.DocNode, initial: bool) -> str fails { LocalError } {
+    let text = file_text(node, "fileDescrText")?
+    let part = file_number(node, "fileDescrPartNo")?
+    let complete = contact_flag(node, "fileDescrComplete")?
+    if initial {
+        if node.len() != 3 || part != 0 { fail .InvalidItem }
+    } else {
+        if node.len() != 4 { fail .InvalidItem }
+        let _ = file_number(node, "fileDescrId")?
+    }
+    if part > 1024 || text.len() > 65536 { fail .LimitExceeded }
+    if complete && text.is_empty() { fail .InvalidItem }
+    text
+}
+
+priv fn check_transfer_invitation(invite: std.json.DocNode) fails { LocalError } {
+    only_fields(invite, ["fileName", "fileSize", "fileDigest", "fileConnReq", "fileInline", "fileDescr", "fileBadge"])?
+    let _ = transfer_text(invite, "fileName")?
+    let _ = file_number(invite, "fileSize")?
+    if invite.get("fileInline") is .Some(_) { fail .Unsupported }
+    for key in ["fileDigest", "fileConnReq"] {
+        if invite.get(key) is .Some(_) { let _ = transfer_text(invite, key)? }
+    }
+    if invite.get("fileBadge") is .Some(badge) { let _ = read_badge_proof(badge, .None)? }
+}
+
+priv fn transfer_status(status: std.json.DocNode, progress: bool) fails { LocalError } {
+    let kind = file_text(status, "type")?
+    match kind {
+        "accepted" | "connected" | "complete" => {
+            if status.len() != 2 { fail .InvalidItem }
+            let _ = transfer_text(status, "filePath")?
+        }
+        "cancelled" => {
+            only_fields(status, ["type", "filePath_"])?
+            if status.get("filePath_") is .Some(_) { let _ = transfer_text(status, "filePath_")? }
+        }
+        "new" => { if status.len() != 1 { fail .InvalidItem } }
+        _ => fail .InvalidItem
+    }
+    if progress && kind != "accepted" && kind != "connected" { fail .InvalidItem }
+}
+
+priv fn check_initial_description(invitation: std.json.DocNode, text: str, part: i64, complete: bool) fails { LocalError } {
+    let .Some(initial) = invitation.get("fileDescr") else { return }
+    let prefix = file_text(initial, "fileDescrText")?
+    if !text.starts_with(prefix) { fail .InvalidItem }
+    if part == 0 {
+        if text != prefix || complete != contact_flag(initial, "fileDescrComplete")? { fail .InvalidItem }
+    } else if contact_flag(initial, "fileDescrComplete")? { fail .InvalidItem }
+}
+
+priv fn check_received_description(report: std.json.DocNode, invitation: std.json.DocNode,
+    ready: Option<FileDescriptor>, previous: Option<FileDescriptor>, progress: bool) fails { LocalError } {
+    let .Some(xftp) = report.get("xftpRcvFile") else { return }
+    only_fields(xftp, ["rcvFileDescription", "agentRcvFileId", "agentRcvFileDeleted", "userApprovedRelays"])?
+    let deleted = contact_flag(xftp, "agentRcvFileDeleted")?
+    let _ = contact_flag(xftp, "userApprovedRelays")?
+    if xftp.get("agentRcvFileId") is .Some(_) { let _ = transfer_text(xftp, "agentRcvFileId")? }
+    let .Some(desc) = xftp.get("rcvFileDescription") else { fail .InvalidItem }
+    let text = transfer_description(desc, false)?
+    let complete = contact_flag(desc, "fileDescrComplete")?
+    let full = FileDescriptor {
+        descriptor_id: file_number(desc, "fileDescrId")?, part: file_number(desc, "fileDescrPartNo")?, digest: file_digest(text)
+    }
+    check_initial_description(invitation, text, full.part, complete)?
+    if progress && (deleted || !complete) { fail .InvalidItem }
+    if ready is .Some(expected) && (!complete || full != expected) { fail .InvalidItem }
+    if previous is .Some(saved) && (!complete || full != saved) { fail .InvalidItem }
+}
+
+priv fn complete_receive_transfer(result: std.json.DocNode, tag: str, report: std.json.DocNode,
+    xftp: bool, previous: Option<FileDescriptor>) fails { LocalError } {
+    only_fields(report, ["fileId", "xftpRcvFile", "fileInvitation", "fileProhibited", "fileStatus", "fileType",
+        "rcvFileInline", "senderDisplayName", "chunkSize", "cancelled", "grpMemberId", "cryptoArgs"])?
+    if report.get("fileProhibited") is .Some(_) { fail .Unauthorized }
+    if report.get("rcvFileInline") is .Some(_) || report.get("cryptoArgs") is .Some(_) { fail .Unsupported }
+    if file_text(report, "fileType")? != "normal" { fail .Unsupported }
+    let _ = file_text(report, "senderDisplayName")?
+    if file_number(report, "chunkSize")? == 0 { fail .InvalidItem }
+    let cancelled = contact_flag(report, "cancelled")?
+    let progress = tag == "rcvFileProgressXFTP"
+    let .Some(invite) = report.get("fileInvitation") else { fail .InvalidItem }
+    check_transfer_invitation(invite)?
+    if !xftp && (report.get("xftpRcvFile") is .Some(_) || invite.get("fileDescr") is .Some(_)) { fail .Unauthorized }
+    if invite.get("fileDescr") is .Some(initial) {
+        let text = transfer_description(initial, true)?
+        if previous is .Some(saved) && contact_flag(initial, "fileDescrComplete")? &&
+            (saved.part != 0 || saved.digest != file_digest(text)) { fail .InvalidItem }
+    }
+    let ready: Option<FileDescriptor> = .None
+    if tag == "rcvFileDescrReady" {
+        let .Some(desc) = result.get("rcvFileDescr") else { fail .InvalidItem }
+        let text = transfer_description(desc, false)?
+        let assembled = ready_descriptor(result)?
+        check_initial_description(invite, text, assembled.part, true)?
+        ready = .Some(move assembled)
+    }
+    if cancelled && (progress || ready is .Some(_)) { fail .InvalidItem }
+    let .Some(status) = report.get("fileStatus") else { fail .InvalidItem }
+    transfer_status(status, progress)?
+    check_received_description(report, invite, ready, previous, progress)?
+}
+
+priv fn complete_send_transfer(meta: std.json.DocNode, tag: str) fails { LocalError } {
+    only_fields(meta, ["fileId", "xftpSndFile", "xftpRedirectFor", "fileName", "filePath", "fileSize",
+        "fileInline", "chunkSize", "cancelled"])?
+    let .Some(xftp) = meta.get("xftpSndFile") else { return }
+    only_fields(xftp, ["agentSndFileId", "privateSndFileDescr", "agentSndFileDeleted", "cryptoArgs"])?
+    let _ = transfer_text(xftp, "agentSndFileId")?
+    if contact_flag(xftp, "agentSndFileDeleted")? && tag == "sndFileProgressXFTP" { fail .InvalidItem }
+    if xftp.get("privateSndFileDescr") is .Some(_) { let _ = transfer_text(xftp, "privateSndFileDescr")? }
+    if xftp.get("cryptoArgs") is .Some(args) {
+        if args.len() != 2 { fail .InvalidItem }
+        let _ = transfer_text(args, "fileKey")?
+        let _ = transfer_text(args, "fileNonce")?
+    }
+}
+
+// A caller can bypass dispatch and supply the event to either file API.
+// Apply the same envelope, lease and record checks in those paths.
+priv fn complete_transfer_event(engine: LocalEngine, receiver: Receiver, root: std.json.DocNode, result: std.json.DocNode,
+    xftp: bool, previous: Option<FileDescriptor>) fails { LocalError } {
+    if root.len() != 1 { fail .InvalidItem }
+    let tag = event_tag(engine, receiver, result) catch { _ => fail .InvalidItem }
+    if !file_event_tag(tag) { fail .InvalidRequest }
+    if result.get("rcvFileTransfer") is .Some(report) {
+        complete_receive_transfer(result, tag, report, xftp, previous)?
+    }
+    if result.get("fileTransferMeta") is .Some(meta) { complete_send_transfer(meta, tag)? }
+    if result.get("agentError") is .Some(error) { agent_diagnostic(error) catch { _ => fail .InvalidItem } }
+    if result.get("errorMessage") is .Some(_) { let _ = transfer_text(result, "errorMessage")? }
+}

@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Complete event records](docs/independent.md#complete-event-records) check users, chats and items before dispatch. Next are [file transfer events](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Complete transfer events](docs/independent.md#complete-transfer-events) check descriptions, progress and errors before updating a job. Next are [message filters](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,374 | 1,374 |
-| Isolated SDK without relay code or sender/recipient state | 1,336 | 1,336 |
+| Offline SDK including relay files | 1,381 | 1,381 |
+| Isolated SDK without relay code or sender/recipient state | 1,343 | 1,343 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Validate nested transfer descriptions, progress and error events.** Start with [file observations](src/files/file_events.blood), the [receive path](src/client/client_receive.blood) and [pinned file records](docs/sdk-7.1.3/records.md#rcvfiletransfer).
+**Compare message filter assertions and Unicode matching with the pinned client.** Start with [pattern search](src/client/client_dispatch.blood), [current cases](src/client/client_pattern_search_tests.blood) and the [client reference](docs/sdk-7.1.3/client.md).
 
-1. Trace receipt and send observations through the file journal, direct observation and event dispatch. Compare file descriptions, transfer status and optional item records with the pinned SDK.
-2. Require complete transfer metadata on receivers that request it. Check identifiers, types, counters and error details before publishing changes. Keep redirects, inline transfers and unsupported modes explicit.
-3. Compare projected and complete observations, including stale or contradictory reports. Verify rejected events preserve journal state, stored bytes and callbacks.
+1. Trace text selection, command matching and pattern search through the pinned client and the Blood matcher. Keep exact text and pattern filters distinct.
+2. Check strict and final-line anchors, escaped literals, mixed alternatives, character classes and Unicode boundaries. Preserve the original text and reject unsupported syntax at registration.
+3. Compare standalone matching with registered handlers, including command fallback, malformed filters and mixed batches. Record any remaining dialect differences.
 
 ### Later local work
 
@@ -41,7 +41,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | Order | Remaining local work | Demonstration |
 | --- | --- | --- |
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
-| 2 · Stage 6 | Validate remaining nested event, group and transfer records. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
+| 2 · Stage 6 | Review remaining nested diagnostics and group event details. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
 | 3 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
@@ -176,7 +176,7 @@ Open cases include moderation, later invitations on established contacts, uncert
 
 [Ordinary groups](src/messages/groups/group_send_tests.blood) and [public destinations](docs/independent.md#posting-to-public-groups-and-channels) check file and voice permissions independently. [Group captions](docs/independent.md#forwarding-group-mentions) support reviewed mentions on [new sends](docs/independent.md#composing-group-mentions), full copies, previews and text fallbacks. [Note files](src/messages/notes/note_media_tests.blood) stay stored locally and reject network actions.
 
-[Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata.
+[Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Complete transfer checks](src/files/transfer_records_tests.blood) bind nested descriptions to the saved job and check optional item records, progress and errors. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata.
 
 Open local cases include uncertain submissions, group timers, restricted links, live and channel media variants, redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
 

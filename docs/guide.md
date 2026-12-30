@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,707 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,669 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,712 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,674 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -291,6 +291,8 @@ For [incoming files](independent.md#incoming-files), use [`record_direct_message
 To [check an outstanding XFTP request](independent.md#checking-xftp-file-status), prepare `engine.prepare_file_status(receiver, chat, item_id)` and read `pending.command(engine)`. Use `store.transaction` for these steps when working with a store. Pass the separately obtained reply to `apply_file_status(pending, envelope)`. An invitation or unattributed incoming cancellation leaves the request unresolved. A reported completion gives no evidence of local bytes or peer delivery.
 
 For a [standalone upload](independent.md#standalone-xftp-upload-redirects), call `prepare_standalone_upload(receiver, path, bytes, limits)`. Use `command(engine)` for the reviewed text, `created(engine, reply)` for the separate result and `observe(engine, receiver, envelope)` for each native report. Keep the path and recipient links private. This review lasts for one receiver.
+
+For an [inline SMP offer](independent.md#inline-smp-offers), use `receive_into` with an approved destination and either `.None` or `.Some(true)` for the inline option. Keep the same destination through the acceptance and completion reports. The controller can still decline the request.
 
 ## Local notes
 

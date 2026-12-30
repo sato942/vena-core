@@ -1,0 +1,215 @@
+namespace vena_core
+
+priv fn inline_item(state: str, path: str = "") -> str {
+    let entry = inbound_media(state).replace("\"XFTP\"", "\"SMP\"")
+    if path.is_empty() { return entry }
+    let source = "\"fileSource\":{\"filePath\":${std.json.encode(path)}},"
+    entry.replace("\"fileStatus\":", "${source}\"fileStatus\":")
+}
+
+priv fn inline_status(tag: str, state: str, path: str) -> str {
+    let entry = inline_item(state, path)
+    transfer_frame(tag, "\"chatItem\":$entry")
+}
+
+priv fn inline_metadata(status: str) -> str {
+    let invite = r#"{"fileName":"demo.bin","fileSize":33,"fileInline":"offer"}"#
+    let fields = r#""fileType":"normal","senderDisplayName":"Contact","chunkSize":8,"cancelled":false,"rcvFileInline":"offer""#
+    "\"rcvFileTransfer\":{\"fileId\":91,\"fileInvitation\":$invite,\"fileStatus\":$status,$fields}"
+}
+
+priv fn inline_event(e: LocalEngine, r: Receiver) -> ClientEvent fails { LocalError } {
+    e.decode_event(r, item_batch(inline_item("rcvInvitation"))) catch { _ => fail .InvalidItem }
+}
+
+test "an SMP offer requires a local receive decision and cannot use the deprecated separate connection" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let event = inline_event(e, r)?
+    let transient = event.file_offer(e, 0)?
+    assert (try transient.receive_command(e, .Refuse, .None, .Some(true))) is .Err(.Unauthorized)
+    assert (try transient.receive_command(e, .Approve, .None, .Some(false))) is .Err(.Unsupported)
+    assert transient.phase() == .Offered
+    assert transient.receive_command(e, .Approve, .None, .Some(true))? == "/freceive 91 approved_relays=on inline=on"
+    let result = inline_status("rcvFileAccepted", "rcvAccepted", "approved.bin")
+    assert transient.observe(e, r, .ReceiveResult, result)?
+    let done = inline_status("rcvFileComplete", "rcvComplete", "approved.bin")
+    let wrong = inline_status("rcvFileComplete", "rcvComplete", "other.bin")
+    assert (try transient.observe(e, r, .Event, wrong)) is .Err(.Unauthorized)
+    assert transient.phase() == .Accepted
+    assert transient.observe(e, r, .Event, done)? && transient.phase() == .Completed
+    assert !transient.observe(e, r, .Event, inline_status("rcvFileComplete", "rcvComplete", ""))?
+    assert (try transient.observe(e, r, .Event, wrong)) is .Err(.Unauthorized)
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+    let before = e.state.clone()
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    assert (try request_receipt(mut e, slot, "approved.bin", .Some(false))) is .Err(.Unsupported)
+    assert (try e.observe_file(r, chat, 8, .Event, done)) is .Err(_)
+    assert before == e.state
+    assert request_receipt(mut e, slot, "approved.bin", .None)? == "/freceive 91 approved_relays=on approved.bin"
+    for bad in [result.replace("approved.bin", "other.bin"), result.replace("SMP", "XFTP"),
+        inline_status("rcvFileAccepted", "rcvAccepted", "")] {
+        assert (try e.observe_file(r, chat, 8, .ReceiveResult, bad)) is .Err(_)
+        assert e.file_transfer(chat, 8)?.phase == .Requested
+    }
+    assert e.observe_file(r, chat, 8, .ReceiveResult, result)?
+    assert !e.observe_file(r, chat, 8, .ReceiveResult, result)?
+    assert (try e.observe_file(r, chat, 8, .Event, receive_progress(2, 33))) is .Err(.Unsupported)
+    assert (try e.observe_file(r, chat, 8, .Event, done.replace("approved.bin", "other.bin"))) is .Err(.Unauthorized)
+    assert e.observe_file(r, chat, 8, .Event, done)?
+    assert !e.observe_file(r, chat, 8, .Event, done)?
+    assert !e.observe_file(r, chat, 8, .Event, inline_status("rcvFileComplete", "rcvComplete", ""))?
+    let job = e.file_transfer(chat, 8)?
+    assert job.path_hash == .Some(file_digest("approved.bin"))
+    assert job.protocol == .Smp && job.phase == .Completed && job.progress is .None && job.descriptor is .None
+    validate_state(e.state)?
+}
+
+test "inline cancellations require the matching invitation receiver mode and prior destination" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let _ = e.record_file_offer(inline_event(e, r)?, 0, FILE_LIMIT)?
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "approved.bin", .Some(true))?
+    assert e.observe_file(r, chat, 8, .ReceiveResult, inline_status("rcvFileAccepted", "rcvAccepted", "approved.bin"))?
+    assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+    let reply = transfer_frame("rcvFileCancelled", inline_metadata(REPORT_ACTIVE))
+    let before = e.state.clone()
+    for bad in [reply.replace("approved.bin", "elsewhere.bin"), reply.replace("fileInline\":\"offer", "fileInline\":\"sent"),
+        reply.replace("rcvFileInline\":\"offer", "rcvFileInline\":\"sent"), reply.replace(",\"rcvFileInline\":\"offer\"", ""),
+        reply.replace("fileName\":\"demo.bin", "fileName\":\"other.bin"), reply.replace("fileSize\":33", "fileSize\":30"),
+        reply.replace("chunkSize\":8", "chunkSize\":0"), reply.replace("normal", "roster"),
+        reply.replace("fileId\":91", "fileId\":91,\"xftpRcvFile\":{}"),
+        reply.replace("fileInline\":", "fileConnReq\":\"other\",\"fileInline\":"),
+        reply.replace("fileInline\":", "fileDescr\":{},\"fileInline\":"),
+        reply.replace(REPORT_ACTIVE, REPORT_NEW), reply.replace("accepted", "complete")] {
+        assert bad != reply && (try e.observe_file(r, chat, 8, .CancelResult, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.observe_file(r, chat, 8, .CancelResult, reply)?
+    assert !e.observe_file(r, chat, 8, .CancelResult, reply)?
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled && !e.file_transfer(chat, 8)?.cancel_pending
+    validate_state(e.state)?
+}
+
+test "inline offer metadata cannot authorize a different protocol or an automatic voice transfer" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let xftp = sample_offer(e, r)?.file_offer(e, 0)?
+    let plain = inline_event(e, r)?.file_offer(e, 0)?
+    for entry in [inline_item("rcvAccepted", "other.bin"), inline_item("rcvInvitation", "other.bin")] {
+        let event = e.decode_event(r, item_batch(entry))?
+        assert (try event.file_offer(e, 0)) is .Err(_)
+    }
+    let inline = inline_metadata(REPORT_NEW)
+    let status = "rcvFileAcceptedSndCancelled"
+    let refusal = transfer_frame(status, inline)
+    let _ = xftp.receive_command(e, .Approve, .None, .Some(false))?
+    assert (try xftp.observe(e, r, .ReceiveResult, refusal)) is .Err(.Unauthorized)
+    assert xftp.phase() == .Requested
+    let _ = plain.receive_command(e, .Approve, .None, .None)?
+    assert (try plain.observe(e, r, .ReceiveResult, refusal.replace("offer", "sent"))) is .Err(_)
+    assert (try plain.observe(e, r, .ReceiveResult, transfer_frame(status, receive_report(REPORT_NEW)))) is .Err(_)
+    let prior = refusal.replace(",\"rcvFileInline\":\"offer\"", "")
+    assert plain.observe(e, r, .ReceiveResult, prior)?
+    assert plain.phase() == .SenderCancelled
+    e.end_receive(r)?
+}
+
+test "a complete inline sender cancellation validates the original mode before transient or journal observation" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s, true)?
+    let frame = full_event_batch(complete_media(inline_item("rcvInvitation")))
+    let event = e.decode_event(r, frame)?
+    let transient = event.file_offer(e, 0)?
+    let item = complete_media(inline_item("rcvCancelled"))
+    let meta = inline_metadata(REPORT_NEW)
+    let cancel = connection_answer("rcvFileSndCancelled", "$meta,\"chatItem\":$item")
+    let bad = cancel.replace("rcvFileInline\":\"offer", "rcvFileInline\":\"sent")
+    assert (try transient.observe(e, r, .Event, bad)) is .Err(_)
+    assert transient.observe(e, r, .Event, cancel)?
+    assert transient.phase() == .SenderCancelled
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Accepted(_)
+    let before = e.state.clone()
+    for wrong in [bad, cancel.replace("normal", "roster"), cancel.replace("fileInline\":\"offer", "fileInline\":\"sent"),
+        cancel.replace(REPORT_NEW, REPORT_ACTIVE), cancel.replace("senderDisplayName", "extra"),
+        cancel.replace("fileId\":91,\"fileInvitation", "fileId\":93,\"fileInvitation")] {
+        assert wrong != cancel && (try e.observe_file(r, chat, 8, .Event, wrong)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.observe_file(r, chat, 8, .Event, cancel)?
+    assert !e.observe_file(r, chat, 8, .Event, cancel)?
+    assert e.file_transfer(chat, 8)?.phase == .SenderCancelled
+    validate_state(e.state)?
+}
+
+test "reopened inline receipt requires the approved path and fresh receiver without claiming any bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-inline-receipt-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = std.path.join_in(std.path.host_flavor(), dir, "chosen.bin")
+        let destination = FileDestination { directory: dir.clone(), leaf: "chosen.bin" }
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 929, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = inline_event(store.engine, r)?
+            let _ = store.transaction { mut e => try e.record_file_offer(event, 0, FILE_LIMIT) }?
+            let snapshot = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try store.receive_into(r, chat, 8, .Refuse, destination, .Some(true))) is .Err(.Unauthorized)
+            assert (try store.receive_into(r, chat, 8, .Approve, destination, .Some(false))) is .Err(.Unsupported)
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == snapshot
+            assert store.receive_into(r, chat, 8, .Approve, destination, .Some(true))? ==
+                "/freceive 91 approved_relays=on inline=on $path"
+            let accepted = inline_status("rcvFileAccepted", "rcvAccepted", path)
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .ReceiveResult, accepted) }?
+            assert !std.json.encode(store.engine.state).contains("chosen.bin")
+            store.end_receive(r)?
+            r
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 929, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let done = inline_status("rcvFileComplete", "rcvComplete", path)
+            let other = inline_status("rcvFileComplete", "rcvComplete", "other.bin")
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            let stale = next.transaction { mut e => try e.observe_file(old, chat, 8, .Event, done) } catch {
+                LocalError.InvalidReceiver => false
+                _ => ?
+            }
+            assert !stale
+            let wrong = next.transaction { mut e => try e.observe_file(r, chat, 8, .Event, other) } catch {
+                LocalError.Unauthorized => false
+                _ => ?
+            }
+            assert !wrong && before == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert next.engine.file_transfer(chat, 8)?.phase == .Accepted
+            assert (try next.receive_into(r, chat, 8, .Approve, destination, .Some(true))) is .Err(.AlreadyExists)
+            assert next.transaction { mut e => try e.observe_file(r, chat, 8, .Event, done) }?
+            assert !next.transaction { mut e => try e.observe_file(r, chat, 8, .Event, done) }?
+            assert next.engine.file_transfer(chat, 8)?.phase == .Completed && !std.sys.Fs.exists(path)?
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+        let final_store = LocalStore.open(dir, 929, key, .Existing)?
+        defer LocalStore.release(move final_store)
+        let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+        let job = final_store.engine.file_transfer(chat, 8)?
+        assert job.protocol == .Smp && job.phase == .Completed && job.path_hash == .Some(file_digest(path))
+        assert !std.sys.Fs.exists(path)?
+    }
+}

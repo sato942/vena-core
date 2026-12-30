@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired [received group messages](docs/independent.md#received-group-timers) from returning after restart. Older stores require explicit migration. [Timed text](docs/independent.md#timed-group-text) and [group forwards](docs/independent.md#timed-group-forwards) use the destination’s settings.
 
-**Next up** · [Check inline file offers and receipt reports against the approved transfer](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review already accepted inline voice transfers without issuing a second receive command](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

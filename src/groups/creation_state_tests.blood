@@ -1,0 +1,117 @@
+namespace vena_core
+
+test "schema 38 needs explicit migration and cannot supply an invented creation reservation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-creation-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1043)
+        let s = profile_setup(mut e)?
+        own_group(mut e, s, owned_group(GROUP_SIMPLE, "Room_2", false)?)?
+        let old = e.state.clone()
+        old.version = 38
+        let future = std.json.encode(old)
+        let legacy = before_group_creations(future)
+        assert future != legacy
+        publish_snapshot(path, 1043, key.expose_bytes(), future)?
+        assert cannot_open(dir, 1043, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 1043, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1043, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == before
+        let migrated = LocalStore.open(dir, 1043, key, .Migrate)?
+        defer LocalStore.release(move migrated)
+        let fresh = migrated.transaction { mut engine => try startup(mut engine) }?
+        assert fresh.generation > s.generation && migrated.engine.state.version == LOCAL_SCHEMA
+        assert migrated.pending_group_creation(fresh)? is .None && migrated.engine.state.creation_serial == 0
+        assert migrated.engine.state.chats == old.chats && migrated.engine.state.profiles == old.profiles
+        let (review, _) = creation_reservation(mut migrated, fresh, true, true)?
+        assert review.scope_unchanged()
+    }
+}
+
+test "the creation journal rejects invalid owners serials targets and malformed relay lists before rewriting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-creation-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 1044, key, .Create)?
+        let state = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let _ = creation_reservation(mut store, s, true, false)?
+            store.engine.state.clone()
+        }
+        close_clean(move store)?
+        let current = std.json.encode(state)
+        let entry = state.group_creations[0]
+        let duplicate = state.clone()
+        duplicate.group_creations.push(entry.clone())
+        let invalid = state.clone()
+        invalid.group_creations[0].user.agent_user_id += 1
+        for bad in [std.json.encode(duplicate), std.json.encode(invalid),
+            current.replace("creation_serial", "other_serial"), current.replace("group_creations", "missing"),
+            current.replace(r#""creation_serial":1"#, r#""creation_serial":0"#),
+            current.replace(r#""incognito":false"#, r#""incognito":false,"extra":0"#),
+            current.replace("profile_revision", "missing_revision"), current.replace("registered_digest", "missing_digest"),
+            current.replace(r#""profile_revision":1"#, r#""profile_revision":2"#),
+            current.replace(entry.command_digest, "short"), current.replace(entry.registered_digest, "bad"),
+            current.replace("[11,9007199254740993]", "[11,11]"), current.replace("[11,9007199254740993]", "[]"),
+            current.replace("[11,9007199254740993]", "[-1]")] {
+            assert bad != current
+            publish_snapshot(path, 1044, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 1044, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+priv fn other_creator(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    e.stop()?
+    let s = e.create_profile(9)?
+    let read = e.prepare_user_read()?
+    let _ = e.record_active_user(read, active_result(created_user(9, "second", 2)))?
+    let _ = e.start(s, StartOptions {})?
+    s
+}
+
+test "two active profile selections cannot exchange group creation reviews or remove outstanding work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-creation-owners-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 1045, key, .Create)?
+        defer LocalStore.release(move store)
+        let a = store.transaction { mut e => try profile_setup(mut e) }?
+        let (old, first) = creation_reservation(mut store, a, false, false)?
+        let b = store.transaction { mut e => try other_creator(mut e) }?
+        assert store.pending_group_creation(b)? is .None
+        let (other, second) = creation_reservation(mut store, b, true, true)?
+        assert !old.matches_command(second) && !other.matches_command(first)
+        assert (try store.abandon_group_creation(old)) is .Err(.StaleSession)
+        let active = roster_entry(created_user(9, "second", 2), 0)
+        let inactive = roster_entry(created_user(7, "first", 1).replace("activeUser\":true", "activeUser\":false"), 0)
+        let list = roster_result("$active,$inactive")
+        let .Listed(users) = store.engine.decode_users(store.engine.prepare_user_read()?, list)? else { fail LocalError.InvalidItem }
+        assert (try store.engine.prepare_user_removal(users, 7, REMOVE_LOCAL)) is .Err(.PendingWork)
+        let again = store.transaction { mut e => try e.activate(7) }?
+        let .Some(current) = store.pending_group_creation(again)? else { fail LocalError.InvalidItem }
+        assert current.scope_unchanged() && current.matches_command(first)
+        let frame = created_result(false, false)?
+        let _ = confirm_creation(mut store, current, first, frame)?
+        assert store.pending_group_creation(again)? is .None
+        let next = store.transaction { mut e => try e.activate(9) }?
+        let .Some(review) = store.pending_group_creation(next)? else { fail LocalError.InvalidItem }
+        assert review.matches_command(second)
+        store.abandon_group_creation(review)?
+        assert store.engine.state.group_creations.is_empty()
+    }
+}

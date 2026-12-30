@@ -1,0 +1,87 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+priv enum CreationWrite { Reserve, Register, Reject, Abandon }
+
+priv fn creation_write(mut store: LocalStore, s: HistorySession, channel: bool, step: CreationWrite,
+    command: str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if step == .Reserve {
+        let _ = creation_reservation(mut store, s, channel, true)?
+        return
+    }
+    let .Some(review) = store.pending_group_creation(s)? else { fail .InvalidItem }
+    if step == .Register {
+        let _ = confirm_creation(mut store, review, command, created_result(channel, true)?)?
+    } else if step == .Abandon {
+        store.abandon_group_creation(review)?
+    } else {
+        let a = relay_attempt_record(11, "")
+        let b = relay_attempt_record(9007199254740993, RELAY_ERROR)
+        let failure = relay_failed("publicGroupCreationFailed", "$a,$b")
+        let .Failed(_) = store.reconcile_public_group_creation(review, command, failure)? else { fail .InvalidItem }
+    }
+}
+
+test "group creation publication keeps a reservation and registration atomic across seventy interrupted writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for channel in [false, true] {
+            for step in [CreationWrite.Reserve, .Register, .Reject, .Abandon] {
+                if !channel && step == .Reject { continue }
+                let advanced: u64 = 0
+                let uncertain: u64 = 0
+                for edge in 1..=5 {
+                    for before in [false, true] {
+                        let _ = std.sim.Disk.run(.Reset)?
+                        let store = LocalStore.open(".", 1046, key, .Create)?
+                        let command = {
+                            errdefer LocalStore.release(move store)
+                            let s = store.transaction { mut e => try profile_setup(mut e) }?
+                            let body = if step == .Reserve { "" } else {
+                                let (_, text) = creation_reservation(mut store, s, channel, true)?
+                                text
+                            }
+                            let prior = store.engine.state.clone()
+                            let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                            let outcome = try creation_write(mut store, s, channel, step, body)
+                            let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                            assert hit && store.engine.state == prior
+                            match outcome {
+                                .Err(.CommitUncertain) => {
+                                    uncertain += 1
+                                    assert (try store.pending_group_creation(s)) is .Err(.CommitUncertain)
+                                }
+                                .Err(.StoreFailure) => {}
+                                _ => fail LocalError.InvalidStore
+                            }
+                            body
+                        }
+                        store.release()
+                        let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                        let reopened = LocalStore.open(".", 1046, key, .Existing)?
+                        defer LocalStore.release(move reopened)
+                        let s = reopened.transaction { mut e => try startup(mut e) }?
+                        let review = reopened.pending_group_creation(s)?
+                        let reserved = review is .Some(_)
+                        let changed = if step == .Reserve { reserved } else { !reserved }
+                        if changed { advanced += 1 }
+                        if review is .Some(pending) {
+                            assert pending.scope_unchanged() && pending.incognito()
+                            assert (pending.relay_ids() is .Some(_)) == channel
+                            if step != .Reserve { assert pending.matches_command(command) }
+                        }
+                        if step == .Register && changed {
+                            assert reopened.engine.state.chats.len() == 1
+                            let .Some(metadata) = reopened.engine.chat_metadata(roster_room(s))? else { fail LocalError.InvalidStore }
+                            assert (metadata.public_group is .Some(_)) == channel
+                        } else { assert reopened.engine.state.chats.is_empty() }
+                        let serial: u64 = if step == .Reserve && !changed { 0 } else { 1 }
+                        assert reopened.engine.state.creation_serial == serial
+                    }
+                }
+                assert uncertain > 0 && advanced > 0 && advanced < 10
+            }
+        }
+    }
+}

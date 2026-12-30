@@ -1,0 +1,170 @@
+namespace vena_core
+
+priv fn creation_reservation(mut store: LocalStore, session: HistorySession, channel: bool, secret: bool)
+    -> (GroupCreationReview, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let profile = GroupProfile.parse(GROUP_SIMPLE)?
+    if channel {
+        let prepared = store.engine.prepare_public_group_creation(session, profile, secret, [11, 9007199254740993])?
+        return store.stage_public_group_creation(prepared)?
+    }
+    let pending = store.engine.prepare_group_creation(session, profile, secret)?
+    store.stage_group_creation(pending)?
+}
+
+priv fn created_result(channel: bool, secret: bool) -> str fails { LocalError } {
+    if channel { return public_created(secret)? }
+    group_created_frame(owned_group(GROUP_SIMPLE, "Room_2", secret)?)
+}
+
+priv fn confirm_creation(mut store: LocalStore, review: GroupCreationReview, command: str, response: str)
+    -> GroupWriteReport needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if review.relay_ids() is .Some(ids) {
+        let .Created { report, relays, .. } = store.reconcile_public_group_creation(review, command, response)?
+            else { fail .InvalidItem }
+        assert ids == [11, 9007199254740993] && relays.len() == 2
+        return report
+    }
+    let .Success(report) = store.reconcile_group_creation(review, command, response)? else { fail .InvalidItem }
+    report
+}
+
+test "ordinary and public creation reopen with exact commands and register only once in both profile modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for channel in [false, true] {
+            for secret in [false, true] {
+                let temp = std.r#test.TempDir.with_prefix("vena-create-")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let dir = temp.path()
+                let path = "$dir/vena.snapshot"
+                let frame = created_result(channel, secret)?
+                let store = LocalStore.open(dir, 1040, key, .Create)?
+                let (old, command) = {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try profile_setup(mut e) }?
+                    let profile = GroupProfile.parse(GROUP_SIMPLE)?
+                    let early = store.engine.prepare_group_creation(s, profile, secret)?
+                    let public = store.engine.prepare_public_group_creation(s, profile, secret, [11, 9007199254740993])?
+                    let (review, body) = creation_reservation(mut store, s, channel, secret)?
+                    assert review.matches_command(body) && review.scope_unchanged() && review.incognito() == secret
+                    assert (review.relay_ids() is .Some(_)) == channel
+                    let raw = std.json.encode(store.engine.state)
+                    assert !raw.contains("Room") && !raw.contains("/_group") && !raw.contains("/_public")
+                    assert (try store.stage_group_creation(early)) is .Err(.PendingWork)
+                    assert (try store.stage_public_group_creation(public)) is .Err(.PendingWork)
+                    assert (try store.apply_group_creation(early, frame)) is .Err(.PendingWork)
+                    assert (try store.apply_public_group_creation(public, frame)) is .Err(.PendingWork)
+                    assert (try store.engine.prepare_user_removal(sole_user(store.engine)?, 7, REMOVE_LOCAL)) is .Err(.PendingWork)
+                    (review, body)
+                }
+                close_clean(move store)?
+                let opened = LocalStore.open(dir, 1040, key, .Existing)?
+                {
+                    errdefer LocalStore.release(move opened)
+                    let s = opened.transaction { mut e => try startup(mut e) }?
+                    let .Some(review) = opened.pending_group_creation(s)? else { fail LocalError.InvalidItem }
+                    let before = std.sys.Fs.read(path)?
+                    assert (try opened.abandon_group_creation(old)) is .Err(.StaleSession)
+                    assert (try confirm_creation(mut opened, old, command, frame)) is .Err(.StaleSession)
+                    assert (try confirm_creation(mut opened, review, command.replace("Room", "Room2"), frame)) is .Err(.InvalidRequest)
+                    for bad in [frame.replace("agentUserId\":17", "agentUserId\":18"),
+                        frame.replace("memberRole\":\"owner", "memberRole\":\"member"), created_result(channel, !secret)?,
+                        frame.replace("\"result\":", "\"extra\":0,\"result\":"), frame.replace("\"Room\"", "\"Other\"")] {
+                        assert bad != frame && (try confirm_creation(mut opened, review, command, bad)) is .Err(_)
+                    }
+                    if channel {
+                        let swapped = command.replace("11,9007199254740993", "9007199254740993,11")
+                        assert (try confirm_creation(mut opened, review, swapped, frame)) is .Err(.InvalidRequest)
+                        let wrong = frame.replace("9007199254740993", "9007199254740992")
+                        assert (try confirm_creation(mut opened, review, command, wrong)) is .Err(_)
+                        assert (try opened.reconcile_group_creation(review, command, frame)) is .Err(.InvalidRequest)
+                        assert opened.reconcile_public_group_creation(review, command, MUTATION_API_ERROR)? is .ApiError(_)
+                    } else {
+                        assert (try opened.reconcile_public_group_creation(review, command, frame)) is .Err(.InvalidRequest)
+                        assert opened.reconcile_group_creation(review, command, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+                    }
+                    assert std.sys.Fs.read(path)? == before && opened.engine.state.chats.is_empty()
+                    let report = confirm_creation(mut opened, review, command, frame)?
+                    assert report.change == .Applied && report.chat == roster_room(s)
+                    assert opened.pending_group_creation(s)? is .None && opened.engine.state.chats.len() == 1
+                    assert (try confirm_creation(mut opened, review, command, frame)) is .Err(.StaleSession)
+                    assert (try opened.engine.saved_roster(report.chat)) is .Err(.Unavailable)
+                    assert !std.json.encode(opened.engine.state).contains("demo-channel-link")
+                }
+                close_clean(move opened)?
+                let final_store = LocalStore.open(dir, 1040, key, .Existing)?
+                {
+                    errdefer LocalStore.release(move final_store)
+                    let s = final_store.transaction { mut e => try startup(mut e) }?
+                    assert final_store.pending_group_creation(s)? is .None
+                    assert final_store.engine.chat_metadata(roster_room(s))? is .Some(_)
+                    assert (try final_store.engine.saved_roster(roster_room(s))) is .Err(.Unavailable)
+                }
+                close_clean(move final_store)?
+            }
+        }
+    }
+}
+
+test "a stale profile or support scope requires fresh abandonment and cannot revive an earlier creation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for changed_user in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-create-stale-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let store = LocalStore.open(temp.path(), 1041, key, .Create)?
+            defer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let profile = GroupProfile.parse(GROUP_SIMPLE)?
+            let pending = store.engine.prepare_group_creation(s, profile, false)?
+            let (review, command) = store.stage_group_creation(pending)?
+            if changed_user {
+                let read = store.engine.prepare_user_read()?
+                let _ = store.record_active_user(read, active_result(profile_user(RICH_PROFILE)))?
+            } else {
+                store.transaction { mut e => try e.register(private_thread(s), .None) }?
+            }
+            assert (try store.abandon_group_creation(review)) is .Err(.StaleSession)
+            let .Some(fresh) = store.pending_group_creation(s)? else { fail LocalError.InvalidItem }
+            assert !fresh.scope_unchanged() && fresh.matches_command(command)
+            let frame = created_result(false, false)?
+            assert (try store.reconcile_group_creation(fresh, command, frame)) is .Err(.StaleSession)
+            store.abandon_group_creation(fresh)?
+            assert (try pending.command(store.engine)) is .Err(.StaleSession)
+            let (again, duplicate) = creation_reservation(mut store, s, false, false)?
+            assert command == duplicate && again.scope_unchanged()
+            assert (try store.abandon_group_creation(fresh)) is .Err(.StaleSession)
+            store.abandon_group_creation(again)?
+            assert store.pending_group_creation(s)? is .None
+        }
+    }
+}
+
+test "only a checked public failure clears the reservation without installing a group" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-create-failure-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 1042, key, .Create)?
+        defer LocalStore.release(move store)
+        let s = store.transaction { mut e => try profile_setup(mut e) }?
+        let (review, command) = creation_reservation(mut store, s, true, false)?
+        let first = relay_attempt_record(11, "")
+        let last = relay_attempt_record(9007199254740993, RELAY_ERROR)
+        let tag = "publicGroupCreationFailed"
+        let result = relay_failed(tag, "$first,$last")
+        let before = store.engine.state.clone()
+        for bad in [relay_failed(tag, "$last,$first"), relay_failed(tag, first),
+            result.replace("profileId\":37", "profileId\":39"), result.replace("9007199254740993", "9007199254740992")] {
+            assert (try store.reconcile_public_group_creation(review, command, bad)) is .Err(_)
+        }
+        assert store.reconcile_public_group_creation(review, command, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert store.engine.state == before
+        assert store.reconcile_public_group_creation(review, command, result)? is .Failed(_)
+        assert store.pending_group_creation(s)? is .None && store.engine.state.chats.is_empty()
+        assert (try store.reconcile_public_group_creation(review, command, result)) is .Err(.StaleSession)
+    }
+}

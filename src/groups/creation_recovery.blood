@@ -1,0 +1,142 @@
+namespace vena_core
+
+/// A review can only inspect the current profile. A newly observed profile
+/// or group registration requires another review even for abandonment.
+pub struct GroupCreationReview {
+    priv session: HistorySession
+    priv entry: StoredGroupCreation
+    priv users: UserRead
+    priv registered: str
+    priv revision: u64
+}
+
+pub fn GroupCreationReview.incognito(review: GroupCreationReview) -> bool { review.entry.incognito }
+pub fn GroupCreationReview.relay_ids(review: GroupCreationReview) -> Option<Vec<i64>> { review.entry.relay_ids.clone() }
+pub fn GroupCreationReview.matches_command(review: GroupCreationReview, submitted: str) -> bool {
+    submitted.len() <= MAX_TEXT_COMMAND_BYTES && file_digest(submitted) == review.entry.command_digest
+}
+pub fn GroupCreationReview.scope_unchanged(review: GroupCreationReview) -> bool {
+    review.registered == review.entry.registered_digest && review.revision == review.entry.profile_revision
+}
+
+priv fn creation_review(engine: LocalEngine, session: HistorySession) -> Option<GroupCreationReview> fails { LocalError } {
+    let identity = group_writer(engine, session)?
+    let .Some(i) = creation_index(engine.state, session.user_id) else { return .None }
+    let entry = engine.state.group_creations[i]
+    if entry.user != identity { fail .InvalidProfile }
+    let .Some(snapshot) = engine.profile_snapshot(session)? else { fail .InvalidProfile }
+    .Some(GroupCreationReview {
+        session, entry: entry.clone(), users: engine.prepare_user_read()?, revision: snapshot.revision
+        registered: file_digest(std.json.encode(group_targets(engine, session)))
+    })
+}
+
+pub fn LocalStore.pending_group_creation(store: LocalStore, session: HistorySession)
+    -> Option<GroupCreationReview> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    creation_review(store.engine, session)?
+}
+
+priv fn reserve_creation(mut engine: LocalEngine, pending: PendingGroupCreation, relay_ids: Option<Vec<i64>>,
+    command: str) -> GroupCreationReview fails { LocalError } {
+    check_creation(pending, engine)?
+    let .Some(profile) = engine.profile_snapshot(pending.session)? else { fail .InvalidProfile }
+    let serial = next_epoch(engine.state.creation_serial)?
+    engine.state.group_creations.push(StoredGroupCreation {
+        serial, user: profile.user.identity, profile_revision: profile.revision
+        registered_digest: file_digest(std.json.encode(pending.registered)), command_digest: file_digest(command)
+        incognito: pending.incognito, relay_ids: relay_ids.clone()
+    })
+    engine.state.creation_serial = serial
+    let .Some(review) = creation_review(engine, pending.session)? else { fail .InvalidStore }
+    review
+}
+
+/// Return the exact command only after publishing the reservation. Keep it
+/// privately for reconciliation. A reservation alone never proves submission.
+pub fn LocalStore.stage_group_creation(mut store: LocalStore, pending: PendingGroupCreation)
+    -> (GroupCreationReview, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let command = pending.command(store.engine)?
+    let review = store.transaction { mut e => try reserve_creation(mut e, pending, .None, command) }?
+    (review, command)
+}
+
+pub fn LocalStore.stage_public_group_creation(mut store: LocalStore, pending: PendingPublicGroupCreation)
+    -> (GroupCreationReview, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    let command = pending.command(store.engine)?
+    let review = store.transaction { mut e =>
+        try reserve_creation(mut e, pending.creation, .Some(pending.relay_ids.clone()), command)
+    }?
+    (review, command)
+}
+
+// Only called on a transaction candidate. Removing the entry there allows
+// the ordinary preparation and result checks to run without a bypass.
+priv fn take_creation(mut engine: LocalEngine, review: GroupCreationReview) fails { LocalError } {
+    let .Some(now) = creation_review(engine, review.session)? else { fail .StaleSession }
+    if now.entry != review.entry || now.users != review.users || now.registered != review.registered ||
+        now.revision != review.revision { fail .StaleSession }
+    let .Some(i) = creation_index(engine.state, review.session.user_id) else { fail .StaleSession }
+    let _ = engine.state.group_creations.remove(i) catch { _ => fail .InvalidStore }
+}
+
+/// Forget the local reservation without asserting that creation failed.
+pub fn LocalStore.abandon_group_creation(mut store: LocalStore, review: GroupCreationReview)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try take_creation(mut e, review) }?
+}
+
+priv fn recovered_group_profile(mut engine: LocalEngine, review: GroupCreationReview, submitted: str)
+    -> GroupProfile fails { LocalError } {
+    take_creation(mut engine, review)?
+    if !review.scope_unchanged() { fail .StaleSession }
+    if !review.matches_command(submitted) { fail .InvalidRequest }
+    let prefix = if review.entry.relay_ids is .Some(ids) {
+        public_creation_prefix(review.session, review.entry.incognito, ids)?
+    } else {
+        let flag = if review.entry.incognito { " incognito=on" } else { "" }
+        "/_group ${review.session.user_id}$flag "
+    }
+    let fields = submitted.strip_prefix(prefix) catch { _ => fail .InvalidRequest }
+    GroupProfile.parse(fields)?
+}
+
+priv fn recover_ordinary_group(mut engine: LocalEngine, review: GroupCreationReview, submitted: str, response: str)
+    -> ConnectionResult<GroupWriteReport> fails { LocalError } {
+    if review.entry.relay_ids is .Some(_) { fail .InvalidRequest }
+    let prior = engine.state.group_creations.clone()
+    let profile = recovered_group_profile(mut engine, review, submitted)?
+    let pending = engine.prepare_group_creation(review.session, profile, review.entry.incognito)?
+    if pending.command(engine)? != submitted { fail .InvalidRequest }
+    let outcome = engine.apply_group_creation(pending, response)?
+    if !(outcome is .Success(_)) { engine.state.group_creations = move prior }
+    outcome
+}
+
+pub fn LocalStore.reconcile_group_creation(mut store: LocalStore, review: GroupCreationReview,
+    submitted: str, response: str) -> ConnectionResult<GroupWriteReport>
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try recover_ordinary_group(mut e, review, submitted, response) }?
+}
+
+priv fn recover_public_group(mut engine: LocalEngine, review: GroupCreationReview, submitted: str, response: str)
+    -> PublicGroupCreationResult fails { LocalError } {
+    let .Some(ids) = review.entry.relay_ids else { fail .InvalidRequest }
+    let prior = engine.state.group_creations.clone()
+    let profile = recovered_group_profile(mut engine, review, submitted)?
+    let pending = engine.prepare_public_group_creation(review.session, profile, review.entry.incognito, ids)?
+    if pending.command(engine)? != submitted { fail .InvalidRequest }
+    let outcome = engine.apply_public_group_creation(pending, response)?
+    // The pinned publicGroupCreationFailed response follows deletion of
+    // the in-progress group. Generic command and API errors stay unresolved.
+    if outcome is .CommandError(_) | .ApiError(_) { engine.state.group_creations = move prior }
+    outcome
+}
+
+pub fn LocalStore.reconcile_public_group_creation(mut store: LocalStore, review: GroupCreationReview,
+    submitted: str, response: str) -> PublicGroupCreationResult
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try recover_public_group(mut e, review, submitted, response) }?
+}

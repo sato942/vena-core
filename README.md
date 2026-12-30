@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Service recovery](docs/independent.md#recovering-service-replies) checks paired results across restart. Independent receipt remains open. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Schema 39](docs/local-engine.md#conversion-to-schema-39) supports [group creation recovery](docs/independent.md#recovering-group-creation) after restart. Older stores require explicit migration.
 
-**Next up** · [Recover uncertain ordinary and public group creation after restart](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Refresh other rejected relay requests after a group allowance](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

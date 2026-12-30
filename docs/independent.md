@@ -2288,6 +2288,14 @@ The pinned [upload command](https://github.com/simplex-chat/simplex-chat/blob/97
 
 This is a transient review for one receiver. It has no global reservation between independent reviews and does not resume after restart. The [seven cases](../src/files/standalone_upload_tests.blood) use supplied reports. An observed completion establishes no upload, descriptor validity, recipient access or delivery.
 
+### Raw file receipt and cancellation
+
+The [pinned file parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7011-L7014) gives receipt and cancellation two spellings each. Use [`LocalCommands.receive_into`](../src/commands/raw_files.blood) for `/freceive` or `/fr`. Choose the chat, item, relay consent, destination and optional inline setting independently. Timed offers require the current time. The exact file ID, `approved_relays=on`, chosen options and full path must match. An omitted path, an encryption override or extra input is outside this route. The returned command uses `/freceive`. Receipt records a request and writes no attachment.
+
+Use `LocalCommands.cancel_file` for `/fcancel` or `/fc`. Match the underlying file ID, even when it differs from the local item ID. The canonical `/fcancel` request remains pending until a separate [observation](#receive-cancellation-recovery). Neither operation runs through the general executor.
+
+For saved profiles call `store.receive_into_raw` and `store.cancel_file_raw` with the current commands handle. The [comparison tests](../src/commands/raw_files_tests.blood) check the same state as typed requests, refused changes, deadlines, restart and late confirmation. A reopened job retains its destination fingerprint. The raw path and command text stay out of the journal.
+
 ### Checking XFTP file status
 
 For an active XFTP job, call [`engine.prepare_file_status(receiver, chat, item_id)`](../src/files/file_status.blood) and `pending.command(engine)`. The [native command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7014) uses the file ID from the journal. `LocalCommands.prepare_file_status` accepts the exact `/fstatus 91` or `/fs 91` spelling for file 91. Pass the chat and item independently. Rebuild the request after a receiver, profile, roster, row or job change.

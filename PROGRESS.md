@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [matching raw file receipt and cancellation aliases to reviewed jobs](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [mapping every pinned raw parser branch to its local behavior or remaining gap](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -128,7 +128,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Execute the [25 scoped raw history cases](src/commands/raw_commands_tests.blood), item reads and markers locally.
 - [x] Bind supported [raw message and group requests](docs/independent.md#local-raw-operations) to the same review as typed requests.
 - [x] Read [network settings as scoped snapshots](src/commands/raw_commands_tests.blood) without mutating the host.
-- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface, including the remaining forms beyond [canonical profile commands](src/commands/raw_profile_tests.blood), [prepared connections](src/connections/connection_message_tests.blood) and [named group joins](docs/independent.md#joining-by-local-name).
+- [ ] Reconcile the remaining reachable [native parser branches and aliases](docs/sdk-7.1.3/raw.md) against the typed interface, including the remaining forms beyond [canonical profile commands](src/commands/raw_profile_tests.blood), [prepared connections](src/connections/connection_message_tests.blood) and [named group joins](docs/independent.md#joining-by-local-name). [File action comparisons](src/commands/raw_files_tests.blood) cover `/freceive`, `/fr`, `/fcancel` and `/fc` with saved jobs.
 - [x] Validate [configuration changes and rollback](src/commands/network_changes_tests.blood) and [server discovery](src/commands/user_servers_tests.blood) with supplied results.
 - [x] Model [pairing, denial, timeout and revocation](src/client/remote_pairing_tests.blood) locally and [discard the review on shutdown](src/client/remote_pairing_store_tests.blood).
 - [ ] Verify remote sessions and revocation with official peers.

@@ -1,0 +1,183 @@
+namespace vena_core
+
+test "raw receipt and cancellation aliases record exactly the typed file state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-file-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join_in(std.path.host_flavor(), temp.path(), "private files")
+        std.sys.Fs.create_dir(dir)?
+        let d = FileDestination { directory: dir, leaf: "my-file.bin" }
+        let path = destination_path(d)?
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let event = sample_offer(e, r)?
+        let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+        let modes: Vec<Option<bool>> = [.None, .Some(false), .Some(true)]
+        for mode in modes {
+            let typed = e.clone()
+            let canonical = typed.receive_into(r, chat, 8, .Approve, d, mode)?
+            let reserved = typed.state.clone()
+            let cancellation = typed.cancel_file(r, chat, 8)?
+            for cmd in [canonical.clone(), canonical.replace("/freceive ", "/fr ")] {
+                for cancel in ["/fcancel 91", "/fc 91"] {
+                    let current = e.clone()
+                    assert (try raw.execute(mut current, cmd)) is .Err(.Unsupported)
+                    assert raw.receive_into(mut current, chat, 8, .Approve, d, mode, cmd)? == canonical
+                    assert current.state == reserved
+                    assert (try raw.receive_into(mut current, chat, 8, .Approve, d, mode, cmd)) is .Err(.AlreadyExists)
+                    assert (try raw.execute(mut current, cancel)) is .Err(.Unsupported)
+                    assert raw.cancel_file(mut current, chat, 8, cancel)? == cancellation
+                    assert (try raw.cancel_file(mut current, chat, 8, cancel)) is .Err(.AlreadyExists)
+                    assert current.state == typed.state && !std.sys.Fs.exists(path)?
+                }
+            }
+        }
+        e.end_receive(r)?
+    }
+}
+
+test "a raw receipt cannot choose the destination, consent, inline policy, file or receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-path-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let d = FileDestination { directory: temp.path(), leaf: "chosen.bin" }
+        let path = destination_path(d)?
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let event = sample_offer(e, r)?
+        let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+        let prior = e.state.clone()
+        let cmd = "/fr 91 approved_relays=on inline=on $path"
+        for bad in ["/fr 91", "/fr 91 $path", "/fr 91 approved_relays=on $path", "$cmd ", "$cmd\n/fc 91",
+            cmd.replace("91 ", "091 "), cmd.replace("91 ", "8 "), cmd.replace("91 ", "92 "),
+            cmd.replace("inline=on", "inline=off"), cmd.replace("relays=on", "relays=off"),
+            cmd.replace("inline", "encrypt=off inline"), cmd.replace("chosen.bin", "demo.bin")] {
+            assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .Some(true), bad)) is .Err(.InvalidRequest)
+        }
+        assert (try raw.receive_into(mut e, chat, 8, .Refuse, d, .Some(true), cmd)) is .Err(.Unauthorized)
+        assert (try raw.receive_into(mut e, chat, 91, .Approve, d, .Some(true), cmd)) is .Err(.UnknownItem)
+        let data = std.sys.Random.bytes(11)?
+        std.sys.Fs.write(path, data)?
+        assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .Some(true), cmd)) is .Err(.AlreadyExists)
+        assert e.state == prior && std.sys.Fs.read(path)? == data
+        e.end_receive(r)?
+        let current = e.begin_receive(chat.session)?
+        assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .Some(true), cmd)) is .Err(.InvalidReceiver)
+        assert (try raw.cancel_file(mut e, chat, 8, "/fc 91")) is .Err(.InvalidReceiver)
+        assert e.file_transfer(chat, 8)?.phase == .Offered && !e.file_transfer(chat, 8)?.cancel_pending
+        e.end_receive(current)?
+    }
+}
+
+test "raw inline and timed receipts enforce the protocol and the original deadline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-timed-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let d = FileDestination { directory: temp.path(), leaf: "chosen.bin" }
+        let path = destination_path(d)?
+        for smp in [true, false] {
+            let e = LocalEngine.new()
+            let chat = text_chat(client_fixture(mut e)?)
+            let r = e.begin_receive(chat.session)?
+            let raw = e.local_commands(r)?
+            let event = if smp { inline_event(e, r)? } else { timed_file_event(e, r)? }
+            let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+            if smp {
+                let off = "/fr 91 approved_relays=on inline=off $path"
+                assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .Some(false), off)) is .Err(.Unsupported)
+                assert e.file_transfer(chat, 8)?.phase == .Offered
+                let typed = e.clone()
+                assert raw.receive_into(mut e, chat, 8, .Approve, d, .Some(true), off.replace("=off", "=on"))? ==
+                    typed.receive_into(r, chat, 8, .Approve, d, .Some(true))?
+                assert e.state == typed.state
+            } else {
+                assert e.mark_read_at(chat, [8], 10)? == 1
+                let due: i64 = 30000010
+                let cmd = "/fr 91 approved_relays=on $path"
+                assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .None, cmd)) is .Err(.InvalidRequest)
+                assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .None, cmd, .Some(due))) is .Err(.Unauthorized)
+                assert e.file_transfer(chat, 8)?.phase == .Offered
+                let typed = e.clone()
+                assert raw.receive_into(mut e, chat, 8, .Approve, d, .None, cmd, .Some(due - 1))? ==
+                    typed.receive_into_at(r, chat, 8, .Approve, d, .None, due - 1)?
+                assert e.state == typed.state
+            }
+            e.end_receive(r)?
+        }
+    }
+}
+
+test "raw outgoing cancellation binds the job and cannot settle its own result" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let _ = sample_send(mut e, chat)?
+    let typed = e.clone()
+    for cmd in ["/fcancel 091", "/fc 8", "/fc 92", "/fc +91", "/fc 91 ", "/fs 91", "/fc 91\n/fc 91"] {
+        assert (try raw.cancel_file(mut e, chat, 8, cmd)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.cancel_file(mut e, chat, 91, "/fc 91")) is .Err(.UnknownItem)
+    assert e.state == typed.state
+    assert raw.cancel_file(mut e, chat, 8, "/fc 91")? == typed.cancel_file(r, chat, 8)?
+    assert e.state == typed.state && e.file_transfer(chat, 8)?.cancel_pending
+    let status = raw.prepare_file_status(e, chat, 8, "/fs 91")?
+    assert e.apply_file_status(status, xftp_snapshot(media_entry(8, 91, "sndCancelled")))? == .Applied
+    assert (try raw.cancel_file(mut e, chat, 8, "/fcancel 91")) is .Err(.AlreadyExists)
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled && !e.file_transfer(chat, 8)?.cancel_pending
+    e.end_receive(r)?
+}
+
+test "a raw file request and cancellation reopen with only the chosen path fingerprint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-store-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let d = FileDestination { directory: dir.clone(), leaf: "approved.bin" }
+        let path = destination_path(d)?
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 941, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let raw = store.engine.local_commands(r)?
+            let offer = sample_offer(store.engine, r)?
+            let _ = store.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }?
+            let previous = std.sys.Fs.read("$dir/vena.snapshot")?
+            let cmd = "/fr 91 approved_relays=on $path"
+            assert (try store.receive_into_raw(raw, chat, 8, .Approve, d, .None, "$cmd.bak")) is .Err(.InvalidRequest)
+            assert previous == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.receive_into_raw(raw, chat, 8, .Approve, d, .None, cmd)? == "/freceive 91 approved_relays=on $path"
+            let requested = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try store.cancel_file_raw(raw, chat, 8, "/fc 92")) is .Err(.InvalidRequest)
+            assert requested == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert store.cancel_file_raw(raw, chat, 8, "/fc 91")? == "/fcancel 91"
+            let state = std.json.encode(store.engine.state)
+            assert !state.contains("approved.bin") && !state.contains("/fr ") && !state.contains("/fc ")
+            store.end_receive(r)?
+            raw
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 941, key, .Existing)?
+        defer LocalStore.release(move next)
+        let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+        let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+        let raw = next.engine.local_commands(r)?
+        let job = next.engine.file_transfer(chat, 8)?
+        assert job.phase == .Requested && job.cancel_pending && job.path_hash == .Some(file_digest(path))
+        let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+        assert (try next.cancel_file_raw(old, chat, 8, "/fc 91")) is .Err(.InvalidReceiver)
+        assert (try next.cancel_file_raw(raw, chat, 8, "/fcancel 91")) is .Err(.AlreadyExists)
+        assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+        let result = transfer_frame("rcvFileCancelled", RECEIVE_META)
+        assert next.transaction { mut e => try e.observe_file(r, chat, 8, .CancelResult, result) }?
+        assert next.engine.file_transfer(chat, 8)?.phase == .Cancelled && !std.sys.Fs.exists(path)?
+        next.end_receive(r)?
+    }
+}

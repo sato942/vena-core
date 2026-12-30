@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Received bytes](docs/independent.md#publishing-received-bytes) require a completed job, a reviewed digest and exclusive creation in a private directory. Next is [raw file receipt and cancellation](#next-change).
+**30 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Raw receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept both file command spellings after checking the chosen job and caller authorization. Next is [the parser coverage audit](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,746 | 1,746 |
-| Isolated SDK without relay code or sender/recipient state | 1,708 | 1,708 |
+| Offline SDK including relay files | 1,751 | 1,751 |
+| Isolated SDK without relay code or sender/recipient state | 1,713 | 1,713 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Match raw file receipt and cancellation aliases to reviewed jobs.** Start with the [native file parser](docs/sdk-7.1.3/core-index.md), [typed actions](src/files/file_actions.blood) and [raw status reads](src/files/file_status.blood).
+**Map every pinned raw parser branch to its local behavior or remaining gap.** Use the [native index](docs/sdk-7.1.3/core-index.md#commands), [parser guide](docs/sdk-7.1.3/raw.md) and [local execution boundary](docs/independent.md#local-raw-operations).
 
-1. Compare `/freceive` and `/fr` with a separately chosen destination, consent, inline mode and clock.
-2. Match `/fcancel` and `/fc` to the selected job. Preserve terminal state and pending cancellations.
-3. Compare typed and raw outcomes through errors, changed receivers and reopen. Leave transfer and host administration outside the allowlist.
+1. Account for the 405 pinned alternatives, including aliases, overloads and build conditions.
+2. Distinguish local execution, reviewed requests, typed-only paths, unsupported forms and operations outside the SDK boundary.
+3. Link the implementation and tests for each supported family. Prioritize remaining safe aliases with typed equivalents.
 
 ### Later local work
 
@@ -184,7 +184,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [raw allowlist](docs/independent.md#local-raw-operations) distinguishes local execution from preparing a command.** [Local operations](src/commands/raw_commands.blood) cover history, item lookup, read markers, saved rosters, tags and network configuration snapshots.
 
-[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user.
+[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user. [File receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept the long and short verbs, check the exact selected file and preserve pending requests through reopen.
 
 [Canonical profile and address commands](src/commands/raw_profile.blood), [group changes and named joins](src/commands/raw_groups.blood) including `/join` and `/j` with optional mute, [group profiles](src/commands/raw_group_profiles.blood), [links](src/commands/raw_group_links.blood), [support operations](src/groups/support/support_change.blood) and [channel queries](src/channels/channel_queries.blood) prepare typed requests. [Member contact commands](src/commands/raw_member_chat.blood) reserve changes before returning command text.
 

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Inline and quoted messages share field checks for the nine declared SDK variants.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [non-message content](#next-independent-task). Stage 4 live integration remains on hold.
+**The decoder checks calls, invitations, feature changes, errors and other notices.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [user and note folder records](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 224 implementation files and 362 sibling test files. Message body validation follows file checks in `572423c`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 226 implementation files and 363 sibling test files. Notice checks follow message validation in `bbaa5f3`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,224 | 1,224 |
-| Isolated SDK without relay code and sender or recipient state | 1,186 | 1,186 |
+| Full offline SDK including relay files | 1,228 | 1,228 |
+| Isolated SDK without relay code and sender or recipient state | 1,190 | 1,190 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Non-message content](src/engine/item_notice_tests.blood) covers all 30 top-level variants and nested notices. [Transient offer tests](src/files/incoming_file_tests.blood) reject deleted items and changes to a notice while keeping the original offer usable.
 - [Message body tests](src/engine/item_message_tests.blood) exercise inline content and detached quotes in both directions. A preview shape error rejects the record. Image and URL policy still apply at intake.
 - [File record tests](src/engine/item_file_tests.blood) cover direction, progress, nested errors, optional sources, expiry and restrictions. [Transient trackers](src/files/incoming_file_tests.blood) reject incomplete starts and warnings before changing phase.
 - [Page structure tests](src/engine/item_structure_tests.blood) cover all seven directions, page order, repeated IDs, extra fields and inconsistent navigation counts. Event replay remains separate.
@@ -54,13 +55,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check non-message content in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check supplied users and note folders in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare the [content variants](docs/sdk-7.1.3/variants.md#cicontent) with the [item decoder](src/engine/history.blood).
+Compare [users](docs/sdk-7.1.3/records.md#user) and [note folders](docs/sdk-7.1.3/records.md#notefolder) with [user reads](src/users/user_reads.blood) and the [page decoder](src/engine/history.blood).
 
-1. Check status notices, failures, calls and invitations.
-2. Cover nested group, connection and contact events, including roles and profiles.
-3. Check mixed batches and preserve the distinction between supplied records and local effects.
+1. Cover supplied fields, including signed order and identity.
+2. Preserve absent fields in partial projections and reject malformed dates and flags.
+3. Exercise bound users and wrong owners without exposing private fields.
 
 ## Keep Stage 4 separate
 

@@ -1239,6 +1239,15 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Mentions](#mentions-in-history-and-events) | Group scope, token and optional member reference |
 | [Files](#file-records-in-history-and-events) | File fields, protocol, optional restrictions and source, status and error details |
 | [Message bodies](#message-bodies-in-history-and-events) | All nine declared variants in messages and quotes |
+| [Non-message content](#non-message-content-in-history-and-events) | Calls, deletions, invitations, feature changes, errors and system notices |
+
+### Non-message content in history and events
+
+The [pinned content type](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages/CIContent.hs#L142-L174) includes 30 variants besides sent and received message bodies. Vena checks [status, feature and error records](../src/engine/item_notice.blood) and [nested contact, group and connection events](../src/engine/item_notice_events.blood). Checks include the direction of each nested variant, member roles, profile fields, optional connection member references and the unsigned 32-bit bound on a reported decryption count.
+
+[Notice tests](../src/engine/item_notice_tests.blood) mix each variant with an ordinary message on a history page and in an event batch. A successful read leaves the local state unchanged. [Dispatch](../src/client/client_dispatch_tests.blood) can deliver the event without sending the notice to ordinary message callbacks. A reported role, signature issue or connection change grants no authority.
+
+The [transient file tracker](../src/files/incoming_file.blood) checks the original content at offer creation and whenever a later observation carries an item. A deletion notice or a marked item cannot substitute for the incoming message, even with an otherwise matching file. [Regression tests](../src/files/incoming_file_tests.blood) show that a rejected change preserves the pending phase.
 
 ### Message bodies in history and events
 
@@ -1682,7 +1691,7 @@ The [descriptor event](https://github.com/simplex-chat/simplex-chat/blob/9764699
 
 The native [progress events](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L1025-L1040) are outside the 54 generated Python event tags. [Progress validation](../src/files/file_progress.blood) requires nonnegative, nondecreasing counts with a stable positive total and rejects conflicting item counters. Transfer totals need not equal the declared source size. The [1/1 send marker](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L267-L273) retains a known total and never marks completion. A [completion signal](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L309-L312) reports only the supplied controller outcome.
 
-For transient use, [`ClientEvent.file_offer`](../src/files/incoming_file.blood) returns an independent tracker tied to the original lease for an untimed offer. An active or retired journal ID blocks this path, including on an existing tracker. `receive_command` formats optional encryption and inline flags and `cancel_command` records intent. `observe` accepts results or events. Warnings set `warned` without reporting a phase change. This path has no destination check or persistent deduplication. Choose a single owner for an offer.
+For transient use, [`ClientEvent.file_offer`](../src/files/incoming_file.blood) returns an independent tracker tied to the original lease for an untimed offer in `newChatItems`. Notices and marked items are rejected. An active or retired journal ID blocks this path, including on an existing tracker. `receive_command` formats optional encryption and inline flags and `cancel_command` records intent. `observe` accepts results or events. Warnings set `warned` without reporting a phase change. This path has no destination check or persistent deduplication. Choose a single owner for an offer.
 
 [Offer](../src/files/incoming_file_tests.blood), [event](../src/files/file_events_tests.blood), [reopen](../src/files/file_store_tests.blood) and [interruption](../src/files/file_interruption_tests.blood) tests use synthetic inputs. Destination checks do not reserve a filename or prevent later substitution. Exclusive publication, path alias handling, byte verification, actual cancellation, file protection, transfer resumption and disk cleanup remain open.
 

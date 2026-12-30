@@ -1,0 +1,147 @@
+namespace vena_core
+
+priv const NOTICE_PROFILE: str = r#"{"displayName":"Sample","fullName":""}"#
+priv const NOTICE_INVITATION: str = r#"{"groupId":77,"groupMemberId":17,"localDisplayName":"Room","groupProfile":{"displayName":"Room","fullName":""},"status":"pending"}"#
+
+priv fn notice_item(body: str, group: bool) -> str {
+    let sent = body.starts_with(r#"{"type":"snd"#) || body.contains("\"chatBanner\"")
+    let raw = if sent { SENDING } else { RECEIVED }
+    let dir = if group {
+        if sent { r#"{"type":"groupSnd"}"# } else { r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"# }
+    } else if sent { r#"{"type":"directSnd"}"# } else { r#"{"type":"directRcv"}"# }
+    let content = if sent { r#"{"type":"sndMsgContent","msgContent":{"type":"text","text":"test"}}"# }
+        else { r#"{"type":"rcvMsgContent","msgContent":{"type":"text","text":"test"}}"# }
+    raw.replace("DIRECTION", dir).replace(content, body).replace("itemId\":71", "itemId\":72")
+}
+
+priv fn check_notice_fixture(engine: LocalEngine, r: Receiver, body: str, group: bool, valid: bool) fails { HistoryError } {
+    let target = if group { ChatRef.Group(42) } else { ChatRef.Direct(42) }
+    let info = if group { GROUP } else { DIRECT }
+    let first = if group { history_mention_item() } else { RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#) }
+    let item = notice_item(body, group)
+    assert item.contains(body)
+    let req = request(target)
+    let frame = api_chat(info, "[$first,$item]", STATS, "")
+    let a = item_entry(info, first)
+    let b = item_entry(info, item)
+    let batch = item_batch("$a,$b")
+    if valid {
+        let .Page(page) = req.decode(test_session(), frame)? else { fail HistoryError.UnexpectedResult }
+        let event = engine.decode_event(r, batch)?
+        assert page.items.len() == 2 && event.items.len() == 2
+        assert event.items[1].message_type is .None && event.items[1].message_text is .None
+    } else {
+        assert (try req.decode(test_session(), frame)) is .Err(.Malformed)
+        assert (try engine.decode_event(r, batch)) is .Err(.Malformed)
+    }
+}
+
+test "non-message records cover all thirty content variants without becoming an ordinary message" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let saved = e.state.clone()
+    let direct = [
+        r#"{"type":"sndDeleted","deleteMode":"internal"}"#, r#"{"type":"rcvDeleted","deleteMode":"broadcast"}"#,
+        r#"{"type":"sndCall","status":"ended","duration":25}"#, r#"{"type":"rcvCall","status":"missed","duration":0}"#,
+        r#"{"type":"rcvIntegrityError","msgError":{"type":"msgSkipped","fromMsgId":7,"toMsgId":9}}"#,
+        r#"{"type":"rcvDecryptionError","msgDecryptError":"other","msgCount":4294967295}"#,
+        r#"{"type":"rcvMsgError","rcvMsgError":{"type":"dropped","attempts":1}}"#,
+        "{\"type\":\"rcvGroupInvitation\",\"groupInvitation\":$NOTICE_INVITATION,\"memberRole\":\"member\"}",
+        "{\"type\":\"sndGroupInvitation\",\"groupInvitation\":$NOTICE_INVITATION,\"memberRole\":\"author\"}",
+        r#"{"type":"rcvDirectEvent","rcvDirectEvent":{"type":"contactDeleted"}}"#,
+        r#"{"type":"rcvConnEvent","rcvConnEvent":{"type":"verificationCodeReset"}}"#,
+        r#"{"type":"sndConnEvent","sndConnEvent":{"type":"pqEnabled","enabled":true}}"#,
+        r#"{"type":"rcvChatFeature","feature":"calls","enabled":{"forUser":true,"forContact":false}}"#,
+        r#"{"type":"sndChatFeature","feature":"timedMessages","enabled":{"forUser":true,"forContact":true},"param":25}"#,
+        r#"{"type":"rcvChatPreference","feature":"sessions","allowed":"no"}"#,
+        r#"{"type":"sndChatPreference","feature":"voice","allowed":"always"}"#,
+        r#"{"type":"rcvChatFeatureRejected","feature":"files"}"#,
+        r#"{"type":"sndDirectE2EEInfo","e2eeInfo":{"pqEnabled":true}}"#,
+        r#"{"type":"rcvDirectE2EEInfo","e2eeInfo":{}}"#, r#"{"type":"chatBanner"}"#
+    ]
+    let groups = [
+        r#"{"type":"rcvGroupEvent","rcvGroupEvent":{"type":"memberConnected"}}"#,
+        r#"{"type":"sndGroupEvent","sndGroupEvent":{"type":"userLeft"}}"#,
+        r#"{"type":"rcvGroupFeature","groupFeature":"sessions","preference":{"enable":"off"}}"#,
+        r#"{"type":"sndGroupFeature","groupFeature":"files","preference":{"enable":"on"},"memberRole_":"admin"}"#,
+        r#"{"type":"rcvGroupFeatureRejected","groupFeature":"signMessages"}"#,
+        r#"{"type":"sndModerated"}"#, r#"{"type":"rcvModerated"}"#, r#"{"type":"rcvBlocked"}"#,
+        r#"{"type":"sndGroupE2EEInfo","e2eeInfo":{"public":true}}"#,
+        r#"{"type":"rcvGroupE2EEInfo","e2eeInfo":{"public":false,"pqEnabled":true}}"#
+    ]
+    assert direct.len() + groups.len() == 30
+    for body in direct { check_notice_fixture(e, r, body, false, true)? }
+    for body in groups { check_notice_fixture(e, r, body, true, true)? }
+    assert e.state == saved
+    e.end_receive(r)?
+}
+
+test "nested contact connection and group notices distinguish sender variants and profile identity" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let saved = e.state.clone()
+    let member = "\"groupMemberId\":9007199254740993,\"profile\":$NOTICE_PROFILE"
+    let names = "\"fromProfile\":$NOTICE_PROFILE,\"toProfile\":$NOTICE_PROFILE"
+    for detail in ["{\"type\":\"profileUpdated\",$names}", "{\"type\":\"groupInvLinkReceived\",\"groupProfile\":$NOTICE_PROFILE}"] {
+        check_notice_fixture(e, r, "{\"type\":\"rcvDirectEvent\",\"rcvDirectEvent\":$detail}", false, true)?
+    }
+    for detail in ["{\"type\":\"memberAdded\",$member}", "{\"type\":\"memberProfileUpdated\",$names}",
+        r#"{"type":"newMemberPendingReview"}"#, r#"{"type":"userDeleted"}"#, r#"{"type":"groupDeleted"}"#,
+        r#"{"type":"userAccepted"}"#, r#"{"type":"memberLeft"}"#, r#"{"type":"msgBadSignature"}"#,
+        r#"{"type":"memberCreatedContact"}"#, r#"{"type":"invitedViaGroupLink"}"#] {
+        check_notice_fixture(e, r, "{\"type\":\"rcvGroupEvent\",\"rcvGroupEvent\":$detail}", true, true)?
+        check_notice_fixture(e, r, "{\"type\":\"sndGroupEvent\",\"sndGroupEvent\":$detail}", true, false)?
+    }
+    for detail in ["{\"type\":\"memberAccepted\",$member}", "{\"type\":\"memberDeleted\",$member}",
+        "{\"type\":\"memberRole\",$member,\"role\":\"admin\"}", "{\"type\":\"memberBlocked\",$member,\"blocked\":true}",
+        "{\"type\":\"groupUpdated\",\"groupProfile\":$NOTICE_PROFILE}", r#"{"type":"userRole","role":"member"}"#] {
+        for kind in ["sndGroupEvent", "rcvGroupEvent"] {
+            let body = "{\"type\":\"$kind\",\"$kind\":$detail}"
+            check_notice_fixture(e, r, body, true, true)?
+        }
+    }
+    for tag in ["userLeft", "userPendingReview"] {
+        check_notice_fixture(e, r, "{\"type\":\"sndGroupEvent\",\"sndGroupEvent\":{\"type\":\"$tag\"}}", true, true)?
+        check_notice_fixture(e, r, "{\"type\":\"rcvGroupEvent\",\"rcvGroupEvent\":{\"type\":\"$tag\"}}", true, false)?
+    }
+    for detail in [r#""type":"switchQueue","phase":"confirmed""#, r#""type":"ratchetSync","syncStatus":"required""#] {
+        let group = "{\"type\":\"sndConnEvent\",\"sndConnEvent\":{$detail,\"member\":{$member}}}"
+        check_notice_fixture(e, r, group, true, true)?
+        check_notice_fixture(e, r, group.replace("fullName", "foreign"), true, false)?
+        let direct = "{\"type\":\"rcvConnEvent\",\"rcvConnEvent\":{$detail}}"
+        check_notice_fixture(e, r, direct, false, true)?
+    }
+    assert e.state == saved
+    e.end_receive(r)?
+}
+
+test "malformed notices cannot publish the first item or change the active session" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let before = e.state.clone()
+    for body in [r#"{"type":"rcvCall","status":"unknown","duration":1}"#, r#"{"type":"sndDeleted","deleteMode":"all"}"#,
+        r#"{"type":"rcvIntegrityError","msgError":{"type":"msgSkipped","fromMsgId":9,"toMsgId":8}}"#,
+        r#"{"type":"rcvDecryptionError","msgDecryptError":"other","msgCount":4294967296}"#,
+        r#"{"type":"rcvMsgError","rcvMsgError":{"type":"parseError","parseError":true}}"#,
+        r#"{"type":"rcvChatFeature","feature":"calls","enabled":{"forUser":true}}"#,
+        r#"{"type":"rcvChatPreference","feature":"calls","allowed":"yes","param":true}"#,
+        r#"{"type":"sndConnEvent","sndConnEvent":{"type":"verificationCodeReset"}}"#,
+        r#"{"type":"rcvConnEvent","rcvConnEvent":{"type":"switchQueue","phase":"future"}}"#,
+        r#"{"type":"rcvDirectE2EEInfo","e2eeInfo":{"public":"true"}}"#, r#"{"type":"chatBanner","extra":1}"#,
+        "{\"type\":\"sndGroupInvitation\",\"groupInvitation\":$NOTICE_INVITATION,\"memberRole\":\"bad\"}"] {
+        check_notice_fixture(e, r, body, false, false)?
+    }
+    for body in [r#"{"type":"rcvGroupFeatureRejected","groupFeature":"calls"}"#,
+        r#"{"type":"rcvGroupFeature","groupFeature":"reports","preference":{"enable":"yes"}}"#,
+        r#"{"type":"sndGroupFeature","groupFeature":"files","preference":{"enable":"on"},"memberRole_":"bad"}"#,
+        r#"{"type":"rcvGroupEvent","rcvGroupEvent":{"type":"memberRole","groupMemberId":17,"profile":{},"role":"admin"}}"#] {
+        check_notice_fixture(e, r, body, true, false)?
+    }
+    let row = notice_item(r#"{"type":"rcvGroupEvent","rcvGroupEvent":{"type":"memberLeft"}}"#, false)
+    assert (try e.decode_event(r, item_batch(item_entry(DIRECT, row)))) is .Err(.WrongTarget)
+    assert e.state == before
+    e.end_receive(r)?
+}

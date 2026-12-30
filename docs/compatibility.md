@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [raw file receipt and cancellation](independent.md#raw-file-receipt-and-cancellation). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [private support results](independent.md#private-support-results). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,751 passed on each platform | 1,751 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,713 passed on each platform | 1,713 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,753 passed on each platform | 1,753 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,715 passed on each platform | 1,715 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Raw file actions](../src/commands/raw_files_tests.blood) add five tests to the 1,746-test baseline at `46b59fa`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Private thread receiver checks](../src/groups/support/support_receiver_tests.blood) add two tests to the 1,751-test baseline at `02a0504`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -465,6 +465,7 @@ Twenty-eight cases cover [private support](independent.md#private-support) in or
 | [Intake recovery](../src/groups/support/support_messages_store_tests.blood) | Two cases checked replay after a fresh roster, preserving local reads and cancellation without rewriting the snapshot. Ten interrupted writes yielded either both rows and the offer or no new records. |
 | [Lists and changes](../src/groups/support/support_results_tests.blood) | Matched a reordered list and both private read scopes. Rejected hidden or unregistered targets, stale replies, missing identity, wrong counts, pending deletion and late rows. Checked mention-only, unanswered, unread-only and zero counts. Held deletion during file activity, then retired the completed record. |
 | [Read and deletion recovery](../src/groups/support/support_change_store_tests.blood) | Reopened a read, revoked a lost reply and deleted the named history. Twenty simulated interruptions preserved the previous state or the complete change. Public rows with identical IDs stayed unread. |
+| [Private support results](independent.md#private-support-results) | Reproduced stale raw access to a list, a read and a deletion at `02a0504` in an isolated copy. Receiver replacement now rejects all three as well as command errors and uncertain writes. The snapshot stayed unchanged. A fresh request marked two rows read. |
 
 Fifteen cases cover [member contacts](independent.md#member-contacts).
 

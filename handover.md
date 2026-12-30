@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Raw receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept both file command spellings after checking the chosen job and caller authorization.** Next is [the parser coverage audit](#next-independent-task). Stage 4 live integration remains on hold.
+**[Raw private support requests](docs/independent.md#private-support-results) expire when their receiver changes. A late list, read, deletion or error cannot affect a new receiver.** Next is [the parser coverage audit](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 267 implementation files and 468 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 267 implementation files and 469 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,751 | 1,751 |
-| Isolated SDK without relay code and sender or recipient state | 1,713 | 1,713 |
+| Full offline SDK including relay files | 1,753 | 1,753 |
+| Isolated SDK without relay code and sender or recipient state | 1,715 | 1,715 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Private support](src/groups/support/support_receiver_tests.blood) now checks the raw receiver on command review, result handling and uncertain writes. A pre-fix replay after a lease change could read and delete private rows.
 - [Raw file commands](src/commands/raw_files_tests.blood) match receipt or cancellation to a caller-selected job. Short forms return canonical text. Reopening retains a pending cancellation and requires a fresh receiver.
 - [Private destination tests](src/files/file_publication_tests.blood) publish reviewed bytes through an exclusive link. Preserve existing names and require fresh approval after restart. The caller must control the directory and supply the expected digest.
 - [Receive cancellation recovery](src/files/receive_cancellation_store_tests.blood) preserves ambiguous status until a paired observation. Fixed descriptor substitution reproduced at `7630fad`, checked the prior item carried by a group sender event and handled `rcvFileAcceptedSndCancelled` on both native paths.

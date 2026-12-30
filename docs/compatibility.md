@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-31 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [group information commands](independent.md#group-information-commands). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-31 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [group and member name prefixes](independent.md#group-and-member-name-prefixes). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,809 passed on each platform | 1,809 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,771 passed on each platform | 1,771 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,816 passed on each platform | 1,816 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,778 passed on each platform | 1,778 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Six group and member information comparisons](../src/commands/raw_group_info_tests.blood) extend the 1,803-test baseline at `f52d980`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Seven name prefix and ambiguity tests](../src/commands/raw_group_prefix_tests.blood) extend the 1,809-test baseline at `179d2f8`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -476,6 +476,7 @@ Twenty-eight cases cover [private support](independent.md#private-support) in or
 | [Raw metadata commands](independent.md#raw-metadata-commands) | Compared numeric and named contact details, complete statistics, preferences, custom replacement and merge. Rejected altered identities on errors and replaced receivers during confirmation and replay. A direct empty object and a group integer above 2⁵³ remained distinct after restart. |
 | [Raw connection commands](independent.md#raw-connection-commands) | Checked invitation and target aliases, full and short links, contact addresses, signed plans, welcome reads and preparation. Changed inputs and replaced receivers fail before use. No supplied response registers a chat. |
 | [Group information commands](independent.md#group-information-commands) | Checked numeric and named reads, profile and welcome tags, self and peer details, channel withholding, ambiguous names, receiver replacement and stale roster rejection. Reopening required fresh session details. Successful reads left the protected snapshot unchanged. |
+| [Group and member name prefixes](independent.md#group-and-member-name-prefixes) | Compared optional markers and mixed lists with selected IDs, including invitation, join and leave results. Reproduced a stale group link command after a duplicate name appeared. Link, public access and relay allowance reviews now recheck name uniqueness before use. |
 
 Fifteen cases cover [member contacts](independent.md#member-contacts).
 

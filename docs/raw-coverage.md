@@ -86,9 +86,9 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6920 | Review | [Group creation](../src/commands/raw_group_profiles_tests.blood) uses an explicit user and JSON profile. |
 | 6921 | Gap | Interactive public group creation. |
 | 6922–6924 | Review | [Public creation](../src/channels/public_group_creation_tests.blood), [relay list](../src/channels/channel_queries_tests.blood) and [addition](../src/channels/relay_addition_tests.blood) require independent choices. |
-| 6925 | Review | [Named invitations](independent.md#named-group-invitations) accept `/add` and `/a` for an independently selected contact. Numeric staging preserves the reviewed role. |
+| 6925 | Review | [Named invitations](independent.md#named-group-invitations) accept `/add` and `/a` for an independently selected contact. Both prefixes are optional. Numeric staging preserves the reviewed role. |
 | 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
-| 6927–6931 | Review | [Named member actions](independent.md#named-member-actions) compare approval, role, blocking and ordered removals with numeric requests at 6827 and 6829–6831. |
+| 6927–6931 | Review | [Named member actions](independent.md#named-member-actions) compare approval, role, blocking and ordered removals with numeric requests at 6827 and 6829–6831. | [Prefix rules](independent.md#group-and-member-name-prefixes) allow mixed member lists. Blocking still requires `#`.
 | 6932 | Review | [Leaving by name](independent.md#named-rosters-and-leaving) accepts `/leave` and `/l` after checking the group and pending work. |
 | 6933–6937 | Gap | Deleting and clearing a chat or folder by name. |
 | 6938 | Review | [Named roster](../src/commands/raw_named_groups_tests.blood) accepts `/members` and `/ms` for a separately selected group. Returns visible saved rows only. |
@@ -98,11 +98,11 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6942 | Review | [Numeric group profile](../src/commands/raw_group_profiles_tests.blood) matches the registered group. |
 | 6943 | Gap | Interactive group rename. |
 | 6944 | Review | [Group profile display](independent.md#group-information-commands) requires a `groupProfile` reply. |
-| 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) resolves a unique local group. |
+| 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) accepts an optional `#` and rechecks a unique local group. |
 | 6946–6948 | Gap | Interactive description and welcome changes or deletion. |
 | 6949 | Review | [Welcome display](independent.md#group-information-commands) requires a `groupDescription` reply. |
 | 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
-| 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. |
+| 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. | [Named links](../src/commands/raw_group_prefix_tests.blood) require `#` and reject later ambiguity.
 | 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
 | 6963–6964 | Gap | Interactive group quotes, including whitespace alternatives. |
 | 6965 | Review | [Contact list](../src/commands/raw_lists.blood) checks the numeric user. |
@@ -154,6 +154,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Check which prefixes are optional for named group and member operations. Compare mixed lists with the approved IDs.
-2. Compare named creation, rename and welcome changes with separately chosen group profiles.
+1. Compare named creation, rename and welcome changes with separately chosen group profiles.
+2. Check remaining interactive message and quote commands against the available typed send and reply operations.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

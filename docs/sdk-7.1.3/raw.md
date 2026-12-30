@@ -71,7 +71,7 @@ The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 [`prepare_group_item_info` and `prepare_forward_info`](../../src/commands/raw_forward.blood) check canonical `/_get item info` text and the active receiver. Supply the group for a sent item or both chats for a copy. The command names the copy only. A [copied link](../../src/messages/forwarding/forward_link_tests.blood) needs the full version of the copy and the current original. The [group result](../independent.md#ordinary-group-item-details) can include ordered member statuses. The local `execute` lookup remains a single stored row.
 
-[Named roster and leave commands](../independent.md#named-rosters-and-leaving) require a separately selected group. `/members` and `/ms` use the saved roster. `/leave` and `/l` prepare a departure for later confirmation.
+[Named roster and leave commands](../independent.md#named-rosters-and-leaving) require a separately selected group. `/members` and `/ms` use the saved roster. `/leave` and `/l` prepare a departure for later confirmation. In the [prefix table](../independent.md#group-and-member-name-prefixes), `#` is optional for these four aliases. Blocking for all and group information still require it.
 
 [Group information and member commands](../independent.md#group-information-commands) distinguish `/_info #42` from `/_info #42 17` and `/i #Room` from `/i #Room peer`. The member prefix `@` is optional. `/gp` and `/show welcome` expect separate reply tags.
 

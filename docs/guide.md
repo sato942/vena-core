@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,809 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,771 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,816 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,778 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -478,7 +478,7 @@ To [add relays](../src/channels/relay_addition.blood), supply an owner link insp
 
 For [private support](independent.md#private-support), register the exact thread and supply the complete group roster under the active profile. Use [support_summary](../src/groups/support/support_review.blood) for observed counters, [support_recipients and prepare_support_history](../src/groups/support/support_access.blood) for routing and reads, and [prepare_support_text](../src/messages/direct/text_batch.blood) with `apply_text` for supplied send results. Use [record_support_messages](independent.md#receiving-private-support-messages) for a supplied batch of private text and file offers. Pass the precise thread and attachment limits. Refresh the roster after restart. No command here contacts a peer.
 
-To [list a group or leave by name](independent.md#named-rosters-and-leaving), select the registered group first. Call `commands.review_members(engine, group, text)` for the visible saved roster or `commands.review_named_leave(engine, group, text)` for a pending request. Apply a supplied leave result through `record_group_transition`.
+To [list a group or leave by name](independent.md#named-rosters-and-leaving), select the registered group first. Call `commands.review_members(engine, group, text)` for the visible saved roster or `commands.review_named_leave(engine, group, text)` for a pending request. Apply a supplied leave result through `record_group_transition`. The [prefix table](independent.md#group-and-member-name-prefixes) shows which commands allow names without `#` or `@`.
 
 To [review a named member action](independent.md#named-member-actions), call `commands.review_named_member_action(engine, group, operation, ids, text, rosterEnvelope)`. Choose the IDs and operation independently. Inspect `action.command(engine, engine.saved_roster(group)?)` for the numeric request.
 

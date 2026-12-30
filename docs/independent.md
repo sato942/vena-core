@@ -2190,6 +2190,21 @@ A [typed preview](../src/groups/invitations/group_invitations.blood) or [raw `/_
 
 [Behavior](../src/groups/invitations/invitation_recovery_tests.blood), [restart and migration](../src/groups/invitations/invitation_recovery_store_tests.blood) and [interrupted writes](../src/groups/invitations/invitation_interruption_tests.blood) use synthetic inputs. This workflow is separate from [member contacts](#member-contacts).
 
+### Group and member name prefixes
+
+Choose the group, contacts and member IDs independently of the input. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6925-L6959) uses [optional characters](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7353-L7366) on specific commands.
+
+| Command family | Group prefix | Contact or member prefix |
+| --- | --- | --- |
+| Invite, approve, assign role or remove | Optional `#` | Optional `@` on each entry |
+| Block or unblock for all, group or member information | Required `#` | Optional `@` |
+| Join, leave, list members, show profile or welcome, change public access | Optional `#` | No member argument |
+| Group link, relay allowance or member support list | Required `#` | No member argument |
+
+For example, `/rm Room Alice,@'B, C'` requires the same ordered member IDs as `/remove #Room @Alice,@'B, C'`. A quoted `'Team mute'` is one group name. Muting a join still requires a separate suffix and the caller’s approval.
+
+The [regression tests](../src/commands/raw_group_prefix_tests.blood) introduce a second group after preparing a named link request. An unknown or duplicate name now prevents use of the old review, including error and uncertain outcomes. The numeric request still addresses the original group. Public access and relay allowance use the same uniqueness check.
+
 ### Named rosters and leaving
 
 The [pinned handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3330-L3344) resolve the user's local group name before invoking the numeric operation. Vena also requires the registered group as an independent argument. A duplicate local name or a group with unknown metadata in the same account blocks lookup. Quote names containing spaces or commas. Use the local suffix when present.

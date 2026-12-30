@@ -1,0 +1,171 @@
+namespace vena_core
+
+test "a second group with the same local name invalidates outstanding named link reviews only" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let room = link_setup(mut e, info)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let named = raw.prepare_group_link(e, room, "/create link #Room_2")?
+    let direct = raw.prepare_group_link(e, room, "/_create link #42")?
+    let other = via_room(room.session)
+    e.register(other, .None)?
+    let second = info.replace("groupId\":42", "groupId\":43").replace("demo-creator", "other-creator")
+    let _ = e.record_roster(e.prepare_roster(other)?, owned_roster_frame(second))?
+    let before = e.state.clone()
+    assert (try raw.prepare_group_link(e, room, "/create link #Room_2")) is .Err(.Unauthorized)
+    assert direct.command(e)? == "/_create link #42 member"
+    assert (try named.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_group_link(named, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    assert (try e.mark_group_link_uncertain(named)) is .Err(.AlreadyExists)
+    assert before == e.state
+}
+
+test "optional group and contact prefixes preserve numeric invitation choices and results" {
+    let e = LocalEngine.new()
+    let s = named_add_setup(mut e, "demo", "local")?
+    let room = roster_room(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let source = GroupInvitee.Contact(text_chat(s))
+    let typed = e.prepare_group_invitation(room, source, .Member)?
+    let frame = sent_frame(true, sent_invitee(true))
+    let expected = e.clone()
+    assert expected.record_group_invitation(typed, frame)? is .Success(_)
+    for text in ["/a demo local", "/add #demo local", "/a demo @local member", "/add 'demo' @'local'", "/a #'demo' 'local'"] {
+        let review = raw.review_named_invitation(e, room, source, .Member, text)?
+        assert review.command(e)? == typed.command(e)?
+        let candidate = e.clone()
+        assert candidate.record_group_invitation(review, frame)? is .Success(_)
+        assert candidate.state == expected.state
+    }
+    for bad in ["/a @demo local", "/add demo #local", "/a demo @@local", "/a demo local admin",
+        "/a demo local,other", "/add ##demo local"] {
+        assert (try raw.review_named_invitation(e, room, source, .Member, bad)) is .Err(.InvalidRequest)
+    }
+    let request = raw.review_named_invitation(e, room, source, .Member, "/a demo local")?
+    e.end_receive(r)?
+    assert (try e.record_group_invitation(request, frame)) is .Err(.InvalidReceiver)
+}
+
+test "group aliases preserve unmarked quoted names and separately selected notification settings" {
+    let e = LocalEngine.new()
+    let room = named_invitation(mut e, true, "Team mute")?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let response = named_info(transition_frame(true, "accepted"), "Team mute")
+    let normal = raw.review_named_join(e, room, .All, "/join 'Team mute'")?
+    let muted = raw.review_named_join(e, room, .None, "/j 'Team mute' mute")?
+    assert normal.command(e)? == "/join 'Team mute'"
+    assert muted.command(e)? == "/j 'Team mute' mute"
+    assert (try raw.review_named_join(e, room, .None, "/j 'Team mute'")) is .Err(.InvalidRequest)
+    assert (try raw.review_named_join(e, room, .All, "/join Team mute")) is .Err(.InvalidRequest)
+    let other = e.clone()
+    let marked = raw.review_named_join(other, room, .None, "/j #'Team mute' mute")?
+    assert e.record_group_transition(muted, response)? == .Applied
+    assert other.record_group_transition(marked, response)? == .Applied
+    assert other.state == e.state
+}
+
+test "rosters and departures accept optional group prefixes without bypassing ambiguity or receiver checks" {
+    let e = LocalEngine.new()
+    let room = named_room(mut e, "Study Hall")?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    for text in ["/ms 'Study Hall'", "/members 'Study Hall'"] {
+        assert raw.review_members(e, room, text)? == e.saved_roster(room)?
+    }
+    let leave = raw.review_named_leave(e, room, "/l 'Study Hall'")?
+    let marked = raw.review_named_leave(e, room, "/leave #'Study Hall'")?
+    let answer = named_departure("Study Hall")
+    let a = e.clone()
+    let b = e.clone()
+    assert a.record_group_transition(leave, answer)? == .Applied
+    assert b.record_group_transition(marked, answer)? == .Applied
+    assert a.state == b.state && e.state == before
+    let second = via_room(room.session)
+    e.register(second, .None)?
+    invite_roster(mut e, second, named_info(invite_info(43), "Study Hall"), "")?
+    assert (try raw.review_members(e, room, "/ms 'Study Hall'")) is .Err(.AlreadyExists)
+    assert (try e.record_group_transition(leave, answer)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    assert (try leave.command(e)) is .Err(.InvalidReceiver)
+}
+
+test "named member actions allow mixed prefixes but blocking requires the group marker" {
+    let e = LocalEngine.new()
+    let (room, r, list) = member_action_case(mut e)?
+    let raw = e.local_commands(r)?
+    let roster = e.saved_roster(room)?
+    let cases: Vec<(GroupOperation, Vec<i64>, str)> = [
+        (.Approve(.Member), [20], "/accept member demo New"),
+        (.Approve(.Moderator), [20], "/accept member demo @New moderator"),
+        (.Assign(.Moderator), [17], "/mr demo 'First Name' moderator"),
+        (.Assign(.Member), [18], "/member role 'demo' @B member"),
+        (.Block(true), [17], "/block for all #demo 'First Name'"),
+        (.Block(false), [18], "/unblock for all #demo B"),
+        (.Remove(false), [18, 19], "/rm demo B,@'C,D'"),
+        (.Remove(true), [19, 18, 17], "/remove #demo 'C,D',B,@'First Name' messages=on")
+    ]
+    for (op, ids, text) in cases {
+        let request = raw.review_named_member_action(e, room, op, ids, text, list)?
+        assert request.command(e, roster)? == roster.prepare(e, op, ids)?.command(e, roster)?
+    }
+    assert (try raw.review_named_member_action(e, room, .Block(true), [18], "/block for all demo B", list)) is .Err(.InvalidRequest)
+    for bad in ["/rm demo B, 'C,D'", "/rm demo 'C,D',B", "/rm demo B,@@'C,D'", "/rm demo B,C,D", "/rm demo B'C,D'"] {
+        assert (try raw.review_named_member_action(e, room, .Remove(false), [18, 19], bad, list)) is .Err(.InvalidRequest)
+    }
+    let request = raw.review_named_member_action(e, room, .Assign(.Moderator), [17], "/mr demo 'First Name' moderator", list)?
+    let _ = e.record_roster(e.prepare_roster(room)?, list.replace("pending_review", "connected"))?
+    assert (try request.command(e, e.saved_roster(room)?)) is .Err(.StaleSession)
+}
+
+test "named public access checks optional prefixes and rechecks the name when a result arrives" {
+    let e = LocalEngine.new()
+    let info = edited_channel(channel_info("owner")?)
+    let room = peer_setup(mut e, info, channel_rows())?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let plain = raw.prepare_public_group_access(e, room, "/public group access 'Study Hall' embed=on")?
+    let marked = raw.prepare_public_group_access(e, room, "/public group access #'Study Hall' embed=on")?
+    let numeric = raw.prepare_public_group_access(e, room, plain.command(e)?)?
+    assert plain.command(e)? == marked.command(e)?
+    let other = via_room(room.session)
+    e.register(other, .None)?
+    assert (try plain.command(e)) is .Err(.Unavailable)
+    let second = owned_group(GROUP_SIMPLE, "Study Hall", false)?.replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(other)?, owned_roster_frame(second))?
+    let before = e.state.clone()
+    assert numeric.command(e)?.starts_with("/_public group access #42 ")
+    assert (try plain.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_group_profile(marked, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    assert (try e.mark_group_profile_uncertain(plain)) is .Err(.AlreadyExists)
+    assert before == e.state
+}
+
+test "group links, private thread listings and relay allowance keep mandatory markers for quoted names" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let room = roster_room(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let list = raw.prepare_support_list(e, room, "/member support chats #'Room'")?
+    assert list.command(e)? == "/member support chats #Room"
+    assert list.decode(e, support_list_frame(info, row))? is .Success(_)
+    assert (try raw.prepare_support_list(e, room, "/member support chats Room")) is .Err(.InvalidRequest)
+    let link = raw.prepare_group_link(e, room, "/show link #'Room'")?
+    assert link.command(e)? == "/_get link #42"
+    assert (try raw.prepare_group_link(e, room, "/show link Room")) is .Err(.InvalidRequest)
+    let operator = LocalEngine.new()
+    let channel = peer_setup(mut operator, operator_info("left", "rejected")?, channel_rows())?
+    let lease = operator.begin_receive(channel.session)?
+    let commands = operator.local_commands(lease)?
+    let request = commands.prepare_relay_allowance(operator, channel, "/group allow #'Room'")?
+    assert request.command(operator)? == "/_relay allow #42"
+    assert (try commands.prepare_relay_allowance(operator, channel, "/group allow Room")) is .Err(.InvalidRequest)
+    operator.register(via_room(channel.session), .None)?
+    assert (try operator.apply_relay_allowance(request, NO_ACTIVE_USER)) is .Err(.Unavailable)
+}

@@ -1,0 +1,135 @@
+namespace vena_core
+
+// profileNameDescr accepts one display name and an optional short
+// description. Reject inputs that would require trimming or truncation.
+priv fn named_profile_text(profile: std.json.DocNode, quoted: bool) -> str fails { LocalError } {
+    let name = contact_string(profile, "displayName")?
+    group_display_name(name)?
+    if !contact_string(profile, "fullName")?.is_empty() { fail .InvalidRequest }
+    let description: Option<str> = .None
+    if profile.get("shortDescr") is .Some(_) { description = .Some(contact_string(profile, "shortDescr")?) }
+    profile_name_text(name, description, quoted)?
+}
+
+priv fn named_creation_preferences(channel: bool) -> str {
+    if channel {
+        r#"{"directMessages":{"enable":"on"},"history":{"enable":"on"},"support":{"enable":"off"}}"#
+    } else { r#"{"directMessages":{"enable":"on"},"history":{"enable":"on"}}"# }
+}
+
+/// Build the profile selected by the interactive group or channel parser.
+pub fn GroupProfile.for_named_creation(name: str, channel: bool, short_description: Option<str> = .None)
+    -> GroupProfile fails { LocalError } {
+    group_display_name(name)?
+    let _ = profile_name_text(name, short_description, false)?
+    let fields = std.json.object()
+    fields.push("displayName", .Str(name.clone()))
+    fields.push("fullName", .Str(""))
+    if short_description is .Some(value) { fields.push("shortDescr", .Str(value.clone())) }
+    let prefs = direct_document(named_creation_preferences(channel))?
+    fields.push("groupPreferences", prefs.root().to_value())
+    GroupProfile.parse(fields.finish().encode())?
+}
+
+priv fn check_named_creation(pending: PendingGroupCreation, relays: Option<Vec<i64>>, text: str) fails { LocalError } {
+    let doc = direct_document(pending.profile.fields)?
+    let profile = doc.root()
+    only_fields(profile, ["displayName", "fullName", "shortDescr", "groupPreferences"])?
+    let .Some(prefs) = profile.get("groupPreferences") else { fail .InvalidRequest }
+    let expected = direct_document(named_creation_preferences(relays is .Some(_)))?
+    if !equal_custom_node(prefs, expected.root()) { fail .InvalidRequest }
+    let verb = if relays is .Some(_) {
+        if text.starts_with("/pg ") { "/pg" } else { "/public group" }
+    } else if text.starts_with("/g ") { "/g" } else { "/group" }
+    let prefix = "$verb "
+    if pending.incognito {
+        if text.starts_with("$verb incognito ") { prefix.push("incognito ") } else { prefix.push("i ") }
+    }
+    if relays is .Some(ids) { prefix.push("relays=${relay_arguments(ids)?} ") }
+    let marked = text.starts_with("$prefix#")
+    if marked { prefix.push("#") }
+    let body = named_profile_text(profile, text.starts_with("$prefix'"))?
+    // An unmarked name starting with i can be consumed as an incognito
+    // option. A quoted name or explicit group marker removes that ambiguity.
+    if !pending.incognito && relays is .None && !marked && body.starts_with("i") { fail .InvalidRequest }
+    if text != "$prefix$body" { fail .InvalidRequest }
+}
+
+pub fn LocalCommands.review_named_group_creation(commands: LocalCommands, engine: LocalEngine,
+    pending: PendingGroupCreation, text: str) -> PendingGroupCreation fails { LocalError } {
+    raw_session_scope(commands, engine, pending.session, text)?
+    let _ = pending.command(engine)?
+    check_named_creation(pending, .None, text)?
+    let reviewed = pending.clone()
+    reviewed.raw_owner = .Some(commands.owner)
+    reviewed
+}
+
+pub fn LocalCommands.review_named_public_group_creation(commands: LocalCommands, engine: LocalEngine,
+    pending: PendingPublicGroupCreation, text: str) -> PendingPublicGroupCreation fails { LocalError } {
+    raw_session_scope(commands, engine, pending.creation.session, text)?
+    let _ = pending.command(engine)?
+    check_named_creation(pending.creation, .Some(pending.relay_ids.clone()), text)?
+    let reviewed = pending.clone()
+    reviewed.creation.raw_owner = .Some(commands.owner)
+    reviewed
+}
+
+priv fn previous_named_profile(pending: PendingGroupProfile, data: ChatMetadata) -> str fails { LocalError } {
+    if pending.public_edit is .Some(edit) {
+        let .Some(public) = data.public_group else { fail .Unauthorized }
+        if edit.access_only || edit.access != public.access { fail .InvalidRequest }
+        return public.profile.fields.clone()
+    }
+    if data.business_group is .Some(.Observed(business)) { return business.profile_json() }
+    let .Some(profile) = data.group_profile else { fail .Unavailable }
+    profile.fields.clone()
+}
+
+priv fn check_named_welcome(target: str, next: std.json.DocNode, text: str) fails { LocalError } {
+    if next.get("description") is .None {
+        if text != target || text.starts_with("/set welcome ") { fail .InvalidRequest }
+        return
+    }
+    if text.starts_with("/delete welcome ") { fail .InvalidRequest }
+    let value = contact_string(next, "description")?
+    // The native parser tries a JSON string before literal text. Always
+    // allow the exact encoded string. Keep ambiguous quoting out of plain text.
+    if text == "$target ${std.json.encode(value)}" { return }
+    if value.is_empty() || value != value.trim() || value.starts_with("\"") || text != "$target $value" {
+        fail .InvalidRequest
+    }
+    for c in value.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+}
+
+/// Only the fields written by the named operation can differ. Keep the
+/// original full numeric update for submission, replay and uncertainty.
+pub fn LocalCommands.review_named_group_profile(commands: LocalCommands, engine: LocalEngine,
+    pending: PendingGroupProfile, text: str) -> PendingGroupProfile fails { LocalError } {
+    raw_group_scope(commands, engine, pending.read.chat, text)?
+    let _ = pending.command(engine)?
+    check_group_lookup(engine, pending.read)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    let before = direct_document(previous_named_profile(pending, data)?)?
+    let proposed = direct_document(pending.profile.fields)?
+    let next = proposed.root()
+    if text.starts_with("/gp ") || text.starts_with("/group_profile ") {
+        same_profile_remainder(before.root(), next, ["displayName", "fullName", "shortDescr"])?
+        let verb = if text.starts_with("/gp ") { "/gp" } else { "/group_profile" }
+        let target = named_group_prefix(verb, data.local_name, text, false)?
+        let body = named_profile_text(next, text.starts_with("$target '"))?
+        if text != "$target $body" { fail .InvalidRequest }
+    } else {
+        same_profile_remainder(before.root(), next, ["description"])?
+        let verb = if text.starts_with("/group_descr ") { "/group_descr" }
+            else if text.starts_with("/set welcome ") { "/set welcome" }
+            else if text.starts_with("/delete welcome ") { "/delete welcome" }
+            else { fail .InvalidRequest }
+        let target = named_group_prefix(verb, data.local_name, text, false)?
+        check_named_welcome(target, next, text)?
+    }
+    let reviewed = pending.clone()
+    reviewed.read.raw_owner = .Some(commands.owner)
+    reviewed.read.raw_group_lookup = true
+    reviewed
+}

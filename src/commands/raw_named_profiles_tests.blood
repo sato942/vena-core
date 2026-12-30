@@ -1,0 +1,295 @@
+namespace vena_core
+
+priv const NAMED_GROUP: str = r#"{"displayName":"Room","fullName":"","groupPreferences":{"directMessages":{"enable":"on"},"history":{"enable":"on"}}}"#
+priv const NAMED_CHANNEL: str = r#"{"displayName":"Room","fullName":"","groupPreferences":{"directMessages":{"enable":"on"},"history":{"enable":"on"},"support":{"enable":"off"}}}"#
+
+test "named group creation checks parser defaults, short descriptions and incognito before publication" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let json = NAMED_GROUP.replace("\"Room\"", "\"Study Hall\",\"shortDescr\":\"News and updates\"")
+    let profile = GroupProfile.for_named_creation("Study Hall", false, .Some("News and updates"))?
+    assert same_group_profile(profile, GroupProfile.parse(json)?)?
+    for secret in [false, true] {
+        let typed = e.prepare_group_creation(s, profile, secret)?
+        let long = if secret { "/group incognito" } else { "/group" }
+        let short = if secret { "/g i" } else { "/g" }
+        let frame = group_created_frame(owned_group(json, "Study Hall_2", secret)?)
+        let expected = e.clone()
+        assert expected.apply_group_creation(typed, frame)? is .Success(_)
+        for text in ["$long #'Study Hall' News and updates", "$short 'Study Hall' News and updates"] {
+            let pending = raw.review_named_group_creation(e, typed, text)?
+            assert pending.command(e)? == typed.command(e)?
+            let copy = e.clone()
+            let .Success(report) = copy.apply_group_creation(pending, frame)? else { fail LocalError.InvalidItem }
+            assert report.change == .Applied && copy.state == expected.state
+            assert copy.apply_group_creation(pending, frame)? is .Success(_)
+            assert copy.state == expected.state
+        }
+        let wrong = if secret { "/g" } else { "/g i" }
+        for bad in ["$wrong #'Study Hall' News and updates", "$short #Study Hall News and updates",
+            "$long #'Study Hall' News", "$long #'Study Hall'  News and updates", "$short #'Study Hall' News and updates "] {
+            assert (try raw.review_named_group_creation(e, typed, bad)) is .Err(.InvalidRequest)
+        }
+    }
+    for different in [GROUP_SIMPLE, NAMED_CHANNEL, NAMED_GROUP.replace("on\"", "off\""),
+        NAMED_GROUP.replace("fullName\":\"\"", "fullName\":\"Other\"")] {
+        let wrong = e.prepare_group_creation(s, GroupProfile.parse(different)?, false)?
+        assert (try raw.review_named_group_creation(e, wrong, "/group #Room")) is .Err(_)
+    }
+}
+
+test "named group review rejects ambiguous incognito operands and lossy descriptions" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for name in ["i", "incognito", "ideas"] {
+        let profile = GroupProfile.parse(NAMED_GROUP.replace("Room", name))?
+        let proposal = e.prepare_group_creation(s, profile, false)?
+        assert (try raw.review_named_group_creation(e, proposal, "/g $name")) is .Err(.InvalidRequest)
+        assert raw.review_named_group_creation(e, proposal, "/g #$name")?.command(e)? == proposal.command(e)?
+        assert raw.review_named_group_creation(e, proposal, "/group '$name'")?.command(e)? == proposal.command(e)?
+    }
+    let desc = ""
+    for _ in 0..161 { desc.push("م") }
+    assert (try GroupProfile.for_named_creation("Room", false, .Some(desc.clone()))) is .Err(.LimitExceeded)
+    let profile = GroupProfile.parse(NAMED_GROUP.replace("\"Room\"", "\"Room\",\"shortDescr\":\"$desc\""))?
+    let typed = e.prepare_group_creation(s, profile, false)?
+    assert (try raw.review_named_group_creation(e, typed, "/g Room $desc")) is .Err(.LimitExceeded)
+}
+
+priv fn named_channel_result(secret: bool) -> str fails { LocalError } {
+    let public = "\"publicGroup\":{\"groupType\":\"channel\",\"groupLink\":\"demo-channel-link\",\"publicGroupId\":\"$PUBLIC_ID_A\"}"
+    let profile = NAMED_CHANNEL.replace("\"fullName\":\"\"", "\"fullName\":\"\",$public")
+    let info = owned_group(NAMED_CHANNEL, "Room", secret)?.replace(NAMED_CHANNEL, profile)
+        .replace("useRelays\":false", "useRelays\":true,\"rosterVersion\":0")
+        .replace("currentMembers\":1", "currentMembers\":1,\"publicMemberCount\":1")
+    relay_success("publicGroupCreated", info, owner_link(), public_relay_pair())
+}
+
+test "public creation aliases bind channel preferences and exact relay ordering" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let profile = GroupProfile.for_named_creation("Room", true)?
+    assert same_group_profile(profile, GroupProfile.parse(NAMED_CHANNEL)?)?
+    let ids: Vec<i64> = [11, 9007199254740993]
+    let typed = e.prepare_public_group_creation(s, profile, true, ids)?
+    let answer = named_channel_result(true)?
+    let expected = e.clone()
+    assert expected.apply_public_group_creation(typed, answer)? is .Created { .. }
+    let text = "/pg i relays=11,9007199254740993 #Room"
+    for cmd in [text.clone(), "/public group incognito relays=11,9007199254740993 'Room'"] {
+        let review = raw.review_named_public_group_creation(e, typed, cmd)?
+        assert review.command(e)? == typed.command(e)?
+        let copy = e.clone()
+        assert copy.apply_public_group_creation(review, answer)? is .Created { .. }
+        assert copy.state == expected.state
+    }
+    for bad in [text.replace("i ", ""), text.replace("11,9007199254740993", "9007199254740993,11"),
+        text.replace("11,", ""), text.replace("Room", "Other"), text.replace("relays=", "")] {
+        assert (try raw.review_named_public_group_creation(e, typed, bad)) is .Err(.InvalidRequest)
+    }
+    let ordinary = e.prepare_public_group_creation(s, GroupProfile.parse(NAMED_GROUP)?, true, ids)?
+    assert (try raw.review_named_public_group_creation(e, ordinary, text)) is .Err(.InvalidRequest)
+    let reviewed = raw.review_named_public_group_creation(e, typed, text)?
+    e.end_receive(r)?
+    assert (try reviewed.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_public_group_creation(reviewed, answer)) is .Err(.InvalidReceiver)
+}
+
+test "named rename checks the allocated old name and changes only the three naming fields" {
+    let e = LocalEngine.new()
+    let before = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let room = link_setup(mut e, before)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let json = r#"{"displayName":"Study Hall","fullName":"","shortDescr":"Group news"}"#
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(json)?)?
+    let after = owned_group(json, "Study Hall_1", false)?
+    let reply = group_update_frame(before, after, true)
+    let expected = e.clone()
+    assert expected.apply_group_profile(typed, reply)? is .Success(_)
+    for text in ["/gp Room_2 'Study Hall' Group news", "/group_profile #'Room_2' 'Study Hall' Group news"] {
+        let review = raw.review_named_group_profile(e, typed, text)?
+        assert review.command(e)? == typed.command(e)?
+        let copy = e.clone()
+        assert copy.apply_group_profile(review, reply)? is .Success(_)
+        let .Success(report) = copy.apply_group_profile(review, reply)? else { fail LocalError.InvalidItem }
+        assert report.change == .Replay && copy.state == expected.state
+        assert report.metadata.local_name == "Study Hall_1" && report.metadata.display_name == "Study Hall"
+        let error = e.clone()
+        assert error.apply_group_profile(review, NO_ACTIVE_USER)? is .ApiError(_)
+        assert (try review.command(error)) is .Err(.StaleSession)
+    }
+    let text = "/gp #Room_2 'Study Hall' Group news"
+    for wrong in [text.replace("Room_2", "Room"), text.replace("Group news", "News"), text.replace("'Study Hall'", "Study Hall"),
+        text.replace("Room_2", "42"), "$text\n/_leave #42"] {
+        assert (try raw.review_named_group_profile(e, typed, wrong)) is .Err(.InvalidRequest)
+    }
+    for other in [json.replace("fullName\":\"\"", "fullName\":\"Other\""),
+        json.replace("\"fullName\":", "\"description\":\"changed\",\"fullName\":"),
+        json.replace("\"fullName\":", "\"chatLayout\":\"terminal\",\"fullName\":")] {
+        let update = e.prepare_group_profile(room, GroupProfile.parse(other)?)?
+        assert (try raw.review_named_group_profile(e, update, text)) is .Err(.InvalidRequest)
+    }
+    let q = raw.review_named_group_profile(e, typed, text)?
+    e.end_receive(r)?
+    assert (try e.apply_group_profile(q, reply)) is .Err(.InvalidReceiver)
+    assert (try e.mark_group_profile_uncertain(q)) is .Err(.InvalidReceiver)
+}
+
+test "named welcome text preserves quotes, line breaks and the distinction between empty and absent" {
+    let e = LocalEngine.new()
+    let before = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, before)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    for value in ["Hello everyone", "", "\"Hello\"", "Line one\nLine two", " leading and trailing ", "أهلا"] {
+        let encoded = std.json.encode(value)
+        let json = GROUP_SIMPLE.replace("\"Room\"", "\"Room\",\"description\":$encoded")
+        let typed = e.prepare_group_profile(room, GroupProfile.parse(json)?)?
+        let after = owned_group(json, "Room", false)?
+        let frame = group_update_frame(before, after, false)
+        let expected = e.clone()
+        assert expected.apply_group_profile(typed, frame)? is .Success(_)
+        for text in ["/set welcome #Room $encoded", "/group_descr 'Room' $encoded"] {
+            let q = raw.review_named_group_profile(e, typed, text)?
+            assert q.command(e)? == typed.command(e)?
+            let edited = e.clone()
+            assert edited.apply_group_profile(q, frame)? is .Success(_)
+            assert edited.state == expected.state
+            let _ = edited.record_roster(edited.prepare_roster(room)?, owned_roster_frame(after))?
+            let remove = edited.prepare_group_profile(room, GroupProfile.parse(GROUP_SIMPLE)?)?
+            for clear in ["/delete welcome Room", "/group_descr #Room"] {
+                let erase = raw.review_named_group_profile(edited, remove, clear)?
+                let copy = edited.clone()
+                let .Success(report) = copy.apply_group_profile(erase, group_update_frame(after, before, false))?
+                    else { fail LocalError.InvalidItem }
+                assert report.metadata.group_profile == .Some(GroupProfile.parse(GROUP_SIMPLE)?)
+            }
+            for bad in ["/set welcome Room", "/set welcome Room \"\"", "/delete welcome Room $encoded"] {
+                assert (try raw.review_named_group_profile(edited, remove, bad)) is .Err(.InvalidRequest)
+            }
+        }
+        let plain = "/set welcome Room $value"
+        if value == "Hello everyone" || value == "أهلا" {
+            assert raw.review_named_group_profile(e, typed, plain)?.command(e)? == typed.command(e)?
+        } else { assert (try raw.review_named_group_profile(e, typed, plain)) is .Err(.InvalidRequest) }
+        assert (try raw.review_named_group_profile(e, typed, "/delete welcome #Room")) is .Err(.InvalidRequest)
+    }
+}
+
+test "named welcome reviews forbid hidden changes to preferences and recheck group names and roster" {
+    let e = LocalEngine.new()
+    let profile = GROUP_SIMPLE.replace("\"Room\"", "\"Room\",\"description\":\"Read me\"")
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, info)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let text = "/set welcome Room Read me"
+    for hidden in [profile.replace("Room", "Renamed"), profile.replace("fullName\":\"\"", "fullName\":\"Title\""),
+        NAMED_GROUP.replace("\"Room\"", "\"Room\",\"description\":\"Read me\"")] {
+        let other = e.prepare_group_profile(room, GroupProfile.parse(hidden)?)?
+        assert (try raw.review_named_group_profile(e, other, text)) is .Err(.InvalidRequest)
+    }
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(profile)?)?
+    let review = raw.review_named_group_profile(e, typed, text)?
+    let changed = e.clone()
+    let demoted = info.replace("\"owner\"", "\"member\"")
+    let _ = changed.record_roster(changed.prepare_roster(room)?, owned_roster_frame(demoted))?
+    assert (try review.command(changed)) is .Err(.StaleSession)
+    assert (try changed.prepare_group_profile(room, GroupProfile.parse(profile)?)) is .Err(.Unauthorized)
+    let second = via_room(room.session)
+    e.register(second, .None)?
+    let other = info.replace("groupId\":42", "groupId\":43").replace("demo-creator", "new-creator")
+    let _ = e.record_roster(e.prepare_roster(second)?, owned_roster_frame(other))?
+    assert (try raw.review_named_group_profile(e, typed, text)) is .Err(.AlreadyExists)
+    assert (try e.apply_group_profile(review, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    assert typed.command(e)?.starts_with("/_group_profile #42 ")
+}
+
+test "named channel and business edits preserve identity, access and native profile settings" {
+    let e = LocalEngine.new()
+    let info = channel_report(channel_info("owner")?, true)
+    let room = peer_setup(mut e, info, channel_rows())?
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    let changed = info.replace("\"publicGroup\":", "\"description\":\"Hello\",\"publicGroup\":")
+    let update = PublicGroupProfile.parse(channel_profile_text(changed)?)?
+    let request = e.prepare_public_group_profile(room, update)?
+    let text = "/group_descr #Room Hello"
+    let q = raw.review_named_group_profile(e, request, text)?
+    let access = e.prepare_public_group_access(room, PublicAccessUpdate.settings(PublicAccessSettings {})?)?
+    assert (try raw.review_named_group_profile(e, access, text)) is .Err(.InvalidRequest)
+    let substitution = PublicGroupProfile.parse(channel_profile_text(changed)?.replace("sample-proof", "other-proof"))?
+    let altered = e.prepare_public_group_profile(room, substitution)?
+    assert (try raw.review_named_group_profile(e, altered, text)) is .Err(.InvalidRequest)
+    let .Success(report) = e.apply_group_profile(q, group_update_frame(info, changed, false))?
+        else { fail LocalError.InvalidItem }
+    let .Some(public) = report.metadata.public_group else { fail LocalError.InvalidItem }
+    assert public.reported_domain_verified == .Some(true) && report.change == .Applied
+    let b = LocalEngine.new()
+    let chat = business_owner_room(mut b)?
+    let caller = b.local_commands(b.begin_receive(chat.session)?)?
+    let old = customer_group()?
+    let body = customer_projection_fixture().replace("\"Room\"", "\"Room\",\"description\":\"News\"")
+    let typed = b.prepare_business_group_profile(chat, BusinessProfileUpdate.parse(body)?)?
+    let approved = caller.review_named_group_profile(b, typed, "/set welcome #Room_2 News")?
+    let answer = group_update_frame(old, old.replace(customer_projection_fixture(), body), false)
+    assert b.apply_group_profile(approved, answer)? is .Success(_)
+    assert equal_settings(current_business(b, chat)?.profile_json(), body)?
+}
+
+test "named group and channel staging recover only through the complete approved numeric command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for channel in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-named-creation-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let first = LocalStore.open(dir, 1142, key, .Create)?
+            let (old, command) = {
+                errdefer LocalStore.release(move first)
+                let s = first.transaction { mut e => try profile_setup(mut e) }?
+                let r = first.transaction { mut e => try e.begin_receive(s) }?
+                let raw = first.engine.local_commands(r)?
+                let profile = GroupProfile.for_named_creation("Room", channel)?
+                let staged = if channel {
+                    let typed = first.engine.prepare_public_group_creation(s, profile, false, [11, 9007199254740993])?
+                    let text = "/public group relays=11,9007199254740993 #Room"
+                    let q = raw.review_named_public_group_creation(first.engine, typed, text)?
+                    first.stage_public_group_creation(q)?
+                } else {
+                    let typed = first.engine.prepare_group_creation(s, profile, false)?
+                    let q = raw.review_named_group_creation(first.engine, typed, "/g #Room")?
+                    first.stage_group_creation(q)?
+                }
+                first.end_receive(r)?
+                assert !std.json.encode(first.engine.state).contains("Room")
+                staged
+            }
+            close_clean(move first)?
+            let reopened = LocalStore.open(dir, 1142, key, .Existing)?
+            {
+                errdefer LocalStore.release(move reopened)
+                let s = reopened.transaction { mut e => try startup(mut e) }?
+                let .Some(review) = reopened.pending_group_creation(s)? else { fail LocalError.InvalidItem }
+                let frame = if channel { named_channel_result(false)? }
+                    else { group_created_frame(owned_group(NAMED_GROUP, "Room", false)?) }
+                assert review.matches_command(command) && command.starts_with("/_")
+                let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+                assert (try confirm_creation(mut reopened, old, command, frame)) is .Err(.StaleSession)
+                assert (try confirm_creation(mut reopened, review, "/g #Room", frame)) is .Err(.InvalidRequest)
+                assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+                let report = confirm_creation(mut reopened, review, command, frame)?
+                assert report.chat == roster_room(s) && report.change == .Applied
+                assert reopened.pending_group_creation(s)? is .None && reopened.engine.state.chats.len() == 1
+            }
+            close_clean(move reopened)?
+        }
+    }
+}

@@ -82,9 +82,9 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6880 | Review | [Contact details](independent.md#raw-metadata-commands) by local name with `/info` or `/i` and optional `@`. |
 | 6881–6908 | Held | Queue details, switching, synchronization, security codes and connection enablement. |
 | 6909–6918 | Outside | Interactive help topics and shortcuts. |
-| 6919 | Gap | Named group creation. |
+| 6919 | Review | [Ordinary creation](independent.md#named-group-profile-commands) checks `/group` and `/g`, incognito and explicit defaults. |
 | 6920 | Review | [Group creation](../src/commands/raw_group_profiles_tests.blood) uses an explicit user and JSON profile. |
-| 6921 | Gap | Interactive public group creation. |
+| 6921 | Review | [Public creation](../src/commands/raw_named_profiles_tests.blood) requires channel defaults and the same ordered relay IDs. |
 | 6922–6924 | Review | [Public creation](../src/channels/public_group_creation_tests.blood), [relay list](../src/channels/channel_queries_tests.blood) and [addition](../src/channels/relay_addition_tests.blood) require independent choices. |
 | 6925 | Review | [Named invitations](independent.md#named-group-invitations) accept `/add` and `/a` for an independently selected contact. Both prefixes are optional. Numeric staging preserves the reviewed role. |
 | 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
@@ -96,10 +96,10 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6940 | Review | [Numeric group list](independent.md#raw-contact-and-group-lists) checks the user, optional contact and search. The pinned store ignores the contact ID. |
 | 6941 | Review | [Named group lists](../src/commands/raw_lists_tests.blood) check `/groups` or `/gs` and an optional contact by local name. |
 | 6942 | Review | [Numeric group profile](../src/commands/raw_group_profiles_tests.blood) matches the registered group. |
-| 6943 | Gap | Interactive group rename. |
+| 6943 | Review | [Named renames](independent.md#named-group-profile-commands) check `/group_profile` and `/gp` against the full profile. |
 | 6944 | Review | [Group profile display](independent.md#group-information-commands) requires a `groupProfile` reply. |
 | 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) accepts an optional `#` and rechecks a unique local group. |
-| 6946–6948 | Gap | Interactive description and welcome changes or deletion. |
+| 6946–6948 | Review | [Welcome changes](../src/commands/raw_named_profiles.blood) distinguish absent, empty, plain and JSON string descriptions. |
 | 6949 | Review | [Welcome display](independent.md#group-information-commands) requires a `groupDescription` reply. |
 | 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
 | 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. | [Named links](../src/commands/raw_group_prefix_tests.blood) require `#` and reject later ambiguity.
@@ -154,6 +154,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare named creation, rename and welcome changes with separately chosen group profiles.
-2. Check remaining interactive message and quote commands against the available typed send and reply operations.
+1. Compare named text and live sends with independently selected targets and message bodies.
+2. Check quote and forward shortcuts against the pinned item selection rules. Keep ambiguous text matches separate from numeric review.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

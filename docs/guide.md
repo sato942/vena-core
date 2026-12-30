@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,816 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,778 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,824 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,786 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -389,6 +389,8 @@ For a [crossed invitation](independent.md#crossed-member-invitations), read `rev
 ### Group messages and forwarding
 
 For a new ordinary group, prepare [group creation](../src/groups/group_creation.blood) with a [GroupProfile](../src/groups/group_profile.blood) and an explicit incognito choice. Apply the matching `groupCreated` response to register its public chat. Only an active owner with a fresh list can [replace the group profile](../src/groups/group_update.blood). These operations never create a private support scope.
+
+To [compare a named command](independent.md#named-group-profile-commands), build `GroupProfile.for_named_creation(name, channel, short_description)` and prepare the ordinary or public creation. Pass the pending request and input text to `commands.review_named_group_creation` or `commands.review_named_public_group_creation` with the engine. For a rename or welcome change, pass the complete typed update to `commands.review_named_group_profile(engine, pending, text)`.
 
 For [ordinary group sends](independent.md#ordinary-group-sends), record a full member list for the active user. Call `prepare_group_text(chat, texts)` for plain text with group timing disabled, `prepare_messages` for mixed content or `prepare_attachments` for files alone. An active author or higher can prepare text and [links with supplied previews](independent.md#outgoing-group-link-previews). Voice and other files have separate role checks. A direct chat, note folder, ordinary group, public group or channel can also [forward into the group](../src/messages/forwarding/group_forward_tests.blood).
 

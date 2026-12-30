@@ -1883,6 +1883,20 @@ Pass a final `true` to `service_accepted`, `reconcile_service` or `reconcile_ser
 
 [Stage 7](../PLAN.md#7-groups-and-channels) · [Python group helpers](sdk-7.1.3/helpers.md#groups-and-links)
 
+### Named group profile commands
+
+The [interactive parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7200-L7218) enables direct messages and history on creation. The public channel form also turns off support. [`GroupProfile.for_named_creation`](../src/commands/raw_named_profiles.blood) builds these exact preferences, an empty full name and an optional short description. Vena rejects descriptions that need trimming or exceed 160 characters.
+
+| Requested operation | Example input | Independent checks |
+| --- | --- | --- |
+| Ordinary creation | `/group #Room`, `/g i 'Study Hall' News` | Compare the active user, profile and incognito choice. Quote a name beginning with lower-case `i` or use `#` to avoid the incognito option. |
+| Public creation | `/pg relays=11,12 #Room`, `/public group incognito relays=11,12 Room` | Keep the selected relay IDs in order. The caller approves a channel profile before checking the command. |
+| Rename | `/gp Room_2 'Study Hall' News`, `/group_profile #Room_2 New` | Use the original local name, including the suffix. Only the display name, full name and short description can change. |
+| Set a welcome | `/set welcome Room Hello`, `/group_descr #Room "Hello"` | Compare only the description change. Use an encoded JSON string for empty, quoted or multiline text. |
+| Remove a welcome | `/delete welcome #Room`, `/group_descr Room` | The new profile must omit the description. An empty string remains a value. |
+
+The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3355-L3365) update selected fields on the existing profile. Pass the complete typed request to `review_named_group_profile`. The [tests](../src/commands/raw_named_profiles_tests.blood) compare ordinary, business and public results, reject changed access claims and check the original receiver, owner and group name. A reported domain or signature remains unverified. [Creation recovery](#recovering-group-creation) needs the exact numeric command returned at staging.
+
 ### Group creation and profile updates
 
 Use [`GroupProfile.named(display_name, full_name)`](../src/groups/group_profile.blood) for a basic ordinary group or `GroupProfile.parse(json)` for the [SDK record](sdk-7.1.3/records.md#groupprofile). `json()` returns the command representation in input order with the SDK's spacing and ASCII escaping. A supplied result may reorder object fields. Array order and the difference between omitted and explicit preferences matter.

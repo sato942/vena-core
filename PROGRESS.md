@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [saving confirmed group moderation changes and recovering them after restart](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking group member details against the current roster and visibility rules](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -43,7 +43,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-40) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-41) and reject damaged or incorrectly scoped stores.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
 - [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
 - [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).
@@ -103,7 +103,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
 - [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).
 - [x] Reconcile unresolved creation and relay requests, account-specific links and business profile variants. [Creation recovery](src/groups/creation_recovery_tests.blood) and [interrupted writes](src/groups/creation_interruption_tests.blood) cover ordinary and public groups. [Related relay requests](src/channels/related_relay_tests.blood) require new evidence. [Owner and relay links](src/channels/relay_account_link_tests.blood) use separate reviews. [Business profile reads](src/groups/business_profile_tests.blood) retain both identities. [Owner edits](src/groups/business_update_tests.blood) cover both member version branches and [recovery](src/groups/business_update_store_tests.blood). [Profile sizes](src/profiles/profile_size_tests.blood) include the configured range and UTF-8 escapes.
-- [ ] Resolve remaining moderation cases and later invitations on established contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood). [Moderation commands](src/groups/moderation_tests.blood) now check authority and message identity. [Result checks](src/groups/moderation_results_tests.blood) distinguish reported and omitted messages.
+- [ ] Resolve remaining member details and later invitations on established contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood). [Moderation commands](src/groups/moderation_tests.blood) now check authority and message identity. [Result checks](src/groups/moderation_results_tests.blood) distinguish reported and omitted messages. [Restart checks](src/groups/moderation_store_tests.blood) cover both moderation policies and interrupted saves.
 - [ ] Verify domains, sender identity and post signing with independent evidence.
 - [ ] Confirm delivery, withheld content and privacy separately for each peer role.
 

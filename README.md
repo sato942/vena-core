@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities. Older stores require explicit migration.
+[Schema 41](docs/local-engine.md#conversion-to-schema-41) saves confirmed group moderation. Older stores require explicit migration.
 
-**Next up** · [Save confirmed group moderation changes and recover them after restart](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check group member details against the current roster and visibility rules](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

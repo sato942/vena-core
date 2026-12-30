@@ -1782,6 +1782,15 @@ Each [deletion](sdk-7.1.3/records.md#chatitemdeletion) must include the original
 
 Both require disabled editing and deletion, the same actor as the group membership, and a common deletion time across the batch. `deleted_at` uses Unix microseconds. The [tests](../src/groups/moderation_results_tests.blood) cover both directions, empty responses, public and business profiles, altered mentions and transfers, a stale receiver and fresh review on reopen. Decoding alone leaves the snapshot unchanged.
 
+### Saving group moderation
+
+Use [`apply_moderation(action, envelope)`](../src/groups/moderation_apply.blood) on the engine or store to save a [checked result](#group-moderation-results). Success returns the report and a `replay` flag. Only the reported items change. An empty report changes nothing. An exact repeat on the same current review returns `replay = true`. Review the remaining IDs again after any change to the roster, receiver or history.
+
+- A mark disables editing and forwarding. The local body and previous edits remain available. The file journal records that deletion stopped the job.
+- Redaction retains the row ID, shared ID, direction, message times and read state. It replaces the body with `moderated`, removes the earlier versions and retires any file ID.
+
+The [effect tests](../src/groups/moderation_apply_tests.blood) check identity, replay and competing work. [Restart tests](../src/groups/moderation_store_tests.blood) check both policies under interruption. After reopening, inspect `engine.saved_moderation(chat, id)` for the moderator, effect and time. [Schema 41](local-engine.md#conversion-to-schema-41) stores a digest of the receipt. No local operation here removes host files or proves deletion on another device.
+
 ### Member contacts
 
 The [Python helpers](sdk-7.1.3/helpers.md#users-and-member-contacts) can create a direct contact from a group member, send an invitation and accept an incoming invitation. Vena checks supplied responses and observations. It never creates a network connection or sends a message.

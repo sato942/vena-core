@@ -1,0 +1,149 @@
+namespace vena_core
+
+test "schema 40 migration preserves the group and both directions without manufacturing moderation evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-moderation-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1058)
+        let info = moderation_info(true)?
+        let _ = group_origin_setup(mut e, info)?
+        e.state.version = 40
+        let snapshot = std.json.encode(e.state)
+        let prior = before_moderations(snapshot)
+        assert !prior.contains("moderations")
+        publish_snapshot(path, 1058, key.expose_bytes(), snapshot)?
+        assert cannot_open(dir, 1058, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 1058, key.expose_bytes(), prior)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1058, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == original
+        let reply = moderation_response(moderation_text_pair(info, true, true)?)
+        let first = LocalStore.open(dir, 1058, key, .Migrate)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let chat = roster_room(first.transaction { mut engine => try startup(mut engine) }?)
+            assert first.engine.saved_moderation(chat, 7)? is .None && first.engine.saved_moderation(chat, 8)? is .None
+            let p = first.engine.saved_roster(chat)?.prepare(first.engine, .Moderate, [7, 8])?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try first.apply_moderation(p, reply.replace("mine", "different"))) is .Err(_)
+            assert first.apply_moderation(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert bytes == std.sys.Fs.read(path)?
+            let .Success(applied) = first.apply_moderation(p, reply)? else { fail LocalError.InvalidItem }
+            assert applied.report.reported == [8] && applied.report.omitted == [7] && !applied.replay
+            let committed = std.sys.Fs.read(path)?
+            assert committed != bytes
+            assert first.apply_moderation(p, reply)? is .Success(ModerationApplication { replay: true, .. })
+            assert committed == std.sys.Fs.read(path)?
+            p
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 1058, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = roster_room(next.transaction { mut engine => try startup(mut engine) }?)
+            assert next.engine.state.version == 41
+            assert (try next.apply_moderation(pending, reply)) is .Err(.StaleSession)
+            assert next.engine.item(chat, 7)?.text == "theirs" && next.engine.saved_moderation(chat, 7)? is .None
+            assert next.engine.item(chat, 8)?.text == "moderated" && !std.json.encode(next.engine.state).contains("mine")
+            assert next.engine.saved_moderation(chat, 8)? is .Some(GroupModeration { moderator_id: 3, effect: .Redacted, .. })
+            let request = next.engine.saved_roster(chat)?.prepare(next.engine, .Moderate, [7])?
+            let frame = moderation_response(moderation_text_pair(info, false, true)?)
+            let _ = next.apply_moderation(request, frame)?
+        }
+        close_clean(move next)?
+    }
+}
+
+test "reopen rejects missing, extra, detached and substituted group moderation evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-moderation-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1059)
+        let info = moderation_info(false)?
+        let chat = group_origin_setup(mut e, info)?
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [7])?
+        let _ = e.apply_moderation(action, moderation_response(moderation_text_pair(info, false, false)?))?
+        let current = std.json.encode(e.state)
+        let entry = e.state.chats[locate_chat(e, chat)?].moderations[0]
+        let json = std.json.encode(entry)
+        for altered in [before_moderations(current), current.replace(json, ""), current.replace(json, "$json,$json"),
+            current.replace("moderator_id\":3", "moderator_id\":4"), current.replace("theirs", "another"),
+            current.replace("receipt\":", "extra\":0,\"receipt\":"), current.replace(entry.receipt, file_digest("different")),
+            current.replace(entry.binding, file_digest("unrelated")), current.replace("file-7", "file-6"),
+            current.replace("1767225601000000", "1767225602000000")] {
+            assert current != altered
+            publish_snapshot(path, 1059, key.expose_bytes(), altered)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 1059, key, .Existing)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+        publish_snapshot(path, 1059, key.expose_bytes(), current)?
+        let valid = LocalStore.open(dir, 1059, key, .Existing)?
+        close_clean(move valid)?
+    }
+}
+
+test "simulated publication failures keep moderation marks and redactions atomic across both directions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for redact in [true, false] {
+            let info = moderation_info(redact)?
+            let frame = moderation_answer(info, redact)?
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 1060, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let room = store.transaction { mut e => try group_origin_setup(mut e, info) }?
+                        let p = store.engine.saved_roster(room)?.prepare(store.engine, .Moderate, [7, 8])?
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try store.apply_moderation(p, frame)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                assert (try store.apply_moderation(p, frame)) is .Err(.CommitUncertain)
+                                uncertain += 1
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 1060, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let room = roster_room(restored.transaction { mut e => try startup(mut e) }?)
+                    let first = restored.engine.saved_moderation(room, 7)?
+                    let second = restored.engine.saved_moderation(room, 8)?
+                    assert (first is .Some(_)) == (second is .Some(_))
+                    if first is .Some(mark) {
+                        committed += 1
+                        assert mark.effect == (if redact { ModerationEffect.Redacted } else { .Marked })
+                        assert restored.engine.item(room, 7)?.deleted_at == .Some(mark.deleted_at)
+                        assert restored.engine.item(room, 8)?.deleted_at == .Some(mark.deleted_at)
+                        if redact {
+                            assert restored.engine.item(room, 7)?.text == "moderated" && restored.engine.item(room, 8)?.text == "moderated"
+                        }
+                    } else {
+                        assert restored.engine.item(room, 7)?.text == "theirs" && restored.engine.item(room, 8)?.text == "mine"
+                    }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

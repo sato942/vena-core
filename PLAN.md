@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [54 of 83 milestones verified (65%)](PROGRESS.md) · Stage 4 live integration on hold.** [Moderation results](docs/independent.md#group-moderation-results) distinguish marked and redacted messages and identify omissions. Next is [saving the confirmed changes](#next-change).
+**30 December 2026 · [54 of 83 milestones verified (65%)](PROGRESS.md) · Stage 4 live integration on hold.** [Saved moderation](docs/independent.md#saving-group-moderation) preserves marked messages and replaces redacted bodies. Next is [checking group member details](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,477 | 1,477 |
-| Isolated SDK without relay code or sender/recipient state | 1,439 | 1,439 |
+| Offline SDK including relay files | 1,486 | 1,486 |
+| Isolated SDK without relay code or sender/recipient state | 1,448 | 1,448 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Save confirmed group moderation changes and recover them after restart.** Start with [the moderation report](src/groups/moderation_results.blood), [history rows](src/engine/local_history.blood) and [snapshot validation](src/engine/local_store.blood).
+**Check group member details against the current roster and visibility rules.** Start with [roster checks](src/groups/group_roles.blood), [channel visibility](docs/independent.md#channel-metadata) and [the native commands](docs/sdk-7.1.3/core-index.md).
 
-1. Apply only the reported rows in one transaction. Preserve omitted messages and distinguish retained bodies from redacted content.
-2. Check edit history, forwarding restrictions, transferred files and replay. Reject stale actions after changes to the message or roster.
-3. Verify restart, interrupted publication and recovery of earlier data. Keep signing, remote deletion and file cleanup evidence separate.
+1. Bind the numeric member query to the current account, group, roster and member. Check the pinned response fields and optional connection queues.
+2. Keep withheld details private in relayed groups. Reject changed identities, roles and stale observations.
+3. Demonstrate errors, replay and fresh review after restart. Leave invitations and permission changes separate.
 
 ### Later local work
 
@@ -42,7 +42,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | --- | --- | --- |
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
-| 3 · Stage 7 | Save confirmed moderation outcomes. Check member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
+| 3 · Stage 7 | Check member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
@@ -112,7 +112,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 40](docs/local-engine.md#conversion-to-schema-40) retains the business and customer fingerprints through profile changes. [Schema 39](docs/local-engine.md#conversion-to-schema-39) adds reservations for ordinary and public group creation. [Schema 38](docs/local-engine.md#conversion-to-schema-38) records which local profile an accepted connection uses. [Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–39 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
+[Schema 41](docs/local-engine.md#conversion-to-schema-41) saves group moderation alongside the affected history. [Schema 40](docs/local-engine.md#conversion-to-schema-40) retains the business and customer fingerprints through profile changes. [Schema 39](docs/local-engine.md#conversion-to-schema-39) adds reservations for ordinary and public group creation. [Schema 38](docs/local-engine.md#conversion-to-schema-38) records which local profile an accepted connection uses. [Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–40 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -168,7 +168,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Channel views](src/channels/channel_views.blood) separate subscriber details from the public roster. [Public post capture](src/channels/public_capture.blood) and [forwarding](docs/independent.md#forwarding-from-public-groups-and-channels) require fresh roster evidence. [Relay and domain reports](src/channels/channel_queries.blood) are read-only. [Public group creation](src/channels/public_group_creation.blood) checks the link and relay batch before registration. [Adding relays](src/channels/relay_addition.blood) requires the current owner. [Operator allowance](src/channels/relay_allowance.blood) preserves the departed membership and expires [potentially related reviews](src/channels/related_relay_tests.blood) for this user. [Account links](src/channels/relay_account_link_tests.blood) keep the owner and each active relay separate. [Owner edits](src/channels/channel_profile.blood) cover relayed profiles and public access. [Public sends and forwards](docs/independent.md#posting-to-public-groups-and-channels) check posting permissions and reported signing status.
 
-[Moderation preparation](src/groups/moderation.blood) checks the original sender, role, group, shared message ID and history revision. [Tests](src/groups/moderation_tests.blood) cover equal roles, own sends, owner-only channel posts and restart. [Result tests](src/groups/moderation_results_tests.blood) check retained and redacted bodies, omitted IDs and replay without changing saved history. Open cases include durable moderation effects, member details and later invitations on established contacts. Domain ownership, sender identity, signing, delivery and role-specific privacy still require independent evidence.
+[Moderation preparation](src/groups/moderation.blood) checks the original sender, role, group, shared message ID and history revision. [Tests](src/groups/moderation_tests.blood) cover equal roles, own sends, owner-only channel posts and restart. [Result tests](src/groups/moderation_results_tests.blood) check retained and redacted bodies, omitted IDs and replay without changing saved history. [Saving a result](docs/independent.md#saving-group-moderation) changes only reported rows and protects file and edit history across restart. Member details and later invitations on established contacts remain open. Domain ownership, sender identity, signing, delivery and role-specific privacy still require independent evidence.
 
 ### 8. Files and media
 
@@ -244,7 +244,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-40) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-41) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

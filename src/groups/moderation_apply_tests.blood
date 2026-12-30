@@ -1,0 +1,195 @@
+namespace vena_core
+
+priv fn moderation_info(redact: bool) -> str fails { LocalError } {
+    let profile = if redact { send_profile(r#""fullDelete":{"enable":"on"}"#) } else { GROUP_SIMPLE }
+    support_actor("moderator", profile)?
+}
+
+priv fn moderation_answer(info: str, redact: bool) -> str fails { LocalError } {
+    let a = moderation_text_pair(info, false, redact)?
+    let b = moderation_text_pair(info, true, redact)?
+    moderation_response("$a,$b")
+}
+
+priv fn moderation_redaction(old: str, info: str, sent: bool) -> str fails { LocalError } {
+    let tagged = moderation_marked(info, old)?
+    let doc = direct_document(tagged)?
+    let .Some(chat) = doc.root().get("chatInfo") else { fail .InvalidItem }
+    let .Some(record) = doc.root().get("chatItem") else { fail .InvalidItem }
+    let item = std.json.object()
+    let fields = record.fields()
+    while fields.next(record) is .Some(entry) {
+        let key = entry.key_str()
+        if key == "formattedText" || key == "markdownBlocks" { continue }
+        if key == "meta" {
+            let meta = std.json.object()
+            let parts = entry.value.fields()
+            while parts.next(entry.value) is .Some(field) {
+                if field.key_str() != "itemText" { meta.push(field.key_str(), field.value.to_value()) }
+            }
+            meta.push("itemText", .Str("moderated"))
+            item.push(key, meta.finish())
+        } else if key == "content" {
+            let content = std.json.object()
+            content.push("type", .Str(if sent { "sndModerated" } else { "rcvModerated" }))
+            item.push(key, content.finish())
+        } else { item.push(key, entry.value.to_value()) }
+    }
+    item_entry(chat.to_value().encode(), item.finish().encode())
+}
+
+test "moderation applies an ordered subset once and never promotes an omitted message on replay" {
+    for redact in [false, true] {
+        let e = LocalEngine.new()
+        let info = moderation_info(redact)?
+        let chat = group_origin_setup(mut e, info)?
+        let roster = e.saved_roster(chat)?
+        let p = roster.prepare(e, .Moderate, [7, 8])?
+        let partial = moderation_response(moderation_text_pair(info, false, redact)?)
+        let complete = moderation_answer(info, redact)?
+        let initial = e.state.clone()
+        let other = e.item(chat, 8)?
+        assert e.apply_moderation(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert e.apply_moderation(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+        let .Success(empty) = e.apply_moderation(p, moderation_response(""))? else { fail LocalError.InvalidItem }
+        assert empty.report.omitted == [7, 8] && !empty.replay
+        assert (try e.apply_moderation(p, complete.replace("mine", "changed"))) is .Err(_)
+        assert e.state == initial
+        let .Success(result) = e.apply_moderation(p, partial)? else { fail LocalError.InvalidItem }
+        assert !result.replay && result.report.reported == [7] && result.report.omitted == [8]
+        let .Some(mark) = e.saved_moderation(chat, 7)? else { fail LocalError.InvalidItem }
+        assert mark.moderator_id == 3 && mark.deleted_at == 1767225601000000 && mark.item_id == 7
+        assert mark.effect == (if redact { ModerationEffect.Redacted } else { .Marked })
+        assert e.item(chat, 7)?.text == (if redact { "moderated" } else { "theirs" })
+        assert !e.item(chat, 7)?.editable && e.item(chat, 7)?.deleted_at == .Some(mark.deleted_at)
+        assert e.item(chat, 8)? == other && e.saved_moderation(chat, 8)? is .None
+        assert e.mark_read(chat, [7])? == 1
+        let saved = e.state.clone()
+        let .Success(replay) = e.apply_moderation(p, partial)? else { fail LocalError.InvalidItem }
+        assert replay.replay && replay.report == result.report
+        assert (try e.apply_moderation(p, complete)) is .Err(.StaleSession)
+        assert (try e.apply_moderation(p, partial.replace("00:00:01Z", "00:00:02Z"))) is .Err(.StaleSession)
+        assert (try roster.prepare(e, .Moderate, [7])) is .Err(.Unauthorized)
+        let _ = roster.prepare(e, .Moderate, [8])?
+        assert e.state == saved
+        validate_state(e.state)?
+    }
+}
+
+test "moderated edits keep versions private and full redaction discards prior bodies" {
+    for redact in [false, true] {
+        let e = LocalEngine.new()
+        let info = moderation_info(redact)?
+        let chat = group_edit_setup(mut e, info)?
+        let edit = e.prepare_group_edit(chat, 8, "changed", [], GROUP_EDIT_TIME)?
+        let updated = group_edit_entry(info, "changed", true)
+        let _ = e.apply_edit(edit, group_change(updated))?
+        let pending = e.prepare_group_edit(chat, 8, "again", [], GROUP_EDIT_TIME)?
+        let next = if redact { moderation_redaction(updated, info, true)? } else { moderation_marked(info, updated)? }
+        let reply = moderation_response(moderation_pair(updated, next))
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [8])?
+        let _ = e.apply_moderation(action, reply)?
+        let row = e.item(chat, 8)?
+        assert row.deleted_at is .Some(_) && !row.editable
+        assert (try pending.command_at(e, GROUP_EDIT_TIME)) is .Err(_)
+        assert (try e.prepare_group_edit(chat, 8, "again", [], GROUP_EDIT_TIME)) is .Err(_)
+        assert (try e.text_versions(chat, 8)) is .Err(_)
+        let stored = e.state.chats[locate_chat(e, chat)?]
+        assert stored.edits.is_empty() == redact
+        if redact {
+            assert row.text == "moderated" && row.content is .None && row.edit_revision == 0
+            assert !std.json.encode(stored).contains("changed") && !std.json.encode(stored).contains("mine")
+        } else { assert row.text == "changed" && row.edit_revision == 1 }
+        validate_state(e.state)?
+    }
+}
+
+test "an edited group link stays marked on the same version and cannot be forwarded or edited again" {
+    let e = LocalEngine.new()
+    let info = moderation_info(false)?
+    let chat = editable_room_link(mut e, info)?
+    let updated = edited_room_link(info, "Changed")
+    let edit = e.prepare_group_link_edit(chat, 10, "look", changed_preview("Changed"), [], GROUP_EDIT_TIME)?
+    let _ = e.apply_edit(edit, group_change(updated))?
+    let action = e.saved_roster(chat)?.prepare(e, .Moderate, [10])?
+    let reply = moderation_response(moderation_pair(updated, moderation_marked(info, updated)?))
+    let _ = e.apply_moderation(action, reply)?
+    let row = e.item(chat, 10)?
+    assert row.deleted_at is .Some(_) && row.link_preview is .Some(_) && !row.editable
+    assert (try e.prepare_group_link_edit(chat, 10, "look", changed_preview("Other"), [], GROUP_EDIT_TIME)) is .Err(_)
+    e.register(text_chat(chat.session), .None)?
+    assert (try e.group_forward_access(chat, text_chat(chat.session), 1, true, [10], support_batch(updated))) is .Err(_)
+    validate_state(e.state)?
+}
+
+test "group moderation stops or retires an offered file and never overrides a pending local decision" {
+    for redact in [true, false] {
+        let e = LocalEngine.new()
+        let info = moderation_info(redact)?
+        let (chat, r) = missing_group_setup(mut e, info)?
+        let offer = mention_offer(info, .Voice)
+        let event = e.decode_event(r, support_batch(offer))?
+        let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [14])?
+        let next = if redact { moderation_redaction(offer, info, false)? } else { moderation_marked(info, offer)? }
+        let response = moderation_response(moderation_pair(offer, next))
+        let pending = e.clone()
+        let slot = check_receipt(pending, r, chat, 14, .Approve)?
+        let _ = request_receipt(mut pending, slot, "local/incoming.bin", .None)?
+        let before = pending.state.clone()
+        assert (try pending.apply_moderation(action, response)) is .Err(.PendingWork)
+        assert pending.state == before
+        let _ = e.apply_moderation(action, response)?
+        assert (try check_receipt(e, r, chat, 14, .Approve)) is .Err(_)
+        if redact {
+            assert (try e.file_transfer(chat, 14)) is .Err(_)
+            assert e.state.chats[locate_chat(e, chat)?].retired_files == [104]
+        } else { assert e.file_transfer(chat, 14)?.phase == .StoppedByDeletion }
+        assert e.apply_moderation(action, response)? is .Success(ModerationApplication { replay: true, .. })
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "a marked channel post preserves its source and needs the original owner and receiver to replay" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let old = public_source(info)
+    let _ = e.record_public_posts(r, chat, [7], support_batch(old), FILE_LIMIT)?
+    let captured = e.item(chat, 7)?
+    let action = e.local_commands(r)?.prepare_group_action(e, chat, "/_delete member item #42 7")?
+    let frame = moderation_response(moderation_pair(old, moderation_marked(info, old)?))
+    let _ = e.apply_moderation(action, frame)?
+    assert e.item(chat, 7)?.public_post == captured.public_post && e.saved_moderation(chat, 7)? is .Some(_)
+    let marked = e.state.clone()
+    let duplicate = e.record_public_posts(r, chat, [7], support_batch(old), FILE_LIMIT)?
+    assert duplicate.replayed == [7] && duplicate.inserted.is_empty() && duplicate.offers.is_empty()
+    let altered = support_batch(old.replace("theirs", "different"))
+    assert (try e.record_public_posts(r, chat, [7], altered, FILE_LIMIT)) is .Err(.AlreadyExists)
+    assert e.state == marked
+    e.end_receive(r)?
+    assert (try e.apply_moderation(action, frame)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "local removal cannot revive a moderation receipt or append a forged marked row" {
+    let e = LocalEngine.new()
+    let info = moderation_info(false)?
+    let chat = group_origin_setup(mut e, info)?
+    let action = e.saved_roster(chat)?.prepare(e, .Moderate, [7, 8])?
+    let frame = moderation_answer(info, false)?
+    let first = e.item(chat, 7)?
+    let _ = e.apply_moderation(action, frame)?
+    let marked = e.item(chat, 7)?
+    e.delete_item(chat, 7)?
+    assert (try e.append(chat, marked)) is .Err(.InvalidRequest)
+    let _ = e.append(chat, first)?
+    assert e.saved_moderation(chat, 7)? is .None
+    assert (try e.apply_moderation(action, frame)) is .Err(.StaleSession)
+    assert e.saved_moderation(chat, 8)? is .Some(_)
+    e.clear_history(chat)?
+    assert e.state.chats[locate_chat(e, chat)?].moderations.is_empty()
+    validate_state(e.state)?
+}

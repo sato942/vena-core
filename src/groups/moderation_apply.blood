@@ -1,0 +1,110 @@
+namespace vena_core
+
+@derive(Eq)
+pub struct ModerationApplication {
+    pub report: ModerationReport
+    pub replay: bool
+}
+
+// The receipt binds the exact supplied result and the successful
+// subsequence. A different subset cannot extend an earlier application.
+priv fn moderation_receipt(action: GroupAction, envelope: str, ids: Vec<i64>, history: u64) -> str {
+    let scope = "${action.chat.session.generation}/${action.revision}/$history"
+    let request = "${std.json.encode(action.ids)}/"
+    for digest in action.reviewed { request.push(std.enc.hex_32(digest)) }
+    file_digest("$scope/$request/${std.json.encode(ids)}/${file_digest(envelope)}")
+}
+
+priv fn moderation_replay(engine: LocalEngine, stored: StoredChat, action: GroupAction, envelope: str)
+    -> Option<ModerationReport> fails { LocalError } {
+    if stored.moderations.is_empty() { return .None }
+    let wanted: Map<i64, u64> = Map.new()
+    for id in action.ids { wanted.insert(id, MAX_CHAT_ROWS) }
+    for i in 0..stored.moderations.len() {
+        let id = stored.moderations[i].change.item_id
+        if wanted.contains(id) { wanted.insert(id, i) }
+    }
+    let report = ModerationReport { reported: [], omitted: [], effect: .None, deleted_at: .None }
+    let prior: Option<str> = .None
+    for id in action.ids {
+        let index = wanted.get(id) catch { _ => fail .InvalidItem }
+        if index == MAX_CHAT_ROWS {
+            report.omitted.push(id)
+            continue
+        }
+        let entry = stored.moderations[index]
+        if prior is .Some(token) && token != entry.receipt { fail .StaleSession }
+        prior = .Some(entry.receipt.clone())
+        report.reported.push(id)
+        report.effect = .Some(entry.change.effect)
+        report.deleted_at = .Some(entry.change.deleted_at)
+    }
+    let .Some(receipt) = prior else { return .None }
+    let _ = group_action_authority(engine, engine.saved_roster(action.chat)?, action)?
+    if receipt != moderation_receipt(action, envelope, report.reported, history_change(engine, action.chat)) {
+        fail .StaleSession
+    }
+    .Some(move report)
+}
+
+priv fn commit_moderation(mut stored: StoredChat, action: GroupAction, identity: UserIdentity, report: ModerationReport,
+    receipt: str) fails { LocalError } {
+    let .Some(at) = report.deleted_at else { fail .InvalidItem }
+    let .Some(effect) = report.effect else { fail .InvalidItem }
+    if !stored.queue.is_empty() { fail .PendingWork }
+    let selected: Map<i64, bool> = Map.new()
+    for id in report.reported { selected.insert(id, true) }
+    if effect == .Redacted {
+        release_file_rows(mut stored, false, selected, true)?
+        forget_edits(mut stored, selected)
+    } else {
+        for i in 0..stored.files.len() {
+            let job = stored.files[i]
+            if !selected.contains(job.item_id) { continue }
+            if job.cancel_pending || job.phase == .Requested { fail .PendingWork }
+            stored.files[i] = marked_job(job)
+        }
+    }
+    for i in 0..stored.rows.len() {
+        let current = stored.rows[i]
+        if !selected.contains(current.item_id) { continue }
+        let row = if effect == .Redacted { redacted_group_item(current, at) } else { marked_copy(stored.target, current, at) }
+        validate_local_item(stored.target, row)?
+        let change = GroupModeration { item_id: row.item_id, moderator_id: action.actor.member_id, effect, deleted_at: at }
+        let binding = moderation_binding(stored, identity, row, change, receipt)?
+        stored.moderations.push(StoredModeration { change, receipt: receipt.clone(), binding })
+        stored.rows[i] = move row
+    }
+    validate_moderations(stored, .Some(identity), LOCAL_SCHEMA)?
+}
+
+/// Apply only reported changes. Marking preserves content, redaction
+/// discards the body and versions. Neither path touches host files.
+pub fn LocalEngine.apply_moderation(mut engine: LocalEngine, action: GroupAction, envelope: str)
+    -> ConnectionResult<ModerationApplication> fails { LocalError } {
+    if !(action.operation is .Moderate) { fail .InvalidRequest }
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    let index = locate_chat(engine, action.chat)?
+    if moderation_replay(engine, engine.state.chats[index], action, envelope)? is .Some(report) {
+        return .Success(ModerationApplication { report, replay: true })
+    }
+    let report = match engine.decode_moderation(action, envelope)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(value) => value.clone()
+    }
+    if !report.reported.is_empty() {
+        let next = next_epoch(history_change(engine, action.chat))?
+        let receipt = moderation_receipt(action, envelope, report.reported, next)
+        let candidate = engine.state.chats[index].clone()
+        commit_moderation(mut candidate, action, group_writer(engine, action.chat.session)?, report, receipt)?
+        engine.state.chats[index] = move candidate
+        record_history_change(mut engine, action.chat, next)
+    }
+    .Success(ModerationApplication { report, replay: false })
+}
+
+pub fn LocalStore.apply_moderation(mut store: LocalStore, action: GroupAction, envelope: str)
+    -> ConnectionResult<ModerationApplication> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_moderation(action, envelope) }?
+}

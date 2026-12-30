@@ -1,0 +1,99 @@
+namespace vena_core
+
+/// Local evidence of an accepted moderation result. The member is the
+/// moderator at the time of the operation, even after a later role change.
+@derive(Copy, Eq, std.Json)
+pub struct GroupModeration {
+    pub item_id: i64
+    pub moderator_id: i64
+    pub effect: ModerationEffect
+    pub deleted_at: i64
+}
+
+@derive(Eq, std.Json)
+priv struct StoredModeration {
+    change: GroupModeration
+    receipt: str
+    binding: str
+}
+
+pub fn LocalEngine.saved_moderation(engine: LocalEngine, chat: LocalChat, id: i64)
+    -> Option<GroupModeration> fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let _ = find_row(stored, id)?
+    for entry in stored.moderations {
+        if entry.change.item_id == id { return .Some(entry.change) }
+    }
+    .None
+}
+
+priv fn redacted_group_item(row: LocalItem, deleted_at: i64) -> LocalItem {
+    LocalItem {
+        item_id: row.item_id, created_at: row.created_at, item_ts: row.item_ts
+        direction: row.direction, text: "moderated", shared_msg_id: row.shared_msg_id.clone()
+        viewed: row.viewed, unread: row.unread, deleted_at: .Some(deleted_at)
+    }
+}
+
+// Bind the new state without retaining a second copy of the original
+// message. A read marker can move independently after moderation.
+priv fn moderation_binding(chat: StoredChat, identity: UserIdentity, row: LocalItem,
+    change: GroupModeration, receipt: str) -> str fails { LocalError } {
+    let .Group(id) = chat.target else { fail .Unauthorized }
+    let .Some(data) = chat.metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.member_id != change.moderator_id || row.item_id != change.item_id ||
+        chat.user_id != identity.user_id || row.deleted_at != .Some(change.deleted_at) ||
+        row.shared_msg_id is .None || row.editable || !valid_digest(receipt) { fail .InvalidItem }
+    if change.effect == .Redacted {
+        if row != redacted_group_item(row, change.deleted_at) { fail .InvalidItem }
+    } else if row.content is .None { fail .InvalidItem }
+    let item = row.clone()
+    item.unread = false
+    item.viewed = false
+    let group = "$id/${data.created_at}/${actor.profile_id}/${actor.member_fingerprint}"
+    let anchor = "vena/moderation/1/${std.json.encode(identity)}/$group/$receipt"
+    file_digest("$anchor/${std.json.encode(change)}/${std.json.encode(item)}")
+}
+
+priv fn check_moderation_layout(chat: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 41 {
+        if chat.get("moderations") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(entries) = chat.get("moderations") else { fail .InvalidStore }
+    if !entries.is_array() || entries.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+    let items = entries.elems()
+    while items.next(entries) is .Some(raw) {
+        let decoded = std.json.decode<StoredModeration>(raw.to_value().encode()) catch { _ => fail .InvalidStore }
+        let expected = direct_document(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+        if !equal_custom_node(expected.root(), raw) { fail .InvalidStore }
+    }
+}
+
+priv fn validate_moderations(chat: StoredChat, identity: Option<UserIdentity>, schema: u64) fails { LocalError } {
+    if !(chat.target is .Group(_)) {
+        if !chat.moderations.is_empty() { fail .InvalidStore }
+        return
+    }
+    if chat.moderations.len() > chat.rows.len() || (schema < 41 && !chat.moderations.is_empty()) {
+        fail .InvalidStore
+    }
+    let entries: Map<i64, u64> = Map.new()
+    for i in 0..chat.moderations.len() {
+        let id = chat.moderations[i].change.item_id
+        if entries.contains(id) { fail .InvalidStore }
+        entries.insert(id, i)
+    }
+    let count: u64 = 0
+    for row in chat.rows {
+        if row.deleted_at is .None { continue }
+        let .Some(user) = identity else { fail .InvalidStore }
+        let .Some(index) = entries.lookup(row.item_id) else { fail .InvalidStore }
+        let saved = chat.moderations[index]
+        if saved.binding != moderation_binding(chat, user, row, saved.change, saved.receipt)? { fail .InvalidStore }
+        count += 1
+    }
+    if count != entries.len() { fail .InvalidStore }
+}

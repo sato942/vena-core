@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-Use [`decode_complete`](docs/independent.md#complete-history-pages) when a history page should contain every required SDK field. The existing `decode` method still accepts partial records.
+[Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish a direct draft while preserving the original quote. [Complete history reads](docs/independent.md#complete-history-pages) check the required SDK fields for all five supported scopes.
 
-**Next up** · [Support live edits to direct chat cards](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Send and receive initial live chat cards](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

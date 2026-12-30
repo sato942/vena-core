@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Complete history pages](docs/independent.md#complete-history-pages) now have separate required-field checks for all 25 combinations. The next task is [live chat card edits](#next-change).
+**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Live card edits](docs/independent.md#live-direct-card-edits) now preserve the quote, timer and prior bodies on an existing draft. The next task is [initial live cards](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,245 | 1,245 |
-| Isolated SDK without relay code or sender/recipient state | 1,207 | 1,207 |
+| Offline SDK including relay files | 1,250 | 1,250 |
+| Isolated SDK without relay code or sender/recipient state | 1,212 | 1,212 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Support live edits to direct chat cards.** Extend [direct card edits](docs/independent.md#direct-chat-card-edits) to an existing live text or link. Preserve the [live phase](docs/independent.md#live-direct-text) and the original quote.
+**Send and receive initial live chat cards.** Extend [prepared sends](docs/independent.md#sending-a-prepared-share) and [direct receipt](docs/independent.md#received-direct-chat-links) to the first version of a live message.
 
-1. Accept a destination-bound share as a continuation or final edit. Recheck the receiver, clock, share and contact before applying the result.
-2. Require explicit review of incoming cards. Compare the entire card when the display stays the same. Check stale, repeated and reordered observations.
-3. Verify versions, timers, finalization, interrupted writes and reopen on disposable stores. Keep missing originals and initial live sends separate.
+1. Prepare a single live address or public group share. Recheck the exact raw command, receiver, source, destination and inherited timer.
+2. Accept a supplied live card with its full profile and owner evidence. Check item details, replay, later changes and finalization.
+3. Verify the suspended send timer, read deadline and restart after interrupted writes. Keep recovery of missing live originals separate.
 
 ### Later local work
 
@@ -139,7 +139,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Missing direct originals](docs/independent.md#direct-edits-without-a-local-original) have a separate recovery path for text, links and [attachment captions](docs/independent.md#recovering-direct-captions). [Missing ordinary group text, links and captions](docs/independent.md#group-edits-without-a-local-original) also require independent history evidence.
 
-[Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate.
+[Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate. [Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish an existing text or link. A card-only change creates a version even when the displayed text stays the same.
 
 [Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display. [Missing originals](docs/independent.md#recovering-direct-card-edits) start with a stamped observation at revision one. Recovery accepts a paired update or an explicitly reviewed reaction.
 

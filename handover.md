@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Complete history reads now check all five supported scopes.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [live chat card edits](#next-independent-task). Stage 4 live integration remains on hold.
+**Existing direct drafts can now continue or finish with a chat card.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [initial live cards](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 367 sibling test files. Complete page checks follow group validation in `6d8e68b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 369 sibling test files. Live card edits follow complete history checks in `6262357`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,245 | 1,245 |
-| Isolated SDK without relay code and sender or recipient state | 1,207 | 1,207 |
+| Full offline SDK including relay files | 1,250 | 1,250 |
+| Isolated SDK without relay code and sender or recipient state | 1,212 | 1,212 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Live card edits](docs/independent.md#live-direct-card-edits) require an explicitly reviewed share or received card. `apply_edit_at` rechecks the clock for an outgoing share on a live item. [Reopen tests](src/messages/links/live_card_edit_store_tests.blood) preserve the quote and version when a suspended timer starts.
 - [Complete page tests](src/engine/history_complete_tests.blood) check the required SDK fields in every target and pagination pair, including the actor, scope member, sender, quoted author and moderator. Partial observations still use `decode`.
 - [Group tests](src/engine/history_group_tests.blood) cover ordinary, public and business records, support peers and a replaced local actor in items and reactions. The existing edit test now checks rejection at decode. The preview replay case changes only the description.
 - [Contact tests](src/engine/history_contact_tests.blood) cover preferences, invitations, request references, connections and a substituted profile ID on a direct reaction.
@@ -59,13 +60,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Support live edits to direct chat cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Send and receive initial live chat cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use [direct card edits](src/messages/links/direct_card_edit.blood), [live phase checks](src/messages/direct/live_text.blood) and the [pinned handlers](docs/independent.md#direct-chat-card-edits).
+Start with [prepared share sends](src/messages/links/share_send.blood), [received cards](src/messages/links/received_chat_link.blood) and [live phase checks](src/messages/direct/live_text.blood).
 
-1. Bind the destination, receiver and share to the current live item.
-2. Recheck the entire card on sent and received changes, including an unchanged final display.
-3. Exercise version order, expiry, replay, interrupted saves and restart.
+1. Prepare a single live address or public group share. Recheck the exact raw command, receiver, source, destination and inherited timer.
+2. Accept a supplied live card with its full profile and owner evidence. Check item details, replay, later changes and finalization.
+3. Verify the suspended send timer, read deadline and restart after interrupted writes. Keep recovery of missing live originals separate.
 
 ## Keep Stage 4 separate
 

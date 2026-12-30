@@ -1316,6 +1316,14 @@ The [read-only helper](../src/client/send_result_tests.blood) preserves the supp
 4. Middleware enters in registration order. A skip or failure suppresses the invocation. Entered layers leave in reverse order. A failed predicate ends the batch. The report counts failures, candidate claims, invocations and suppressions, and lists expired waits.
 5. Call [`finish_report`](../src/client/client_shutdown.blood) or `store.finish_dispatch(mut client)` to release the lease. The report returns outstanding waits, outstanding service IDs and any recorded connection IDs, member-contact phases, unread counts and shared backlog totals. `finish` returns only waits. Releasing during a pending stop or uncertain commit permits recovery. No unsent work is retried automatically.
 
+### Complete event records
+
+Use `engine.start_dispatch(session, true)` or `engine.begin_receive(session, true)` when the source supplies [full SDK records](sdk-7.1.3/events.md). The setting belongs to this receive session. Omitting the second argument on a new receiver permits the reduced observations in the examples. A [direct dispatch](../src/client/client_dispatch.blood) checks the original envelope again if a separate engine copy decoded it.
+
+The [event reader](../src/client/event_complete.blood) requires the active user and checks each supplied contact, group, membership, chat and message. The same checks apply to both sides of a deletion, reaction actors, quoted authors, private support members and contact request previews. Service requests require the complete user. A sent notice still carries no user. Transfer events with an attached item must supply the full item. Transfer metadata has its own [journal checks](#incoming-files).
+
+The [receive tests](../src/client/event_complete_tests.blood) show that one incomplete entry rejects the whole batch before a wait expires or a subscriber receives a copy. A stream can continue with the next input. In a disposable store, a partial member left the roster and snapshot unchanged. The complete event marked that roster for refresh. These checks establish the shape and local scope of supplied records. They cannot authenticate the source.
+
 ### Polling a supplied source
 
 Start a dispatcher as above. Run [`client.serve(mut engine, stop, poll, notice, visit)`](../src/client/client_stream.blood) in a caller-owned Blood task. The source callback receives the current lease, a maximum wait of 500,000 microseconds and a cancellation token. It returns a `ReceivePoll`. Preserve the original lease and monotonic input time. The application supplies the source, cancellation and scheduling. No connection is opened.

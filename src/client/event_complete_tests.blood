@@ -1,0 +1,215 @@
+namespace vena_core
+
+priv fn complete_event_message() -> str {
+    item_entry(full_page_contact(), full_page_item(r#"{"type":"directRcv"}"#, false))
+}
+
+priv fn full_event_batch(entries: str) -> str {
+    connection_answer("newChatItems", "\"chatItems\":[$entries]")
+}
+
+test "complete event receivers check every message before callbacks, subscriber copies and wait expiry" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let reduced = e.clone()
+    let old = reduced.begin_receive(s)?
+    let client = e.start_dispatch(s, true)?
+    let r = client.receiver()
+    let slot = client.wait_for(e, .Connection, 5)?
+    client.accepted(e, slot, 1)?
+    let reader = client.subscribe(e, .None, 2)?
+    client.register(Handler { id: 1, route: .Event("newChatItems") })?
+    let entry = complete_event_message()
+    let group = item_entry(ordinary_info(full_page_group()?), full_page_item(member_direction(full_page_peer()), false))
+    let frame = full_event_batch("$entry,$group")
+    let thin = full_event_batch("$entry,${received_entry("reduced")}")
+    let projection = reduced.decode_event(old, thin)?
+    assert (try client.dispatch(e, projection, 9, normal_visit)) is .Err(.InvalidItem)
+    let before = e.state.clone()
+    let calls: u64 = 0
+    for bad in [thin, frame.replace(complete_connection_user(), profile_user(SIMPLE_PROFILE)),
+        frame.replace(r#""itemEdited":false,"#, ""), frame.replace(r#""contactUsed":true,"#, ""),
+        frame.replace(r#""indexInGroup":2,"#, ""), frame.replace(r#""memberContactProfileId":37"#, r#""memberContactProfileId":33"#),
+        frame.replace(r#""pqSupport":true,"#, ""), frame.replace("\"chatInfo\":", "\"unknown\":1,\"chatInfo\":")] {
+        assert bad != frame && (try e.decode_event(r, bad)) is .Err(_)
+        let delivered = try client.receive(mut e, delivery_input(r, bad, 9)) { _, _ =>
+            calls += 1
+            .Continue
+        }
+        assert delivered is .Err(_)
+    }
+    assert calls == 0 && e.state == before && client.next_delivery(e, reader)? is .None
+    let event = e.decode_event(r, frame)?
+    let report = client.dispatch(e, event, 7) { _, _ =>
+        calls += 1
+        .Continue
+    }?
+    assert calls == 1 && report.expired == [EndedWait { ticket: slot, accepted: true }]
+    let .Some(stored) = client.next_delivery(e, reader)? else { fail LocalError.InvalidItem }
+    assert stored.targets() == [ChatRef.Direct(42), .Group(42)] && stored.items().len() == 2
+    let _ = client.finish(mut e)?
+    let current = e.begin_receive(s)?
+    assert (try e.decode_event(r, frame)) is .Err(.StaleSession)
+    assert e.decode_event(current, item_batch(received_entry("new lease")))?.items().len() == 1
+}
+
+test "complete item events preserve private support roles and check both sides of deletions and reactions" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let peer = full_page_peer()
+    let info = support_info(full_page_group()?, .Some(peer.clone()))
+    let row = full_page_item(member_direction(peer), false)
+    let entry = item_entry(info, row)
+    let thin = entry.replace(r#""indexInGroup":2,"#, "")
+    for tag in ["chatItemUpdated", "chatItemsStatusesUpdated", "chatItemsDeleted"] {
+        let fields = if tag == "chatItemUpdated" { "\"chatItem\":$entry" }
+            else if tag == "chatItemsStatusesUpdated" { "\"chatItems\":[$entry]" }
+            else { "\"byUser\":false,\"timed\":false,\"chatItemDeletions\":[{\"deletedChatItem\":$entry,\"toChatItem\":$entry}]" }
+        let frame = connection_answer(tag, fields)
+        assert e.decode_event(r, frame)?.targets() == [ChatRef.MemberSupport { group_id: 42, member_id: 17 }]
+        assert (try e.decode_event(r, frame.replace(entry, thin))) is .Err(.Malformed)
+        if tag == "chatItemsDeleted" {
+            let bad = frame.replace("\"toChatItem\":$entry", "\"toChatItem\":$thin")
+            assert bad != frame && (try e.decode_event(r, bad)) is .Err(.Malformed)
+        }
+    }
+    let sender = member_direction(peer)
+    let body = r#""reaction":{"type":"emoji","emoji":"👍"},"sentAt":"2026-01-01T00:00:00Z""#
+    let details = "{\"chatDir\":$sender,\"chatItem\":$row,$body}"
+    let reaction = connection_answer("chatItemReaction", "\"added\":true,\"reaction\":{\"chatInfo\":$info,\"chatReaction\":$details}")
+    assert e.decode_event(r, reaction)?.targets() == [private_thread(s).target]
+    let no_actor = details.replace("\"chatDir\":$sender,\"chatItem\"", "\"chatDir\":${member_direction(roster_row(17))},\"chatItem\"")
+    assert (try e.decode_event(r, reaction.replace(details, no_actor))) is .Err(.Malformed)
+    assert (try e.decode_event(r, reaction.replace(r#""deletable":true,"#, ""))) is .Err(.Malformed)
+    assert (try e.decode_event(r, reaction.replace("sentAt\":", "other\":1,\"sentAt\":"))) is .Err(.Malformed)
+}
+
+test "complete contact events check replacement profiles and reject incomplete request previews before tracking" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let client = e.start_dispatch(s, true)?
+    let r = client.receiver()
+    let contact = read_contact_example()?
+    let event = connection_answer("contactUpdated", "\"fromContact\":$contact,\"toContact\":$contact")
+    assert e.decode_event(r, event)?.targets() == [ChatRef.Direct(42)]
+    for changed in [contact_entry(42), contact.replace("profileId\":5", "profileId\":6")] {
+        let bad = event.replace("\"toContact\":$contact", "\"toContact\":$changed")
+        assert (try e.decode_event(r, bad)) is .Err(_)
+    }
+    let request = detailed_preview(request_item_example())?
+    for bad in [request.replace(r#""pqSupport":true,"#, ""), request.replace(r#""userMention":false,"#, ""),
+        request.replace(r#""localAlias":"","#, "")] {
+        assert bad != request
+        assert (try e.review_contact_request(r, bad)) is .Err(_)
+        assert (try deliver_sample(mut client, mut e, delivery_input(r, bad, 2))) is .Err(_)
+        assert e.contact_requests.is_empty()
+    }
+    let done = deliver_sample(mut client, mut e, delivery_input(r, request, 1))?
+    assert done.event.effect() is .ContactRequest(_) && e.contact_requests.len() == 1
+}
+
+test "complete group events check before and after actors, member records, links and relay reports" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let group = full_page_group()?
+    let peer = full_page_peer()
+    let changed = connection_answer("groupUpdated", "\"fromGroup\":$group,\"toGroup\":$group,\"member_\":$peer")
+    let members = connection_answer("groupMemberUpdated", "\"groupInfo\":$group,\"fromMember\":$peer,\"toMember\":$peer")
+    let link = owner_link()
+    let relay = new_relay(11, 99, 17, "active")
+    let links = connection_answer("groupLinkDataUpdated", "\"groupInfo\":$group,\"groupLink\":$link,\"relaysChanged\":true,\"groupRelays\":[$relay]")
+    let update = connection_answer("groupRelayUpdated", "\"groupInfo\":$group,\"member\":$peer,\"groupRelay\":$relay")
+    for frame in [changed.clone(), members.clone(), links.clone(), update.clone()] {
+        assert e.decode_event(r, frame)?.targets() == [ChatRef.Group(42)]
+        assert (try e.decode_event(r, frame.replace(r#""localAlias":"","#, ""))) is .Err(_)
+    }
+    let thin = r#"{"groupRelayId":99,"groupMemberId":17,"relayStatus":"active"}"#
+    let short_link = r#"{"userContactLinkId":8,"groupLinkId":"test","acceptMemberRole":"observer"}"#
+    for bad in [links.replace(link, short_link), links.replace(relay, thin), update.replace(relay, thin),
+        changed.replace("\"toGroup\":$group", "\"toGroup\":{\"groupId\":42}"),
+        members.replace("\"fromMember\":$peer", "\"fromMember\":${roster_row(17)}")] {
+        assert (try e.decode_event(r, bad)) is .Err(_)
+    }
+}
+
+test "complete services require an entire request user while sent notices stay userless" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions { services: true })?
+    let client = e.start_dispatch(s, true)?
+    let r = client.receiver()
+    assert (try client.service_request(e, SERVICE_REQUEST)) is .Err(.InvalidItem)
+    assert (try deliver_sample(mut client, mut e, delivery_input(r, SERVICE_REQUEST, 1))) is .Err(.InvalidItem)
+    assert client.services.is_empty()
+    let input = delivery_input(r, complete_link_user(SERVICE_REQUEST), 1)
+    let .Service(req) = deliver_sample(mut client, mut e, input)?.event.effect() else { fail LocalError.InvalidItem }
+    client.service_accepted(e, req, SERVICE_ACCEPTED)?
+    let notice = deliver_sample(mut client, mut e, delivery_input(r, SERVICE_SENT, 2))?
+    assert notice.event.effect() is .ServiceSent("r1") && !notice.event.has_user()
+}
+
+test "complete event streams reject a projected status before invoking handlers and can continue" {
+    provide { std.tasks.PoolTasks } {
+        let engine = LocalEngine.new()
+        let s = client_fixture(mut engine)?
+        let client = engine.start_dispatch(s, true)?
+        let tag = "chatItemsStatusesUpdated"
+        client.register(Handler { id: 1, route: .Event(tag.clone()) })?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let frame = connection_answer(tag, "\"chatItems\":[${complete_event_message()}]")
+        let thin = frame.replace(r#""itemEdited":false,"#, "")
+        let calls: u64 = 0
+        let bad = try client.serve(mut engine, stop.token(), { r, _, _ =>
+            .Input(delivery_input(r, thin, 3))
+        }, no_notice) { _, _ =>
+            calls += 1
+            .Continue
+        }
+        assert bad is .Err(.InvalidItem) && calls == 0
+        let polls: u64 = 0
+        let done = client.serve(mut engine, stop.token(), { r, _, _ =>
+            polls += 1
+            if polls == 1 { ReceivePoll.Input(delivery_input(r, frame, 4)) } else { ReceivePoll.End }
+        }, no_notice) { _, _ =>
+            calls += 1
+            .Continue
+        }?
+        assert done is .End && calls == 1 && polls == 2
+        let _ = client.finish_report(mut engine)?
+    }
+}
+
+test "complete stored event receivers reject a partial membership before roster invalidation and publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-full-event-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 818, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let client = store.transaction { mut e => try e.start_dispatch(s, true) }?
+            let receiver = client.receiver()
+            let reader = client.subscribe(store.engine, .None, 1)?
+            let peer = full_page_peer()
+            let frame = connection_answer("joinedGroupMember", "\"groupInfo\":${full_page_group()?},\"member\":$peer")
+            let before = store.engine.state.clone()
+            let saved = std.sys.Fs.read(path)?
+            let bad = delivery_input(receiver, frame.replace(peer, roster_row(17)), 1)
+            assert (try store.receive_event(mut client, bad, normal_visit)) is .Err(.InvalidItem)
+            assert store.engine.state == before && saved == std.sys.Fs.read(path)?
+            assert client.next_delivery(store.engine, reader)? is .None
+            let ok = store.receive_event(mut client, delivery_input(receiver, frame, 2), normal_visit)?
+            assert ok.event.effect() is .RosterRefresh(_) && store.engine.state != before
+            assert saved != std.sys.Fs.read(path)? && client.next_delivery(store.engine, reader)? is .Some(_)
+            let _ = store.finish_dispatch(mut client)?
+        }
+        close_clean(move store)?
+    }
+}

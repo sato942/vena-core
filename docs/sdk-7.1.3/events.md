@@ -6,7 +6,7 @@ Each link identifies a distinct [declared event](https://github.com/simplex-chat
 
 ## Which events Vena can consume
 
-[`ClientDispatch.receive` and `LocalStore.receive_event`](../../src/client/client_receive.blood) accept supplied events for the 54 SDK tags and three selected native tags. See the [client guide](../independent.md#receive-a-supplied-event) for ordering, pause, shutdown and replay. Vena checks fields used for routing and selected projections. A handler can receive an observation without applying a state change. The caller owns the event source.
+[`ClientDispatch.receive` and `LocalStore.receive_event`](../../src/client/client_receive.blood) accept supplied events for the 54 SDK tags and three selected native tags. See the [client guide](../independent.md#receive-a-supplied-event) for ordering, pause, shutdown and replay. The default receiver checks routing fields and selected projections. [Complete event checks](../independent.md#complete-event-records) also require the SDK user, chat and item records for these routes. A handler can receive an observation without applying a state change. The caller owns the event source.
 
 | Route | Tags | Correlation |
 | --- | --- | --- |

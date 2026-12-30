@@ -1,0 +1,153 @@
+namespace vena_core
+
+test "timed group text default matches mixed commands and binds literal and selected mentions" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let plain = DirectText { text: "Hi @New!" }
+    let p = e.prepare_timed_group_text(group, [plain.clone(), addressed_text(18)])?
+    let line = p.command(e)?
+    assert line.starts_with("/_send #42 json [") && !line.contains(" ttl=")
+    let parsed = raw.prepare_timed_group_text(e, group, line)?
+    let a = file_access(group)
+    let mixed = e.prepare_messages(a, [.Text(plain), .Text(addressed_text(18))], FILE_LIMIT, .None)?
+    assert mixed.command(e, a)? == line
+    assert (try raw.prepare_group_text(e, group, line)) is .Err(.Unsupported)
+    let left = ordinary_reply(info, linked_media(text_entry(7, "Hi @New!"), 7))
+    let right = addressed_entry(info, 8, 18)
+    let reply = timed_entry(support_batch("$left,$right"))
+    let before = e.state.clone()
+    for bad in [support_batch("$left,$right"), timed_entry(support_batch("$right,$left")),
+        timed_entry(support_batch("$left,$right".replace(right, addressed_entry(info, 8, 19)))),
+        reply.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":29"),
+        reply.replace(timed_entry(right), timed_entry(right).replace("00:00:30Z", "00:00:31Z"))] {
+        assert bad != reply && (try e.apply_text(parsed, bad)) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_text(parsed, reply)? == .Accepted([7, 8])
+    assert e.apply_text(p, reply)? == .Replay([7, 8])
+    assert e.apply_messages(a, mixed, reply)? is .Replay(_)
+    assert e.item(group, 7)?.forward_mentions != e.item(group, 8)?.forward_mentions
+    e.end_receive(r)?
+    assert (try parsed.command(e)) is .Err(.InvalidReceiver)
+}
+
+test "timed group text requires an effective lifetime and canonical raw override" {
+    let e = LocalEngine.new()
+    let info = owned_group(send_profile(r#""timedMessages":{"enable":"on"}"#), "Room", true)?
+    let group = peer_setup(mut e, info, "")?
+    let messages: Vec<DirectText> = [DirectText { text: "soon" }]
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    assert (try e.prepare_timed_group_text(group, messages)) is .Err(.Unsupported)
+    for n in [-1i64, 0, std.i64.MAX] {
+        assert (try e.prepare_timed_group_text(group, messages, .Some(n))) is .Err(.InvalidRequest)
+    }
+    let p = e.prepare_timed_group_text(group, messages, .Some(10))?
+    let line = p.command(e)?
+    assert line.starts_with("/_send #42 ttl=10 json [")
+    for bad in [line.replace("ttl=10 ", ""), line.replace("ttl=10", "ttl=010"), line.replace("ttl=10", "ttl=0"),
+        line.replace("ttl=10", "ttl=10 ttl=30"), line.replace("#42", "#42(_support)"), line.replace("#42", "@42"),
+        line.replace("ttl=10", "live=on ttl=10"), "$line "] {
+        assert (try raw.prepare_timed_group_text(e, group, bad)) is .Err(_)
+    }
+    let q = raw.prepare_timed_group_text(e, group, line)?
+    let base = timed_group_batch(info, item_batch(text_entry(11, "soon")))
+    let result = base.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":10")
+    assert (try e.apply_text(q, base)) is .Err(.InvalidItem)
+    assert e.apply_text(q, result)? == .Accepted([11])
+    assert e.item(group, 11)?.timer == .Some(DirectTimer { ttl_seconds: 10, delete_at: .Some(GROUP_DUE) })
+    let _ = refresh_support(mut e, group.session, owned_group(GROUP_SIMPLE, "Room", true)?, "")?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_timed_group_text(group, messages, .Some(10))) is .Err(.Unsupported)
+    assert e.next_group_expiry(group)? == .Some(GROUP_DUE)
+    e.end_receive(r)?
+}
+
+test "timed group text does not grant send permissions or accept private routes and quotes" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""timedMessages":{"enable":"on","ttl":30},"simplexLinks":{"enable":"off"}"#)
+    let info = support_actor("author", profile)?
+    let group = peer_setup(mut e, info, "")?
+    let messages: Vec<DirectText> = [DirectText { text: "soon" }]
+    for other in [own_thread(group.session), private_thread(group.session), text_chat(group.session)] {
+        assert (try e.prepare_timed_group_text(other, messages)) is .Err(.Unauthorized)
+    }
+    let quote = DirectText { text: "reply", quoted_item_id: .Some(7) }
+    assert (try e.prepare_timed_group_text(group, [quote])) is .Err(.Unsupported)
+    assert (try e.prepare_timed_group_text(group, [DirectText { text: "simplex:/" }])) is .Err(.Unauthorized)
+    let p = e.prepare_timed_group_text(group, messages)?
+    let _ = refresh_support(mut e, group.session, support_actor("observer", profile)?, "")?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_timed_group_text(group, messages)) is .Err(.Unauthorized)
+}
+
+test "timed group text pairs partial outcomes without losing deadline consistency or retired IDs" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let group = peer_setup(mut e, info, "")?
+    let r = e.begin_receive(group.session)?
+    let p = e.prepare_timed_group_text(group, [DirectText { text: "one" }, DirectText { text: "two" }, DirectText { text: "three" }])?
+    let first = timed_entry(ordinary_reply(info, text_entry(8, "one")))
+    let last = timed_entry(ordinary_reply(info, text_entry(10, "three")))
+    let short = support_batch("$first,$last")
+    let bad = short.replace(last, last.replace("00:00:30Z", "00:00:31Z"))
+    let before = e.state.clone()
+    assert e.apply_text(p, short)? == .Incomplete { requested: 3, returned: 2 }
+    assert (try e.reconcile_text(r, p, bad, STORE_EVENT)) is .Err(.InvalidItem)
+    assert e.state == before
+    assert e.reconcile_text(r, p, short, STORE_EVENT)? == .Applied { item_ids: [8, 10], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_text(r, p, short, STORE_EVENT)? is .Replay { .. }
+    assert e.expire_group(group, GROUP_DUE)? == [8, 10]
+    assert (try e.reconcile_text(r, p, short, STORE_EVENT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}
+
+test "timed group text keeps its first deadline through a mention edit restart and expiry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-text-time-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let peers = mention_roster("New")
+        let original = support_batch(timed_entry(group_edit_entry(info, "mine", false)))
+        let first = LocalStore.open(dir, 788, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try peer_setup(mut e, info, peers) }?
+            let p = first.engine.prepare_timed_group_text(group, [DirectText { text: "mine" }])?
+            assert first.apply_text(p, original)? == .Accepted([8])
+            let edit = first.engine.prepare_group_edit(group, 8, "Hi @New!", [pick_mention("New", 18)], GROUP_EDIT_TIME)?
+            let reply = group_change(timed_entry(editable_group_entry(addressed_entry(info, 8, 18), true)))
+            assert (try first.apply_edit(edit, reply.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+            assert first.apply_edit(edit, reply)? is .Updated(_)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 788, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            assert next.engine.next_group_expiry(group)? == .Some(GROUP_DUE)
+            let _ = next.transaction { mut e => try refresh_support(mut e, s, info, peers) }?
+            let versions = next.engine.text_versions(group, 8)?
+            assert versions.len() == 2 && versions[0].text == "Hi @New!" && versions[1].text == "mine"
+            assert (try next.engine.prepare_group_edit(group, 8, "late", [], GROUP_DUE)) is .Err(.Unauthorized)
+            assert next.expire_group(group, GROUP_DUE - 1)?.is_empty()
+            assert next.expire_group(group, GROUP_DUE)? == [8]
+        }
+        close_clean(move next)?
+        let final_store = LocalStore.open(dir, 788, key, .Existing)?
+        defer LocalStore.release(move final_store)
+        let session = final_store.transaction { mut e => try startup(mut e) }?
+        let group = roster_room(session)
+        let _ = final_store.transaction { mut e => try refresh_support(mut e, session, info, peers) }?
+        assert final_store.engine.next_group_expiry(group)? is .None
+        let p = final_store.engine.prepare_timed_group_text(group, [DirectText { text: "mine" }])?
+        assert (try final_store.apply_text(p, original)) is .Err(.AlreadyExists)
+    }
+}

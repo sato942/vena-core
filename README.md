@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Complete transfer events](docs/independent.md#complete-transfer-events) check file descriptions, progress and errors before changing a saved job. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Message filters](docs/independent.md#message-pattern-search) handle mixed end assertions and Unicode command separators. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
 
-**Next up** · [Compare message filter assertions and Unicode matching with the pinned client](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Validate embedded records in error events before dispatch](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -1,0 +1,139 @@
+namespace vena_core
+
+priv fn compare_message_search(pattern: str, text: str, expected: bool) fails { LocalError } {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let event = e.decode_event(client.receiver(), item_batch(received_entry(text))) catch { _ => fail .InvalidItem }
+    let filter = search_filter(pattern)
+    let item = event.item(0)?
+    assert filter.matches(item) == expected
+    client.register(Handler { id: 1, route: .Message, filter })?
+    client.register(Handler { id: 2, route: .Message })?
+    let ids: Vec<u64> = []
+    let result = client.dispatch(e, event, 1) { _, call =>
+        if call is .Invoke { id, .. } { ids.push(id) }
+        .Continue
+    }?
+    assert result.invoked == 1 && result.failures == 0
+    assert ids == [if expected { 1 } else { 2 }] && item.message_text == .Some(text.clone())
+    let _ = client.finish(mut e)?
+}
+
+test "strict and final-line alternatives keep separate ends without removing input from a negative assertion" {
+    let cases: Vec<(str, str, bool)> = [
+        (r"yes\Z|no$", "yes\n", false), (r"yes\Z|no$", "no\n", true), (r"yes\Z|no$", "yes", true),
+        (r"^((?:yes$|no\Z)|stop$)", "yes\n", true), (r"^((?:yes$|no\Z)|stop$)", "no\n", false),
+        (r"(?i:yes$|no\Z)", "YeS\n", true), (r"(?i:yes$|no\Z)", "NO\n", false),
+        (r"^go(?!x)$", "go\n", true), (r"^go(?!\n)$", "go\n", false), (r"^go(?!\n)$", "go", true),
+        (r"^go(?!\n)$|skip$", "skip\n", true), (r"^go(?!\n)$|skip$", "go\n", false),
+        (r"^(?:go$|stop)\Z", "go\n", false), (r"^(?:go$|stop)\Z", "go", true),
+        (r"^go$\n", "go\n", true), (r"^go$\n", "go\nmore", false), (r"^go$\n", "go", false),
+        (r"^go$\n", "go\n\n", false), (r"^go$\b", "go\n", true), (r"^(?:go$)+", "go\n", true),
+        (r"^go$(?:more)?", "go\n", true), (r"^go$(?:more)?", "go\n\n", false),
+        (r"(?m)^go$\n", "go\nmore", true), (r"^x$|y\z", "y\n", false), (r"^x$|y\z", "x\n", true)
+    ]
+    for (pattern, text, expected) in cases { compare_message_search(pattern, text, expected)? }
+}
+
+test "escaped anchors and class punctuation stay literal across nested branches and Unicode input" {
+    let cases: Vec<(str, str, bool)> = [
+        (r"^literal\$$", "literal$\n", true), (r"^literal\$", "literal", false),
+        (r"^(?:\\Z|end\Z)", r"\Z", true), (r"^(?:\\Z|end\Z)", "end\n", false),
+        (r"^\(sum\)\$$", "(sum)$\n", true), (r"^[()|$]+$", "$|()\n", true),
+        (r"^[\]]+$", "]]\n", true), (r"^\\s$", r"\s", true), (r"^\\w$", "é", false),
+        (r"^\[\w+\]$", "[سلام]\n", true), (r"^\\\Z|α$", "α\n", true), (r"^\\\Z|α$", "\\\n", false)
+    ]
+    for (pattern, text, expected) in cases { compare_message_search(pattern, text, expected)? }
+}
+
+test "message classes include Unicode letters and numbers and distinguish marks and whitespace complements" {
+    let cases: Vec<(str, str, bool)> = [
+        (r"^\w+$", "éⅦ²١_한", true), (r"^\w+$", "a\u{0301}", false), (r"^\W$", "\u{0301}", true),
+        (r"^\w$", "\u{200d}", false), (r"^\W$", "\u{203f}", true), (r"^\W$", "²", false),
+        (r"^[\w.-]+$", "a.²-β", true), (r"^[^\w]+$", "☀\u{0301}", true), (r"^[\W]$", "A", false),
+        (r"^[^\s]+$", "a\u{001c}b", false), (r"^[\s!]+$", "\u{001d}! ", true),
+        (r"^[\S]$", "\u{001f}", false), (r"^\s$", "\u{200b}", false), (r"^\S$", "\u{200b}", true),
+        (r"^\d+$", "١۳9", true), (r"^\d+$", "²", false)
+    ]
+    for (pattern, text, expected) in cases { compare_message_search(pattern, text, expected)? }
+}
+
+test "command parsing and registration share separator rules while retaining internal argument formatting" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    for separator in ["\u{001c}", "\u{001d}", "\u{001e}", "\u{001f}", "\u{0085}", "\u{00a0}",
+        "\u{1680}", "\u{2003}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\t", "\n"] {
+        let args = "a$separator  b"
+        let text = "$separator/Go$separator$args$separator"
+        assert parse_command(text) == .Some(ParsedCommand { keyword: "Go", arguments: args.clone() })
+        assert parse_command("/Go$separator") == .Some(ParsedCommand { keyword: "Go", arguments: "" })
+        assert parse_command("/$separator") is .None
+        let bad = Handler { id: 1, route: .Command(["a$separator"]) }
+        assert (try client.register(bad)) is .Err(.InvalidRequest)
+        compare_message_search(r"^\s$", separator, true)?
+        compare_message_search(r"^\S$", separator, false)?
+    }
+    assert client.handlers.is_empty()
+    assert parse_command("\u{200b}/Go") is .None
+    assert parse_command("/a\u{200b}b") == .Some(ParsedCommand { keyword: "a\u{200b}b", arguments: "" })
+    let _ = client.finish(mut e)?
+}
+
+test "mixed command routes and fallback use the original message after whitespace and anchor checks" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let a = "\u{3000}/Go\u{001f}α  β\n"
+    let b = "/Go\u{00a0}end\n"
+    let c = "/go\u{2003}α  β"
+    let d = "/Go\u{001f}end"
+    let entries: Vec<str> = [received_entry(a), received_entry(b), received_entry(c), received_entry(d)]
+    let event = e.decode_event(client.receiver(), item_batch(std.text.join(entries, ",")))?
+    client.register(Handler { id: 1, route: .Message, filter: MessageFilter { text: .Some(b.clone()) } })?
+    client.register(Handler { id: 2, route: .Message })?
+    let filter = search_filter(r"^\s*/Go\s+(?:α  β$|end\Z)")
+    client.register(Handler { id: 3, route: .Command(["Go"]), filter })?
+    let ids: Vec<u64> = []
+    let commands: Vec<ParsedCommand> = []
+    let report = client.dispatch(e, event, 1) { _, call =>
+        if call is .Invoke { id, command, .. } {
+            ids.push(id)
+            if command is .Some(parsed) { commands.push(parsed.clone()) }
+        }
+        .Continue
+    }?
+    assert report.invoked == 4 && ids == [3, 1, 2, 3]
+    assert commands.len() == 2 && commands[0].arguments == "α  β" && commands[1].arguments == "end"
+    assert event.item(0)?.message_text == .Some(a) && event.item(1)?.message_text == .Some(b)
+    let _ = client.finish(mut e)?
+}
+
+test "scoped multiline and free-spacing flags keep their own anchors and ignore comment punctuation" {
+    let cases: Vec<(str, str, bool)> = [
+        ("(?x)^yes $  # ( [ | ignore", "yes\n", true),
+        ("(?x)^yes $  # ( [ | ignore", "yes\nmore", false),
+        ("(?x)^a # ) $ \n b$", "ab\n", true), (r"(?x)^\#\s+$", "# \n", true),
+        (r"(?m:^go$)|^stop$", "go\nmore", true), (r"(?m:^go$)|^stop$", "stop\nmore", false),
+        (r"(?m)^(?-m:stop$)", "stop\nmore", false), (r"(?m)^(?-m:stop$)", "stop\n", true),
+        (r"(?i:sum)$\n", "SUM\n", true), (r"(?i:sum)$\n", "SUM\nmore", false),
+        (r"^[\b]$", "\u{0008}", true), (r"^[\b]$", "b", false)
+    ]
+    for (pattern, text, expected) in cases { compare_message_search(pattern, text, expected)? }
+}
+
+test "invalid or oversized translated patterns cannot reserve a handler" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let item = e.decode_event(client.receiver(), item_batch(received_entry("text")))?.item(0)?
+    for source in [r"abc\", r"(no\Z", r")$", r"[\Z]", r"(?=x)x$", r"(ab)\1$"] {
+        let filter = search_filter(source)
+        assert !filter.matches(item)
+        assert (try client.register(Handler { id: 3, route: .Message, filter })) is .Err(.InvalidRequest)
+    }
+    let many = ""
+    for _ in 0..400 { many.push(r"\w") }
+    let expanded = search_filter(many)
+    assert !expanded.matches(item)
+    assert (try client.register(Handler { id: 3, route: .Message, filter: expanded })) is .Err(.LimitExceeded)
+    assert client.handlers.is_empty()
+    let _ = client.finish(mut e)?
+}

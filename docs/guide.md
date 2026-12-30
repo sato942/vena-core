@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,276 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,238 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,281 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,243 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -170,6 +170,8 @@ To [forward direct text](independent.md#direct-text-forwarding), review the sour
 For [rich links between direct chats](independent.md#forwarding-direct-links), use the same commands. Vena checks the full preview, including the URI and inline image fingerprints. A mixed file plan shows `ForwardDisposition.Link` for an eligible link. The link creates no file job. [Files in the same batch](../src/messages/forwarding/forward_link_batch_tests.blood) still require separate approval.
 
 Use `prepare_forward` with a saved [chat card](independent.md#forwarding-direct-chat-cards) in a direct chat and choose a direct destination. Mixed file plans show `ForwardDisposition.Card` with no file ID. A copy loses its quote and live phase. Only a sent message copied within the same chat keeps its unverified owner claim.
+
+For an [incoming forwarded card](independent.md#incoming-forwarded-cards), inspect `forwarded` separately from `chat_link`. A remote group report permits a single-item read with `prepare_item_info`. A locally attributed copy needs `prepare_forward_info` with the original chat.
 
 To [forward a direct link into an ordinary group](independent.md#forwarding-direct-links-into-ordinary-groups), refresh the roster first. Use `forward_access` with the group as destination and pass `.None` for the TTL to `prepare_forward`. A web preview needs no file permission. The group’s SimpleX link restriction applies to the visible message and supplied formatting. A literal `@` stays plain text. Use `prepare_forward_info` with the first contact for a known original.
 

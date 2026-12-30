@@ -1,0 +1,129 @@
+namespace vena_core
+
+priv const CARD_UNKNOWN: str = r#"{"type":"unknown"}"#
+
+priv fn remote_card_entry(id: i64, report: str) -> str {
+    reported_entry(shared_entry(id, shared_address()), report)
+}
+
+priv fn remote_card_batch() -> str {
+    let address = remote_card_entry(10, REPORTED_LINK)
+    let invite = reported_entry(shared_entry(11, SHARED_INVITE), CARD_UNKNOWN)
+    let channel = reported_entry(shared_entry(12, shared_channel()), REPORTED_GROUP)
+    let web = link_entry(13, SAMPLE_VIDEO, PREVIEW)
+    let offer = quoted_offer("rcvInvitation")
+    item_batch("$address,$invite,$channel,$web,$offer")
+}
+
+priv fn remote_card_copy(id: i64, report: str) -> str {
+    let origin = r#"{"type":"contact","chatName":"alias","msgDir":"rcv","contactId":42,"chatItemId":10}"#
+    copied_address(id, shared_address()).replace(origin, report)
+}
+
+test "incoming forwarded cards retain independent group reports without granting a group read or file consent" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let frame = remote_card_batch()
+    let event = e.decode_event(r, frame)?
+    let observed = e.review_direct_chat_link(chat, event, 0, FILE_LIMIT)?
+    assert observed.matches_link("private-address") && observed.unverified_owner is .None
+    let result = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert result.inserted == [10, 11, 12, 13, 8] && result.offers == [AttachmentId { item_id: 8, file_id: 91 }]
+    let .Some(.GroupLink(report)) = e.item(chat, 10)?.forwarded else { fail LocalError.InvalidItem }
+    assert report.has_member() && report.kind == .Some(.Channel) && report.chat_name == "Bulletin"
+    assert e.item(chat, 10)?.chat_link == .Some(observed.clone()) && e.item(chat, 10)?.forward_anchor is .None
+    assert e.item(chat, 11)?.forwarded == .Some(.Unknown) && e.item(chat, 12)?.forwarded is .Some(.GroupReference { .. })
+    assert (try e.prepare_forward_info(chat, 10, chat, 0)) is .Err(.Unsupported)
+    assert (try e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)) is .Err(.Unsupported)
+    let replay = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    assert replay.replayed == result.inserted && replay.offers.is_empty()
+    assert e.file_transfer(chat, 8)?.phase == .Offered
+    let prior = e.state.clone()
+    for changed in [frame.replace("Bulletin", "Other"), frame.replace("reported-link", "another"),
+        frame.replace("reported-shared", "other"), frame.replace("private-address", "changed"),
+        frame.replace("9007199254740993", "9007199254740992"), frame.replace(REPORTED_LINK, CARD_UNKNOWN)] {
+        let replacement = e.decode_event(r, changed)?
+        assert (try e.record_direct_messages(chat, replacement, FILE_LIMIT)) is .Err(.AlreadyExists)
+    }
+    assert e.state == prior
+    let data = std.json.encode(prior)
+    for field in ["reported-member", "reported-link", "reported-shared", "private-address", "private-invite", PREVIEW] {
+        assert !data.contains(field)
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "incoming forwarded cards reject invented owner evidence, local origins, drafts and quotes atomically" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let frame = remote_card_batch()
+    let entry = remote_card_entry(10, REPORTED_LINK)
+    let local = r#"{"type":"contact","chatName":"alias","msgDir":"rcv","contactId":42,"chatItemId":7}"#
+    let prior = e.state.clone()
+    for bad in [reported_entry(address_entry(), REPORTED_LINK), reported_entry(address_entry(), CARD_UNKNOWN),
+        entry.replace(REPORTED_LINK, local), entry.replace(REPORTED_LINK, REPORTED_GROUP.replace("groupId\":", "chatItemId\":7,\"groupId\":")),
+        entry.replace("rcv\"", "snd\""), entry.replace("reported-member", ""), entry.replace("editable\":false", "editable\":true"),
+        quoted_file_entry(entry, SOURCE_QUOTE), edited_note(entry), live_entry(entry, true)] {
+        assert bad != entry
+        if (try e.decode_event(r, frame.replace(entry, bad))) is .Ok(event) {
+            assert (try e.review_direct_chat_link(chat, event, 0, FILE_LIMIT)) is .Err(_)
+            assert (try e.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(_)
+        }
+        assert prior == e.state
+    }
+    let active = e.decode_event(r, item_batch(live_entry(entry, true)))?
+    assert (try e.record_direct_messages(chat, active, FILE_LIMIT)) is .Err(_)
+    e.end_receive(r)?
+}
+
+test "incoming forwarded cards preserve a named report or bind an unknown origin to the immediate contact" {
+    for origin in [REPORTED_LINK, REPORTED_GROUP, REPORTED_NAME, CARD_UNKNOWN] {
+        let e = LocalEngine.new()
+        let a = forward_fixture(mut e)?
+        let r = e.begin_receive(a.source.session)?
+        let commands = e.local_commands(r)?
+        let source = remote_card_entry(10, origin)
+        let event = e.decode_event(r, item_batch(source))?
+        let _ = e.record_direct_messages(a.source, event, FILE_LIMIT)?
+        let raw = commands.prepare_item_info(e, a.source, "/_get item info @42 10")?
+        let version = observed_card_version(shared_address())
+        let detail = info_response(source, version)
+        assert e.decode_item_info(raw, detail)? is .Versions(_)
+        assert (try e.decode_item_info(raw, link_forward_detail(source, version, address_entry()))) is .Err(_)
+        assert (try e.prepare_forward_info(a.source, 10, a.destination, 0)) is .Err(.Unsupported)
+        let p = commands.prepare_forward(e, a, "/_forward @43 @42 10", 0)?
+        let known = origin != CARD_UNKNOWN
+        let plain = copied_address(20, shared_address())
+        let reported = remote_card_copy(20, origin)
+        let good = if known { reported.clone() } else { plain.clone() }
+        let bad = if known { plain.clone() } else { reported.clone() }
+        assert (try e.apply_forward(a, p, 0, item_batch(bad))) is .Err(_)
+        assert e.apply_forward(a, p, 0, item_batch(good))? == .Accepted([20])
+        let row = e.item(a.destination, 20)?
+        let full = link_forward_detail(good, forward_address_version(), source)
+        if known {
+            assert row.forwarded == e.item(a.source, 10)?.forwarded && row.forward_anchor is .None
+            assert (try e.prepare_forward_info(a.destination, 20, a.source, 0)) is .Err(.Unsupported)
+            let copy = e.prepare_item_info(a.destination, 20)?
+            assert e.decode_item_info(copy, info_response(good, forward_address_version()))? is .Versions(_)
+            assert (try e.decode_item_info(copy, full)) is .Err(_)
+        } else {
+            assert row.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 10 })
+            assert row.forward_anchor is .Some(_)
+            let read = e.prepare_forward_info(a.destination, 20, a.source, 0)?
+            assert e.decode_forward_info(read, 0, full)? is .Details { .. }
+            assert (try e.decode_forward_info(read, 0, full.replace(CARD_UNKNOWN, REPORTED_NAME))) is .Err(_)
+        }
+        let remove = e.prepare_delete(a.source, [10], .Internal, 0)?
+        let replacement = if known { CARD_UNKNOWN } else { REPORTED_NAME }
+        assert (try e.apply_delete(remove, deletion_response(remove_entry(source.replace(origin, replacement))))) is .Err(_)
+        assert e.apply_delete(remove, deletion_response(remove_entry(source)))? == .Applied([.Removed(10)])
+        assert e.item(a.destination, 20)? == row
+        assert (try e.record_direct_messages(a.source, event, FILE_LIMIT)) is .Err(.AlreadyExists)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

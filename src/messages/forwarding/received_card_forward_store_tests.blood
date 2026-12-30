@@ -1,0 +1,109 @@
+namespace vena_core
+
+test "incoming forwarded cards reopen with both identities intact and reject changed attribution without writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-incoming-card-forward-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = remote_card_batch()
+        let first = LocalStore.open(dir, 719, key, .Create)?
+        let (old, request, row) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = first.engine.decode_event(r, frame)?
+            let _ = first.record_direct_messages(chat, event, FILE_LIMIT)?
+            let read = first.engine.prepare_item_info(chat, 10)?
+            first.end_receive(r)?
+            (event, read, first.engine.item(chat, 10)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 719, key, .Existing)?
+        let (state, index) = {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert next.engine.item(chat, 10)? == row && next.engine.file_transfer(chat, 8)?.phase == .Offered
+            let prior = std.sys.Fs.read(path)?
+            assert (try request.command(next.engine)) is .Err(.StaleSession)
+            assert (try next.record_direct_messages(chat, old, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            let event = next.engine.decode_event(r, frame)?
+            assert next.record_direct_messages(chat, event, FILE_LIMIT)?.replayed == [10, 11, 12, 13, 8]
+            let conflict = next.engine.decode_event(r, frame.replace("reported-member", "another"))?
+            assert (try next.record_direct_messages(chat, conflict, FILE_LIMIT)) is .Err(.AlreadyExists)
+            let query = next.engine.prepare_item_info(chat, 10)?
+            let version = observed_card_version(shared_address())
+            let reply = info_response(remote_card_entry(10, REPORTED_LINK), version)
+            assert next.record_item_info(query, reply)? is .Versions(_)
+            assert (try next.record_item_info(query, reply.replace("Bulletin", "new"))) is .Err(_)
+            assert prior == std.sys.Fs.read(path)?
+            next.end_receive(r)?
+            (next.engine.state.clone(), locate_chat(next.engine, chat)?)
+        }
+        close_clean(move next)?
+        let j = find_row(state.chats[index], 10)?
+        for mode in 0..4 {
+            let damaged = state.clone()
+            let changed = row.clone()
+            match mode {
+                0 => { changed.forwarded = .None }
+                1 => { changed.forwarded = .Some(.Unknown) }
+                2 => { changed.forwarded = .Some(.GroupName("Bulletin")) }
+                _ => { changed.forward_anchor = .Some(file_digest("untrusted")) }
+            }
+            damaged.chats[index].rows[j] = move changed
+            publish_snapshot(path, 719, key.expose_bytes(), std.json.encode(damaged))?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 719, key, .Existing)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "incoming forwarded cards recover all reports, preview and file invitation together after ten interrupted writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = remote_card_batch()
+        let published: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 720, key, .Create)?
+                let (prior, expected) = {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try mixed_store_setup(mut e) }?
+                    let lease = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let event = first.engine.decode_event(lease, frame)?
+                    let old = first.engine.state.clone()
+                    let next = first.engine.clone()
+                    assert next.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10, 11, 12, 13, 8]
+                    assert next.item(chat, 10)?.forwarded is .Some(.GroupLink(_))
+                    assert next.item(chat, 11)?.forwarded is .Some(.Unknown)
+                    assert next.item(chat, 12)?.forwarded is .Some(.GroupReference { .. })
+                    assert next.file_transfer(chat, 8)?.phase == .Offered
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try first.record_direct_messages(chat, event, FILE_LIMIT)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    if outcome is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try first.record_direct_messages(chat, event, FILE_LIMIT)) is .Err(.CommitUncertain)
+                    } else { assert outcome is .Err(.StoreFailure) }
+                    (old.chats.clone(), next.state.chats.clone())
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 720, key, .Existing)?
+                defer LocalStore.release(move opened)
+                if opened.engine.state.chats == expected { published += 1 }
+                else { assert opened.engine.state.chats == prior }
+            }
+        }
+        assert published > 0 && published < 10 && uncertain > 0
+    }
+}

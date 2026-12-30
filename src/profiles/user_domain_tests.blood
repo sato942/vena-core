@@ -1,0 +1,277 @@
+namespace vena_core
+
+priv const DOMAIN_LINKED: str = r#"{"displayName":"first","fullName":"","contactLink":"sample-short"}"#
+priv const DOMAIN_SET: str = r#"{"displayName":"first","fullName":"","contactLink":"sample-short","contactDomain":{"domain":"shop.invalid"}}"#
+
+priv fn domain_setup(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    s
+}
+
+priv fn domain_action() -> ProfileAction { .UserDomain(.Some("Shop.INVALID")) }
+
+priv fn domain_receipt() -> str { changed_frame(SIMPLE_PROFILE, DOMAIN_SET, contact_entry(42)) }
+
+test "setting a user domain preserves typed spelling and pairs the lower-case claim with the reviewed short link" {
+    let e = LocalEngine.new()
+    let s = domain_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let request = e.prepare_profile(s, domain_action())?
+    let text = request.command(e)?
+    assert text == "/_set domain 7 Shop.INVALID"
+    let checked = raw.review_profile_command(e, s, domain_action(), text)?
+    assert checked.command(e)? == text
+    for bad in [text.replace("7", "8"), text.replace("Shop", "shop"), "$text ", "$text\n/user", "/_set domain 7"] {
+        assert (try raw.review_profile_command(e, s, domain_action(), bad)) is .Err(_)
+    }
+    let before = profile_data(e, s)?
+    let result = domain_receipt()
+    assert e.apply_profile(request, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_profile(request, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [result.replace("shop.invalid", "other.invalid"), result.replace("shop.invalid", "SHOP.invalid"),
+        result.replace("sample-short", "other"), result.replace("profileId\":37", "profileId\":38"),
+        result.replace(BARE_CLAIM, SHOP_CLAIM), result.replace("localAlias\":\"\"", "localAlias\":\"\",\"contactDomainVerified\":true"),
+        result.replace("\"toProfile\":$DOMAIN_SET", "\"toProfile\":$DOMAIN_LINKED"),
+        result.replace("\"fromProfile\":$SIMPLE_PROFILE", "\"fromProfile\":$DOMAIN_LINKED"),
+        result.replace("updateFailures\":2", "updateFailures\":-1"), result.replace("connId\":11", "connId\":11,\"viaGroupLink\":1"),
+        profile_frame("userProfileNoChange", DOMAIN_SET, "")] {
+        assert bad != result && (try e.apply_profile(request, bad)) is .Err(_)
+    }
+    assert profile_data(e, s)? == before
+    let .Applied(.Some(summary)) = e.apply_profile(checked, result)? else { fail LocalError.InvalidItem }
+    assert summary.successes == 1 && summary.failures == 2 && summary.changed_contacts.len() == 1
+    let saved = profile_data(e, s)?
+    assert saved.reported_domain()? == .Some("shop.invalid") && equal_settings(saved.profile, DOMAIN_SET)?
+    assert saved.effective_preferences()? == before.effective_preferences()? && saved.revision == before.revision + 1
+    assert saved.address == before.address && e.state.chats.is_empty()
+    assert e.apply_profile(request, result)? == .Replay(.Some(summary))
+    assert (try request.command(e)) is .Err(.StaleSession)
+    let again = e.prepare_profile(s, .UserDomain(.Some("shop.invalid")))?
+    assert e.apply_profile(again, profile_frame("userProfileNoChange", DOMAIN_SET, ""))? == .Unchanged(.None)
+    assert (try e.apply_profile(again, result)) is .Err(.InvalidItem)
+    assert profile_data(e, s)? == saved
+    e.end_receive(r)?
+}
+
+test "domain changes require short link data, safe bare names and a current address revision" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let absent = e.prepare_profile(s, .UserDomain(.None))?
+    assert absent.command(e)? == "/_set domain 7"
+    assert e.apply_profile(absent, profile_frame("userProfileNoChange", SIMPLE_PROFILE, ""))? == .Unchanged(.None)
+    assert (try e.prepare_profile(s, domain_action())) is .Err(.Unavailable)
+    let show = e.prepare_profile(s, .ShowAddress)?
+    let data = address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS)
+    let short_off = data.replace("shortLinkDataSet\":true", "shortLinkDataSet\":false")
+    let _ = e.apply_profile(show, short_off)?
+    assert (try e.prepare_profile(s, domain_action())) is .Err(.Unavailable)
+    default_address(mut e, s)?
+    let label = std.text.repeat("a", 63)
+    let last = std.text.repeat("s", 61)
+    let limit = "$label.$label.$label.$last"
+    for name in ["shop.simplex", "sub.shop.testing", "123.my-shop.invalid", limit.clone()] {
+        assert e.prepare_profile(s, .UserDomain(.Some(name.clone())))?.command(e)? == "/_set domain 7 $name"
+    }
+    for bad in ["", "shop", "SHOP.", "@shop.invalid", "#shop.invalid", "simplex:/nameshop.invalid",
+        "-shop.invalid", "a--b.invalid", "a..invalid", "a.b-", "a b.invalid", "shop.invalid\n/user", "é.invalid",
+        "$limit.example", "x$label.invalid"] {
+        assert (try e.prepare_profile(s, .UserDomain(.Some(bad.clone())))) is .Err(.InvalidRequest)
+    }
+    let p = e.prepare_profile(s, domain_action())?
+    let refreshed = e.prepare_profile(s, .ShowAddress)?
+    let _ = e.apply_profile(refreshed, data.replace("sample-short", "second-short"))?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_profile(p, domain_receipt())) is .Err(.StaleSession)
+    assert profile_data(e, s)?.reported_domain()? is .None
+}
+
+test "ordinary edits retain the reported domain while clearing the domain, hiding the link and deleting the address differ" {
+    for how in ["clear", "hide", "delete", "edit", "replace"] {
+        let e = LocalEngine.new()
+        let s = domain_setup(mut e)?
+        let pending = e.prepare_profile(s, domain_action())?
+        let _ = e.apply_profile(pending, domain_receipt())?
+        let old = profile_data(e, s)?
+        let alternate = DOMAIN_SET.replace("shop.invalid", "other.invalid")
+        assert (try e.prepare_profile(s, .Update(alternate.clone()))) is .Err(.InvalidRequest)
+        if how == "edit" {
+            let unchanged = e.prepare_profile(s, .Update(old.profile.clone()))?
+            assert e.apply_profile(unchanged, profile_frame("userProfileNoChange", DOMAIN_SET, ""))? == .Unchanged(.None)
+            let edit = e.prepare_profile(s, .Update(DOMAIN_LINKED.replace("first", "next")))?
+            assert !edit.command(e)?.contains("contactDomain")
+            let next = DOMAIN_SET.replace("first", "next")
+            assert e.apply_profile(edit, changed_frame(DOMAIN_SET, next, ""))? is .Applied(_)
+            assert profile_data(e, s)?.reported_domain()? == .Some("shop.invalid")
+        } else if how == "replace" {
+            let change = e.prepare_profile(s, .UserDomain(.Some("other.invalid")))?
+            assert e.apply_profile(change, changed_frame(DOMAIN_SET, alternate, ""))? is .Applied(_)
+            assert profile_data(e, s)?.reported_domain()? == .Some("other.invalid")
+        } else if how == "clear" {
+            let r = e.begin_receive(s)?
+            let p = e.local_commands(r)?.review_profile_command(e, s, .UserDomain(.None), "/_set domain 7")?
+            assert (try e.apply_profile(p, changed_frame(DOMAIN_SET, SIMPLE_PROFILE, ""))) is .Err(.InvalidProfile)
+            assert e.apply_profile(p, changed_frame(DOMAIN_SET, DOMAIN_LINKED, ""))? is .Applied(_)
+            assert equal_settings(profile_data(e, s)?.profile, DOMAIN_LINKED)?
+            e.end_receive(r)?
+        } else if how == "hide" {
+            let hide = e.prepare_profile(s, .ProfileAddress(false))?
+            assert e.apply_profile(hide, changed_frame(DOMAIN_SET, SIMPLE_PROFILE, ""))? is .Applied(_)
+            assert equal_settings(profile_data(e, s)?.profile, SIMPLE_PROFILE)?
+        } else {
+            let remove = e.prepare_profile(s, .DeleteAddress)?
+            let receipt = profile_frame("userContactLinkDeleted", SIMPLE_PROFILE, "")
+            assert e.apply_profile(remove, receipt)? is .Applied(_)
+            assert equal_settings(profile_data(e, s)?.profile, SIMPLE_PROFILE)?
+        }
+        let saved = profile_data(e, s)?
+        if how == "delete" { assert saved.address is .Missing } else { assert saved.address == old.address }
+        assert saved.revision == old.revision + 1
+        assert (try e.apply_profile(pending, domain_receipt())) is .Err(.StaleSession)
+    }
+}
+
+test "an active user refresh observes a bare domain without accepting an owner proof or changing address state" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let read = e.prepare_user_read()?
+    let prior = e.state.clone()
+    for bad in [DOMAIN_SET.replace(BARE_CLAIM, SHOP_CLAIM), DOMAIN_SET.replace("shop.invalid", "#shop.invalid"),
+        DOMAIN_SET.replace("shop.invalid", "SHOP.INVALID"), DOMAIN_SET.replace("shop.invalid", "shop"),
+        DOMAIN_SET.replace(BARE_CLAIM, "{}"), DOMAIN_SET.replace("contactDomain\":", "contactDomainVerified\":true,\"contactDomain\":")] {
+        assert bad != DOMAIN_SET && (try e.record_active_user(read, active_result(profile_user(bad)))) is .Err(_)
+    }
+    assert e.state == prior
+    let _ = e.record_active_user(read, active_result(profile_user(DOMAIN_SET)))?
+    let saved = profile_data(e, s)?
+    assert saved.address is .Unknown && saved.reported_domain()? == .Some("shop.invalid")
+    let same = e.prepare_profile(s, domain_action())?
+    assert e.apply_profile(same, profile_frame("userProfileNoChange", DOMAIN_SET, ""))? == .Unchanged(.None)
+    assert (try e.prepare_profile(s, .UserDomain(.Some("other.invalid")))) is .Err(.Unavailable)
+    let clear = e.prepare_profile(s, .UserDomain(.None))?
+    assert e.apply_profile(clear, changed_frame(DOMAIN_SET, DOMAIN_LINKED, ""))? is .Applied(_)
+    assert profile_data(e, s)?.reported_domain()? is .None
+}
+
+test "a changed domain invalidates prepared shares and new cards must carry the exact advertised name" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let s = chat.session
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let old = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    let set = e.prepare_profile(s, domain_action())?
+    let _ = e.apply_profile(set, domain_receipt())?
+    assert (try old.command(e)) is .Err(.StaleSession)
+    let profile = "{\"displayName\":\"first\",\"fullName\":\"\",\"contactLink\":\"sample-short\",\"contactDomain\":$BARE_CLAIM,\"preferences\":$SHARE_PREFS}"
+    let card = "{\"type\":\"contact\",\"connLink\":\"sample-short\",\"business\":false,\"profile\":$profile}"
+    let frame = share_reply(DOMAIN_SET, card, "sample-short", ADDRESS_SIG)
+    let p = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    let .Success(share) = e.decode_chat_share(p, frame)? else { fail LocalError.InvalidItem }
+    assert share.content(e, chat)?.contains("shop.invalid")
+    for bad in [profile.replace("shop.invalid", "other.invalid"), profile.replace(BARE_CLAIM, SHOP_CLAIM)] {
+        assert (try e.decode_chat_share(p, frame.replace(profile, bad))) is .Err(.InvalidProfile)
+    }
+    let clear = e.prepare_profile(s, .UserDomain(.None))?
+    let _ = e.apply_profile(clear, changed_frame(DOMAIN_SET, DOMAIN_LINKED, ""))?
+    assert (try share.content(e, chat)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "domain changes persist with the short link and expire raw reviews after a receiver change and reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-domain-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 753, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try domain_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(s) }?
+            let raw = first.engine.local_commands(r)?
+            let p = raw.review_profile_command(first.engine, s, domain_action(), "/_set domain 7 Shop.INVALID")?
+            first.end_receive(r)?
+            let before = std.sys.Fs.read(path)?
+            assert (try first.apply_profile(p, domain_receipt())) is .Err(.InvalidReceiver)
+            assert before == std.sys.Fs.read(path)?
+            let typed = first.engine.prepare_profile(s, domain_action())?
+            assert first.apply_profile(typed, domain_receipt())? is .Applied(_)
+            let after = std.sys.Fs.read(path)?
+            assert first.apply_profile(typed, domain_receipt())? is .Replay(_)
+            assert after == std.sys.Fs.read(path)? && after != before
+            first.engine.prepare_profile(s, .UserDomain(.None))?
+        }
+        close_clean(move first)?
+        let reopened = LocalStore.open(dir, 753, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            assert (try old.command(reopened.engine)) is .Err(.StaleSession)
+            let saved = profile_data(reopened.engine, s)?
+            assert saved.reported_domain()? == .Some("shop.invalid") && equal_settings(saved.profile, DOMAIN_SET)?
+            let clear = reopened.engine.prepare_profile(s, .UserDomain(.None))?
+            assert reopened.apply_profile(clear, changed_frame(DOMAIN_SET, DOMAIN_LINKED, ""))? is .Applied(_)
+        }
+        close_clean(move reopened)?
+        let last = LocalStore.open(dir, 753, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut e => try startup(mut e) }?
+            let saved = profile_data(last.engine, s)?
+            assert saved.reported_domain()? is .None && equal_settings(saved.profile, DOMAIN_LINKED)?
+        }
+        close_clean(move last)?
+    }
+}
+
+test "interrupted domain publication recovers the previous profile or the paired name and short link" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let uncertain: u64 = 0
+        let applied: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 754, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try domain_setup(mut e) }?
+                    let p = store.engine.prepare_profile(s, domain_action())?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_profile(p, domain_receipt())
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.apply_profile(p, domain_receipt())) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    assert profile_data(store.engine, s)?.revision == 2
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 754, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let s = restored.transaction { mut e => try startup(mut e) }?
+                let saved = profile_data(restored.engine, s)?
+                if saved.revision == 2 {
+                    assert equal_settings(saved.profile, SIMPLE_PROFILE)? && saved.reported_domain()? is .None
+                } else {
+                    assert saved.revision == 3 && equal_settings(saved.profile, DOMAIN_SET)?
+                    assert saved.reported_domain()? == .Some("shop.invalid")
+                    applied += 1
+                }
+                assert saved.address is .Available(_)
+            }
+        }
+        assert uncertain > 0 && applied > 0 && applied < 10
+    }
+}

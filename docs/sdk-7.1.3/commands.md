@@ -75,6 +75,8 @@ ChatApi · [`api_set_profile_address`](helpers.md#addresses)
 
 ## APISetUserDomain
 
+Vena [checks supplied domain changes](../independent.md#user-domain-changes) through the profile API. It never resolves a name or verifies ownership.
+
 [L64](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L64) · Network usage interactive · `userId: int` (int64) · `simplexDomain?: str`
 
 `/_set domain {userId}[ {simplexDomain}]`

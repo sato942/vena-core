@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,344 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,306 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,351 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,313 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -312,7 +312,9 @@ Call `engine.decode_complete_connection_start(pending, envelope)` for the full [
 
 Use `engine.decode_complete_contacts(session, envelope)` for a supplied contact list and `engine.decode_complete_contact_info(chat, envelope)` for a registered direct chat. The [complete reads](independent.md#contact-observations-and-decisions) check the user and contact records. Detail reads also check the associated connection statistics and incognito profile. `decode_contacts` and `decode_contact_info` accept reduced records. With a saved profile, supply its user identity in either mode.
 
-For [direct decisions](independent.md#contact-observations-and-decisions), pass `complete: true` on each supplied read. This option applies to `review_contact_request`, `apply_contact_decision`, `register_accepted_contact`, `reconcile_contact_decision` and `register_reconciled_contact`. The default permits reduced records. `review.rejection_supported` reports an optional flag. The SDK command still omits a notification argument.
+For [direct decisions](independent.md#contact-observations-and-decisions), pass `true` as the last argument on each supplied read. This option applies to `review_contact_request`, `apply_contact_decision`, `register_accepted_contact`, `reconcile_contact_decision` and `register_reconciled_contact`. The default permits reduced records. `review.rejection_supported` reports an optional flag. The SDK command still omits a notification argument.
+
+For a [user domain change](independent.md#user-domain-changes), call `engine.prepare_profile(session, .UserDomain(.Some("shop.invalid")))`. Use `.UserDomain(.None)` to clear only the name. `snapshot.reported_domain()` reads the reported name without resolving it. Use the same action with `commands.review_profile_command` for an exact raw review.
 
 For [prepared welcome previews](independent.md#prepared-welcome-messages), pass the complete unfamiliar `content` object as `preview_extension` to `engine.prepare_link_chat(request, response, direct_group, preview_extension)`. Omit it for known content. `pending.welcome_preview(engine)` returns the reviewed display fields and fingerprints. The caller must prepare again after reopening.
 

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Schema 38](docs/local-engine.md#conversion-to-schema-38) binds the connection profile to a direct contact decision.** The next task covers [user domain changes](#next-independent-task). Stage 4 live integration remains on hold.
+**[User domain changes](docs/independent.md#user-domain-changes) use supplied results and [schema 38](docs/local-engine.md#conversion-to-schema-38).** The next task covers [sharing to groups](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 234 implementation files and 392 sibling test files. Connection profile checks follow complete decision reads in `4240860`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 235 implementation files and 393 sibling test files. User domain support follows connection profile recovery in `3d75268`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,344 | 1,344 |
-| Isolated SDK without relay code and sender or recipient state | 1,306 | 1,306 |
+| Full offline SDK including relay files | 1,351 | 1,351 |
+| Isolated SDK without relay code and sender or recipient state | 1,313 | 1,313 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [User domain tests](src/profiles/user_domain_tests.blood) cover typed and raw preparation, profile updates, address cards, reopen and ten cuts. A saved domain is an unverified observation. Earlier readers can reject profiles carrying the new field.
 - [Profile binding](src/contacts/decision_profile_tests.blood) survived restart and interrupted writes. Both platforms explicitly migrated separate copies written by `4240860`. The first fresh list replaced the unknown legacy profile and made the old review stale.
 - [Contact decision tests](src/contacts/complete_decision_tests.blood) checked preview scope, pre-dispatch rejection, registration and recovery. Schema 37 saves the connection ID but omits its custom profile ID.
 - [Complete contact reads](src/contacts/complete_contact_reads_tests.blood) cover list ordering, queue reports, custom profiles, errors and fresh sessions after reopen. Reads leave stored bytes unchanged.
@@ -79,13 +80,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Prepare and reconcile user domain changes from supplied profile results.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Prepare address and public group cards for group destinations.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [the pinned command](docs/sdk-7.1.3/commands.md#apisetuserdomain), [profile actions](src/profiles/profile_commands.blood), [profile results](src/profiles/profile_results.blood) and [contact claims](src/connections/contact_link_domain.blood).
+Start with [card preparation](src/messages/links/chat_share.blood), [source tests](src/messages/links/chat_share_tests.blood) and [group destinations](src/messages/groups/group_send.blood).
 
-1. Match the pinned set and clear commands. Check the current address, short link and profile revision before using a supplied domain result.
-2. Distinguish a changed profile, no change, partial notification failures and errors. Keep the reported domain separate from proof of ownership or a live name lookup.
-3. Compare typed and raw review, reject mismatched profiles and stale commands, and check restart and interrupted writes.
+1. Compare the pinned share commands and destination grammar. Bind ordinary and public group destinations to the current profile and membership, and keep private support scopes distinct.
+2. Match the entire source card and handle owner reports only where the destination supports them. Keep a prepared body separate from send authority and delivery.
+3. Exercise typed and raw forms, changed sources, replaced destinations, current roles, stale receivers and restart. Confirm preparation alone leaves history unchanged.
 
 ## Keep Stage 4 separate
 

@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preparing and reconciling user domain changes from supplied profile results](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preparing address and public group cards for group destinations](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -85,7 +85,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Apply [message filters](src/client/client_pattern_tests.blood) and preserve original events through [middleware](src/client/client_middleware_tests.blood).
 - [x] Exercise ordered [waiters](src/client/client_dispatch_tests.blood), [bounded subscriptions](src/client/client_subscriptions_tests.blood) and [shutdown](src/client/client_shutdown_tests.blood).
 - [x] Prepare [bot profiles](src/client/bot_profile_tests.blood) and track [service responses](src/client/client_services_tests.blood) with supplied outcomes.
-- [ ] Complete [profile and address](docs/independent.md#address-auto-replies), [sharing](docs/independent.md#preparing-direct-chat-shares), [welcome](docs/independent.md#prepared-welcome-messages) and [domain](docs/independent.md#contact-domain-claims) operations for the pinned SDK. Reviewed preview extensions now have [settings](src/profiles/address_reply_tests.blood) and [restart](src/profiles/address_reply_store_tests.blood) coverage.
+- [ ] Complete [profile and address](docs/independent.md#address-auto-replies), [sharing](docs/independent.md#preparing-direct-chat-shares), [welcome](docs/independent.md#prepared-welcome-messages) and [domain](docs/independent.md#contact-domain-claims) operations for the pinned SDK. [User domain tests](src/profiles/user_domain_tests.blood) cover setting, clearing and reopening a reported name. Reviewed preview extensions now have [settings](src/profiles/address_reply_tests.blood) and [restart](src/profiles/address_reply_store_tests.blood) coverage.
 - [ ] Validate remaining [nested event payloads](docs/independent.md#system-events-and-error-details) and compare [complex filter behavior](docs/independent.md#message-pattern-search) with the reference.
 - [x] Demonstrate a [cancellable asynchronous receive loop and iterator](src/client/client_stream_task_tests.blood) under [backpressure, timeouts and source failures](src/client/client_stream_tests.blood).
 - [ ] [Reconcile uncertain service submissions after restart](docs/independent.md#recovering-service-replies) and confirm actual receipt independently.

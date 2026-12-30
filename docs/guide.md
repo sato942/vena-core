@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,669 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,631 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,675 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,637 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -395,6 +395,8 @@ To [forward from a public group or channel](independent.md#forwarding-from-publi
 To [post to a public group or channel](independent.md#posting-to-public-groups-and-channels), choose `PublicSend { sender: .Member }` or, for an owner, `PublicSend { sender: .Group }`. Use `prepare_public_text`, `prepare_public_messages` or `prepare_public_attachments`. For a forward, supply the source and sender to `public_forward_access`. Vena checks the supplied sender and signature status against the request and group settings. It does not sign, verify signatures or send traffic.
 
 To start a single [live public text](independent.md#sending-live-public-text), call `prepare_live_public_text(chat, post, message)` with one `DirectText`. Use `prepare_live_group_edit` for updates and `prepare_group_edit` to finish. Check the current roster after reopening.
+
+Use `prepare_live_public_media(access, post, input, limits)` for [one public preview or attachment](independent.md#sending-live-public-media). Choose `MessageInput.Link` or `MessageInput.Attachment` and apply the supplied response with `apply_messages`. The raw `prepare_public_messages` method requires the same sender and independent file approval.
 
 [Forwarded mentions](independent.md#forwarding-group-mentions) use the current member names in text and captions. Only a copy in the same group can keep the member references. If a member cannot be resolved, that copy is unavailable. A literal `@name` stays literal.
 

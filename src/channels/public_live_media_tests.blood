@@ -1,0 +1,312 @@
+namespace vena_core
+
+priv fn live_public_preview(info: str, post: PublicSend, title: str, active: bool) -> str {
+    posted(draft_preview(info, title, active), post.sender, post.sign)
+}
+
+priv fn live_public_file(info: str, post: PublicSend, kind: MsgContentTag, caption: str, active: bool) -> str {
+    posted(group_draft_media(info, kind, caption, active), post.sender, post.sign)
+}
+
+test "live public previews require the explicit poster and signing report and preserve earlier titles" {
+    for sender in [PublicSender.Member, .Group] {
+        let e = LocalEngine.new()
+        let info = if sender == .Group { channel_info("owner")? }
+            else { channel_info("author")?.replace("channel\"", "group\"") }
+        let post = PublicSend { sender, sign: sender == .Group }
+        let group = public_setup(mut e, info)?
+        let a = file_access(group)
+        let r = e.begin_receive(group.session)?
+        let raw = e.local_commands(r)?
+        let p = e.prepare_live_public_media(a, post, .Link(sample_direct_link()), FILE_LIMIT)?
+        let line = p.command(e, a)?
+        let prefix = if sender == .Group { "#42(as_group=on) live=on sign=on" } else { "#42 live=on" }
+        assert line.starts_with("/_send $prefix json ")
+        let parsed = raw.prepare_public_messages(e, a, post, line, [], FILE_LIMIT)?
+        assert parsed.command(e, a)? == line
+        assert (try raw.prepare_messages(e, a, line, [], FILE_LIMIT)) is .Err(_)
+        let alternate = PublicSend { sender, sign: !post.sign }
+        assert (try raw.prepare_public_messages(e, a, alternate, line, [], FILE_LIMIT)) is .Err(_)
+        for bad in [line.replace("live=on", "live=on ttl=70"), line.replace("live=on", "live=off"), "$line "] {
+            assert (try raw.prepare_public_messages(e, a, post, bad, [], FILE_LIMIT)) is .Err(_)
+        }
+        let original = live_public_preview(info, post, "Title", true)
+        let before = e.state.clone()
+        for bad in [live_public_preview(info, alternate, "Title", true), original.replace("Title", "Wrong"),
+            original.replace("itemLive\":true", "itemLive\":false"), original.replace("editable\":true", "editable\":false")] {
+            assert bad != original && (try e.apply_messages(a, parsed, support_batch(bad))) is .Err(_)
+            assert before == e.state
+        }
+        assert e.apply_messages(a, parsed, support_batch(original))? is .Accepted(_)
+        assert e.apply_messages(a, p, support_batch(original))? is .Replay(_)
+        let row = e.item(group, 10)?
+        assert row.is_live() && row.editable && row.has_link
+        let edit = e.prepare_live_group_link_edit(group, 10, "look", changed_preview("Changed"), [], LIVE_NOW)?
+        let update = raw.prepare_edit(e, group, edit.command_at(e, LIVE_NOW)?, LIVE_NOW)?
+        let reply = group_change(live_public_preview(info, post, "Changed", true))
+        let .Updated(current) = e.apply_edit(update, reply)? else { fail LocalError.InvalidItem }
+        assert current.public_post == row.public_post && row.link_preview != current.link_preview && current.edit_revision == 1
+        assert e.apply_edit(edit, reply)? is .Replay(_)
+        let finish = e.prepare_group_link_edit(group, 10, "look", changed_preview("Changed"), [], LIVE_NOW)?
+        let final = group_change(live_public_preview(info, post, "Changed", false))
+        assert e.apply_edit(finish, final)? is .Updated(_)
+        let versions = e.text_versions(group, 10)?
+        assert versions.len() == 2 && versions[1].link_preview == row.link_preview && versions[0].link_preview == current.link_preview
+        assert e.file_jobs(group)?.is_empty() && e.item(group, 10)?.live_text == .Some(.Finalized(1))
+        e.end_receive(r)?
+        assert (try e.apply_messages(a, parsed, support_batch(original))) is .Err(.InvalidReceiver)
+        validate_state(e.state)?
+    }
+}
+
+test "live public previews keep the current member map on both the original and edited preview" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("member")?
+    let group = public_setup(mut e, info)?
+    let a = file_access(group)
+    let post = PublicSend { sender: .Member }
+    let link = sample_direct_link()
+    link.text = "@test"
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_live_public_media(a, post, .Link(link.clone()), small)) is .Err(.LimitExceeded)
+    assert (try e.prepare_live_public_media(a, post, mixed_text("plain"), FILE_LIMIT)) is .Err(.Unsupported)
+    let blocked = link.clone()
+    blocked.text = "simplex:/contact#demo"
+    assert (try e.prepare_live_public_media(a, post, .Link(blocked), FILE_LIMIT)) is .Err(.Unauthorized)
+    let send = e.prepare_live_public_media(a, post, .Link(link), FILE_LIMIT)?
+    let original = live_entry(sent_room_link(info, 10, "@test"), true)
+    let hidden = supplied_target(original, "simplex:/contact#demo")
+    assert (try e.apply_messages(a, send, support_batch(hidden))) is .Err(.Unauthorized)
+    assert e.apply_messages(a, send, support_batch(original))? is .Accepted(_)
+    let row = e.item(group, 10)?
+    let refs: Vec<GroupMention> = [pick_mention("test", 17)]
+    let change = e.prepare_live_group_link_edit(group, 10, "@test", changed_preview("Title"), refs, LIVE_NOW)?
+    let bound = with_mentions(original, mention_key("test", 17, "test"), mention_part("test", "@test"))
+    let .Updated(active) = e.apply_edit(change, group_change(bound))? else { fail LocalError.InvalidItem }
+    assert active.edit_revision == 0 && active.group_edit_origin == row.group_edit_origin
+    assert active.forward_mentions != row.forward_mentions && active.group_preview_origin != row.group_preview_origin
+    validate_state(e.state)?
+    let next = e.prepare_live_group_link_edit(group, 10, "@test", changed_preview("Next"), refs, LIVE_NOW)?
+    let update = group_change(bound.replace("Title", "Next"))
+    let .Updated(edited) = e.apply_edit(next, update)? else { fail LocalError.InvalidItem }
+    let finish = e.prepare_group_link_edit(group, 10, "@test", changed_preview("Next"), [], LIVE_NOW)?
+    let final = group_change(original.replace("Title", "Next").replace("itemLive\":true", "itemLive\":false"))
+    let .Updated(done) = e.apply_edit(finish, final)? else { fail LocalError.InvalidItem }
+    assert done.forward_mentions == row.forward_mentions && done.group_preview_origin != edited.group_preview_origin
+    assert e.text_versions(group, 10)?.len() == 2 && done.live_text == .Some(.Finalized(1))
+    validate_state(e.state)?
+}
+
+test "live public media requires one independently approved file and retains the offered job through all four captions" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let group = public_setup(mut e, info)?
+    let post = PublicSend { sender: .Group, sign: true }
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let inputs = note_files()
+    let i: u64 = 0
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let input = inputs[i]
+        let p = e.prepare_live_public_media(a, post, .Attachment(input.clone()), FILE_LIMIT)?
+        let line = p.command(e, a)?
+        assert line.starts_with("/_send #42(as_group=on) live=on sign=on json ")
+        assert (try raw.prepare_public_messages(e, a, post, line, [], FILE_LIMIT)) is .Err(.Unauthorized)
+        let files: Vec<AttachmentInput> = [input.clone()]
+        for bad in [line.replace("live=on sign=on", "sign=on live=on"), line.replace(" sign=on", ""),
+            line.replace("folder/", "elsewhere/"), line.replace("(as_group=on)", "")] {
+            assert bad != line && (try raw.prepare_public_messages(e, a, post, bad, files, FILE_LIMIT)) is .Err(_)
+        }
+        let parsed = raw.prepare_public_messages(e, a, post, line, files, FILE_LIMIT)?
+        let initial = live_public_file(info, post, kind, "caption", true)
+        let reply = support_batch(initial)
+        assert (try e.apply_messages(a, p, reply.replace("verified", "signedNoKey"))) is .Err(_)
+        assert e.apply_messages(a, parsed, reply)? is .Accepted(_)
+        assert e.apply_messages(a, p, reply)? is .Replay(_)
+        let job = e.file_transfer(group, id)?
+        let row = e.item(group, id)?
+        let live = e.prepare_live_group_caption(group, id, "next", input.content, [], LIVE_NOW)?
+        let cmd = live.command_at(e, LIVE_NOW)?
+        assert cmd.starts_with("/_update item #42 $id live=on json ") && !cmd.contains("fileSource")
+        let change = raw.prepare_edit(e, group, cmd, LIVE_NOW)?
+        let answer = group_change(live_public_file(info, post, kind, "next", true))
+        let before = e.state.clone()
+        for bad in [answer.replace("folder/", "elsewhere/"), answer.replace("fileSize\":33", "fileSize\":35"),
+            answer.replace("sndStored", "sndComplete"), answer.replace("itemEdited\":false", "itemEdited\":true"),
+            answer.replace("showGroupAsSender\":true", "showGroupAsSender\":false"), answer.replace("verified", "signedNoKey")] {
+            assert bad != answer && (try e.apply_edit(change, bad)) is .Err(_)
+            assert e.state == before
+        }
+        assert e.apply_edit(change, answer)? is .Updated(_)
+        assert e.apply_edit(live, answer)? is .Replay(_)
+        let finish = e.prepare_group_caption(group, id, "next", input.content, [], LIVE_NOW)?
+        let end = group_change(live_public_file(info, post, kind, "next", false))
+        let .Updated(done) = e.apply_edit(finish, end)? else { fail LocalError.InvalidItem }
+        assert done.public_post == row.public_post && done.live_text == .Some(.Finalized(1))
+        assert e.text_versions(group, id)?[1].text == row.text && e.file_transfer(group, id)? == job
+        i += 1
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a completed public voice transfer invalidates pending live changes and keeps the original post" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?
+    let group = public_setup(mut e, info)?
+    let post = PublicSend { sender: .Member }
+    let a = file_access(group)
+    let r = e.begin_receive(group.session)?
+    let send = e.prepare_live_public_media(a, post, .Attachment(media_input(.Voice(65))), FILE_LIMIT)?
+    let entry = live_public_file(info, post, .Voice, "caption", true)
+    assert e.apply_messages(a, send, support_batch(entry))? is .Accepted(_)
+    let old = e.item(group, 14)?
+    let stale = e.prepare_live_group_caption(group, 14, "changed", .Voice(65), [], LIVE_NOW)?
+    let complete = entry.replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("91", "104")
+    let event = profile_observation(transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, event.replace("itemLive\":true", "itemLive\":false"))) is .Err(_)
+    assert e.observe_file(r, group, 14, .Event, event)?
+    assert (try stale.command_at(e, LIVE_NOW)) is .Err(.StaleSession)
+    assert (try e.prepare_group_caption(group, 14, "", .Voice(66), [], LIVE_NOW)) is .Err(.InvalidItem)
+    let finish = e.prepare_group_caption(group, 14, "", .Voice(65), [], LIVE_NOW)?
+    let result = group_change(live_public_file(info, post, .Voice, "", false).replace("sndStored", "sndComplete"))
+    let .Updated(done) = e.apply_edit(finish, result)? else { fail LocalError.InvalidItem }
+    assert done.text == "voice message (01:05)" && !done.is_live() && done.public_post == old.public_post
+    assert e.file_transfer(group, 14)?.phase == .Completed
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a staged live public image binds sender, signing and live choices through restart alongside an active preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-live-media-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let input = MessageInput.Attachment(media_input(.Image(PREVIEW)))
+        let initial = support_batch(live_public_preview(info, post, "Title", true))
+        let first = LocalStore.open(dir, 928, key, .Create)?
+        let (original, stale) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try public_setup(mut e, info) }?
+            let a = file_access(group)
+            let preview = first.engine.prepare_live_public_media(a, post, .Link(sample_direct_link()), FILE_LIMIT)?
+            assert first.apply_messages(a, preview, initial)? is .Accepted(_)
+            let finish = first.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], LIVE_NOW)?
+            let p = first.engine.prepare_live_public_media(a, post, input, FILE_LIMIT)?
+            let (review, command) = first.stage_file_messages(a, p)?
+            assert command.starts_with("/_send #42(as_group=on) live=on sign=on json ") && review.file_count() == 1
+            (review, finish)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 928, key, .Existing)?
+        let job = {
+            errdefer LocalStore.release(move second)
+            let group = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let _ = second.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            let a = file_access(group)
+            let .Some(review) = second.pending_attachment_submission(group)? else { fail LocalError.InvalidItem }
+            let p = second.engine.prepare_live_public_media(a, post, input, FILE_LIMIT)?
+            let normal = second.engine.prepare_public_messages(a, post, [input.clone()], FILE_LIMIT)?
+            let reply = support_batch(live_public_file(info, post, .Image, "caption", true))
+            assert (try second.apply_messages(a, p.for_recovery(original), reply)) is .Err(.StaleSession)
+            assert (try second.apply_messages(a, normal.for_recovery(review), reply)) is .Err(.InvalidRequest)
+            for other in [PublicSend { sender: .Member, sign: true }, PublicSend { sender: .Group }] {
+                let changed = second.engine.prepare_live_public_media(a, other, input, FILE_LIMIT)?
+                assert (try second.apply_messages(a, changed.for_recovery(review), reply)) is .Err(.InvalidRequest)
+            }
+            assert second.apply_messages(a, p.for_recovery(review), reply)? is .Accepted(_)
+            assert second.pending_attachment_submission(group)? is .None
+            let finish = second.engine.prepare_group_link_edit(group, 10, "look", changed_preview("Next"), [], LIVE_NOW)?
+            let end = group_change(live_public_preview(info, post, "Next", false))
+            assert (try second.apply_edit(stale, end)) is .Err(.StaleSession)
+            assert second.apply_edit(finish, end)? is .Updated(_)
+            second.engine.file_transfer(group, 12)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 928, key, .Existing)?
+        defer LocalStore.release(move last)
+        let group = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        let _ = last.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+        assert last.engine.item(group, 10)?.live_text == .Some(.Finalized(1))
+        assert last.engine.text_versions(group, 10)?[1].link_preview is .Some(ReceivedLinkPreview { title: "Title", .. })
+        assert last.engine.item(group, 12)?.is_live() && last.engine.file_transfer(group, 12)? == job
+        let finish = last.engine.prepare_group_caption(group, 12, "done", .Image(PREVIEW), [], LIVE_NOW)?
+        let end = group_change(live_public_file(info, post, .Image, "done", false))
+        assert last.apply_edit(finish, end)? is .Updated(_)
+    }
+}
+
+test "interrupted public media finalization keeps the original job and publishes the phase with the entire version" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        for link in [true, false] {
+            let id: i64 = if link { 10 } else { 12 }
+            let input: MessageInput = if link { .Link(sample_direct_link()) } else { .Attachment(media_input(.Image(PREVIEW))) }
+            let entry = if link { live_public_preview(info, post, "Title", true) }
+                else { live_public_file(info, post, .Image, "caption", true) }
+            let end = if link { live_public_preview(info, post, "Next", false) }
+                else { live_public_file(info, post, .Image, "done", false) }
+            let response = group_change(end)
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 929, key, .Create)?
+                    let (original, jobs) = {
+                        errdefer LocalStore.release(move store)
+                        let group = store.transaction { mut e => try public_setup(mut e, info) }?
+                        let a = file_access(group)
+                        let p = store.engine.prepare_live_public_media(a, post, input, FILE_LIMIT)?
+                        assert store.apply_messages(a, p, support_batch(entry))? is .Accepted(_)
+                        let edit = if link {
+                            store.engine.prepare_group_link_edit(group, id, "look", changed_preview("Next"), [], LIVE_NOW)?
+                        } else { store.engine.prepare_group_caption(group, id, "done", .Image(PREVIEW), [], LIVE_NOW)? }
+                        let prior = store.engine.state.clone()
+                        let row = store.engine.item(group, id)?
+                        let files = store.engine.file_jobs(group)?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let .Err(err) = try store.apply_edit(edit, response) else { fail LocalError.InvalidStore }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && prior == store.engine.state
+                        if err == .CommitUncertain {
+                            uncertain += 1
+                            assert (try store.apply_edit(edit, response)) is .Err(.CommitUncertain)
+                        } else { assert err == .StoreFailure }
+                        (row, files)
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 929, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                    let _ = next.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+                    let item = next.engine.item(group, id)?
+                    let versions = next.engine.text_versions(group, id)?
+                    assert next.engine.file_jobs(group)? == jobs && item.public_post == original.public_post
+                    assert item.group_edit_origin == original.group_edit_origin
+                    if item == original {
+                        assert item.is_live() && versions.len() == 1
+                    } else {
+                        advanced += 1
+                        assert item.live_text == .Some(.Finalized(1)) && !item.item_edited()
+                        assert versions.len() == 2 && versions[1].link_preview == original.link_preview && versions[1].text == original.text
+                        if link { assert item.link_preview is .Some(ReceivedLinkPreview { title: "Next", .. }) }
+                        else { assert item.text == "done" }
+                    }
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

@@ -549,6 +549,14 @@ Continue with [`prepare_live_group_edit`](../src/messages/groups/live_group.bloo
 
 [Six tests](../src/channels/public_live_text_tests.blood) cover both sender choices, exact raw forms, mandatory signing, restricted links, changed roles, restart and ten interrupted finalizations. A live flag describes a supplied message state. No network connection is made.
 
+### Sending live public media
+
+Call [`prepare_live_public_media`](../src/channels/public_send.blood) with the reviewed access, public sender, a single `MessageInput.Link` or `MessageInput.Attachment` and the size limits. A raw [`prepare_public_messages`](../src/commands/raw_messages.blood) request needs the same sender and the separately reviewed file input, if any. The [live and signing options](#sending-live-public-text) follow the same order. Use `apply_messages` to match the supplied result. Only an attachment creates a transfer.
+
+Use `prepare_live_group_link_edit` or `prepare_live_group_caption` while writing, then `prepare_group_link_edit` or `prepare_group_caption` to finish. Check the latest transfer before changing a caption. A change to member references alone updates the binding without adding a body version. A new preview title counts as a change even when the message text stays the same.
+
+[Six tests](../src/channels/public_live_media_tests.blood) cover both sender choices, all four file types, current references, completed transfers, recovery of a staged send, restart and twenty interruptions. Signing and delivery remain unverified.
+
 ### Editing sent public captions
 
 After a reviewed public send with an editable result, use [`prepare_group_caption`](../src/messages/edits/group_edit.blood) with the original file, image, video or voice content. Supply the new caption, reviewed mentions and a current clock. The [pinned update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L850-L882) reuses the sender and signing choice. The typed and [raw](../src/commands/raw_edit.blood) commands have no switches to change them. A group-identity post still requires an owner. Vena rejects a change if the current signing policy conflicts with the original report.

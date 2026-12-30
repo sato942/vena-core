@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-The [contact reader](docs/independent.md#contacts-and-connections-in-history-and-events) checks connection ownership, settings and invitations. Reaction events reject a changed profile ID for a saved contact.
+The [group reader](docs/independent.md#groups-and-members-in-history-and-events) checks members in messages, quotes, moderation records and support threads. Group item and reaction events reject a changed local membership identity.
 
-**Next up** · [Check group and member records in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Validate complete history pages across all five supported targets](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

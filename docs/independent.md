@@ -1242,6 +1242,13 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Non-message content](#non-message-content-in-history-and-events) | Calls, deletions, invitations, feature changes, errors and system notices |
 | [Users and note folders](#users-and-note-folders-in-history-and-events) | Session, supplied user fields, folder ownership and typed settings |
 | [Contacts and connections](#contacts-and-connections-in-history-and-events) | Profile, settings, reported permissions, connection owner and invitation details |
+| [Groups and members](#groups-and-members-in-history-and-events) | Group profile, membership, settings, member identity, inviter and support summary |
+
+### Groups and members in history and events
+
+The [group reader](../src/engine/history_group.blood) checks supplied settings, profiles, dates, summaries, relay state, prepared links and business records. A native business projection can report moderator-only deletion. Ordinary profile commands retain their existing field limits. A prepared business membership can carry only the group ID and member token.
+
+The same member reader handles senders, quoted authors, moderators, support peers and event participants. Those roles require a numeric member ID and the expected group. The [event reader](../src/client/event_groups.blood) compares supplied local membership IDs, tokens and profile IDs with saved membership on item and reaction events. A reduced observation cannot establish roster authority. [Group tests](../src/engine/history_group_tests.blood) include all seven roles, 15 membership statuses and a bad second entry.
 
 ### Contacts and connections in history and events
 

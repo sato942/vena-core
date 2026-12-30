@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Received live public posts](docs/independent.md#receiving-live-public-posts) retain authorship, read state and file consent through finalization.** Next is [public edits without an original](#next-independent-task). Stage 4 live integration remains on hold.
+**[Public edits without originals](docs/independent.md#public-edits-without-an-original) recover the first observed text, preview or caption without inventing a file transfer.** Next is [restricted connection forms](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 458 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 459 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,690 | 1,690 |
-| Isolated SDK without relay code and sender or recipient state | 1,652 | 1,652 |
+| Full offline SDK including relay files | 1,696 | 1,696 |
+| Isolated SDK without relay code and sender or recipient state | 1,658 | 1,658 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Missing public edits](src/channels/public_missing_edit_tests.blood) require a paired item read and retain the first real version. Named and channel senders, live and ordinary edits, exact preview data, captions without files and thirty interrupted writes passed.
 - [Received live public posts](src/channels/public_received_live_tests.blood) cover named and channel authors, a changed read state, delayed previews, all four media types and thirty interrupted finalizations.
 - [Public intake](src/channels/public_link_policy_tests.blood) checks restricted text, named and channel authors, formatted media and ordinary web links. [Single-file cases](src/messages/links/restricted_link_tests.blood) close a separate bypass in ordinary groups and preserve existing consent.
 - [Live public media](src/channels/public_live_media_tests.blood) covers raw and typed sends, reference-only updates, changed transfer status, staged recovery, restart and twenty interrupted writes.
@@ -133,13 +134,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Recover public edits when the original message is missing.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Verify restricted group links against the pinned connection forms.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [missing edits](src/messages/edits/missing_group_edit.blood), [public observations](src/channels/public_capture.blood) and [paired reads](src/messages/edits/group_edit_check.blood).
+Start with [connection detection](src/messages/links/received_group_link.blood), [group permissions](src/messages/groups/group_send.blood) and [formatted targets](src/messages/links/restricted_link_tests.blood).
 
-1. Recover a supplied public text, preview or caption update when the current receiver never observed the original. Bind the author, shared ID and posting permissions.
-2. Distinguish the first real version from an inferred original. Preserve the live phase and keep a recovered caption separate from any transfer or consent.
-3. Check replay, changed sender reports, restricted links, paired reads, restart and interrupted publication.
+1. Compare the local checks with the pinned group content rule and connection schemes. Cover full and short links, joined text and hidden destinations.
+2. Check both roles on sends, supplied results, incoming updates and recovered history. Keep web links and typed chat cards distinct.
+3. Cover restart and failed attempts. Document any conservative rejection separately from actual parsing or peer verification.
 
 ## Keep Stage 4 separate
 

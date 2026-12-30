@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,690 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,652 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,696 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,658 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -401,6 +401,8 @@ Use `prepare_live_public_media(access, post, input, limits)` for [one public pre
 [Public intake and file offers](independent.md#connection-links-in-public-posts-and-file-offers) check the sender’s connection link permissions. Preserve the original formatting when supplying an event or page. A channel-authored file requires a current public roster.
 
 For a [live incoming public post](independent.md#receiving-live-public-posts), record the original with `record_public_posts` or `record_file_offer`. Decode a fresh update after a local read or a change to the file job. Apply it with `record_group_edit`.
+
+If the [public original is missing](independent.md#public-edits-without-an-original), prepare a missing group edit for the observed phase and content type. Pair it with a separate current item result using `record_missing_group_edit`. A recovered caption carries no invitation.
 
 [Forwarded mentions](independent.md#forwarding-group-mentions) use the current member names in text and captions. Only a copy in the same group can keep the member references. If a member cannot be resolved, that copy is unavailable. A literal `@name` stays literal.
 

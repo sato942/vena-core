@@ -595,6 +595,14 @@ Use [`record_public_posts`](../src/channels/public_capture.blood) for a supplied
 
 Apply each change with [`record_group_edit`](../src/messages/edits/received_group_edit.blood). Decode again if the original has been read since the event arrived. A mention change or finalization can leave the body revision unchanged. An earlier preview can be established with a paired version read. Changing a caption never accepts a transfer. [Tests](../src/channels/public_received_live_tests.blood) cover delayed observations, restart, separate file approval and thirty interruptions across text, previews and captions. Signatures and delivery remain supplied reports.
 
+### Public edits without an original
+
+The [pinned group subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2300-L2337) can recreate a received update with one version and no file invitation. For a channel or named public sender, use the same [missing edit calls](../src/messages/edits/missing_group_edit.blood) as for ordinary groups. Use `prepare_missing_group_edit` for a non-live update. Active updates use `prepare_missing_live_group_text`, `prepare_missing_live_group_link` or `prepare_missing_live_group_caption`. The raw forms check the exact item information command.
+
+Supply an independent current result to `record_missing_group_edit`. Both observations must agree on the public group, sender, shared ID, relay, signing report, read state, phase and body. The current roster and author permissions still apply. A rendered version can accompany an exact current preview. It cannot replace a missing preview on either observation. The earliest known version starts at revision one. A recovered public caption cannot create a file job, even if a supplied update includes an invitation.
+
+[Recovery tests](../src/channels/public_missing_edit_tests.blood) cover both sender forms, stale receivers, restricted targets in current and earlier versions, edited previews with opaque numbers, all four caption kinds and thirty interrupted writes. Reopening restores absence or the whole recorded history. Sender and signing reports remain unverified by a peer.
+
 ### Recording public link previews
 
 After refreshing the public profile and roster, use [`record_public_posts(receiver, chat, ids, observation, limits)`](../src/channels/public_capture.blood) with the original `apiChat` or `newChatItems` observation. The [preview binding](../src/channels/public_preview.blood) includes the public identity and member references. A channel post can represent the group itself. For a named sender, match the member against the roster. A forwarding member and a [signature report](../src/channels/public_post.blood) remain separate observations.

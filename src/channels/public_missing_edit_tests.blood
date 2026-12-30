@@ -1,0 +1,235 @@
+namespace vena_core
+
+priv fn missing_public_room(named: bool) -> str fails { LocalError } {
+    if named { return channel_info("author")?.replace("channel\"", "group\"") }
+    channel_info("observer")?
+}
+
+test "recover public text at the first reported stamp with a channel or named sender and a raw read" {
+    for named in [true, false] {
+        for live in [true, false] {
+            let e = LocalEngine.new()
+            let info = missing_public_room(named)?
+            let chat = public_setup(mut e, info)?
+            let r = e.begin_receive(chat.session)?
+            let entry = edited_note(received_public_text(info, named).replace("theirs", "first"))
+            if live { entry = live_entry(entry, true) }
+            let event = e.decode_event(r, group_change(entry))?
+            let raw = e.local_commands(r)?
+            let line = "/_get item info #42 7"
+            let pending = if live { raw.prepare_missing_live_group_text(e, chat, event, line)? }
+                else { raw.prepare_missing_group_edit(e, chat, event, line)? }
+            assert pending.command(e)? == line
+            assert (try e.record_group_edit(chat, 7, event)) is .Err(.UnknownItem)
+            let reply = recovered_group_detail(entry, first_missing_version())
+            let .Success(.Inserted(row)) = e.record_missing_group_edit(pending, reply)? else { fail LocalError.InvalidItem }
+            let .Some(post) = row.public_post else { fail LocalError.InvalidItem }
+            assert row.original_unseen && row.edit_revision == 1 && !row.editable && row.is_live() == live
+            assert post.as_group() != named && row.shared_msg_id == .Some("file-7")
+            assert e.record_missing_group_edit(pending, reply)? is .Success(.Replay(_))
+            let change = entry.replace("first", "second").replace("itemLive\":true", "itemLive\":false")
+            let update = e.decode_event(r, group_change(change))?
+            let .Updated(next) = e.record_group_edit(chat, 7, update)? else { fail LocalError.InvalidItem }
+            assert !next.is_live() && next.edit_revision == 2 && next.public_post == row.public_post
+            assert (try pending.command(e)) is .Err(_)
+            let versions = e.text_versions(chat, 7)?
+            assert versions.len() == 2 && versions[1].revision == 1 && versions[1].text == "first"
+            assert versions[1].stamp is .Some(VersionStamp { version_id: 10, .. })
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "missing channel posts reject conflicting signing and relay observations or a stale receiver" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let entry = edited_note(public_source(info))
+    let event = e.decode_event(r, group_change(entry))?
+    let read = e.prepare_missing_group_edit(chat, 7, event)?
+    let reply = recovered_group_detail(entry, displayed_version(15, "theirs"))
+    let before = e.state.clone()
+    for wrong in [reply.replace("verified", "signedNoKey"), reply.replace("forwardedByMember\":19", "forwardedByMember\":17"),
+        reply.replace("showGroupAsSender\":true", "showGroupAsSender\":false"), reply.replace("file-7", "file-8"),
+        reply.replace("itemEdited\":true", "itemEdited\":false"), reply.replace("rcvNew", "rcvRead")] {
+        assert wrong != reply && (try e.record_missing_group_edit(read, wrong)) is .Err(_)
+    }
+    let timed = e.decode_event(r, group_change(incoming_group_timer(entry)))?
+    assert (try e.prepare_missing_group_edit(chat, 7, timed)) is .Err(_)
+    assert e.state == before
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try e.record_missing_group_edit(read, reply)) is .Err(.InvalidReceiver)
+    let new_event = e.decode_event(next, group_change(entry))?
+    let reviewed = e.prepare_missing_group_edit(chat, 7, new_event)?
+    assert e.record_missing_group_edit(reviewed, reply)? is .Success(.Inserted(_))
+    let i = locate_chat(e, chat)?
+    let .Some(report) = e.state.chats[i].rows[0].public_post.clone() else { fail LocalError.InvalidItem }
+    assert report.signature_report == .Some(.Verified)
+    report.signature_report = .Some(.Missing)
+    e.state.chats[i].rows[0].public_post = .Some(move report)
+    assert (try validate_state(e.state)) is .Err(.InvalidStore)
+}
+
+test "missing public posts check restricted targets on the event current row and earlier versions" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("admin")?.replace("channel\"", "group\"")
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let entry = edited_note(received_public_text(info, true))
+    let path = "https://example.invalid/g/#secret"
+    let hidden = supplied_target(entry, path)
+    let before = e.state.clone()
+    for bad in [hidden.clone(), entry.replace("theirs", path)] {
+        let event = e.decode_event(r, group_change(bad))?
+        assert (try e.prepare_missing_group_edit(chat, 7, event)) is .Err(.Unauthorized)
+    }
+    let preview = live_entry(edited_note(received_public_link(info, true).replace("look", path)), true)
+    let link = e.decode_event(r, group_change(preview))?
+    assert (try e.prepare_missing_live_group_link(chat, 10, link)) is .Err(.Unauthorized)
+    let file = caption_without_file(public_edit_offer(info, .Video, "shown", true), 13)
+    let caption = e.decode_event(r, group_change(supplied_target(file, path)))?
+    assert (try e.prepare_missing_group_edit(chat, 13, caption)) is .Err(.Unauthorized)
+    let event = e.decode_event(r, group_change(entry))?
+    let read = e.prepare_missing_group_edit(chat, 7, event)?
+    let current = displayed_version(13, "theirs")
+    let first = displayed_version(12, path)
+    assert (try e.record_missing_group_edit(read, recovered_group_detail(hidden, current))) is .Err(.Unauthorized)
+    assert (try e.record_missing_group_edit(read, recovered_group_detail(entry, "$current,$first"))) is .Err(_)
+    assert e.state == before
+    assert e.record_missing_group_edit(read, recovered_group_detail(entry, current))? is .Success(.Inserted(_))
+}
+
+priv fn missing_public_setup(mut e: LocalEngine, info: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = public_setup(mut e, info)?
+    (chat, e.begin_receive(chat.session)?)
+}
+
+test "interrupted missing public edits recover only a complete stamped post without an invented transfer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for id in [7i64, 10, 13] {
+            let info = missing_public_room(id == 13)?
+            let entry = if id == 7 { edited_note(public_source(info)) }
+                else if id == 10 { live_entry(edited_note(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)), true) }
+                else { live_entry(caption_without_file(public_edit_offer(info, .Video, "caption", true), 13), true) }
+            let reply = if id == 7 { recovered_group_detail(entry, displayed_version(12, "theirs")) }
+                else if id == 10 { recovered_group_detail(entry, displayed_version(12)) }
+                else { recreated_detail(entry, "caption") }
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 928, key, .Create)?
+                    let (prior, expected) = {
+                        errdefer LocalStore.release(move store)
+                        let (chat, r) = store.transaction { mut e => try missing_public_setup(mut e, info) }?
+                        let event = store.engine.decode_event(r, group_change(entry))?
+                        let read = if id == 7 { store.engine.prepare_missing_group_edit(chat, id, event)? }
+                            else if id == 10 { store.engine.prepare_missing_live_group_link(chat, id, event)? }
+                            else { store.engine.prepare_missing_live_group_caption(chat, id, event)? }
+                        let old = store.engine.state.clone()
+                        let next = store.engine.clone()
+                        assert next.record_missing_group_edit(read, reply)? is .Success(.Inserted(_))
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let .Err(err) = try store.record_missing_group_edit(read, reply) else { fail LocalError.InvalidStore }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        if err == .CommitUncertain {
+                            uncertain += 1
+                            assert (try store.record_missing_group_edit(read, reply)) is .Err(.CommitUncertain)
+                        } else { assert err == .StoreFailure }
+                        (old.chats.clone(), next.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 928, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    if opened.engine.state.chats == prior { continue }
+                    committed += 1
+                    assert opened.engine.state.chats == expected
+                    let s = opened.transaction { mut e => try startup(mut e) }?
+                    let _ = opened.transaction { mut e => try refresh_support(mut e, s, info, channel_rows()) }?
+                    let group = roster_room(s)
+                    let row = opened.engine.item(group, id)?
+                    let versions = opened.engine.text_versions(group, id)?
+                    assert versions.len() == 1 && versions[0].revision == 1 && versions[0].stamp is .Some(_)
+                    assert row.public_post is .Some(_) && row.original_unseen && row.is_live() == (id != 7)
+                    assert opened.engine.file_jobs(group)?.is_empty()
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}
+
+test "missing public previews require both exact unknown bodies while allowing a displayed version" {
+    for named in [false, true] {
+        for live in [false, true] {
+            let e = LocalEngine.new()
+            let info = missing_public_room(named)?.replace("9007199254740993", "300")
+            let chat = public_setup(mut e, info)?
+            let r = e.begin_receive(chat.session)?
+            let entry = edited_note(received_public_link(info, named, GROUP_UNKNOWN_PREVIEW))
+            if live { entry = live_entry(entry, true) }
+            let event = e.decode_event(r, group_change(entry))?
+            let read = if live { e.prepare_missing_live_group_link(chat, 10, event)? }
+                else { e.prepare_missing_group_edit(chat, 10, event)? }
+            let reply = recovered_group_detail(entry, displayed_version(12))
+            let before = e.state.clone()
+            for wrong in [reply.replace("1.2500", "1.25"), reply.replace("9007199254740993", "9007199254740992"),
+                reply.replace("itemEdited\":true", "itemEdited\":false")] {
+                assert wrong != reply && (try e.record_missing_group_edit(read, wrong)) is .Err(_)
+            }
+            assert before == e.state
+            let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+            assert row.group_preview_origin is .Some(_) && row.original_unseen && row.public_post is .Some(_)
+            assert row.link_preview is .Some(_) && row.is_live() == live
+            assert e.record_missing_group_edit(read, reply)? is .Success(.Replay(_))
+            let changed = entry.replace("1.2500", "1.25").replace("itemLive\":true", "itemLive\":false")
+            let update = e.decode_event(r, group_change(changed))?
+            let .Updated(next) = e.record_group_edit(chat, 10, update)? else { fail LocalError.InvalidItem }
+            assert next.edit_revision == 2 && next.link_preview != row.link_preview && !next.is_live()
+            assert next.group_preview_origin != row.group_preview_origin && next.public_post == row.public_post
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "missing public captions bind the observed media without recovering an invitation or file consent" {
+    for named in [false, true] {
+        for live in [true, false] {
+            let e = LocalEngine.new()
+            let info = missing_public_room(named)?
+            let chat = public_setup(mut e, info)?
+            let r = e.begin_receive(chat.session)?
+            for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+                let id = media_info_id(kind)
+                let offer = public_edit_offer(info, kind, "caption", named)
+                let attached = e.decode_event(r, group_change(edited_note(offer)))?
+                assert (try e.prepare_missing_group_edit(chat, id, attached, .Some(FILE_LIMIT))) is .Err(_)
+                let entry = caption_without_file(offer, id)
+                if live { entry = live_entry(entry, true) }
+                let event = e.decode_event(r, group_change(entry))?
+                let raw = e.local_commands(r)?
+                let read = if live { raw.prepare_missing_live_group_caption(e, chat, event, "/_get item info #42 $id")? }
+                    else { e.prepare_missing_group_edit(chat, id, event)? }
+                let display = if kind == .Voice { "voice message (01:05); caption" } else { "caption" }
+                let reply = recreated_detail(entry, display)
+                let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+                assert row.caption_media is .Some(_) && row.content == .Some(kind) && row.public_post is .Some(_)
+                assert row.original_unseen && !requires_file_job(row) && row.is_live() == live
+                assert (try check_receipt(e, r, chat, id, .Approve)) is .Err(_)
+                let change = entry.replace("caption", "revised").replace("itemLive\":true", "itemLive\":false")
+                let update = e.decode_event(r, group_change(change))?
+                let .Updated(next) = e.record_group_edit(chat, id, update)? else { fail LocalError.InvalidItem }
+                assert next.caption_media == row.caption_media && next.edit_revision == 2 && next.public_post == row.public_post
+                assert !next.is_live() && e.file_jobs(chat)?.is_empty()
+            }
+            validate_state(e.state)?
+        }
+    }
+}

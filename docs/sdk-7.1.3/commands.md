@@ -715,7 +715,7 @@ Returns [cmdOk](messages.md#response-cmdok), [chatCmdError](messages.md#response
 
 ChatApi · [`api_set_auto_accept_member_contacts`](helpers.md#chats-and-custom-data)
 
-**Vena** checks the active user and [confirms the requested switch](../../src/profiles/profile_accept.blood) in a fresh roster.
+**Vena** checks the active user and [confirms the requested switch](../../src/profiles/profile_accept.blood) in a fresh roster. [Complete confirmation](../independent.md#complete-profile-results) also checks inactive rows.
 
 ## APISetUserAutoAcceptGroupInvitations
 
@@ -799,7 +799,7 @@ Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProf
 
 ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 
-**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary.
+**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts.
 
 ## APISetContactPrefs
 

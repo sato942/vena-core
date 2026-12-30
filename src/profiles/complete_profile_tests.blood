@@ -1,0 +1,206 @@
+namespace vena_core
+
+priv fn expand_profile_reply(reply: str, profile: str = SIMPLE_PROFILE) -> str {
+    let expanded = profile_user(profile).replace("\"activeOrder\":", "\"fullPreferences\":$SHARE_PREFS,\"activeOrder\":")
+    reply.replace(profile_user(profile), expanded)
+}
+
+test "complete profile replies require all changed contacts and the expected expanded user before a partial result" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let after = r#"{"displayName":"first","fullName":"Updated"}"#
+    let typed = e.prepare_profile(s, .Update(after.clone()))?
+    let raw = e.local_commands(r)?.review_profile_command(e, s, .Update(after.clone()), typed.command(e)?)?
+    let contact = read_contact_example()?
+    let projected = changed_frame(SIMPLE_PROFILE, after, contact)
+    let full = expand_profile_reply(projected, after)
+    let before = e.state.clone()
+    for bad in [projected, full.replace(contact, contact_entry(42)), full.replace(r#""contactUsed":true,"#, ""),
+        full.replace(r#""pqSupport":true,"#, ""), full.replace("agentUserId\":17", "agentUserId\":18"),
+        full.replace("always", "no"), full.replace("updateFailures\":2", "updateFailures\":-1"),
+        full.replace("updateSuccesses\":1", "updateSuccesses\":2").replace("[$contact]", "[$contact,$contact]")] {
+        assert bad != full && (try e.apply_profile(raw, bad, true)) is .Err(_)
+        assert e.state == before
+    }
+    let .Applied(.Some(result)) = e.apply_profile(raw, full, true)? else { fail LocalError.InvalidItem }
+    assert result.successes == 1 && result.failures == 2 && result.changed_contacts.len() == 1
+    assert result.changed_contacts[0].chat == text_chat(s)
+    assert e.apply_profile(typed, full, true)? == .Replay(.Some(result))
+    let saved = profile_data(e, s)?
+    assert saved.user.full_name == "Updated" && saved.full_preferences is .Some(_)
+    e.end_receive(r)?
+    assert (try e.apply_profile(raw, full, true)) is .Err(.InvalidReceiver)
+}
+
+test "full preferences verify a projected user without fabricating a revision on unchanged or shared profiles" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let p = e.prepare_profile(s, .Update(SIMPLE_PROFILE))?
+    let same = profile_frame("userProfileNoChange", SIMPLE_PROFILE, "")
+    let full = expand_profile_reply(same)
+    let before = e.state.clone()
+    assert (try e.apply_profile(p, same, true)) is .Err(.InvalidItem)
+    assert e.apply_profile(p, same)? == .Unchanged(.None)
+    assert e.apply_profile(p, full, true)? == .Unchanged(.None)
+    assert (try e.apply_profile(p, full.replace("always", "no"), true)) is .Err(.InvalidProfile)
+    assert e.state == before
+    let group = roster_room(s)
+    e.register(group, .None)?
+    let _ = refresh_support(mut e, s, support_actor("author", GROUP_SIMPLE)?, "")?
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?.review_share_command(e, .MyAddress, group, "/_share address #42", FILE_LIMIT)?
+    let reply = address_reply()
+    let body = expand_profile_reply(reply)
+    let original = e.state.clone()
+    assert (try e.decode_chat_share(raw, reply, true)) is .Err(.InvalidItem)
+    assert e.decode_chat_share(raw, reply)? is .Success(_)
+    let .Success(card) = e.decode_chat_share(raw, body, true)? else { fail LocalError.InvalidItem }
+    assert card.content(e, group)?.contains("sample-short")
+    for bad in [body.replace("always", "no"), body.replace("activeOrder\":", "userMemberProfileUpdatedAt\":true,\"activeOrder\":"),
+        body.replace("showNtfs", "unexpected"), body.replace("first", "other")] {
+        assert bad != body && (try e.decode_chat_share(raw, bad, true)) is .Err(_)
+    }
+    assert original == e.state
+}
+
+test "complete profile and card refusals check both the optional user and nested diagnostic" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let s = chat.session
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let show = e.prepare_profile(s, .ShowAddress)?
+    let change = e.prepare_profile(s, .AutoAccept { kind: .MemberContacts, enabled: true })?
+    let card = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    let error = r#"{"type":"errorStore","storeError":{"type":"duplicateContactLink"}}"#
+    let reply = connection_answer("chatCmdError", "\"chatError\":$error")
+    let no_user = "{\"result\":{\"type\":\"chatCmdError\",\"chatError\":$error}}"
+    let prior = e.state.clone()
+    for refusal in [reply.clone(), no_user] {
+        assert e.apply_profile(show, refusal, true)? == .CommandError(.Store)
+        assert e.apply_profile(change, refusal, true)? == .CommandError(.Store)
+        assert e.decode_chat_share(card, refusal, true)? is .CommandError(.Store)
+    }
+    let api = "{\"error\":$error}"
+    assert e.apply_profile(show, api, true)? == .ApiError(.Store)
+    assert e.decode_chat_share(card, api, true)? is .ApiError(.Store)
+    for bad in [reply.replace(complete_connection_user(), profile_user(SIMPLE_PROFILE)), reply.replace("first", "other"),
+        reply.replace("agentUserId\":17", "agentUserId\":27"), reply.replace("duplicateContactLink", "userNotFound"),
+        reply.replace("chatError\":", "extra\":1,\"chatError\":"), api.replace("duplicateContactLink", "userNotFound")] {
+        assert (try e.apply_profile(show, bad, true)) is .Err(_)
+        assert (try e.apply_profile(change, bad, true)) is .Err(_)
+        assert (try e.decode_chat_share(card, bad, true)) is .Err(_)
+    }
+    assert e.state == prior
+}
+
+test "a complete address lifecycle only clears the saved address on an exact absence or deletion" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let absent = e.prepare_profile(s, .ShowAddress)?
+    assert e.apply_profile(absent, ADDRESS_ABSENT, true)? is .Applied(_)
+    let create = e.prepare_profile(s, .CreateAddress(.None))?
+    assert (try e.apply_profile(create, address_creation(), true)) is .Err(.InvalidItem)
+    assert e.apply_profile(create, expand_profile_reply(address_creation()), true)? is .Applied(_)
+    let read = e.prepare_profile(s, .ShowAddress)?
+    let observed = expand_profile_reply(address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))
+    assert e.apply_profile(read, observed, true)? is .Applied(_)
+    let update = e.prepare_profile(s, .AddressSettings { settings: MENU_SETTINGS, pq_ratchet: .None })?
+    let edited = expand_profile_reply(address_frame("userContactLinkUpdated", SIMPLE_PROFILE, MENU_SETTINGS))
+    assert e.apply_profile(update, edited, true)? is .Applied(_)
+    let show = e.prepare_profile(s, .ShowAddress)?
+    let before = e.state.clone()
+    for bad in [ADDRESS_ABSENT.replace("storeError\":", "extra\":true,\"storeError\":"),
+        ADDRESS_ABSENT.replace("userContactLinkNotFound\"", "userContactLinkNotFound\",\"userId\":8"),
+        observed.replace(r#""shortLinkLargeDataSet":true,"#, "")] {
+        assert (try e.apply_profile(show, bad, true)) is .Err(.InvalidItem)
+        assert (try e.apply_profile(show, bad)) is .Err(.InvalidItem)
+        assert before == e.state
+    }
+    let remove = e.prepare_profile(s, .DeleteAddress)?
+    let reply = expand_profile_reply(profile_frame("userContactLinkDeleted", SIMPLE_PROFILE, ""))
+    assert e.apply_profile(remove, reply, true)? is .Applied(_)
+    assert profile_data(e, s)?.address is .Missing
+    assert (try e.apply_profile(show, observed, true)) is .Err(.StaleSession)
+}
+
+test "full auto accept confirmation checks inactive users and the exact active profile behind either acknowledgement" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(9)?
+    let s = profile_setup(mut e)?
+    let old = complete_connection_user()
+    let fresh = old.replace("autoAcceptMemberContacts\":false", "autoAcceptMemberContacts\":true")
+    let hidden = hidden_demo_user(9, false, 0)
+    let other = hidden.replace("\"activeOrder\":", "\"fullPreferences\":$SHARE_PREFS,\"activeOrder\":")
+    let listed = roster_result("${roster_entry(other, 0)},${roster_entry(fresh, 1)}")
+    let ack = "{\"result\":{\"type\":\"cmdOk\",\"user_\":$old}}"
+    let pending = e.prepare_profile(s, .AutoAccept { kind: .MemberContacts, enabled: true })?
+    let before = e.state.clone()
+    for seen in [ack.clone(), ack.replace(old, fresh), USER_REMOVED_OK] {
+        assert e.apply_profile(pending, seen, true)? == .VerifyAutoAccept
+        assert pending.confirmation_command(e, seen, true)? == "/users"
+    }
+    for bad in [ack.replace(old, profile_user(SIMPLE_PROFILE)), ack.replace("first", "second"),
+        ack.replace("autoAcceptGroupInvitations\":false", "autoAcceptGroupInvitations\":true"),
+        ack.replace("result\":", "other\":1,\"result\":")] {
+        assert (try e.apply_profile(pending, bad, true)) is .Err(_)
+        assert (try pending.confirmation_command(e, bad, true)) is .Err(_)
+        assert (try e.confirm_auto_accept(pending, bad, listed, true)) is .Err(_)
+    }
+    for bad in [listed.replace(other, hidden), listed.replace(fresh, accept_member_user()), listed.replace(fresh, old),
+        listed.replace("unreadCount\":0", "unreadCount\":0,\"other\":0"),
+        listed.replace("displayName\":\"first", "shortDescr\":\"different\",\"displayName\":\"first"),
+        listed.replace("userId\":9", "userId\":9,\"userMemberProfileUpdatedAt\":false")] {
+        assert bad != listed && (try e.confirm_auto_accept(pending, ack, bad, true)) is .Err(_)
+    }
+    assert before == e.state
+    assert e.confirm_auto_accept(pending, ack, listed, true)? is .Applied(_)
+    assert e.confirm_auto_accept(pending, ack.replace(old, fresh), listed, true)? is .Replay(_)
+    assert profile_data(e, s)?.user.auto_accept_member_contacts
+}
+
+test "a rejected full profile result leaves the protected store unchanged across restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-profile-complete-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 442, key, .Create)?
+        let observed = expand_profile_reply(address_frame("userContactLink", SIMPLE_PROFILE, DEFAULT_SETTINGS))
+        let listed = accept_roster(complete_connection_user().replace("autoAcceptMemberContacts\":false", "autoAcceptMemberContacts\":true"))
+        let action = ProfileAction.AutoAccept { kind: .MemberContacts, enabled: true }
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let show = first.engine.prepare_profile(s, .ShowAddress)?
+            assert first.apply_profile(show, observed, true)? is .Applied(_)
+            let read = first.engine.prepare_profile(s, .ShowAddress)?
+            let accept = first.engine.prepare_profile(s, action)?
+            let bytes = std.sys.Fs.read(path)?
+            let malformed = ADDRESS_ABSENT.replace("storeError\":", "other\":true,\"storeError\":")
+            assert (try first.apply_profile(read, malformed, true)) is .Err(.InvalidItem)
+            assert (try first.confirm_auto_accept(accept, USER_REMOVED_OK, accept_roster(accept_member_user()), true)) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == bytes
+            assert first.confirm_auto_accept(accept, USER_REMOVED_OK, listed, true)? is .Applied(_)
+            accept
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 442, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let saved = profile_data(second.engine, s)?
+            assert saved.address is .Available(_) && saved.user.auto_accept_member_contacts
+            let bytes = std.sys.Fs.read(path)?
+            assert (try second.confirm_auto_accept(old, USER_REMOVED_OK, listed, true)) is .Err(.StaleSession)
+            let fresh = second.engine.prepare_profile(s, action)?
+            assert second.confirm_auto_accept(fresh, USER_REMOVED_OK, listed, true)? is .Unchanged(_)
+            assert std.sys.Fs.read(path)? == bytes
+        }
+        close_clean(move second)?
+    }
+}

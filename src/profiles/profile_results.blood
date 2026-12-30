@@ -17,7 +17,8 @@ pub enum ProfileResult {
     ApiError { kind: HistoryErrorKind }
 }
 
-priv fn profile_summary(session: HistorySession, node: std.json.DocNode) -> ProfileUpdateSummary fails { LocalError } {
+priv fn profile_summary(session: HistorySession, node: std.json.DocNode, complete: bool)
+    -> ProfileUpdateSummary fails { LocalError } {
     only_fields(node, ["updateSuccesses", "updateFailures", "changedContacts"])?
     let successes = contact_id_field(node, "updateSuccesses")?
     let failures = contact_id_field(node, "updateFailures")?
@@ -29,7 +30,7 @@ priv fn profile_summary(session: HistorySession, node: std.json.DocNode) -> Prof
     let available = successes
     while entries.next(contacts) is .Some(entry) {
         if available == 0 { fail .InvalidItem }
-        let contact = read_observed_contact(session, entry, false)?
+        let contact = read_observed_contact(session, entry, complete)?
         let .Direct(id) = contact.chat.target else { fail .InvalidItem }
         if seen.contains(id) { fail .InvalidItem }
         seen.insert(id, true)
@@ -64,7 +65,9 @@ priv fn profile_tag(pending: PendingProfile, changed: bool) -> str {
     }
 }
 
-priv fn checked_profile_user(old: ProfileSnapshot, node: std.json.DocNode, desired: str) -> ProfileSnapshot fails { LocalError } {
+priv fn checked_profile_user(old: ProfileSnapshot, node: std.json.DocNode, desired: str, complete: bool = false)
+    -> ProfileSnapshot fails { LocalError } {
+    if complete { complete_user_fields(node) catch { _ => fail .InvalidItem } }
     let user = user_record(node)?
     let actual = observed_profile(node, user)?
     if !equal_settings(actual.profile, desired)? { fail .InvalidProfile }
@@ -80,11 +83,17 @@ priv fn checked_profile_user(old: ProfileSnapshot, node: std.json.DocNode, desir
     actual.revision = old.revision
     keep_order(mut actual, old)?
     if old.full_preferences is .Some(_) && actual.full_preferences is .None { fail .InvalidProfile }
-    if actual.profile == old.profile && actual.full_preferences != old.full_preferences { fail .InvalidProfile }
+    if actual.profile == old.profile && actual.full_preferences != old.full_preferences {
+        // A full reply may expand a previously projected user. Verify the
+        // expansion without turning a no-change result into a new revision.
+        let .Some(prefs) = actual.full_preferences else { fail .InvalidProfile }
+        if old.full_preferences is .Some(_) || !equal_settings(old.effective_preferences()?, prefs)? { fail .InvalidProfile }
+        actual.full_preferences = .None
+    }
     actual
 }
 
-priv fn changed_profile(pending: PendingProfile, result: std.json.DocNode, desired: str)
+priv fn changed_profile(pending: PendingProfile, result: std.json.DocNode, desired: str, complete: bool)
     -> ProfileUpdateSummary fails { LocalError } {
     if result.len() != 5 { fail .InvalidItem }
     let .Some(before) = result.get("fromProfile") else { fail .InvalidItem }
@@ -92,7 +101,7 @@ priv fn changed_profile(pending: PendingProfile, result: std.json.DocNode, desir
     let .Some(summary) = result.get("updateSummary") else { fail .InvalidItem }
     if !equal_settings(profile_fields(before, false, true)?, pending.reviewed.profile)? ||
         !equal_settings(profile_fields(after, false, true)?, desired)? { fail .InvalidProfile }
-    profile_summary(pending.session, summary)?
+    profile_summary(pending.session, summary, complete)?
 }
 
 priv fn observed_address(pending: PendingProfile, result: std.json.DocNode) -> AddressState fails { LocalError } {
@@ -139,24 +148,47 @@ priv fn missing_address(root: std.json.DocNode) -> bool {
     tag.as_str() == .Some("userContactLinkNotFound")
 }
 
+// Absence can clear a saved address, even on the projection path.
+// Require the exact diagnostic before treating it as a state change.
+priv fn profile_document(envelope: str, complete: bool) -> std.json.Doc fails { LocalError } {
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    if root.get("error") is .Some(error) && (complete || missing_address(root)) {
+        event_error(error) catch { _ => fail .InvalidItem }
+    }
+    if complete && root.get("result") is .Some(result) && result.get("chatError") is .Some(error) {
+        event_error(error) catch { _ => fail .InvalidItem }
+    }
+    doc
+}
+
+priv fn profile_refusal(engine: LocalEngine, session: HistorySession, root: std.json.DocNode,
+    snapshot: ProfileSnapshot, complete: bool = false) fails { LocalError } {
+    connection_refusal(engine, session, root, complete)?
+    if root.get("result") is .Some(error) && error.get("user") is .Some(user) {
+        let _ = checked_profile_user(snapshot, user, snapshot.profile)?
+    }
+}
+
 /// The caller pairs each response with its reviewed command. A partial
 /// contact delivery summary still describes a completed local update.
-pub fn LocalEngine.apply_profile(mut engine: LocalEngine, pending: PendingProfile, envelope: str)
+/// Set complete to require the full SDK user, changed contacts and errors.
+pub fn LocalEngine.apply_profile(mut engine: LocalEngine, pending: PendingProfile, envelope: str, complete: bool = false)
     -> ProfileResult fails { LocalError } {
     let current = current_profile_review(engine, pending)?
     if pending.action is .AutoAccept { .. } {
         if current != pending.reviewed { fail .StaleSession }
-        return auto_accept_receipt(pending, envelope)?
+        return auto_accept_receipt(engine, pending, envelope, complete)?
     }
     let desired = expected_profile(pending)?
     let changed = !equal_settings(desired, pending.reviewed.profile)?
     let tag = profile_tag(pending, changed)
-    let doc = direct_document(envelope)?
-    if doc.root().len() != 1 { fail .InvalidItem }
+    let doc = profile_document(envelope, complete)?
     let result = direct_result(doc.root(), pending.session, tag) catch {
         DirectFailure.Command(kind) => {
             if current != pending.reviewed { fail .StaleSession }
-            connection_refusal(engine, pending.session, doc.root(), false)?
+            profile_refusal(engine, pending.session, doc.root(), pending.reviewed, complete)?
             return .CommandError(kind)
         }
         DirectFailure.Api(kind) => {
@@ -173,12 +205,12 @@ pub fn LocalEngine.apply_profile(mut engine: LocalEngine, pending: PendingProfil
     }
     let .Some(node) = result.get("user") else { fail .InvalidItem }
     check_history_user(node, pending.session) catch { _ => fail .InvalidItem }
-    let next = checked_profile_user(pending.reviewed, node, desired)?
+    let next = checked_profile_user(pending.reviewed, node, desired, complete)?
     let summary: Option<ProfileUpdateSummary> = .None
     match pending.action {
         .Update(_) | .ProfileAddress(_) | .UserDomain(_) => {
             if changed {
-                summary = .Some(changed_profile(pending, result, desired)?)
+                summary = .Some(changed_profile(pending, result, desired, complete)?)
             } else {
                 if result.len() != 2 { fail .InvalidItem }
                 if pending.action is .ProfileAddress(_) {
@@ -196,7 +228,7 @@ pub fn LocalEngine.apply_profile(mut engine: LocalEngine, pending: PendingProfil
     commit_profile(mut engine, pending, current, move next, summary)?
 }
 
-pub fn LocalStore.apply_profile(mut store: LocalStore, pending: PendingProfile, envelope: str)
+pub fn LocalStore.apply_profile(mut store: LocalStore, pending: PendingProfile, envelope: str, complete: bool = false)
     -> ProfileResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
-    store.transaction { mut engine => try engine.apply_profile(pending, envelope) }?
+    store.transaction { mut engine => try engine.apply_profile(pending, envelope, complete) }?
 }

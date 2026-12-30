@@ -64,6 +64,14 @@ Call [`prepare_profile(session, action)`](../src/profiles/profile_commands.blood
 
 Call `engine.next_bot_setup(session, options)` again after applying each supplied result. It chooses one read, creation, settings update or profile update, then returns `.None` when synchronized. Supply the same desired options after restart. Choose plain `welcome` or structured [address auto-replies](#address-auto-replies) in `welcome_content`. These choices describe reply content only. [Setup tests](../src/profiles/address_fields_tests.blood), [partial updates](../src/profiles/profile_results_tests.blood) and [reopen tests](../src/profiles/profile_store_tests.blood) use synthetic data. Vena never publishes a link or sends a greeting.
 
+### Complete profile results
+
+Pass `true` as the last argument to `apply_profile` on the engine or store, or to `decode_chat_share` on the engine. This requires the pinned [User](sdk-7.1.3/records.md#user), each [changed contact](sdk-7.1.3/records.md#userprofileupdatesummary) and the fields of any supplied error. An error may omit the user. An unchanged profile can include full preferences for the first time. Vena compares them with the reviewed defaults and overrides without recording a new revision. Use `record_active_user` to refresh the saved observation.
+
+For auto-accept, pass the same flag to `pending.confirmation_command(engine, receipt, true)` and `confirm_auto_accept(pending, receipt, users, true)`. The optional user in `cmdOk` can show the old or new switch. The fresh directory must show the requested value on the same active profile. Complete confirmation checks every [UserInfo](sdk-7.1.3/records.md#userinfo), including inactive users. Hidden users stay hidden.
+
+The default accepts reduced records. Both modes require the exact missing-address error before clearing a saved address. [Six tests](../src/profiles/complete_profile_tests.blood) cover typed and raw commands, partial notification counts, changed records, errors, replay, rejected writes and reopening a protected store.
+
 ### User domain changes
 
 Use [`ProfileAction.UserDomain`](../src/profiles/user_domain.blood) with a bare domain or `.None`. The [generated command](sdk-7.1.3/commands.md#apisetuserdomain) preserves spelling. The [name parser](https://github.com/simplex-chat/simplexmq/blob/71179c4d4e96893fbddc25770d279a0f52fc41f7/src/Simplex/Messaging/SimplexName.hs#L94-L126) requires a suffix and normalizes case. A new name needs a current address with short-link data. The [pinned core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1627-L1645) resolves the name and checks it against that link. Vena checks only the supplied response. No lookup runs here.

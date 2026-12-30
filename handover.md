@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Public edits without originals](docs/independent.md#public-edits-without-an-original) recover the first observed text, preview or caption without inventing a file transfer.** Next is [restricted connection forms](#next-independent-task). Stage 4 live integration remains on hold.
+**[Restricted link checks](docs/independent.md#restricted-group-links) now cover the pinned host boundary. Group and public media have local send, update and recovery evidence.** Next is [standalone upload redirects](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
 1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 459 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **56/83 (67%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **5/9** after restricted links and local live and public media. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,696 | 1,696 |
-| Isolated SDK without relay code and sender or recipient state | 1,658 | 1,658 |
+| Full offline SDK including relay files | 1,700 | 1,700 |
+| Isolated SDK without relay code and sender or recipient state | 1,662 | 1,662 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Restricted links](src/messages/links/restricted_link_tests.blood) cover the pinned host grammar across typed and raw sends, formatted reports and reopened history. A recovered public update can include a web page with an unchanged original link flag.
 - [Missing public edits](src/channels/public_missing_edit_tests.blood) require a paired item read and retain the first real version. Named and channel senders, live and ordinary edits, exact preview data, captions without files and thirty interrupted writes passed.
 - [Received live public posts](src/channels/public_received_live_tests.blood) cover named and channel authors, a changed read state, delayed previews, all four media types and thirty interrupted finalizations.
 - [Public intake](src/channels/public_link_policy_tests.blood) checks restricted text, named and channel authors, formatted media and ordinary web links. [Single-file cases](src/messages/links/restricted_link_tests.blood) close a separate bypass in ordinary groups and preserve existing consent.
@@ -134,13 +135,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Verify restricted group links against the pinned connection forms.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Track standalone XFTP upload redirects separately from chat attachments.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [connection detection](src/messages/links/received_group_link.blood), [group permissions](src/messages/groups/group_send.blood) and [formatted targets](src/messages/links/restricted_link_tests.blood).
+Start with [native file commands](docs/sdk-7.1.3/core-index.md), [transfer records](src/files/transfer_records.blood) and [progress checks](src/files/file_progress.blood).
 
-1. Compare the local checks with the pinned group content rule and connection schemes. Cover full and short links, joined text and hidden destinations.
-2. Check both roles on sends, supplied results, incoming updates and recovered history. Keep web links and typed chat cards distinct.
-3. Cover restart and failed attempts. Document any conservative rejection separately from actual parsing or peer verification.
+1. Bind a reviewed standalone upload and supplied creation result to the active user, source and transfer. Keep chat attachments separate.
+2. Follow one reported redirect to its own transfer and require the original file on completion. Reject chained, unrelated or stale reports.
+3. Exercise progress, errors, replay and sensitive results with synthetic data. Keep publication, byte transfer and URL access outside the offline path.
 
 ## Keep Stage 4 separate
 

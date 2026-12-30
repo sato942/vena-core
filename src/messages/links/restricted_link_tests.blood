@@ -173,6 +173,8 @@ test "restricted group links recheck supplied formatting on replay after restart
         let before = std.sys.Fs.read(path)?
         let hidden = store.engine.decode_event(r, frame.replace("/news", "/contact/#demo"))?
         assert (try store.record_group_messages(chat, hidden, FILE_LIMIT)) is .Err(.Unauthorized)
+        let altered = store.engine.decode_event(r, frame.replace("/news", "?redirect=/g#demo"))?
+        assert (try store.record_group_messages(chat, altered, FILE_LIMIT)) is .Err(.Unauthorized)
         let clean = store.engine.decode_event(r, frame)?
         assert store.record_group_messages(chat, clean, FILE_LIMIT)?.replayed == [9]
         assert std.sys.Fs.read(path)? == before
@@ -225,6 +227,98 @@ test "ordinary group link rechecks cannot promote an older unbound offer to an e
     let offered = e.decode_event(r, support_batch(safe))?
     assert e.record_file_offer(offered, 0, FILE_LIMIT)? is .Replay(_)
     assert e.item(group, 12)? == row && e.file_transfer(group, 12)?.phase == .Offered
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv const CANDIDATE_HOST_LINK: str = "https://example.invalid?host/g#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+test "restricted links use the transport host boundary for full short and obfuscated candidates" {
+    for host in ["example.invalid", "example.invalid?host", "example.invalid?x=y:7443", "[2001:db8::1]", "192.0.2.1"] {
+        for path in ["contact", "invitation", "a", "A", "c", "C", "g", "G", "r", "R", "i"] {
+            let url = "https://$host/$path"
+            assert possible_connection_link("($url#/?v=6-8&smp=synthetic)")?
+            assert possible_connection_link("h\u{2003}ttps://$host/\u{3000}$path/\n#example")?
+        }
+    }
+    for text in ["https://example.invalid?x=page", "https://example.invalid/contact?x=1#later",
+        "https://example.invalid/news?jump=/g#demo", "https://example.invalid?redirect=/other/g#demo"] {
+        assert !possible_connection_link(text)?
+    }
+}
+
+test "restricted typed and raw text checks apply the sending role even with a question mark before the path" {
+    for role in ["author", "admin"] {
+        let e = LocalEngine.new()
+        let info = restricted_room(role)?
+        let chat = group_forward_setup(mut e, info)?
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let p = e.prepare_group_text(chat, ["web"])?
+        let command = p.command(e)?.replace("\"web\"", "\"$CANDIDATE_HOST_LINK\"")
+        assert command.contains(CANDIDATE_HOST_LINK)
+        let before = e.state.clone()
+        if role == "author" {
+            assert (try e.prepare_group_text(chat, [CANDIDATE_HOST_LINK])) is .Err(.Unauthorized)
+            assert (try raw.prepare_group_text(e, chat, command)) is .Err(.Unauthorized)
+            let result = supplied_target(group_edit_entry(info, "web", false), CANDIDATE_HOST_LINK)
+            assert (try e.apply_text(p, support_batch(result))) is .Err(.Unauthorized)
+        } else {
+            let allowed = e.prepare_group_text(chat, [CANDIDATE_HOST_LINK])?
+            assert allowed.command(e)? == command
+            let parsed = raw.prepare_group_text(e, chat, command)?
+            assert parsed.command(e)? == command
+        }
+        assert e.state == before
+        e.end_receive(r)?
+    }
+}
+
+test "a restricted preview checks independent targets without making a link across unrelated labels" {
+    let e = LocalEngine.new()
+    let info = restricted_room("owner")?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(chat.session)?
+    let page = room_preview(info, 9, "shown")
+    let before = e.state.clone()
+    for bad in [supplied_target(page, CANDIDATE_HOST_LINK), page.replace("shown", CANDIDATE_HOST_LINK),
+        supplied_target(page, SAMPLE_URI).replace("showText\":\"shown", "showText\":\"$CANDIDATE_HOST_LINK")] {
+        let event = e.decode_event(r, support_batch(bad))?
+        assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(.Unauthorized)
+    }
+    assert e.state == before
+    let separate = supplied_target(page, "https://example.invalid").replace("showText\":\"shown", "showText\":\"/g#topic")
+    let accepted = e.decode_event(r, support_batch(separate))?
+    assert e.record_group_messages(chat, accepted, FILE_LIMIT)?.inserted == [9]
+    let replay = e.decode_event(r, support_batch(supplied_target(page, CANDIDATE_HOST_LINK)))?
+    assert (try e.record_group_messages(chat, replay, FILE_LIMIT)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "recovered restricted public edits retain the earlier link flag while verifying the actual replacement" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("admin")?.replace("channel\"", "group\"")
+    let (chat, r) = missing_public_setup(mut e, info)?
+    let entry = edited_note(received_public_text(info, true).replace("theirs", SAMPLE_URI))
+    let observed = web_change(entry)
+    let event = e.decode_event(r, group_change(observed))?
+    let read = e.prepare_missing_group_edit(chat, 7, event)?
+    let previous = displayed_version(12, "first")
+    let current = web_version(15, SAMPLE_URI)
+    let reply = recovered_group_detail(observed, "$current,$previous")
+    let before = e.state.clone()
+    for bad in [entry.clone(), web_change(entry, "https://example.invalid/elsewhere"),
+        observed.replace(SAMPLE_URI, CANDIDATE_HOST_LINK)] {
+        let wrong = e.decode_event(r, group_change(bad))?
+        assert (try e.prepare_missing_group_edit(chat, 7, wrong)) is .Err(_)
+    }
+    assert (try e.record_missing_group_edit(read, reply.replace("first", CANDIDATE_HOST_LINK))) is .Err(_)
+    assert e.state == before
+    let .Success(.Inserted(row)) = e.record_missing_group_edit(read, reply)? else { fail LocalError.InvalidItem }
+    assert !row.has_link && row.text == SAMPLE_URI && row.original_unseen
+    let versions = e.text_versions(chat, 7)?
+    assert versions.len() == 2 && versions[1].text == "first" && versions[0].text == SAMPLE_URI
     e.end_receive(r)?
     validate_state(e.state)?
 }

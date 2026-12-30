@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish a direct draft while preserving the original quote. [Complete history reads](docs/independent.md#complete-history-pages) check the required SDK fields for all five supported scopes.
+[Direct chat cards](docs/independent.md#initial-live-chat-cards) can start a live draft, [replace its content](docs/independent.md#live-direct-card-edits) or finish it. The SDK checks supplied results locally.
 
-**Next up** · [Send and receive initial live chat cards](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Recover missing live chat cards](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

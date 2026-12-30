@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Complete profile results](docs/independent.md#complete-profile-results) check supplied users, contacts and errors.** The next task covers [prepared chats](#next-independent-task). Stage 4 live integration remains on hold.
+**[Complete prepared chats](docs/independent.md#complete-prepared-chats) bind the user and welcome to the supplied plan.** The next task covers [event validation](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 235 implementation files and 395 sibling test files. Complete profile results follow group card preparation in `588e776`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 235 implementation files and 396 sibling test files. Complete prepared chats follow profile result validation in `6651ac2`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,361 | 1,361 |
-| Isolated SDK without relay code and sender or recipient state | 1,323 | 1,323 |
+| Full offline SDK including relay files | 1,367 | 1,367 |
+| Isolated SDK without relay code and sender or recipient state | 1,329 | 1,329 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Complete prepared chats](src/connections/complete_preparation_tests.blood) check the plan user, new contact settings, host and channel welcomes, empty pages, errors and fresh reviews on reopen. Preparation leaves registration and store bytes unchanged.
 - [Complete profile results](src/profiles/complete_profile_tests.blood) cover partial notifications, preference expansion, every user in a confirmation roster and malformed absence reports. Rejected changes left snapshot bytes unchanged.
 - [Group card tests](src/messages/links/group_chat_share_tests.blood) check ordinary and public groups, both support scopes, explicit sender choice and roster changes. [Reopen checks](src/messages/links/chat_share_store_tests.blood) require a fresh receiver and public roster. Group card posting remains unavailable.
 - [User domain tests](src/profiles/user_domain_tests.blood) cover typed and raw preparation, profile updates, address cards, reopen and ten cuts. A saved domain is an unverified observation. Earlier readers can reject profiles carrying the new field.
@@ -82,13 +83,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Validate complete prepared chats and their welcome records.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check complete event users, chats and message records before dispatch.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [link preparation](src/connections/link_preparation.blood), [welcome checks](src/connections/link_welcome.blood) and [complete history records](src/engine/history_complete.blood).
+Start with [event fields](src/client/event_fields.blood), [receive paths](src/client/client_receive.blood) and [complete records](src/engine/history_complete.blood).
 
-1. Compare the pinned preparation records and welcome rows with the shared history reader. Keep reduced observations available for partial inputs.
-2. Require the active user, target records, memberships, message metadata and nested authors in complete results. Recheck the link, profile, welcome body and shared ID independently.
-3. Exercise direct, business, ordinary group and public preparations, including absent welcomes, wrong identities, malformed records, stale reviews and restart. Leave chat registration to the caller.
+1. Trace ordinary and specialized events through decoding, direct dispatch, stored receive and the stream. Keep reduced observations available for existing callers.
+2. Validate complete users, contacts, groups, members and nested chat items before any callback or durable effect. Preserve the handling of userless notices and private support scopes.
+3. Compare complete and reduced inputs, including mixed batches, substitutions, reactions, deletions, delayed updates and stale receivers. Confirm rejected inputs leave handlers, queues, rosters and storage unchanged.
 
 ## Keep Stage 4 separate
 

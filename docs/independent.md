@@ -204,6 +204,15 @@ For a business profile, [the core conversion](https://github.com/simplex-chat/si
 
 [Tests](../src/connections/contact_link_profile_tests.blood) compare commands, swapped profiles and hosts, user replacement, exact links and stale work after reopen. `decode_prepared_chat` returns an observed page only. Repeated previews leave the local snapshot unchanged. No domain, peer identity, membership authority or successful connection has been independently verified.
 
+### Complete prepared chats
+
+Pass `true` as the last argument to `prepare_link_chat(request, response, direct_group, preview_extension, true)` for a complete [prepared chat](sdk-7.1.3/messages.md#response-newpreparedchat). The successful plan must include the full active user. Both result readers retain that choice and compare the user with the plan. They require the [complete chat and item fields](../src/engine/history_complete.blood), even when a caller only wants the page. The default permits partial observations.
+
+- A [new direct contact](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L407-L413) has its own identity. Its initial settings inherit the user's choices. The [timer rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Shared.hs#L435-L454) requires a peer timer preference and permission on both sides. When at least one duration is present, the larger available duration becomes the local override.
+- For a [direct group join](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L672-L721), check the local membership against the user and the welcome against the placeholder host. A business chat must also match its customer and business tokens. A [relayed channel](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2250-L2262) has no local host and uses the channel direction.
+
+[Tests](../src/connections/complete_preparation_tests.blood) cover empty and populated previews, changed identities, command and API failures, private profile settings and reopening. A preview gives no authority to register the destination, join a group or claim a verified domain.
+
 ### Contact domain claims
 
 On a supplied successful contact or invitation plan, `ObservedPlan.link_domain` exposes an optional [UnverifiedContactDomain](../src/connections/contact_link_domain.blood). Read `domain` and `has_proof()`. Comparison includes the optional owner ID, header and signature by fingerprint. Vena accepts canonical lower-case, dotted ASCII names within the [name parser’s limits](#reported-name-plans). A claim on a short-link profile needs a short token. A named plan remains observation-only.

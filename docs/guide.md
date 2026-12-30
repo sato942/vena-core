@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,361 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,323 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,367 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,329 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -321,6 +321,8 @@ For [complete profile results](independent.md#complete-profile-results), pass `t
 For a [user domain change](independent.md#user-domain-changes), call `engine.prepare_profile(session, .UserDomain(.Some("shop.invalid")))`. Use `.UserDomain(.None)` to clear only the name. `snapshot.reported_domain()` reads the reported name without resolving it. Use the same action with `commands.review_profile_command` for an exact raw review.
 
 For [prepared welcome previews](independent.md#prepared-welcome-messages), pass the complete unfamiliar `content` object as `preview_extension` to `engine.prepare_link_chat(request, response, direct_group, preview_extension)`. Omit it for known content. `pending.welcome_preview(engine)` returns the reviewed display fields and fingerprints. The caller must prepare again after reopening.
+
+For a [complete preparation](independent.md#complete-prepared-chats), use `engine.prepare_link_chat(request, response, direct_group, preview_extension, true)`. Pass `.None` for an unused option. Both `decode_prepared_chat` and `decode_prepared_chat_details` then require the complete user, chat and any welcome row. Preparation cannot register a chat.
 
 For [address auto-replies](independent.md#address-auto-replies), use the optional `preview_extension` argument on `prepare_profile`, `review_profile_command` or `prepare_address_settings` for an unfamiliar web preview. Use `BotOptions.preview_extension` with `welcome_content` during bot setup. Compare `pending.reply_preview(engine)` with `engine.address_reply_preview(session)` after a read or restart. `BotAction.UpdateAddressPreview` carries JSON text so a caller can preserve the original numbers.
 

@@ -5,6 +5,7 @@ namespace vena_core
 pub struct PendingChatPreparation {
     priv session: HistorySession
     priv users: UserRead
+    priv planned_user: Option<ProfileSnapshot>
     priv link: ConnectionLink
     priv group: bool
     priv profile: Option<GroupProfile>
@@ -21,9 +22,11 @@ priv fn put_link_string(mut out: std.bytes.Bytes, text: str) fails { LocalError 
 }
 
 /// Supply the original unfamiliar preview content separately to approve
-/// its inclusion in a contact, invitation or business welcome.
+/// its inclusion in a contact, invitation or business welcome. Complete
+/// review binds the full plan user and carries through both result readers.
 pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnectionPlan, response: str,
-    direct_group: Option<bool>, preview_extension: Option<str> = .None) -> PendingChatPreparation fails { LocalError } {
+    direct_group: Option<bool>, preview_extension: Option<str> = .None, complete: bool = false)
+    -> PendingChatPreparation fails { LocalError } {
     check_running(engine, request.session)?
     check_user_read(engine, request.users)?
     let doc = direct_document(response)?
@@ -32,6 +35,17 @@ pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnec
     if plan.state != .Ok { fail .Unauthorized }
     // A Value round trip can change the number tokens in unknown content.
     let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let planned_user: Option<ProfileSnapshot> = .None
+    if complete {
+        connection_user(engine, request.session, result, true)?
+        let .Some(node) = result.get("user") else { fail .InvalidItem }
+        let current = observed_profile(node, user_record(node)?)?
+        validate_profile_snapshot(current)?
+        if engine.profile_snapshot(request.session)? is .Some(saved) {
+            let _ = checked_profile_user(saved, node, saved.profile)?
+        }
+        planned_user = .Some(move current)
+    }
     let .Some(raw) = result.get("connectionPlan") else { fail .InvalidItem }
     let .Some(details) = raw.get(plan_detail_key(plan.kind)) else { fail .InvalidItem }
     let is_group = plan.kind == .GroupLink
@@ -91,7 +105,7 @@ pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnec
     let command_text = out.to_str() catch { _ => fail .InvalidRequest }
     PendingChatPreparation { session: plan.session, users: engine.prepare_user_read()?, link: plan.link,
         group, profile: move reviewed, public_link: move public_link, contact: move contact, link_badge: plan.link_badge,
-        welcome, command_text }
+        welcome, command_text, planned_user: move planned_user }
 }
 
 pub fn PendingChatPreparation.command(request: PendingChatPreparation, engine: LocalEngine) -> str fails { LocalError } {
@@ -123,11 +137,13 @@ pub fn LocalEngine.decode_prepared_chat_details(engine: LocalEngine, request: Pe
     -> ConnectionResult<PreparedChat> fails { LocalError } {
     check_running(engine, request.session)?
     check_user_read(engine, request.users)?
-    let doc = direct_document(envelope)?
-    if doc.root().len() != 1 { fail .InvalidItem }
+    let complete = request.planned_user is .Some(_)
+    let doc = profile_document(envelope, complete)?
     let result = direct_result(doc.root(), request.session, "newPreparedChat") catch {
         DirectFailure.Command(kind) => {
-            check_command_refusal(engine, request.session, doc.root())?
+            if request.planned_user is .Some(expected) {
+                profile_refusal(engine, request.session, doc.root(), expected, true)?
+            } else { connection_refusal(engine, request.session, doc.root(), false)? }
             return .CommandError(kind)
         }
         DirectFailure.Api(kind) => return .ApiError(kind)
@@ -135,6 +151,10 @@ pub fn LocalEngine.decode_prepared_chat_details(engine: LocalEngine, request: Pe
     }
     metadata_user(engine, request.session, result)?
     only_fields(result, ["type", "user", "chat"])?
+    if request.planned_user is .Some(expected) {
+        let .Some(node) = result.get("user") else { fail .InvalidItem }
+        let _ = checked_profile_user(expected, node, expected.profile, true)?
+    }
     let .Some(chat) = result.get("chat") else { fail .InvalidItem }
     only_fields(chat, ["chatInfo", "chatItems", "chatStats"])?
     let .Some(info) = chat.get("chatInfo") else { fail .InvalidItem }
@@ -163,17 +183,25 @@ pub fn LocalEngine.decode_prepared_chat_details(engine: LocalEngine, request: Pe
     only_fields(link, ["connFullLink", "connShortLink"])?
     if plan_link(link)? != request.link { fail .InvalidItem }
     let req = HistoryRequest { session: request.session, target, page: .Last(1) }
-    let page = decode_page(result, req) catch { _ => fail .InvalidItem }
+    let page = decode_page(result, req, complete) catch { _ => fail .InvalidItem }
     check_link_welcome(request, prepared, chat, page)?
     let contact_badge: Option<ReportedBadge> = .None
     let link_domain: Option<UnverifiedContactDomain> = .None
     if request.contact is .Some(contact) {
         contact_badge = check_prepared_contact_link(contact, entity, prepared, page, request.group, request.link_badge)?
+        if !request.group && request.planned_user is .Some(expected) { check_prepared_preferences(expected, entity)? }
         link_domain = contact.domain.clone()
     }
     if request.public_link is .Some(review) {
         let .Some(user) = roster_identity(engine.state, request.session.user_id) else { fail .InvalidProfile }
-        check_prepared_public_link(user, review, entity, page)?
+        check_prepared_public_link(review, entity)?
+        check_prepared_members(user, review.preview.direct, entity, chat, page, complete)?
+    } else if request.group && request.planned_user is .Some(expected) {
+        if entity.get("relayOwnStatus") is .Some(_) ||
+            (entity.get("groupDomainVerified") is .Some(_) && contact_flag(entity, "groupDomainVerified")?) {
+            fail .InvalidItem
+        }
+        check_prepared_members(expected.user.identity, true, entity, chat, page, true)?
     }
     .Success(PreparedChat { page, link_badge: request.link_badge.clone(), contact_badge, link_domain })
 }

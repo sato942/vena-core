@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Timed group text](docs/independent.md#timed-group-text) supports plain messages and explicit mentions.** Next is [restricted group links](#next-independent-task). Stage 4 live integration remains on hold.
+**[Restricted group link checks](docs/independent.md#restricted-group-links) now include supplied targets and joined text.** Next is [ordinary web links in forwards and posts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 255 implementation files and 434 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 255 implementation files and 435 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,545 | 1,545 |
-| Isolated SDK without relay code and sender or recipient state | 1,507 | 1,507 |
+| Full offline SDK including relay files | 1,553 | 1,553 |
+| Isolated SDK without relay code and sender or recipient state | 1,515 | 1,515 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Restricted link cases](src/messages/links/restricted_link_tests.blood) reproduce and close a gap at `c8d05c2` where a supplied hyperlink could conceal a connection target. A rejected replay left the reopened snapshot unchanged.
 - [Timed text cases](src/messages/groups/timed_group_text_tests.blood) compare plain and mentioned text with the mixed send path, check paired subsets and reopen an edited item before and after expiry.
 - [Forwarding tests](src/messages/forwarding/timed_group_forward_tests.blood) cover timers, explicit file approval, partial replies, preview reads, transfer completion and expiry. [Interrupted writes](src/messages/groups/group_send_store_tests.blood) include 20 new cases across full and partial copies.
 - [Incoming timers](src/messages/groups/received_timer_tests.blood) match sender lifetimes and first reads. [Recovery tests](src/messages/groups/received_timer_store_tests.blood) include 30 interrupted writes. Both platforms [migrated the previous writer](docs/local-engine.md#conversion-to-schema-44) and reopened a newly expired item’s retirement record.
@@ -109,13 +110,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check restricted group links in message text and formatted targets.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Distinguish ordinary web links in restricted group forwards and public posts.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [group link checks](src/messages/links/received_group_link.blood), [formatted segments](src/engine/item_format.blood) and [group permissions](src/messages/groups/group_send.blood).
+Start with [group content checks](src/messages/groups/group_send.blood), [forwarded results](src/messages/forwarding/forward_results.blood) and [public sends](src/channels/public_send.blood).
 
-1. Compare the pinned full and short connection link formats, whitespace handling and formatted targets with the current checks.
-2. Check visible text, supplied link targets and role restrictions for sends, received messages, edits and forwards. Keep ordinary web links separate from connection links.
-3. Exercise concealed and mixed links, stale permissions and restart. Record conservative rejections and any remaining parser differences.
+1. Compare the pinned link flag with the separate SimpleX connection restriction. Identify ordinary URLs in visible text and captions.
+2. Check the returned body, formatted targets, provenance and membership. Reject unexplained link flags, concealed connections and conflicting results.
+3. Compare typed and raw calls, changed roles and restart. Preserve separate approval for file copies.
 
 ## Keep Stage 4 separate
 

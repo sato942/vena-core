@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [sending live group captions](independent.md#sending-live-group-captions). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [receiving live group captions](independent.md#receiving-live-group-captions). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,605 passed on each platform | 1,605 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,567 passed on each platform | 1,567 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,611 passed on each platform | 1,611 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,573 passed on each platform | 1,573 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Sent live group captions](../src/messages/edits/live_group_caption_tests.blood) add five tests to the 1,600-test baseline at `9141bfd`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Received live group captions](../src/messages/edits/received_live_group_caption_tests.blood) add six tests to the 1,605-test baseline at `282d9f3`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -398,6 +398,7 @@ Twenty-three cases cover [direct attachment forwarding](independent.md#direct-at
 | [Receiving live group previews](independent.md#receiving-live-group-previews) | Checked exact opaque numbers, conversion to and from text, changed mentions, delayed versions, first-read expiry, restart and ten interrupted publications. |
 | [Recovering live group previews](independent.md#recovering-live-group-previews) | Checked typed and raw requests, full matching previews, exact opaque numbers, first stamps, competing arrivals, later conversions, restart, expiry and ten interruptions. |
 | [Sending live group captions](independent.md#sending-live-group-captions) | Verified files, images, videos and voice, raw input, current transfers, changed references, empty captions, restart of a staged submission and ten interruptions at finalization. |
+| [Receiving live group captions](independent.md#receiving-live-group-captions) | Checked journaled intake, file and voice permissions, caption changes across receipt, independent finalization, first-read expiry, restart and ten interrupted writes. |
 | [Partial attachment storage](../src/files/attachment_partial_store_tests.blood) | Refusals, ambiguity and replay left the file unchanged. Reopened a timed job, completed it and retired both IDs. Ten simulated interruptions preserved row and job together or neither. |
 | [Timed incoming offers](../src/files/file_timing_tests.blood) | Checked delayed offers, first-read activation, refusal at the deadline, transient ownership, cancellation and completion across reopen. Ten interrupted read and cancellation transactions recovered both changes or neither. Expiry preserved 33 caller-supplied synthetic bytes. |
 

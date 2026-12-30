@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [56 of 83 milestones verified (67%)](PROGRESS.md) · Stage 4 live integration on hold.** [Restricted link checks](docs/independent.md#restricted-group-links) now cover the pinned host boundary. Group and public media have local send, update and recovery evidence. Next is [standalone upload redirects](#next-change).
+**30 December 2026 · [56 of 83 milestones verified (67%)](PROGRESS.md) · Stage 4 live integration on hold.** [Standalone uploads](docs/independent.md#standalone-xftp-upload-redirects) track a single XFTP redirect under the current receiver and confirm the original transfer on a supplied completion. Next is [inline file reports](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,700 | 1,700 |
-| Isolated SDK without relay code or sender/recipient state | 1,662 | 1,662 |
+| Offline SDK including relay files | 1,707 | 1,707 |
+| Isolated SDK without relay code or sender/recipient state | 1,669 | 1,669 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Track standalone XFTP upload redirects separately from chat attachments.** Start with [native file commands](docs/sdk-7.1.3/core-index.md), [transfer records](src/files/transfer_records.blood) and [progress checks](src/files/file_progress.blood).
+**Check inline file offers and receipt reports against the approved transfer.** Start with [file offers](src/files/incoming_file.blood), [transfer records](src/files/transfer_records.blood) and [journal observations](src/files/file_events.blood).
 
-1. Bind a reviewed standalone upload and supplied creation result to the active user, source and transfer. Keep chat attachments separate.
-2. Follow one reported redirect to its own transfer and require the original file on completion. Reject chained, unrelated or stale reports.
-3. Exercise progress, errors, replay and sensitive results with synthetic data. Keep publication, byte transfer and URL access outside the offline path.
+1. Distinguish a supplied SMP inline offer from an already started transfer and from XFTP. Require matching metadata and the correct receiver.
+2. Check the user’s receive decision separately from the reported status and destination. Reject conflicting or unrelated work.
+3. Exercise acceptance, refusal, replay and restart with disposable data. Record remaining limitations on actual bytes.
 
 ### Later local work
 
@@ -43,7 +43,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
-| 4 · Stage 8 | Cover standalone upload redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
+| 4 · Stage 8 | Cover inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
@@ -178,13 +178,13 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Complete transfer checks](src/files/transfer_records_tests.blood) bind nested descriptions to the saved job and check optional item records, progress and errors. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata. [File status reads](docs/independent.md#checking-xftp-file-status) check the active user, chat, item and destination before updating a transfer after restart. [Group first reads](docs/independent.md#received-group-timers) preserve the original deadline through replay and protect active transfers from expiry. [Restricted link checks](docs/independent.md#restricted-group-links) include formatted targets and split labels on receipt, edit and forwarding. [Web links in forwards and posts](docs/independent.md#web-links-in-forwards-and-public-posts) need matching display and destination evidence under the restricted policy. [Received web edits](docs/independent.md#web-links-in-received-edits) preserve the original link flag and check newly supplied versions separately. [Sent live text](docs/independent.md#sending-live-group-text) starts expiry on finalization. [Received live text](docs/independent.md#receiving-live-group-text) uses the first read, including when the sender is still typing.
 
-Open local cases include ambiguous invitation resets and cancellations without an identifiable actor, standalone upload redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
+[Standalone upload reports](docs/independent.md#standalone-xftp-upload-redirects) cover the original, one redirect, the second transfer’s progress, errors and completion within a receiver lease. A restart requires new evidence. Open local cases include ambiguous invitation resets and cancellations without an identifiable actor, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
 
 ### 9. Raw operations, remote control and platforms
 
 **The [raw allowlist](docs/independent.md#local-raw-operations) distinguishes local execution from preparing a command.** [Local operations](src/commands/raw_commands.blood) cover history, item lookup, read markers, saved rosters, tags and network configuration snapshots.
 
-[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision.
+[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user.
 
 [Canonical profile and address commands](src/commands/raw_profile.blood), [group changes and named joins](src/commands/raw_groups.blood) including `/join` and `/j` with optional mute, [group profiles](src/commands/raw_group_profiles.blood), [links](src/commands/raw_group_links.blood), [support operations](src/groups/support/support_change.blood) and [channel queries](src/channels/channel_queries.blood) prepare typed requests. [Member contact commands](src/commands/raw_member_chat.blood) reserve changes before returning command text.
 

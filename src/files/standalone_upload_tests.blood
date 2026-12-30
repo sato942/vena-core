@@ -1,0 +1,218 @@
+namespace vena_core
+
+priv const UPLOAD_META: str = r#""fileTransferMeta":{"fileId":91,"fileName":"demo.bin","filePath":"folder/demo.bin","fileSize":33,"chunkSize":8,"cancelled":false,"xftpSndFile":{"agentSndFileId":"original","agentSndFileDeleted":false}}"#
+priv const REDIRECT_META: str = r#""redirectMeta":{"fileId":92,"fileName":"redirect.yaml","filePath":"redirect.yaml","fileSize":12,"chunkSize":8,"cancelled":false,"xftpRedirectFor":91,"xftpSndFile":{"agentSndFileId":"descriptor","agentSndFileDeleted":false}}"#
+priv const UPLOAD_URI: str = "simplex:/file#/?desc=synthetic%3A%20only"
+
+priv fn upload_frame(tag: str, fields: str) -> str {
+    let user = profile_user(SIMPLE_PROFILE)
+    "{\"result\":{\"type\":\"$tag\",\"user\":$user,$fields}}"
+}
+
+priv fn uploaded_part() -> str { REDIRECT_META.replace("redirectMeta", "fileTransferMeta") }
+priv fn upload_created() -> str { upload_frame("sndStandaloneFileCreated", UPLOAD_META) }
+priv fn upload_redirect() -> str { upload_frame("sndFileRedirectStartXFTP", "$UPLOAD_META,$REDIRECT_META") }
+priv fn upload_progress(part: str, sent: i64, total: i64) -> str {
+    upload_frame("sndFileProgressXFTP", "$part,\"sentSize\":$sent,\"totalSize\":$total")
+}
+
+priv fn upload_completion() -> str {
+    upload_frame("sndStandaloneFileComplete", "$UPLOAD_META,\"rcvURIs\":[\"$UPLOAD_URI\"]")
+}
+
+priv fn starting_upload(e: LocalEngine, r: Receiver) -> StandaloneUpload fails { LocalError } {
+    let upload = e.prepare_standalone_upload(r, "folder/demo.bin", 33, FILE_LIMIT)?
+    assert upload.created(e, upload_created())? is .Success(.Created)
+    upload
+}
+
+test "standalone upload commands require a separate exact source review and a current active profile" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let path = "folder/a document.bin"
+    let upload = e.prepare_standalone_upload(r, path, 33, FILE_LIMIT)?
+    let line = upload.command(e)?
+    assert line == "/_upload 7 folder/a document.bin"
+    let parsed = raw.prepare_standalone_upload(e, path, 33, FILE_LIMIT, line)?
+    assert parsed.command(e)? == line && parsed.phase() == .Prepared && parsed.file_id() is .None
+    for wrong in [line.replace("7 ", "8 "), line.replace("7 ", "07 "), line.replace("folder/", "unreviewed/"),
+        "$line ", line.replace("folder", " key=opaque  nonce=opaque folder"), line.replace("_upload", "_download")] {
+        assert (try raw.prepare_standalone_upload(e, path, 33, FILE_LIMIT, wrong)) is .Err(.InvalidRequest)
+    }
+    for bad in ["", " key=opaque  nonce=opaque file", "folder/", "bad\npath", "name ", "a/.."] {
+        assert (try e.prepare_standalone_upload(r, bad, 33, FILE_LIMIT)) is .Err(_)
+    }
+    assert (try e.prepare_standalone_upload(r, path, 34, FILE_LIMIT)) is .Err(.LimitExceeded)
+    assert (try e.prepare_standalone_upload(r, path, -1, FILE_LIMIT)) is .Err(_)
+    assert (try parsed.observe(e, r, upload_completion())) is .Err(.Unavailable)
+    e.end_receive(r)?
+    assert (try upload.command(e)) is .Err(.InvalidReceiver)
+    assert (try parsed.created(e, upload_created())) is .Err(.InvalidReceiver)
+}
+
+test "standalone creation binds the transfer and source only after a scoped successful reply" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let upload = e.prepare_standalone_upload(r, "folder/demo.bin", 33, FILE_LIMIT)?
+    let reply = upload_created()
+    assert upload.created(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert upload.created(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [reply.replace("userId\":7", "userId\":8"), reply.replace("activeUser\":true", "activeUser\":false"),
+        reply.replace("fileSize\":33", "fileSize\":31"), reply.replace("folder/", "other/"),
+        reply.replace("fileName\":\"demo.bin", "fileName\":\"other.bin"), reply.replace("fileId\":91", "fileId\":0"),
+        reply.replace("chunkSize\":8", "chunkSize\":0"), reply.replace("cancelled\":false", "cancelled\":true"),
+        reply.replace("fileId\":91", "fileId\":91,\"xftpRedirectFor\":12"),
+        reply.replace("fileId\":91", "fileId\":91,\"fileInline\":\"offer\""), reply.replace(UPLOAD_META, SEND_META),
+        reply.replace(UPLOAD_META, complete_send_report()), reply.replace("agentSndFileDeleted\":false", "agentSndFileDeleted\":true"),
+        reply.replace("original", ""), reply.replace("result\":", "remoteHostId\":1,\"result\":")] {
+        assert bad != reply && (try upload.created(e, bad)) is .Err(_)
+        assert upload.phase() == .Prepared && upload.file_id() is .None
+    }
+    assert upload.created(e, reply)? is .Success(.Created)
+    assert upload.created(e, reply)? is .Success(.Replay)
+    assert upload.source.is_empty() && upload.file_id() == .Some(91) && upload.phase() == .Sending
+    assert (try upload.command(e)) is .Err(.AlreadyExists)
+    assert (try upload.created(e, reply.replace("original", "other"))) is .Err(.AlreadyExists)
+    assert (try upload.created(e, MUTATION_COMMAND_ERROR)) is .Err(.AlreadyExists)
+}
+
+test "standalone redirect progress follows the child while the original carries completion" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s, true)?
+    let before = e.state.clone()
+    let upload = starting_upload(e, r)?
+    let initial = upload_progress(UPLOAD_META, 5, 48)
+    assert upload.observe(e, r, initial)? == .Progress(FileProgress { transferred: 5, total: 48 })
+    assert upload.observe(e, r, initial)? == .Replay
+    let start = upload_redirect()
+    assert upload.observe(e, r, start)? == .Redirected
+    assert upload.observe(e, r, start)? == .Replay
+    assert upload.phase() == .Redirecting && upload.file_id() == .Some(91) && upload.redirect_id() == .Some(92)
+    assert upload.progress() is .None
+    let progress = upload_progress(uploaded_part(), 2, 16)
+    assert upload.observe(e, r, progress)? == .Progress(FileProgress { transferred: 2, total: 16 })
+    let done = upload_completion().replace("agentSndFileDeleted\":false",
+        "agentSndFileDeleted\":true,\"privateSndFileDescr\":\"sensitive\"")
+    assert upload.observe(e, r, done)? == .Complete([UPLOAD_URI])
+    assert upload.phase() == .Completed && upload.observe(e, r, done)? == .Replay
+    assert (try upload.observe(e, r, done.replace("only", "changed"))) is .Err(.AlreadyExists)
+    assert (try upload.observe(e, r, progress)) is .Err(.AlreadyExists)
+    assert e.state == before
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "standalone redirects cannot substitute a source chain two redirects or complete against the child" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let upload = starting_upload(e, r)?
+    let start = upload_redirect()
+    let bad_child = REDIRECT_META.replace("fileId\":92", "fileId\":93")
+    for bad in [start.replace("xftpRedirectFor\":91", "xftpRedirectFor\":79"),
+        start.replace("fileId\":92", "fileId\":91"), start.replace("redirect.yaml", "elsewhere.yaml"),
+        start.replace("descriptor", "original"), start.replace("fileSize\":12", "fileSize\":0"),
+        start.replace("fileSize\":33", "fileSize\":12"), start.replace("folder/demo.bin", "unreviewed/demo.bin"),
+        start.replace("userId\":7", "userId\":8"), start.replace("activeUser\":true", "activeUser\":false"),
+        start.replace("redirectMeta", "other"), start.replace("redirectMeta\":", "chatItem_\":{},\"redirectMeta\":")] {
+        assert bad != start && (try upload.observe(e, r, bad)) is .Err(_)
+        assert upload.phase() == .Sending && upload.redirect_id() is .None
+    }
+    assert upload.observe(e, r, start)? == .Redirected
+    let child = uploaded_part()
+    let nested = bad_child.replace("xftpRedirectFor\":91", "xftpRedirectFor\":92")
+    let next = upload_frame("sndFileRedirectStartXFTP", "$child,$nested")
+    for bad in [start.replace(REDIRECT_META, bad_child), next, upload_progress(UPLOAD_META, 1, 48),
+        upload_completion().replace(UPLOAD_META, child), upload_progress(child.replace("descriptor", "new"), 2, 16),
+        upload_progress(child.replace("xftpRedirectFor\":91", "xftpRedirectFor\":14"), 2, 16)] {
+        assert (try upload.observe(e, r, bad)) is .Err(_)
+        assert upload.phase() == .Redirecting && upload.redirect_id() == .Some(92) && upload.progress() is .None
+    }
+    assert upload.observe(e, r, upload_completion())? is .Complete(_)
+}
+
+test "standalone status checks preserve progress on warnings and reject a late completion after failure" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let upload = starting_upload(e, r)?
+    let _ = upload.observe(e, r, upload_redirect())?
+    let part = uploaded_part()
+    let frame = upload_progress(part, 5, 16)
+    let value = FileProgress { transferred: 5, total: 16 }
+    assert upload.observe(e, r, frame)? == .Progress(value)
+    for bad in [upload_progress(part, 4, 16), upload_progress(part, 6, 17), upload_progress(part, 17, 16),
+        upload_progress(part, 1, 1), frame.replace("sentSize", "receivedSize"), frame.replace("chunkSize\":8", "chunkSize\":4"),
+        frame.replace("agentSndFileDeleted\":false", "agentSndFileDeleted\":true"),
+        frame.replace("fileTransferMeta\":", "chatItem_\":{},\"fileTransferMeta\":")] {
+        assert (try upload.observe(e, r, bad)) is .Err(_)
+        assert upload.progress() == .Some(value)
+    }
+    let warning = upload_frame("sndFileWarning", "$part,\"errorMessage\":\"temporary\"")
+    assert upload.observe(e, r, warning)? == .Warning
+    assert upload.observe(e, r, warning)? == .Replay && upload.progress() == .Some(value)
+    let error = warning.replace("sndFileWarning", "sndFileError")
+    assert (try upload.observe(e, r, error.replace("temporary", ""))) is .Err(_)
+    assert upload.observe(e, r, error)? == .Error && upload.phase() == .Failed
+    assert upload.observe(e, r, error)? == .Replay
+    assert (try upload.observe(e, r, upload_completion())) is .Err(.AlreadyExists)
+    assert (try upload.observe(e, r, warning)) is .Err(.AlreadyExists)
+}
+
+test "standalone completion exposes only supplied file links once and never saves their contents" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let upload = starting_upload(e, r)?
+    let done = upload_completion()
+    let before = e.state.clone()
+    for wrong in ["", "https://example.invalid", "simplex:/file#/?desc=", "$UPLOAD_URI&data=other",
+        "$UPLOAD_URI%", "$UPLOAD_URI%xx", "$UPLOAD_URI tail", "simplex:/contact#/?desc=other"] {
+        assert (try upload.observe(e, r, done.replace(UPLOAD_URI, wrong))) is .Err(_)
+        assert upload.phase() == .Sending
+    }
+    for wrong in [done.replace("\"$UPLOAD_URI\"", ""), done.replace("\"$UPLOAD_URI\"", "null"),
+        done.replace("sndStandaloneFileComplete", "sndFileCompleteXFTP"), done.replace("rcvURIs", "chatItem_"),
+        done.replace("agentSndFileId\":\"original", "agentSndFileId\":\"other")] {
+        assert (try upload.observe(e, r, wrong)) is .Err(_)
+    }
+    let other = "$UPLOAD_URI%2Banother"
+    let both = done.replace("\"$UPLOAD_URI\"", "\"$UPLOAD_URI\",\"$other\"")
+    assert upload.observe(e, r, both)? == .Complete([UPLOAD_URI, other])
+    assert upload.phase() == .Completed && upload.redirect_id() is .None
+    assert upload.observe(e, r, both)? == .Replay && e.state == before
+    assert !std.json.encode(e.state).contains(UPLOAD_URI)
+    e.end_receive(r)?
+    let stale = e.begin_receive(s)?
+    assert (try upload.observe(e, stale, both)) is .Err(.InvalidReceiver)
+    assert (try upload.observe(e, r, both)) is .Err(.InvalidReceiver)
+}
+
+test "a chat transfer cannot supply or take over either standalone file identity" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let r = e.begin_receive(s)?
+    let prior = starting_upload(e, r)?
+    let access = file_access(chat)
+    let pending = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    assert e.apply_attachments(access, pending, profile_observation(file_batch()))? is .Accepted(_)
+    let before = e.state.clone()
+    let upload = e.prepare_standalone_upload(r, "folder/demo.bin", 33, FILE_LIMIT)?
+    assert (try upload.created(e, upload_created())) is .Err(.AlreadyExists)
+    assert (try prior.observe(e, r, upload_completion())) is .Err(.AlreadyExists)
+    let other = upload_created().replace("fileId\":91", "fileId\":93")
+    assert upload.created(e, other)? is .Success(.Created)
+    let start = upload_redirect().replace("fileId\":91", "fileId\":93").replace("xftpRedirectFor\":91", "xftpRedirectFor\":93")
+    assert (try upload.observe(e, r, start.replace("fileId\":92", "fileId\":91"))) is .Err(.AlreadyExists)
+    assert upload.observe(e, r, start)? == .Redirected
+    assert (try e.observe_file(r, chat, 8, .Event, upload_redirect())) is .Err(_)
+    assert (try e.observe_file(r, chat, 8, .Event, upload_completion())) is .Err(_)
+    assert e.state == before
+    validate_state(e.state)?
+}

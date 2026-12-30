@@ -1,0 +1,141 @@
+namespace vena_core
+
+// A standalone upload has no chat or item. Its redirect, when reported,
+// is a second transfer of a description, never another attachment.
+@derive(Eq)
+priv struct UploadPart {
+    id: i64
+    agent: str
+    path: str
+    bytes: i64
+    chunk: i64
+}
+
+@derive(Copy, Eq)
+pub enum UploadPhase { Prepared, Sending, Redirecting, Completed, Failed }
+
+@derive(Eq)
+pub enum UploadReport {
+    Created
+    Progress { value: FileProgress }
+    Warning
+    Redirected
+    Complete { recipient_uris: Vec<str> }
+    Error
+    Replay
+}
+
+/// Transient review. The command contains a private path until the
+/// creation reply is matched. Completion links are returned to the
+/// caller only. Neither is recorded in the profile or a file journal.
+pub struct StandaloneUpload {
+    priv owner: Receiver
+    priv user: UserIdentity
+    priv source: str
+    priv bytes: i64
+    priv original: Option<UploadPart> = .None
+    priv redirect: Option<UploadPart> = .None
+    priv phase: UploadPhase = .Prepared
+    priv progress: Option<FileProgress> = .None
+    priv last_report: Option<str> = .None
+}
+
+pub fn StandaloneUpload.phase(upload: StandaloneUpload) -> UploadPhase { upload.phase }
+pub fn StandaloneUpload.progress(upload: StandaloneUpload) -> Option<FileProgress> { upload.progress }
+pub fn StandaloneUpload.file_id(upload: StandaloneUpload) -> Option<i64> {
+    if upload.original is .Some(part) { .Some(part.id) } else { .None }
+}
+pub fn StandaloneUpload.redirect_id(upload: StandaloneUpload) -> Option<i64> {
+    if upload.redirect is .Some(part) { .Some(part.id) } else { .None }
+}
+
+/// Review the exact plaintext source and its caller-reported byte count.
+/// Never open the path or start a transfer.
+pub fn LocalEngine.prepare_standalone_upload(engine: LocalEngine, owner: Receiver, path: str,
+    bytes: i64, limits: AttachmentLimits) -> StandaloneUpload fails { LocalError } {
+    local_scope(engine, owner)?
+    check_size(bytes, limits)?
+    let _ = source_basename(path)?
+    // A leading space can select the optional key and nonce grammar.
+    if path.starts_with(" ") || path.ends_with(" ") { fail .InvalidRequest }
+    StandaloneUpload { owner, user: group_writer(engine, owner.session)?, source: path.clone(), bytes }
+}
+
+pub fn LocalCommands.prepare_standalone_upload(commands: LocalCommands, engine: LocalEngine, path: str,
+    bytes: i64, limits: AttachmentLimits, text: str) -> StandaloneUpload fails { LocalError } {
+    raw_session_scope(commands, engine, commands.owner.session, text)?
+    let upload = engine.prepare_standalone_upload(commands.owner, path, bytes, limits)?
+    if upload.command(engine)? != text { fail .InvalidRequest }
+    upload
+}
+
+priv fn upload_owner(upload: StandaloneUpload, engine: LocalEngine) fails { LocalError } {
+    local_scope(engine, upload.owner)?
+    let session = upload.owner.session
+    if group_writer(engine, session)? != upload.user { fail .StaleSession }
+    if upload.original is .Some(part) { check_transient_id(engine, session, part.id)? }
+    if upload.redirect is .Some(part) { check_transient_id(engine, session, part.id)? }
+}
+
+pub fn StandaloneUpload.command(upload: StandaloneUpload, engine: LocalEngine) -> str fails { LocalError } {
+    upload_owner(upload, engine)?
+    if upload.phase != .Prepared { fail .AlreadyExists }
+    "/_upload ${upload.user.user_id} ${upload.source}"
+}
+
+priv fn upload_part(meta: std.json.DocNode, tag: str, parent: Option<i64>, created: bool)
+    -> UploadPart fails { LocalError } {
+    complete_send_transfer(meta, tag)?
+    if meta.get("fileInline") is .Some(_) { fail .Unsupported }
+    if contact_flag(meta, "cancelled")? { fail .InvalidItem }
+    let .Some(xftp) = meta.get("xftpSndFile") else { fail .InvalidItem }
+    if xftp.get("cryptoArgs") is .Some(_) { fail .Unsupported }
+    if created && (contact_flag(xftp, "agentSndFileDeleted")? || xftp.get("privateSndFileDescr") is .Some(_)) {
+        fail .InvalidItem
+    }
+    let id = file_number(meta, "fileId")?
+    let bytes = file_number(meta, "fileSize")?
+    let chunk = file_number(meta, "chunkSize")?
+    if id <= 0 || bytes < 0 || chunk <= 0 { fail .InvalidItem }
+    let path = transfer_text(meta, "filePath")?
+    if source_basename(path)? != transfer_text(meta, "fileName")? { fail .Unauthorized }
+    if parent is .Some(original) {
+        if id == original || file_number(meta, "xftpRedirectFor")? != original ||
+            path != "redirect.yaml" || bytes == 0 { fail .Unauthorized }
+    } else if meta.get("xftpRedirectFor") is .Some(_) { fail .Unauthorized }
+    UploadPart { id, bytes, chunk, path: file_digest(path), agent: file_digest(transfer_text(xftp, "agentSndFileId")?) }
+}
+
+pub fn StandaloneUpload.created(mut upload: StandaloneUpload, engine: LocalEngine, reply: str)
+    -> ConnectionResult<UploadReport> fails { LocalError } {
+    upload_owner(upload, engine)?
+    let doc = direct_document(reply)?
+    let session = upload.owner.session
+    check_group_envelope(engine, session, doc.root())?
+    let tag = "sndStandaloneFileCreated"
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => {
+            if upload.phase != .Prepared { fail .AlreadyExists }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if upload.phase != .Prepared { fail .AlreadyExists }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    if result.len() != 3 { fail .InvalidItem }
+    let _ = group_writer_result(engine, session, result)?
+    let .Some(meta) = result.get("fileTransferMeta") else { fail .InvalidItem }
+    let part = upload_part(meta, tag, .None, true)?
+    if upload.original is .Some(previous) {
+        if previous != part { fail .AlreadyExists }
+        return .Success(.Replay)
+    }
+    if part.path != file_digest(upload.source) || part.bytes != upload.bytes { fail .Unauthorized }
+    check_transient_id(engine, session, part.id)?
+    upload.original = .Some(move part)
+    upload.source = ""
+    upload.phase = .Sending
+    .Success(.Created)
+}

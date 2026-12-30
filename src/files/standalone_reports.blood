@@ -1,0 +1,91 @@
+namespace vena_core
+
+// The native completion constructs simplex:/file with one escaped
+// description. Check its outer form only. The enclosed description is
+// opaque and confers no permission to follow the URI or access a file.
+priv fn standalone_recipients(result: std.json.DocNode) -> Vec<str> fails { LocalError } {
+    let .Some(list) = result.get("rcvURIs") else { fail .InvalidItem }
+    if !list.is_array() || list.len() == 0 { fail .InvalidItem }
+    if list.len() > MAX_FILE_JOBS { fail .LimitExceeded }
+    let links: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(value) {
+        let .Some(uri) = value.as_str() else { fail .InvalidItem }
+        check_link_token(uri)?
+        let .Ok(body) = try uri.strip_prefix("simplex:/file#/?desc=") else { fail .InvalidItem }
+        if body.is_empty() { fail .InvalidItem }
+        let remaining: u64 = 0
+        for c in body.chars() {
+            let digit = c >= '0' && c <= '9'
+            if remaining != 0 {
+                if !digit && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { fail .InvalidItem }
+                remaining -= 1
+            } else if c == '%' { remaining = 2 }
+            else if !digit && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+                c != '-' && c != '_' && c != '.' && c != '~' && c != '+' { fail .InvalidItem }
+        }
+        if remaining != 0 { fail .InvalidItem }
+        links.push(uri.clone())
+    }
+    links
+}
+
+/// Supply native events directly. A standalone file has no attached
+/// chatItem_. Completion reports the original even after a redirect.
+pub fn StandaloneUpload.observe(mut upload: StandaloneUpload, engine: LocalEngine, receiver: Receiver,
+    envelope: str) -> UploadReport fails { LocalError } {
+    if receiver != upload.owner { fail .InvalidReceiver }
+    upload_owner(upload, engine)?
+    let .Some(original) = upload.original else { fail .Unavailable }
+    if envelope.len() > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
+    let fingerprint = file_digest(envelope)
+    if upload.last_report == .Some(fingerprint.clone()) { return .Replay }
+    if upload.phase is .Completed | .Failed { fail .AlreadyExists }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = client_envelope(doc.root()) catch { _ => fail .InvalidItem }
+    let tag = contact_string(result, "type")?
+    let _ = group_writer_result(engine, receiver.session, result)?
+    let .Some(meta) = result.get("fileTransferMeta") else { fail .InvalidItem }
+    let completion = tag == "sndStandaloneFileComplete"
+    if upload.redirect is .Some(active) && !completion {
+        if upload_part(meta, tag, .Some(original.id), false)? != active { fail .Unauthorized }
+    } else if upload_part(meta, tag, .None, false)? != original { fail .Unauthorized }
+    let report = match tag {
+        "sndFileProgressXFTP" => {
+            if result.len() != 5 { fail .InvalidItem }
+            let value = progress_pair(result, "sentSize", "totalSize")?
+            let _ = checked_progress(value, upload.progress, false)?
+            upload.progress = .Some(value)
+            UploadReport.Progress(value)
+        }
+        "sndFileWarning" | "sndFileError" => {
+            if result.len() != 4 { fail .InvalidItem }
+            let _ = transfer_text(result, "errorMessage")?
+            if tag == "sndFileError" {
+                upload.phase = .Failed
+                UploadReport.Error
+            } else { UploadReport.Warning }
+        }
+        "sndFileRedirectStartXFTP" => {
+            if result.len() != 4 || upload.redirect is .Some(_) { fail .InvalidItem }
+            let .Some(redirect) = result.get("redirectMeta") else { fail .InvalidItem }
+            let part = upload_part(redirect, tag, .Some(original.id), true)?
+            if part.agent == original.agent { fail .Unauthorized }
+            check_transient_id(engine, receiver.session, part.id)?
+            upload.redirect = .Some(move part)
+            upload.phase = .Redirecting
+            upload.progress = .None
+            UploadReport.Redirected
+        }
+        "sndStandaloneFileComplete" => {
+            if result.len() != 4 { fail .InvalidItem }
+            let links = standalone_recipients(result)?
+            upload.phase = .Completed
+            UploadReport.Complete(move links)
+        }
+        _ => fail .Unsupported
+    }
+    upload.last_report = .Some(move fingerprint)
+    report
+}

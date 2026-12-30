@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**61% overall · 51 of 83 milestones verified** · 30 December 2026
+**63% overall · 52 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking group event identities, role changes and relay lists before roster refresh](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [comparing chat labels, reply targets and utility results with the pinned client](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -79,14 +79,14 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 6. Client and bot behavior
 
-**56% · 5/9** · [Scope](PLAN.md#6-client-and-bot-behavior) · [Client contract](docs/sdk-7.1.3/client.md)
+**67% · 6/9** · [Scope](PLAN.md#6-client-and-bot-behavior) · [Client contract](docs/sdk-7.1.3/client.md)
 
 - [x] Route supplied events across the [54 SDK event tags](docs/independent.md#receive-a-supplied-event).
 - [x] Apply [message filters](src/client/client_pattern_tests.blood) and preserve original events through [middleware](src/client/client_middleware_tests.blood).
 - [x] Exercise ordered [waiters](src/client/client_dispatch_tests.blood), [bounded subscriptions](src/client/client_subscriptions_tests.blood) and [shutdown](src/client/client_shutdown_tests.blood).
 - [x] Prepare [bot profiles](src/client/bot_profile_tests.blood) and track [service responses](src/client/client_services_tests.blood) with supplied outcomes.
 - [ ] Complete [profile and address](docs/independent.md#address-auto-replies), [sharing](docs/independent.md#preparing-direct-chat-shares), [welcome](docs/independent.md#prepared-welcome-messages) and [domain](docs/independent.md#contact-domain-claims) operations for the pinned SDK. [Full results](src/profiles/complete_profile_tests.blood), [group destinations](src/messages/links/group_chat_share_tests.blood), [complete prepared chats](src/connections/complete_preparation_tests.blood) and [user domain changes](src/profiles/user_domain_tests.blood) have local checks. The verified domain option and non-relayed public share profiles remain open.
-- [ ] Validate remaining [nested event payloads](docs/independent.md#system-events-and-error-details) and compare [complex filter behavior](docs/independent.md#message-pattern-search) with the reference. [Complete event checks](src/client/event_complete_tests.blood) cover users, chats and items. [Transfer checks](src/files/transfer_records_tests.blood) cover nested descriptions, progress and errors. [Filter comparisons](src/client/message_pattern_tests.blood) cover mixed assertions, character classes and command fallback. [Error tests](src/client/complete_error_tests.blood) cover embedded identities. Group event comparisons remain open.
+- [x] Validate remaining [nested event payloads](docs/independent.md#system-events-and-error-details) and compare [complex filter behavior](docs/independent.md#message-pattern-search) with the reference. [Complete event checks](src/client/event_complete_tests.blood) cover users, chats and items. [Transfer checks](src/files/transfer_records_tests.blood) cover nested descriptions, progress and errors. [Filter comparisons](src/client/message_pattern_tests.blood) cover mixed assertions, character classes and command fallback. [Error tests](src/client/complete_error_tests.blood) cover embedded identities. [Group event tests](src/client/group_event_identity_tests.blood) check roles, relay lists and invalidation across restart. Regex differences remain documented.
 - [x] Demonstrate a [cancellable asynchronous receive loop and iterator](src/client/client_stream_task_tests.blood) under [backpressure, timeouts and source failures](src/client/client_stream_tests.blood).
 - [ ] [Reconcile uncertain service submissions after restart](docs/independent.md#recovering-service-replies) and confirm actual receipt independently.
 - [ ] Compare remaining helper results, callback ordering and client lifecycle behavior against the reference.

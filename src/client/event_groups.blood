@@ -117,6 +117,49 @@ priv fn relay_member(relay: std.json.DocNode) -> i64 fails { HistoryError } {
     number(relay, "groupMemberId")?
 }
 
+// Reduced reports can omit the relay account. Still check every available
+// identity against the other rows before publishing a roster change.
+priv fn event_relays(result: std.json.DocNode) fails { HistoryError } {
+    let relays = event_list(result, "groupRelays")?
+    let list = relays.elems()
+    let ids: Map<i64, bool> = Map.new()
+    let members: Map<i64, bool> = Map.new()
+    let accounts: Map<i64, bool> = Map.new()
+    while list.next(relays) is .Some(relay) {
+        let member = relay_member(relay)?
+        let id = number(relay, "groupRelayId")?
+        if ids.contains(id) || members.contains(member) { fail .Malformed }
+        ids.insert(id, true)
+        members.insert(member, true)
+        if relay.get("userChatRelay") is .Some(user) {
+            let account = number(user, "chatRelayId")?
+            if accounts.contains(account) { fail .Malformed }
+            accounts.insert(account, true)
+        }
+    }
+}
+
+// A profile update may change display fields or the prepared member's
+// status. Numeric identities and the member token still name the same row.
+priv fn event_member_pair(before: std.json.DocNode, after: std.json.DocNode) fails { HistoryError } {
+    for key in ["groupMemberId", "memberContactId", "memberContactProfileId"] {
+        if before.get(key) is .Some(_) && after.get(key) is .Some(_) &&
+            number(before, key)? != number(after, key)? { fail .WrongTarget }
+    }
+    if before.get("memberId") is .Some(_) && after.get("memberId") is .Some(_) &&
+        string_field(before, "memberId")? != string_field(after, "memberId")? { fail .WrongTarget }
+    if before.get("memberProfile") is .Some(a) && after.get("memberProfile") is .Some(b) &&
+        number(a, "profileId")? != number(b, "profileId")? { fail .WrongTarget }
+}
+
+priv fn event_member_contact(mut event: ClientEvent, engine: LocalEngine, member: std.json.DocNode,
+    contact: std.json.DocNode) fails { HistoryError } {
+    let id = event_contact(mut event, engine, contact)?
+    if member.get("memberContactId") is .Some(_) && number(member, "memberContactId")? != id { fail .WrongTarget }
+    if member.get("memberContactProfileId") is .Some(_) && contact.get("profile") is .Some(profile) &&
+        number(member, "memberContactProfileId")? != number(profile, "profileId")? { fail .WrongTarget }
+}
+
 priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.json.DocNode) fails { HistoryError } {
     let tag = event.tag.clone()
     let group_key = if tag == "groupUpdated" { "fromGroup" } else { "groupInfo" }
@@ -154,7 +197,18 @@ priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.jso
     match tag {
         "groupChatItemsDeleted" => group_deleted_items(result)?
         "groupUpdated" => {
-            if event_group(mut event, engine, required(result, "toGroup")?)? != id { fail .WrongTarget }
+            let next = required(result, "toGroup")?
+            if event_group(mut event, engine, next)? != id { fail .WrongTarget }
+            if info.get("membership") is .Some(before) && next.get("membership") is .Some(after) {
+                event_member_pair(before, after)?
+            }
+            if info.get("useRelays") is .Some(a) && next.get("useRelays") is .Some(b) &&
+                a.as_bool() != b.as_bool() { fail .WrongTarget }
+            if info.get("groupProfile") is .Some(old) && next.get("groupProfile") is .Some(updated) &&
+                old.get("publicGroup") is .Some(a) && updated.get("publicGroup") is .Some(b) {
+                if string_field(a, "publicGroupId")? != string_field(b, "publicGroupId")? ||
+                    string_field(a, "groupType")? != string_field(b, "groupType")? { fail .WrongTarget }
+            }
         }
         "receivedGroupInvitation" | "receivedGroupInvitationViaGroup" => {
             event_role(result, "fromMemberRole")?
@@ -177,9 +231,8 @@ priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.jso
             let before = required(result, "fromMember")?
             let after = required(result, "toMember")?
             if member_id(before, id)? != member_id(after, id)? { fail .WrongTarget }
-            if before.get("memberId") is .Some(_) || after.get("memberId") is .Some(_) {
-                if string_field(before, "memberId")? != string_field(after, "memberId")? { fail .WrongTarget }
-            }
+            if (before.get("memberId") is .Some(_)) != (after.get("memberId") is .Some(_)) { fail .Malformed }
+            event_member_pair(before, after)?
         }
         "deletedMember" => {
             let _ = event_member(result, "byMember", id)?
@@ -198,13 +251,12 @@ priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.jso
                 let _ = read_group_link(link) catch { _ => fail .Malformed }
             }
             event_flag(result, "relaysChanged")?
-            let relays = event_list(result, "groupRelays")?
-            let list = relays.elems()
-            while list.next(relays) is .Some(relay) { let _ = relay_member(relay)? }
+            event_relays(result)?
         }
         "acceptingBusinessRequest" => {}
         _ => {
-            let member = event_member(result, "member", id)?
+            let record = required(result, "member")?
+            let member = member_id(record, id)?
             match tag {
                 "joinedGroupMember" | "leftMember" | "groupDeleted" => {}
                 "deletedMemberUser" => event_flag(result, "withMessages")?
@@ -213,19 +265,26 @@ priv fn group_event(mut event: ClientEvent, engine: LocalEngine, result: std.jso
                     let _ = event_member(result, "byMember", id)?
                     event_role(result, "fromRole")?
                     event_role(result, "toRole")?
+                    if record.get("memberRole") is .Some(_) &&
+                        string_field(record, "memberRole")? != string_field(result, "toRole")? { fail .WrongTarget }
                 }
                 "memberBlockedForAll" => {
                     let _ = event_member(result, "byMember", id)?
                     event_flag(result, "blocked")?
+                    if record.get("blockedByAdmin") is .Some(flag) &&
+                        flag.as_bool() != required(result, "blocked")?.as_bool() { fail .WrongTarget }
                 }
                 "newMemberContactReceivedInv" => {
-                    let _ = event_contact(mut event, engine, required(result, "contact")?)?
+                    event_member_contact(mut event, engine, record, required(result, "contact")?)?
                 }
                 "connectedToGroupMember" => {
-                    if result.get("memberContact") is .Some(contact) { let _ = event_contact(mut event, engine, contact)? }
+                    if result.get("memberContact") is .Some(contact) { event_member_contact(mut event, engine, record, contact)? }
                 }
                 "groupRelayUpdated" => {
                     if relay_member(required(result, "groupRelay")?)? != member { fail .WrongTarget }
+                    if record.get("memberRole") is .Some(_) && string_field(record, "memberRole")? != "relay" {
+                        fail .WrongTarget
+                    }
                 }
                 _ => fail .UnexpectedResult
             }

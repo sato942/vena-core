@@ -1,0 +1,203 @@
+namespace vena_core
+
+priv fn event_group_pair(before: str, after: str) -> str {
+    connection_answer("groupUpdated", "\"fromGroup\":$before,\"toGroup\":$after,\"msgSigned\":\"signedNoKey\"")
+}
+
+priv fn event_peer_pair(group: str, before: str, after: str) -> str {
+    connection_answer("groupMemberUpdated", "\"groupInfo\":$group,\"fromMember\":$before,\"toMember\":$after")
+}
+
+priv fn event_link_rows(group: str, rows: str) -> str {
+    let link = owner_link()
+    connection_answer("groupLinkDataUpdated", "\"groupInfo\":$group,\"groupLink\":$link,\"groupRelays\":[$rows],\"relaysChanged\":true")
+}
+
+priv fn actor_for_event() -> str {
+    full_page_peer().replace("demo-token-17", "actor").replace("groupMemberId\":17", "groupMemberId\":21")
+        .replace("indexInGroup\":2", "indexInGroup\":3").replace("memberRole\":\"member", "memberRole\":\"admin")
+        .replace("Id\":19", "Id\":39")
+}
+
+test "group profile notifications allow a changed name or public link but reject a replacement membership or public identity" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let before = full_page_group()?
+    let after = before.replace("Room", "Renamed")
+    assert e.decode_event(r, event_group_pair(before, after))?.targets() == [ChatRef.Group(42)]
+    for bad in [after.replace("groupMemberId\":3", "groupMemberId\":4"), after.replace("demo-creator", "other"),
+        after.replace("profileId\":98", "profileId\":99"), after.replace("useRelays\":false", "useRelays\":true")] {
+        assert bad != after && (try e.decode_event(r, event_group_pair(before, bad))) is .Err(.WrongTarget)
+    }
+    let prior = before.replace(GROUP_SIMPLE, link_group_profile("group", "", ""))
+    let changed = prior.replace("\"short\"", "\"rotated\"")
+    assert prior != before && prior != changed
+    assert e.decode_event(r, event_group_pair(prior, changed))?.items().is_empty()
+    for bad in [changed.replace(PUBLIC_ID_A, PUBLIC_ID_B), changed.replace("groupType\":\"group", "groupType\":\"channel")] {
+        assert bad != changed && (try e.decode_event(r, event_group_pair(prior, bad))) is .Err(.WrongTarget)
+    }
+}
+
+test "member updates retain the same peer identity while a profile or status can change" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let group = full_page_group()?
+    let prior = full_page_peer().replace("\"groupId\":42", "\"groupId\":42,\"memberContactId\":22")
+    let next = prior.replace("peer", "updated").replace("connected", "introduced")
+    let frame = event_peer_pair(group, prior, next)
+    assert e.decode_event(r, frame)?.targets() == [ChatRef.Group(42)]
+    for bad in [next.replace("demo-token-17", "other"), next.replace("profileId\":19", "profileId\":31"),
+        next.replace("memberContactProfileId\":19", "memberContactProfileId\":31"),
+        next.replace("memberContactId\":22", "memberContactId\":25"), next.replace("groupMemberId\":17", "groupMemberId\":29")] {
+        assert bad != next && (try e.decode_event(r, event_peer_pair(group, prior, bad))) is .Err(.WrongTarget)
+    }
+    assert e.decode_event(r, event_peer_pair(group, next, next))?.envelope() != frame
+}
+
+test "group role and block events agree with the returned member while the earlier role remains separate" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let client = e.start_dispatch(s, true)?
+    let r = client.receiver()
+    let group = full_page_group()?
+    let actor = actor_for_event()
+    let peer = full_page_peer()
+    let fields = "\"groupInfo\":$group,\"byMember\":$actor,\"member\":$peer"
+    let role = connection_answer("memberRole", "$fields,\"fromRole\":\"observer\",\"toRole\":\"member\"")
+    let block = connection_answer("memberBlockedForAll", "$fields,\"blocked\":false")
+    let before = e.state.clone()
+    for bad in [role.replace("toRole\":\"member", "toRole\":\"moderator"), block.replace("blocked\":false", "blocked\":true")] {
+        assert (try e.decode_event(r, bad)) is .Err(.WrongTarget)
+        assert (try deliver_sample(mut client, mut e, delivery_input(r, bad, 4))) is .Err(.Unauthorized)
+        assert e.state == before && client.clock == 0
+    }
+    let blocked = peer.replace("blockedByAdmin\":false", "blockedByAdmin\":true")
+    let changed = block.replace(peer, blocked).replace("blocked\":false", "blocked\":true")
+    for frame in [role, block, changed] {
+        let received = deliver_sample(mut client, mut e, delivery_input(r, frame, 2))?
+        assert received.event.effect() is .RosterRefresh(_)
+    }
+    let _ = client.finish(mut e)?
+}
+
+test "member connections and direct invitations reject substitution of the contact or its profile" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let group = full_page_group()?
+    let peer = full_page_peer().replace("Id\":19", "Id\":5").replace("\"groupId\":42", "\"groupId\":42,\"memberContactId\":42")
+    let contact = read_contact_example()?
+    let fields = "\"groupInfo\":$group,\"member\":$peer"
+    let plain = connection_answer("connectedToGroupMember", fields)
+    assert e.decode_event(r, plain)?.targets() == [ChatRef.Group(42)]
+    for (tag, key) in [("connectedToGroupMember", "memberContact"), ("newMemberContactReceivedInv", "contact")] {
+        let good = connection_answer(tag, "$fields,\"$key\":$contact")
+        assert e.decode_event(r, good)?.targets() == [ChatRef.Group(42), .Direct(42)]
+        for bad in [peer.replace("memberContactId\":42", "memberContactId\":44"),
+            peer.replace("memberContactProfileId\":5", "memberContactProfileId\":6")] {
+            assert bad != peer && (try e.decode_event(r, good.replace(peer, bad))) is .Err(.WrongTarget)
+        }
+    }
+}
+
+test "relay lists reject repeated row, membership or account identities, including exact large integers" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let group = full_page_group()?
+    let first = new_relay(9007199254740992, 19, 63, "invited")
+    let second = new_relay(9007199254740993, 20, 64, "active")
+    let frame = event_link_rows(group, "$first,$second")
+    assert e.decode_event(r, frame)?.targets() == [ChatRef.Group(42)]
+    for bad in [new_relay(9007199254740992, 20, 64, "active"), new_relay(99, 19, 64, "active"),
+        new_relay(99, 20, 63, "active")] {
+        assert (try e.decode_event(r, frame.replace(second, bad))) is .Err(.Malformed)
+    }
+    let member = full_page_peer().replace("groupMemberId\":17", "groupMemberId\":64")
+    let relay = member.replace("memberRole\":\"member", "memberRole\":\"relay")
+    let update = connection_answer("groupRelayUpdated", "\"groupInfo\":$group,\"member\":$relay,\"groupRelay\":$second")
+    assert e.decode_event(r, update)?.targets() == [ChatRef.Group(42)]
+    assert (try e.decode_event(r, update.replace(relay, member))) is .Err(.WrongTarget)
+    assert (try e.decode_event(r, update.replace(second, first))) is .Err(.WrongTarget)
+    e.end_receive(r)?
+    let projected = e.begin_receive(s)?
+    let short = r#"{"groupRelayId":20,"groupMemberId":64,"relayStatus":"active"}"#
+    assert e.decode_event(projected, frame.replace(second, short))?.targets() == [ChatRef.Group(42)]
+    assert (try e.decode_event(projected, event_link_rows(group, "$short,$second"))) is .Err(.Malformed)
+}
+
+test "a bad later relay preserves a reviewed roster across restart and a valid notice requires a fresh roster" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-roster-event-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        let full = full_page_group()?.replace("profileId\":98", "profileId\":37")
+        let rows = public_relay_pair()
+        let frame = event_link_rows(full, rows)
+        let first = LocalStore.open(dir, 827, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let room = roster_room(s)
+            first.transaction { mut e => try own_group(mut e, s, info) }?
+            let client = first.transaction { mut e => try e.start_dispatch(s, true) }?
+            let reader = client.subscribe(first.engine, .None, 1)?
+            let r = client.receiver()
+            client.register(Handler { id: 1, route: .Event("groupLinkDataUpdated") })?
+            let pending = first.engine.prepare_group_profile(room, GroupProfile.named("Room", "New")?)?
+            let command = pending.command(first.engine)?
+            let saved = std.sys.Fs.read(path)?
+            let state = first.engine.state.clone()
+            let calls: u64 = 0
+            for bad in [frame.replace("groupRelayId\":102", "groupRelayId\":99"),
+                frame.replace("groupMemberId\":29", "groupMemberId\":19"),
+                frame.replace("chatRelayId\":9007199254740993", "chatRelayId\":11")] {
+                let report = try first.receive_event(mut client, delivery_input(r, bad, 3)) { _, _ =>
+                    calls += 1
+                    .Continue
+                }
+                assert bad != frame && report is .Err(.InvalidItem) && calls == 0
+                assert client.next_delivery(first.engine, reader)? is .None
+                assert first.engine.state == state && saved == std.sys.Fs.read(path)?
+                assert pending.command(first.engine)? == command
+            }
+            let _ = first.finish_dispatch(mut client)?
+            r
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 827, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            assert next.engine.saved_roster(room)?.actor.role == .Owner
+            let pending = next.engine.prepare_group_profile(room, GroupProfile.named("Room", "New")?)?
+            let client = next.transaction { mut e => try e.start_dispatch(s, true) }?
+            let old = delivery_input(prior, frame, 1)
+            assert (try next.receive_event(mut client, old, normal_visit)) is .Err(.InvalidReceiver)
+            let input = delivery_input(client.receiver(), frame, 2)
+            let accepted = next.receive_event(mut client, input, normal_visit)?
+            assert accepted.event.effect() is .RosterRefresh(_)
+            assert (try pending.command(next.engine)) is .Err(.StaleSession)
+            assert (try next.engine.saved_roster(room)) is .Err(.StaleSession)
+            let _ = next.finish_dispatch(mut client)?
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 827, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let room = roster_room(last.transaction { mut e => try startup(mut e) }?)
+            assert (try last.engine.saved_roster(room)) is .Err(.StaleSession)
+            let read = last.engine.prepare_roster(room)?
+            let _ = last.record_roster(read, owned_roster_frame(info))?
+            assert last.engine.saved_roster(room)?.actor.role == .Owner
+        }
+        close_clean(move last)?
+    }
+}

@@ -24,7 +24,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**61% overall · 51 of 83 milestones verified** · 30 December 2026
+**63% overall · 52 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
@@ -33,7 +33,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 | [3. Local engine and recovery](PROGRESS.md#3-local-engine-and-recovery) | 7/8 | 88% |
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
 | [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 9/11 | 82% |
-| [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 5/9 | 56% |
+| [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 6/9 | 67% |
 | [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 7/11 | 64% |
 | [8. Files and media](PROGRESS.md#8-files-and-media) | 4/9 | 44% |
 | [9. Raw operations, remote control and platforms](PROGRESS.md#9-raw-operations-remote-control-and-platforms) | 5/8 | 63% |
@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Error events](docs/independent.md#system-events-and-error-details) can require full contact, group and connection records without granting chat access. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Group events](docs/independent.md#group-event-identities) reject inconsistent identities and relay lists before a roster refresh. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
 
-**Next up** · [Check group event identities, role changes and relay lists before roster refresh](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Compare chat labels, reply targets and utility results with the pinned client](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

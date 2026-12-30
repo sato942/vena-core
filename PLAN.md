@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Error events](docs/independent.md#system-events-and-error-details) check embedded records without registering a chat. Next are [group event identities](#next-change).
+**30 December 2026 · [52 of 83 milestones verified (63%)](PROGRESS.md) · Stage 4 live integration on hold.** [Group events](docs/independent.md#group-event-identities) check identities and roles before a roster refresh. Next are [client utilities](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,394 | 1,394 |
-| Isolated SDK without relay code or sender/recipient state | 1,356 | 1,356 |
+| Offline SDK including relay files | 1,400 | 1,400 |
+| Isolated SDK without relay code or sender/recipient state | 1,362 | 1,362 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check group event identities, role changes and relay lists before roster refresh.** Start with [group events](src/client/event_groups.blood), [relay records](src/channels/channel_relays.blood) and the [SDK event list](docs/sdk-7.1.3/events.md#membership-roles-and-relays).
+**Compare chat labels, reply targets and utility results with the pinned client.** Start with [client utilities](src/client/client_utilities.blood) and the [reference functions](docs/sdk-7.1.3/client.md#utilities).
 
-1. Compare group, member, role and relay events with the pinned subscriber. Separate simultaneous records from observations captured before a change.
-2. Check stable group and membership identities, returned roles, supplied member contacts and repeated relay IDs before invalidating a roster. Keep signature and relay claims unverified.
-3. Exercise substitutions, valid transitions, out-of-date rosters and malformed later records on direct and stored receivers. Check the remaining nested event and filter milestone against the results.
+1. Check the eleven utility functions against the pinned declarations and implementation. Include contact requests, pending connections, local notes and group support.
+2. Preserve exact IDs and private thread scope. Keep display names separate from access to a chat and refuse ambiguous reply targets.
+3. Exercise sender labels, image prefixes, command parsing, profiles, reactions and custom data. Record intentional differences and move on to callback order.
 
 ### Later local work
 
@@ -148,11 +148,11 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 6. Client and bot behavior
 
-**The client dispatches supplied events synchronously or in caller-owned tasks.** [Dispatch](docs/independent.md#client-and-bot-behavior) covers the 54 SDK event tags, [optional complete user, chat and item checks](docs/independent.md#complete-event-records), [message filters](docs/independent.md#message-pattern-search) with [Unicode and mixed assertion tests](src/client/message_pattern_tests.blood), middleware, bounded subscriptions and FIFO waiter candidates. [Error events](src/client/event_errors.blood) check the diagnostic family and [embedded identities](src/client/complete_error_tests.blood) before dispatch. The [receive loop and iterator](docs/independent.md#polling-a-supplied-source) distinguish timeouts, source failures and handler errors.
+**The client dispatches supplied events synchronously or in caller-owned tasks.** [Dispatch](docs/independent.md#client-and-bot-behavior) covers the 54 SDK event tags, [optional complete user, chat and item checks](docs/independent.md#complete-event-records), [message filters](docs/independent.md#message-pattern-search) with [Unicode and mixed assertion tests](src/client/message_pattern_tests.blood), middleware, bounded subscriptions and FIFO waiter candidates. [Error events](src/client/event_errors.blood) check the diagnostic family and [embedded identities](src/client/complete_error_tests.blood) before dispatch. The [receive loop and iterator](docs/independent.md#polling-a-supplied-source) distinguish timeouts, source failures and handler errors. [Group event tests](src/client/group_event_identity_tests.blood) distinguish changed roles and link data from substituted members and duplicate relays.
 
 [User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. [Complete results](src/profiles/complete_profile_tests.blood) check changed contacts, acknowledgements, confirmation rosters and diagnostics before saving changes. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Direct](docs/independent.md#preparing-direct-chat-shares) and [group share preparation](docs/independent.md#preparing-cards-for-groups), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [Complete prepared chat tests](src/connections/complete_preparation_tests.blood) cover sender identity, initial timers and restart. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
 
-[Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt, remaining nested fields, filter differences, helper returns and callback order still need work.
+[Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt, helper returns, callback order and lifecycle comparisons still need work.
 
 ### 7. Groups and channels
 

@@ -1,0 +1,155 @@
+namespace vena_core
+
+/// The SDK names the side displayed to the local user.
+@derive(Copy, Eq, std.Json)
+pub enum BusinessChatType { Business, Customer }
+
+@derive(Eq, std.Json)
+pub struct BusinessGroupProfile {
+    pub chat_type: BusinessChatType
+    pub reported_domain: Option<str>
+    priv proof_digest: Option<str>
+    priv actor_contact: i64
+    priv business: str
+    priv customer: str
+    priv fields: str
+}
+
+/// An older reduced group observation can be either ordinary or business.
+/// It must never silently acquire ordinary group permissions.
+@derive(Eq, std.Json)
+pub enum BusinessGroup {
+    Unresolved
+    Observed { profile: BusinessGroupProfile }
+}
+
+@derive(Copy, Eq)
+pub enum LegacyGroupKind { Ordinary, Business, Customer }
+
+pub fn BusinessGroupProfile.profile_json(profile: BusinessGroupProfile) -> str { profile.fields.clone() }
+
+pub fn BusinessGroupProfile.effective_preferences(profile: BusinessGroupProfile) -> str fails { LocalError } {
+    let doc = direct_document(profile.fields)?
+    merged_group_settings(doc.root())?.encode()
+}
+
+priv fn business_group_profile(info: std.json.DocNode, profile: std.json.DocNode)
+    -> Option<BusinessGroup> fails { LocalError } {
+    let .Some(chat) = info.get("businessChat") else { return .None }
+    only_fields(chat, ["chatType", "businessId", "customerId", "businessDomain"])?
+    let chat_type: BusinessChatType = match contact_string(chat, "chatType")? {
+        "customer" => .Customer
+        "business" => .Business
+        _ => fail .InvalidItem
+    }
+    let business = file_digest(public_token(chat, "businessId")?)
+    let customer = file_digest(public_token(chat, "customerId")?)
+    if business == customer { fail .Unauthorized }
+    let reported_domain: Option<str> = .None
+    let proof_digest: Option<str> = .None
+    if chat.get("businessDomain") is .Some(claim) {
+        let (name, proof) = read_domain_claim(claim)?
+        reported_domain = .Some(move name)
+        proof_digest = move proof
+    }
+    let fields = checked_group_fields(profile, true)?
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    let .Some(full) = info.get("fullGroupPreferences") else { fail .InvalidItem }
+    if !same_fields(merged_group_settings(profile)?, full.to_value()) { fail .InvalidItem }
+    .Some(.Observed(BusinessGroupProfile {
+        chat_type, business, customer, reported_domain, proof_digest, fields: fields.fields
+        actor_contact: contact_id_field(actor, "memberContactId")?
+    }))
+}
+
+priv fn validate_business_profile(data: ChatMetadata) fails { LocalError } {
+    let .Some(group) = data.business_group else { return }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    if actor.use_relays || data.group_profile is .Some(_) || data.public_group is .Some(_) { fail .InvalidItem }
+    let .Observed(profile) = group else { return }
+    if profile.actor_contact < 0 || data.invitation is .None || !valid_digest(profile.business) ||
+        !valid_digest(profile.customer) || profile.business == profile.customer ||
+        actor.role == .Relay || (profile.chat_type == .Customer && actor.member_fingerprint == profile.customer) ||
+        (profile.chat_type == .Business && actor.member_fingerprint == profile.business) { fail .InvalidItem }
+    if profile.reported_domain is .Some(domain) { check_link_token(domain)? }
+    if profile.proof_digest is .Some(digest) && (profile.reported_domain is .None || !valid_digest(digest)) { fail .InvalidItem }
+    let doc = direct_document(profile.fields)?
+    if checked_group_fields(doc.root(), true)?.fields != profile.fields ||
+        contact_string(doc.root(), "displayName")? != data.display_name { fail .InvalidItem }
+    if data.invitation is .Some(.Group { direct_messages, .. }) {
+        let full = direct_document(profile.effective_preferences()?)?
+        let .Some(dm) = full.root().get("directMessages") else { fail .InvalidItem }
+        if group_minimum_role(dm)? != direct_messages { fail .InvalidItem }
+    }
+}
+
+priv fn reconcile_business_group(mut after: ChatMetadata, before: ChatMetadata) fails { LocalError } {
+    let .Some(old) = before.business_group else {
+        if after.business_group is .Some(_) && before.group_profile is .Some(_) { fail .Unauthorized }
+        return
+    }
+    let .Observed(known) = old else { fail .Unavailable }
+    let .Some(.Observed(now)) = after.business_group else { fail .Unauthorized }
+    if known.business != now.business || known.customer != now.customer || known.chat_type != now.chat_type ||
+        known.actor_contact != now.actor_contact {
+        fail .Unauthorized
+    }
+    let .Some(.Group { contact_profile_id, .. }) = before.invitation else { fail .InvalidProfile }
+    let .Some(.Group { contact_profile_id: returned, .. }) = after.invitation else { fail .InvalidProfile }
+    if returned != contact_profile_id { fail .InvalidProfile }
+    if equal_settings(known.fields, now.fields)? && known.reported_domain == now.reported_domain &&
+        known.proof_digest == now.proof_digest { after.business_group = before.business_group.clone() }
+}
+
+priv fn check_group_identity(data: ChatMetadata, identity: Option<UserIdentity>) fails { LocalError } {
+    public_identity(data, identity)?
+    let .Some(.Observed(profile)) = data.business_group else { return }
+    let .Some(user) = identity else { fail .InvalidProfile }
+    let .Some(.Group { contact_profile_id, .. }) = data.invitation else { fail .InvalidProfile }
+    if contact_profile_id != user.profile_id || profile.actor_contact != user.user_contact_id { fail .InvalidProfile }
+}
+
+priv fn check_business_members(data: ChatMetadata, tokens: Map<str, bool>) fails { LocalError } {
+    if data.business_group is .Some(.Observed(profile)) &&
+        (!tokens.contains(profile.business) || !tokens.contains(profile.customer)) { fail .Unauthorized }
+}
+
+// Older snapshots could store the same reduced fields for a business group
+// and an ordinary group. Preserve the original member evidence in both cases.
+priv fn migrate_business_groups(mut state: LocalState, schema: u64) {
+    if schema < 19 || schema >= 40 { return }
+    // Both business registration paths require a bound profile. Unbound
+    // invitation rosters predate that evidence and retain their routes.
+    let bound: Map<i64, bool> = Map.new()
+    for profile in state.profiles { bound.insert(profile.user.identity.user_id, true) }
+    for chat in mut state.chats {
+        if !bound.contains(chat.user_id) { continue }
+        let .Some(data) = chat.metadata else { continue }
+        let .Group(actor) = data.subject else { continue }
+        if actor.use_relays || data.group_profile is .Some(_) { continue }
+        let unknown = data.clone()
+        unknown.business_group = .Some(.Unresolved)
+        chat.metadata = .Some(move unknown)
+    }
+}
+
+priv fn reconcile_legacy_group(engine: LocalEngine, pending: RosterRead, before: ChatMetadata,
+    mut data: ChatMetadata, kind: LegacyGroupKind) fails { LocalError } {
+    if !(before.business_group is .Some(.Unresolved)) { fail .StaleSession }
+    let .Group(actor) = before.subject else { fail .InvalidItem }
+    if data.business_group is .Some(.Observed(profile)) {
+        let actual: LegacyGroupKind = if profile.chat_type == .Business { .Business } else { .Customer }
+        if actual != kind { fail .Unauthorized }
+        let i = metadata_index(engine, pending.read)?
+        if engine.state.chats[i].roster is .Some(old) && (!old.members.is_empty() || !old.retired.is_empty()) {
+            let known: Map<str, bool> = Map.new()
+            known.insert(actor.member_fingerprint.clone(), true)
+            for row in old.members { known.insert(row.fingerprint.clone(), true) }
+            for row in old.retired { known.insert(row.fingerprint.clone(), true) }
+            check_business_members(data, known)?
+        }
+    } else if kind != .Ordinary || data.group_profile is .None { fail .Unauthorized }
+    let prior = before.clone()
+    prior.business_group = .None
+    reconcile_metadata(mut data, prior)?
+}

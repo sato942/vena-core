@@ -318,6 +318,14 @@ Registration saves the group and host and marks the source unavailable in one op
 
 [Identity and delivery cases](../src/contacts/business_link_tests.blood) cover both approvals, source changes, incognito profiles, competing scopes, queue pressure and file offers. [Storage cases](../src/contacts/business_link_store_tests.blood) check clean reopen and ten simulated interruptions. These checks used supplied events only.
 
+### Business group profiles
+
+An [incoming business request](#incoming-business-requests) shows the business a customer. A [customer-side link](#customer-side-business-links) shows the customer the business. The [core stores both member IDs](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L2216-L2222) and [updates the displayed profile](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2944-L2952) when the corresponding member changes.
+
+Read `ChatMetadata.business_group` after registration or a supplied group or roster response. An `Observed` [profile](../src/groups/business_profile.blood) reports the SDK chat type, optional unverified domain, `profile_json()` and `effective_preferences()`. The saved member fingerprints and active account must match on later reads. A changed customer, switched perspective or conversion to an ordinary group fails. The native moderator deletion default can appear on a business profile. Its presence cannot enable ordinary profile or link commands. An independent metadata change makes the old member list stale. See [refresh cases](../src/groups/business_profile_tests.blood).
+
+An `Unresolved` [older observation](local-engine.md#conversion-to-schema-40) needs an explicit type choice. Pass `.Some(.Customer)`, `.Some(.Business)` or `.Some(.Ordinary)` as the second argument to `prepare_roster` and supply the corresponding complete list to `record_roster`. The choice describes the expected controller record. Where prior membership evidence exists, the business pair must match that record. Later reads use the usual single-argument form.
+
 ### Live direct text
 
 A live message lets a sender update one item while composing it. These operations consume supplied responses and events. They never open a connection. The [pinned send rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5073-L5081) permits one message. Vena supports direct text and [direct links](#live-direct-links), including a reviewed quote.

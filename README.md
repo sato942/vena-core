@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 39](docs/local-engine.md#conversion-to-schema-39) supports [group creation recovery](docs/independent.md#recovering-group-creation) after restart. Older stores require explicit migration.
+[Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities. Older stores require explicit migration.
 
-**Next up** · [Preserve business and customer identities across group profile refreshes](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Apply business group profile changes from a reviewed owner](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

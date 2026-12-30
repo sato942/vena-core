@@ -1,0 +1,131 @@
+namespace vena_core
+
+priv fn customer_room(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let info = customer_group()?
+    let review = e.review_business_request(r, customer_accept(info))?
+    e.register_business_request(review, roster_room(s), customer_join(info, customer_member()))?
+    e.end_receive(r)?
+    roster_room(s)
+}
+
+priv fn business_room(mut e: LocalEngine, private_profile: bool) -> LocalChat fails { LocalError } {
+    let s = business_source_setup(mut e, private_profile)?
+    let r = e.begin_receive(s)?
+    let (progress, joined) = business_pair(private_profile)?
+    let review = e.review_business_link(r, progress)?
+    e.register_business_link(review, review.source(), review.chat(), joined)?
+    e.end_receive(r)?
+    roster_room(s)
+}
+
+priv fn current_business(e: LocalEngine, room: LocalChat) -> BusinessGroupProfile fails { LocalError } {
+    let .Some(data) = e.chat_metadata(room)? else { fail .InvalidItem }
+    let .Some(.Observed(profile)) = data.business_group else { fail .InvalidItem }
+    profile
+}
+
+test "business profile refresh cannot change a registered customer or promote the group to ordinary" {
+    let e = LocalEngine.new()
+    let room = customer_room(mut e)?
+    let info = customer_group()?
+    let user = customer_member()
+    let plain = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let read = e.prepare_roster(room)?
+    let meta = e.prepare_metadata(room)?
+    let before = e.state.clone()
+    for bad in [info.replace("demo-token-8", "different-customer"), info.replace("businessId\":\"demo-creator", "businessId\":\"elsewhere"),
+        info.replace("memberContactId\":27", "memberContactId\":28"), info.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+        info.replace("\"customer\"", "\"business\""), info.replace("businessId\":", "businessDomain\":{},\"businessId\":"), plain] {
+        assert bad != info
+        assert (try e.record_roster(read, peer_list(bad, user))) is .Err(_)
+        assert (try e.record_metadata(meta, channel_list(bad))) is .Err(_)
+        assert e.state == before
+    }
+    assert (try e.prepare_roster(room, .Some(.Ordinary))) is .Err(.InvalidRequest)
+    assert e.record_roster(read, peer_list(info, user))? == .Applied
+    assert e.record_roster(read, peer_list(info, user))? == .Replay
+    let current = current_business(e, room)?
+    assert current.chat_type == .Customer && current.customer == file_digest("demo-token-8")
+    assert current.business == file_digest("demo-creator") && current.reported_domain is .None
+    assert equal_settings(current.profile_json(), customer_projection_fixture())?
+    assert current.effective_preferences()?.contains("\"role\":\"moderator\"")
+    assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.Unavailable)
+    assert (try e.prepare_group_link(room, .Inspect)) is .Err(.Unavailable)
+    let original = LocalEngine.new()
+    let ordinary = link_setup(mut original, owned_group(GROUP_SIMPLE, "Room_2", false)?)?
+    assert (try original.record_metadata(original.prepare_metadata(ordinary)?, channel_list(info))) is .Err(.Unauthorized)
+}
+
+test "business profile changes retain the pair and expire stale lists on either customer connection" {
+    for secret in [true, false] {
+        let e = LocalEngine.new()
+        let room = business_room(mut e, secret)?
+        let info = business_link_info(secret)?.replace("\"accepted\"", "\"connected\"")
+        let host = business_host(secret).replace("\"accepted\"", "\"connected\"").replace("\"requested\"", "\"ready\"")
+        let old = current_business(e, room)?
+        assert old.chat_type == .Business && old.business == file_digest("demo-token-8")
+        assert old.customer == file_digest("demo-creator")
+        let list = peer_list(info, host)
+        assert e.record_roster(e.prepare_roster(room)?, list)? == .Applied
+        let stale = e.prepare_roster(room)?
+        let read = e.prepare_metadata(room)?
+        let change = info.replace("\"fullName\":\"\",\"groupPreferences\"", "\"fullName\":\"Shop\",\"groupPreferences\"")
+        let claimed = change.replace("\"businessChat\":{", "\"businessChat\":{\"businessDomain\":$SHOP_CLAIM,")
+        assert change != info && claimed != change
+        assert e.record_metadata(read, channel_list(claimed))? == .Applied
+        assert e.record_metadata(read, channel_list(claimed))? == .Replay
+        assert (try e.record_roster(stale, list)) is .Err(.StaleSession)
+        assert (try e.saved_roster(room)) is .Err(.StaleSession)
+        let fresh = current_business(e, room)?
+        assert fresh.profile_json().contains("Shop") && fresh.reported_domain == .Some("shop.invalid")
+        assert fresh.proof_digest is .Some(_) && fresh.business == old.business && fresh.customer == old.customer
+        let saved = std.json.encode(e.state)
+        for value in ["demo-creator", "demo-token-8", "presHeader", "signature", "demo-via"] { assert !saved.contains(value) }
+        let next = e.prepare_roster(room)?
+        assert (try e.record_roster(next, peer_list(claimed.replace("demo-token-8", "other"), host))) is .Err(.Unauthorized)
+        assert e.record_roster(next, peer_list(claimed, host))? == .Applied
+        assert e.saved_member(room, 8)?.fingerprint == fresh.business
+    }
+}
+
+test "business profile settings compare effective defaults and supplied values without publishing ordinary permissions" {
+    let e = LocalEngine.new()
+    let room = customer_room(mut e)?
+    let info = customer_group()?
+    let explicit = info.replace(r#""enable":"on","role":"moderator""#, r#""enable":"off""#)
+        .replace(r#""sessions":{"enable":"on"}"#, r#""sessions":{"enable":"off"}"#)
+    let read = e.prepare_roster(room)?
+    let changed = explicit.replace("fullName\":\"\",\"groupPreferences", "fullName\":\"Edited\",\"groupPreferences")
+    let original = e.state.clone()
+    for bad in [info.replace("\"moderator\"", "\"owner\""), info.replace("fullGroupPreferences", "unrecognized"),
+        info.replace(customer_projection_fixture(), GROUP_SIMPLE), explicit.replace("commands\":[]", "commands\":[{}]")] {
+        assert bad != info && (try e.record_roster(read, peer_list(bad, customer_member()))) is .Err(_)
+        assert e.state == original
+    }
+    assert e.record_roster(read, peer_list(changed, customer_member()))? == .Applied
+    let profile = current_business(e, room)?
+    assert profile.profile_json().contains("Edited") && !profile.effective_preferences()?.contains("moderator")
+    assert profile.effective_preferences()?.contains(r#""sessions":{"enable":"off"}"#)
+    let reordered = changed.replace(r#""displayName":"Room","fullName":"Edited""#, r#""fullName":"Edited","displayName":"Room""#)
+    assert reordered != changed && e.record_roster(e.prepare_roster(room)?, peer_list(reordered, customer_member()))? == .Unchanged
+    assert (try e.prepare_group_link(room, .Create(.Member))) is .Err(.Unavailable)
+}
+
+test "business profile checks require both member identities before authorizing a new roster" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let room = roster_room(s)
+    e.register(room, .None)?
+    let before = e.state.clone()
+    let info = customer_group()?
+    for rows in ["", roster_row(9), customer_member().replace("demo-token-8", "another")] {
+        assert (try e.record_roster(e.prepare_roster(room)?, peer_list(info, rows))) is .Err(.Unauthorized)
+        assert e.state == before
+    }
+    let row = customer_member()
+    let extra = roster_row(9)
+    assert e.record_roster(e.prepare_roster(room)?, peer_list(info, "$row,$extra"))? == .Applied
+    assert e.saved_member(room, 8)?.fingerprint == current_business(e, room)?.customer
+}

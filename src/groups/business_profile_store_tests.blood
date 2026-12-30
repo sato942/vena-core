@@ -1,0 +1,173 @@
+namespace vena_core
+
+priv fn earlier_group_snapshot(e: LocalEngine) -> str fails { LocalError } {
+    let old = e.state.clone()
+    old.version = 39
+    let .Some(data) = old.chats[0].metadata else { fail .InvalidItem }
+    let reduced = data.clone()
+    reduced.business_group = .None
+    old.chats[0].metadata = .Some(move reduced)
+    before_business_groups(std.json.encode(old))
+}
+
+test "schema 39 business groups require explicit type selection and the saved member on the next list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-business-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old = LocalEngine.with_owner(1048)
+        let _ = customer_room(mut old)?
+        let legacy = earlier_group_snapshot(old)?
+        assert !legacy.contains("business_group")
+        publish_snapshot(path, 1048, key.expose_bytes(), legacy)?
+        let previous = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1048, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == previous
+        let info = customer_group()?
+        let frame = peer_list(info, customer_member())
+        let plain = owned_group(GROUP_SIMPLE, "Room_2", false)?
+        let store = LocalStore.open(dir, 1048, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            let room = roster_room(store.transaction { mut e => try startup(mut e) }?)
+            let .Some(data) = store.engine.chat_metadata(room)? else { fail LocalError.InvalidItem }
+            assert data.business_group is .Some(.Unresolved)
+            assert (try store.engine.saved_roster(room)) is .Err(.Unavailable)
+            assert (try store.engine.prepare_roster(room)) is .Err(.Unavailable)
+            let before = std.sys.Fs.read(path)?
+            let read = store.engine.prepare_metadata(room)?
+            assert (try store.record_metadata(read, channel_list(plain))) is .Err(.Unavailable)
+            let wrong = store.engine.prepare_roster(room, .Some(.Business))?
+            assert (try store.record_roster(wrong, frame)) is .Err(.Unauthorized)
+            let request = store.engine.prepare_roster(room, .Some(.Customer))?
+            assert request.command(store.engine)? == "/_members #42"
+            assert (try store.record_roster(request, peer_list(plain, customer_member()))) is .Err(.Unauthorized)
+            assert (try store.record_roster(request, frame.replace("demo-token-8", "unknown"))) is .Err(.Unauthorized)
+            assert before == std.sys.Fs.read(path)?
+            assert store.record_roster(request, frame)? == .Applied
+            assert store.record_roster(request, frame)? == .Replay
+            assert (try store.engine.prepare_roster(room, .Some(.Ordinary))) is .Err(.InvalidRequest)
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 1048, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let room = roster_room(reopened.transaction { mut e => try startup(mut e) }?)
+        assert current_business(reopened.engine, room)?.chat_type == .Customer
+        assert reopened.engine.saved_member(room, 8)?.fingerprint == file_digest("demo-token-8")
+        assert (try reopened.record_roster(reopened.engine.prepare_roster(room)?, peer_list(plain, customer_member()))) is .Err(.Unauthorized)
+    }
+}
+
+test "schema 39 reduced ordinary groups can refresh explicitly and complete profiles retain their type" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-ordinary-migration-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", false)?
+        for partial in [true, false] {
+            let old = LocalEngine.with_owner(1049)
+            let _ = link_setup(mut old, info)?
+            if partial {
+                let .Some(data) = old.state.chats[0].metadata else { fail LocalError.InvalidItem }
+                let reduced = data.clone()
+                reduced.group_profile = .None
+                old.state.chats[0].metadata = .Some(move reduced)
+            }
+            publish_snapshot(path, 1049, key.expose_bytes(), earlier_group_snapshot(old)?)?
+            let current = LocalStore.open(dir, 1049, key, .Migrate)?
+            defer LocalStore.release(move current)
+            let room = roster_room(current.transaction { mut e => try startup(mut e) }?)
+            if partial {
+                let selected = current.engine.prepare_roster(room, .Some(.Ordinary))?
+                assert (try current.record_roster(selected, peer_list(customer_group()?, customer_member()))) is .Err(.Unauthorized)
+                assert current.record_roster(selected, owned_roster_frame(info))? == .Applied
+            }
+            assert (try current.engine.prepare_roster(room, .Some(.Ordinary))) is .Err(.InvalidRequest)
+            assert current.engine.prepare_group_link(room, .Create(.Member))?.command(current.engine)? == "/_create link #42 member"
+        }
+    }
+}
+
+test "business snapshots reject a forged participant, a foreign actor, a wrong profile or an invented legacy field" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-business-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1050)
+        let room = customer_room(mut e)?
+        let frame = peer_list(customer_group()?, customer_member())
+        let _ = e.record_roster(e.prepare_roster(room)?, frame)?
+        let current = std.json.encode(e.state)
+        let customer = file_digest("demo-token-8")
+        let other = file_digest("other")
+        for bad in [current.replace("\"customer\":\"$customer\"", "\"customer\":\"$other\""),
+            current.replace("\"actor_contact\":27", "\"actor_contact\":99"), current.replace("\"display_name\":\"Room\"", "\"display_name\":\"Another\""),
+            current.replace("business_group", "unexpected"), current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":39")] {
+            assert bad != current
+            publish_snapshot(path, 1050, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 1050, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "business profile and roster refresh publish together through ten interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let revised = customer_group()?.replace("\"fullName\":\"\",\"groupPreferences\"", "\"fullName\":\"Renewed\",\"groupPreferences\"")
+        let frame = peer_list(revised, customer_member())
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 1051, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let room = store.transaction { mut e => try customer_room(mut e) }?
+                    let read = store.engine.prepare_roster(room)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.record_roster(read, frame)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == prior
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.record_roster(read, frame)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 1051, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                let room = roster_room(reopened.transaction { mut e => try startup(mut e) }?)
+                let profile = current_business(reopened.engine, room)?
+                assert profile.business == file_digest("demo-creator") && profile.customer == file_digest("demo-token-8")
+                let .Some(data) = reopened.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+                if profile.profile_json().contains("Renewed") {
+                    committed += 1
+                    assert data.revision == 2 && reopened.engine.saved_roster(room)?.revision == 2
+                } else {
+                    assert data.revision == 1 && equal_settings(profile.profile_json(), customer_projection_fixture())?
+                    assert (try reopened.engine.saved_roster(room)) is .Err(.StaleSession)
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

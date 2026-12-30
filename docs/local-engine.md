@@ -76,16 +76,24 @@ A [whole-thread read or named deletion](independent.md#private-support-results) 
 
 ## Protected recovery
 
-Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 39](#conversion-to-schema-39). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
+Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 40](#conversion-to-schema-40). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
 
 The [receive loop and iterator](independent.md#polling-a-supplied-source) use the dispatcher's existing lease. [Shutdown with active workers](../src/engine/worker_shutdown_tests.blood) exercises a stored file observation, expiry and a staged outbox write. Cancellation stops polling and expiry. The writer resolves its transaction before the owner closes the store. Reopening retains exactly the committed work. The dispatcher, held input and subscriber backlog are transient.
 
 A `LocalStore` is a linear value. The application must close it, retry a refused close or use emergency release. Keep external side effects outside a transaction callback because rollback covers only the candidate engine.
 
-1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–38 to schema 39. A newer schema fails closed.
+1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–39 to schema 40. A newer schema fails closed.
 2. Bound the file to 16 MiB. Authenticate the encrypted snapshot before decoding its schema, profiles, rows or queue. AES-256-GCM uses a fresh 12-byte nonce per write and binds the format domain and store ID as associated data. Validate the decoded state. Persist a new generation on reopen.
 3. Apply the callback to a candidate copy. An error discards its changes. For a changed durable state, validate and publish one staged snapshot covering both chat and agent data before releasing the result. An ambiguous rename or directory sync failure suspends transactions. End any lease, close, reopen and inspect pending IDs before retrying.
 4. Close stops the engine first. `Retry` returns ownership on a refused stop or unlock failure. `CloseFailed` reports an error after the descriptor was consumed. Never reuse that descriptor. `release` is emergency cleanup. The store wipes its secret and temporary plaintext buffers. Decoded fields and allocator copies can remain in memory.
+
+### Conversion to schema 40
+
+[Business group profiles](independent.md#business-group-profiles) add `business_group` to chat metadata. The [reader](../src/groups/business_profile.blood) checks the active account and the saved chat type, both member fingerprints, profile fields, effective preferences and any reported domain. Neither raw member IDs nor proof contents are stored in this field.
+
+A reduced non-relayed group from schemas 19–39 with a bound profile and no saved ordinary group profile becomes `Unresolved`. Such snapshots cannot distinguish a registered business pair from an incomplete ordinary group. Choose the expected kind explicitly on the next roster request. Vena compares the supplied members with previous fingerprints when available. Earlier unbound invitation rosters keep their existing routes. Both [business-side registration](../src/contacts/business_request.blood) and [customer-side registration](../src/contacts/business_link.blood) require a bound profile.
+
+A Windows build at `a38a9e4` created a 2,163-byte disposable schema 39 snapshot containing a registered customer. On separate Windows and Debian copies, `Existing` refused the old store unchanged. After explicit migration, a different customer and an ordinary-group reply both failed without a write. The matching list restored the pair and member 8. Reopening preserved both and still refused the ordinary reply and link creation. [Storage tests](../src/groups/business_profile_store_tests.blood) also cover valid ordinary groups, invalid records and ten interrupted profile and roster changes.
 
 ### Conversion to schema 39
 
@@ -169,7 +177,7 @@ Open earlier disposable stores once with `LocalStore.open(dir, owner, key, .Migr
 
 ### Conversion to schema 28
 
-The [current migration](#conversion-to-schema-39) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
+The [current migration](#conversion-to-schema-40) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
 
 Each row gains a nullable `group_preview_origin`. It is present on [sent](independent.md#outgoing-group-link-previews) and [received](independent.md#received-group-link-previews) ordinary group previews. It binds the user, group, local membership, author, item, timestamps, optional shared ID, visible text, preview, mention references and any reported origin. A sent preview also binds the observed edit permission. Read markers stay independent. A retired member fingerprint can validate saved history. Only a fresh roster can authorize a new observation.
 

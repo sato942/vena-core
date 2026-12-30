@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** [Delayed reactions on earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) now use a matching saved version and a separate current read. The next task is [card validation in history pages and events](#next-change).
+**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** [Inline and quoted cards](docs/independent.md#chat-cards-in-history-and-events) now pass through the same decoder before a page or event is returned. The next task is [quote identity and timing](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,199 | 1,199 |
-| Isolated SDK without relay code or sender/recipient state | 1,161 | 1,161 |
+| Offline SDK including relay files | 1,202 | 1,202 |
+| Isolated SDK without relay code or sender/recipient state | 1,164 | 1,164 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Validate shared cards in history pages and events.** The shared [item decoder](src/engine/history.blood) checks the message tag and text. The [card reader](src/messages/links/received_chat_link.blood) applies nested checks during local intake. Move the structural checks earlier so callers can rely on decoded items.
+**Validate quote identity and timing in history and events.** The [item decoder](src/engine/history.blood) checks the quoted content tag, text, card and formatting. The [pinned quote](docs/sdk-7.1.3/records.md#ciquote) also has a required send time and optional identifiers and direction.
 
-1. Compare the pinned card, profile and owner records with the inline and quoted forms in supplied chat items. Keep optional fields and opaque claims distinct from verification.
-2. Reject malformed known card variants before returning a history page or dispatching an event. Preserve the existing attachment limits and scoped checks at local intake.
-3. Cover valid cards, quoted cards, malformed nested fields and mixed batches. Check error behavior for history and client callers.
+1. Check supplied timestamps, local and shared IDs and target-specific directions. Preserve detached quotes with absent optional fields.
+2. Exercise direct, group, local and support contexts. Reject wrong-group senders, malformed nested records and mixed batches before dispatch.
+3. Keep a detached observation separate from [resolving its source](src/messages/direct/direct_quotes.blood) in local history.
 
 ### Later local work
 
@@ -103,7 +103,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 1. Offline history
 
-**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. [Nested status, formatting and range checks](docs/independent.md#item-status-and-formatting) run before returning a page. Full nested SDK validation and an official controller comparison remain open.
+**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. [Nested status, formatting and range checks](docs/independent.md#item-status-and-formatting) and [inline and quoted card checks](docs/independent.md#chat-cards-in-history-and-events) run before returning a page. Full nested SDK validation and an official controller comparison remain open.
 
 ### 2. Blood dependencies
 

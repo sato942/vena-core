@@ -1,0 +1,85 @@
+namespace vena_core
+
+priv fn card_wire_item(profile: str, owner: str, quoted: bool) -> str {
+    let item = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    if quoted { return quoted_file_entry(item, full_card_quote(profile, owner)) }
+    let body = "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$profile$owner}"
+    item.replace(r#"{"type":"text","text":"test"}"#, body).replace("\"itemText\":\"test\"", "\"itemText\":\"display\"")
+}
+
+test "history and events validate shared chat cards and quoted cards before returning the batch" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let first = received_entry("first")
+    let plain = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let req = request(.Direct(42))
+    for quoted in [false, true] {
+        for profile in [SHARED_CONTACT, shared_address(), SHARED_INVITE, SHARED_ROOM, shared_channel()] {
+            let item = card_wire_item(profile, SHARED_OWNER, quoted)
+            let frame = api_chat(DIRECT, "[$plain,$item]", STATS, "")
+            let .Page(page) = req.decode(test_session(), frame)? else { fail HistoryError.UnexpectedResult }
+            assert page.items.len() == 2
+            let entry = item_entry(DIRECT, item)
+            let event = e.decode_event(r, item_batch("$first,$entry"))?
+            assert event.items.len() == 2
+            if quoted {
+                assert page.items[1].quoted_link is .Ok(.Some(link)) && link.kind is .Chat { .. }
+                assert event.items[1].message_type == .Some("text")
+            } else { assert event.items[1].message_type == .Some("chat") }
+            for bad in [item.replace("chatLink", "missing"), item.replace("displayName", "other"),
+                item.replace("opaque-owner", ""), item.replace("opaque-binding", " "), item.replace("ownerSig", "unknown"),
+                item.replace("\"text\":\"display\"", "\"text\":false")] {
+                assert bad != item
+                assert (try req.decode(test_session(), api_chat(DIRECT, "[$plain,$bad]", STATS, ""))) is .Err(.Malformed)
+                let changed = item_entry(DIRECT, bad)
+                assert (try e.decode_event(r, item_batch("$first,$changed"))) is .Err(.Malformed)
+            }
+        }
+    }
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "history rejects malformed nested chat card variants in direct group and local items" {
+    for quoted in [false, true] {
+        let contact = card_wire_item(shared_address(), "", quoted)
+        let group = card_wire_item(shared_channel(), "", quoted)
+        let invite = card_wire_item(SHARED_INVITE, "", quoted)
+        for bad in [contact.replace("business\":true", "business\":1"), contact.replace("connLink", "invLink"),
+            contact.replace("peerType", "localAlias"), contact.replace("fullName", "other"),
+            contact.replace("presHeader", "other"), invite.replace("invLink", "connLink"),
+            invite.replace("invitation", "unknown"), group.replace("groupProfile", "profile"),
+            group.replace("groupLink\":\"private-room", "groupLink\":\"different"),
+            group.replace("allowEmbedding\":false", "allowEmbedding\":0")] {
+            assert bad != contact && bad != group && bad != invite
+            let group_item = bad.replace("directRcv", "channelRcv")
+            let local_item = bad.replace("directRcv", "localRcv")
+            assert (try request(.Direct(42)).decode(test_session(), api_chat(DIRECT, "[$bad]", STATS, ""))) is .Err(.Malformed)
+            assert (try request(.Group(42)).decode(test_session(), api_chat(GROUP, "[$group_item]", STATS, ""))) is .Err(.Malformed)
+            assert (try request(.Local(42)).decode(test_session(), api_chat(LOCAL, "[$local_item]", STATS, ""))) is .Err(.Malformed)
+        }
+        let good = group.replace("directRcv", "channelRcv")
+        assert request(.Group(42)).decode(test_session(), api_chat(GROUP, "[$good]", STATS, ""))? is .Page(_)
+    }
+}
+
+test "shared chat card bounds apply to history quotes updates and reactions without starting local intake" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let name = std.text.repeat("a", 4097)
+    for quoted in [false, true] {
+        let item = card_wire_item(SHARED_CONTACT.replace("Dana Lee", name), "", quoted)
+        let frame = api_chat(DIRECT, "[$item]", STATS, "")
+        assert (try request(.Direct(42)).decode(test_session(), frame)) is .Err(.LimitExceeded)
+        assert (try e.decode_event(r, item_batch(item_entry(DIRECT, item)))) is .Err(.LimitExceeded)
+    }
+    let bad = shared_entry(10, SHARED_INVITE, SHARED_OWNER).replace("opaque-binding", "")
+    assert (try e.decode_event(r, edit_envelope("chatItemUpdated", edited_note(bad)))) is .Err(.Malformed)
+    assert (try e.decode_event(r, peer_reaction(bad, "❤", true, reaction_count("❤", false, 1)))) is .Err(.Malformed)
+    assert e.state == before
+    e.end_receive(r)?
+}

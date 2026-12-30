@@ -1231,6 +1231,14 @@ The [format reader](../src/engine/item_format.blood) checks the SDK's [inline fo
 
 These checks validate the supplied structure. They do not rerender Markdown, open links, check host ownership or grant membership from a formatted mention. Unknown formatting tags are rejected for this pinned version.
 
+### Chat cards in history and events
+
+The [item decoder](../src/engine/history.blood) checks [chat content](sdk-7.1.3/records.md#msgcontent_chat) both in the item and in a [quote](sdk-7.1.3/records.md#ciquote). The [pinned protocol](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L752-L766) distinguishes contact, invitation and group cards. Vena checks the corresponding link field, contact business flag, nested profile and any [owner fields](sdk-7.1.3/records.md#linkownersig) with the [same reader](../src/messages/links/received_chat_link.blood) used for local intake.
+
+[Decoder cases](../src/engine/item_card_tests.blood) cover direct, group and local history, supplied batches, updates and reactions. A malformed or unsupported card rejects the whole input as `Malformed`. A size limit reported by the reader maps to `LimitExceeded`. [Direct quotes](../src/messages/links/quoted_link.blood) retain the observation from the original JSON. The general decoder checks the quote's content tag and text even for other kinds.
+
+The reader accepts the local subset of profile encodings. A successfully decoded page grants no connection rights and verifies no identity. Recording a message still requires its scoped receiver and any stricter caller limits. A web preview's local projection can fail separately.
+
 ### System events and error details
 
 [System events](../src/client/event_fields.blood) are observations on the current receiver. A removed [subscription](sdk-7.1.3/variants.md#subscriptionstatus) must include a string error. The other three states cannot include one. Of the five [controller session states](sdk-7.1.3/variants.md#remotectrlsessionstate), only pending confirmation and connected carry a code. The three failure reasons require a chat error. A disconnect carries no error. The [separate pairing review](#controller-pairing-review) checks the attempt, phase, controller and code before changing its own state.

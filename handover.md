@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**History and events check deletion scope and forwarding records.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [mention records](#next-independent-task). Stage 4 live integration remains on hold.
+**History and events check mentions, including unresolved members.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [item directions and page structure](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 221 implementation files and 358 sibling test files. Deletion and origin checks follow reaction validation in `9d62ce3`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 222 implementation files and 359 sibling test files. Mention validation follows deletion and origin checks in `446559e`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,213 | 1,213 |
-| Isolated SDK without relay code and sender or recipient state | 1,175 | 1,175 |
+| Full offline SDK including relay files | 1,215 | 1,215 |
+| Isolated SDK without relay code and sender or recipient state | 1,177 | 1,177 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Mention tests](src/engine/item_mentions_tests.blood) exercise all seven roles, old names and unresolved tokens. The [shared reader](src/engine/item_mentions.blood) checks the fields before the local group reader verifies membership.
 - [Deletion and forwarding tests](src/engine/item_markers_tests.blood) cover chat type, moderator scope, optional origin IDs and mixed batches. A reported group link grants no local lookup.
 - [Reaction counts](docs/independent.md#reaction-counts-in-history-and-events) require positive totals, boolean flags and distinct emoji. The [tests](src/engine/item_reactions_tests.blood) distinguish group totals, unknown observations and direct intake.
 - [Metadata tests](src/engine/item_metadata_tests.blood) cover five scopes, exact timestamp spelling, signed integer limits and rejection of a bad second item. Missing fields stay absent in partial observations. Recording a message separately checks permissions and expiry.
@@ -50,13 +51,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check mention records in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check item directions and page structure in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare the [mention fields](docs/sdk-7.1.3/records.md#cimention) with the [group reader](src/messages/mentions/group_mentions.blood).
+Compare [directions](docs/sdk-7.1.3/variants.md#cidirection) and [items](docs/sdk-7.1.3/records.md#chatitem) with the [decoder](src/engine/history.blood).
 
-1. Validate supplied member tokens, labels and optional references.
-2. Preserve detached references without implying current membership.
-3. Check each role, malformed later items and local roster checks.
+1. Check all direction variants, including reactions and the quote exception.
+2. Verify page and item fields and check how the pinned queries select IDs.
+3. Exercise mixed results, private scope and navigation records.
 
 ## Keep Stage 4 separate
 

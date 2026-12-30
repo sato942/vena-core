@@ -1223,6 +1223,26 @@ The pinned [filter helper](https://github.com/simplex-chat/simplex-chat/blob/b7b
 
 The [reference semantics](https://docs.python.org/3.13/library/re.html#regular-expression-syntax) and the [Blood matcher](feasibility.md#message-filter-dependency) differ in several cases. The tests record that Blood treats a combining acute accent as a word character, excludes U+001C from whitespace and does not fold dotted capital I to lowercase i. Lookbehind, positive lookahead, multi-character negative lookahead, backreferences and the ASCII flag in the tested forms fail registration. These are source-based comparisons. No Python runtime was used.
 
+### History and event records
+
+The [item decoder](../src/engine/history.blood) checks each supplied record before returning a page or event. A successful read leaves local history unchanged. The following checks also apply to partial projections where the relevant field appears.
+
+| Record | What the reader checks |
+| --- | --- |
+| [Status and formatting](#item-status-and-formatting) | Direction, status details, formatted segments and block ranges |
+| [Metadata](#item-metadata-in-history-and-events) | Dates, flags, IDs, timers and signature reports |
+| [Deletions and forwarding](#deletion-and-forwarding-records) | Chat type, moderator scope and fields on each origin variant |
+| [Quotes](#quote-identity-in-history-and-events) | Send time, optional identifiers and sender scope |
+| [Shared cards](#chat-cards-in-history-and-events) | Inline and quoted card records |
+| [Reactions](#reaction-counts-in-history-and-events) | Declared variants, distinct emoji, flags and positive totals |
+| [Mentions](#mentions-in-history-and-events) | Group scope, token and optional member reference |
+
+### Mentions in history and events
+
+The [pinned query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3419-L3439) can return an original mention without the corresponding member or profile. The [reader](../src/engine/item_mentions.blood) accepts a member token alone. When `memberRef` is present, its member ID, display name and role are required. The alias is optional. The label in the message can differ from the current display name.
+
+Vena applies its existing label rules and 128-label bound to supplied group and support records. Direct and local items require an empty map. A [local group operation](../src/messages/mentions/group_mentions.blood) still compares the current roster and applies its own limits. [Tests](../src/engine/item_mentions_tests.blood) exercise the seven declared roles, missing references, renamed members, large IDs and malformed second items.
+
 ### Item status and formatting
 
 History pages and supplied item events share [status checks](../src/engine/item_status.blood). A sent receipt needs its progress and receipt status. A warning or error needs the declared agent error with any proxy and server fields. One malformed status rejects the entire page or event before dispatch. The observed status cannot establish delivery.

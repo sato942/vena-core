@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** Vena now checks [deletion and forwarding records](docs/independent.md#deletion-and-forwarding-records) before returning history or events. The next task is [mention records](#next-change).
+**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [mention reader](docs/independent.md#mentions-in-history-and-events) accepts unresolved members and checks supplied references. The next task is [item directions and page structure](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,213 | 1,213 |
-| Isolated SDK without relay code or sender/recipient state | 1,175 | 1,175 |
+| Offline SDK including relay files | 1,215 | 1,215 |
+| Isolated SDK without relay code or sender/recipient state | 1,177 | 1,177 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check mention records in history and events.** The [mention map](docs/sdk-7.1.3/records.md#cimention) can contain a token without a current [member reference](docs/sdk-7.1.3/records.md#cimentionmember).
+**Check item directions and page structure in history and events.** The [pinned directions](docs/sdk-7.1.3/variants.md#cidirection) distinguish received group members from anonymous channel posts and all other directions.
 
-1. Check the member token, any supplied reference, its role, display name and optional alias.
-2. Preserve mentions that lack a current member. Keep sender permissions and live roster checks in [group intake](src/messages/mentions/group_mentions.blood).
-3. Cover malformed later items, detached names and all seven roles in history and events.
+1. Use one direction reader for messages, quotes and reactions. Keep the special case for a quoted group sender who can no longer be identified.
+2. Check the declared item fields, page statistics and navigation. Compare item identity and ordering with the pinned page queries before enforcing any extra constraints.
+3. Exercise mixed pages and events with unexpected fields, repeated IDs, malformed directions and private support scopes.
 
 ### Later local work
 
@@ -103,7 +103,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 1. Offline history
 
-**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. [Nested status, formatting and range checks](docs/independent.md#item-status-and-formatting), [inline and quoted cards](docs/independent.md#chat-cards-in-history-and-events), [quote identity checks](docs/independent.md#quote-identity-in-history-and-events), [item metadata](docs/independent.md#item-metadata-in-history-and-events), [reaction counts](docs/independent.md#reaction-counts-in-history-and-events) and [deletion and forwarding records](docs/independent.md#deletion-and-forwarding-records) run before returning a page. Full nested SDK validation and an official controller comparison remain open.
+**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. The [nested item checks](docs/independent.md#history-and-event-records) run before returning a page. Full nested SDK validation and an official controller comparison remain open.
 
 ### 2. Blood dependencies
 

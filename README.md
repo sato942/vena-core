@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Calls, invitations and other notices](docs/independent.md#non-message-content-in-history-and-events) now pass field checks before dispatch. A deleted item cannot create a transient file offer. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+The [history and event decoder](docs/independent.md#users-and-note-folders-in-history-and-events) checks supplied user profiles, preferences, theme settings and note folder details before returning records.
 
-**Next up** · [Check supplied users and note folders in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check contact records in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

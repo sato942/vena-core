@@ -1240,6 +1240,13 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Files](#file-records-in-history-and-events) | File fields, protocol, optional restrictions and source, status and error details |
 | [Message bodies](#message-bodies-in-history-and-events) | All nine declared variants in messages and quotes |
 | [Non-message content](#non-message-content-in-history-and-events) | Calls, deletions, invitations, feature changes, errors and system notices |
+| [Users and note folders](#users-and-note-folders-in-history-and-events) | Session, supplied user fields, folder ownership and typed settings |
+
+### Users and note folders in history and events
+
+The [shared reader](../src/engine/history_owner.blood) accepts a projection of the active [user](sdk-7.1.3/records.md#user). It checks each supplied identity, flag, timestamp, profile field, preference and theme setting. Activation order can be negative after a rebase. A [note folder](sdk-7.1.3/records.md#notefolder) must belong to the active user. Dates and flags can be absent. A command error that includes a user must also match the session.
+
+A history request knows the user ID and session generation. When an event has a bound profile, the [receiver](../src/client/event_fields.blood) also checks the agent, contact and profile IDs through the existing full user reader. Records can contain private data, including verifier fields. Keep them out of logs. Reading a badge, domain claim or wallpaper path grants no authority and opens no file. [Tests](../src/engine/history_owner_tests.blood) cover mixed batches and identity replacement.
 
 ### Non-message content in history and events
 

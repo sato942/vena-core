@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [recovering unresolved outgoing attachment submissions after restart](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking unresolved receive and cancellation requests against XFTP file status](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -43,7 +43,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-42) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-43) and reject damaged or incorrectly scoped stores.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
 - [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
 - [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).
@@ -115,7 +115,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Bind [captions](docs/independent.md#direct-attachment-captions) and [forward approvals](docs/independent.md#direct-attachment-forwarding) to reviewed media.
 - [x] Require a separate [receive decision](docs/independent.md#incoming-files), destination and [deadline check](src/files/file_timing_tests.blood).
 - [x] Reopen [transfer journals](src/files/file_store_tests.blood) and recover after [interrupted publication](src/files/file_interruption_tests.blood).
-- [ ] Recover uncertain submissions and handle group timers, redirects, inline transfers and per-recipient changes.
+- [ ] Recover uncertain submissions and handle group timers, redirects, inline transfers and per-recipient changes. [Outgoing submissions](src/files/submission_tests.blood) have [recovery](src/files/submission_store_tests.blood) and [interruption coverage](src/files/submission_interruption_tests.blood). Receive and cancellation status checks remain open.
 - [ ] Complete restricted link detection and remaining live and channel media variants.
 - [ ] Verify safe byte publication, destination aliases and cleanup in disposable directories.
 - [ ] Protect, transfer and resume files through a relay.

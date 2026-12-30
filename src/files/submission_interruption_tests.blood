@@ -1,0 +1,79 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+priv enum SubmissionWrite { Stage, Full, Partial, Abandon }
+
+priv fn exercise_submission(mut store: LocalStore, access: AttachmentAccess, step: SubmissionWrite,
+    receiver: Receiver) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let pending = if step == .Partial { file_pair(store.engine, access)? } else { single_upload(store.engine, access)? }
+    if step == .Stage {
+        let _ = store.stage_attachments(access, pending)?
+        return
+    }
+    let .Some(review) = store.pending_attachment_submission(access.chat)? else { fail .InvalidStore }
+    let response = submission_result(media_entry(8, 91, "sndStored"))
+    let p = pending.for_recovery(review)
+    if step == .Partial { let _ = store.reconcile_attachments(receiver, access, p, response, STORE_EVENT)? }
+    else if step == .Full { let _ = store.apply_attachments(access, p, response)? }
+    else { store.abandon_attachment_submission(review)? }
+}
+
+test "forty interrupted submission writes publish a reservation, complete batch, partial batch or abandonment atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for step in [SubmissionWrite.Stage, .Full, .Partial, .Abandon] {
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 1067, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let chat = store.transaction { mut e => try submission_chat(mut e) }?
+                        let a = file_access(chat)
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        if step != .Stage {
+                            let p = if step == .Partial { file_pair(store.engine, a)? } else { single_upload(store.engine, a)? }
+                            let _ = store.stage_attachments(a, p)?
+                        }
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try exercise_submission(mut store, a, step, r)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        match outcome {
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.pending_attachment_submission(chat)) is .Err(.CommitUncertain)
+                            }
+                            .Err(.StoreFailure) => {}
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 1067, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                    let review = next.pending_attachment_submission(chat)?
+                    let changed = if step == .Stage { review is .Some(_) } else { review is .None }
+                    if changed { advanced += 1 }
+                    let installed = changed && (step == .Full || step == .Partial)
+                    let jobs = next.engine.file_jobs(chat)?
+                    let page = next.engine.history(read_page(chat, .Last(3)))?
+                    assert jobs.len() == page.items.len() && jobs.len() == (if installed { 1 } else { 0 })
+                    if installed { assert jobs[0].item_id == 8 && jobs[0].file_id == 91 }
+                    if review is .Some(saved) {
+                        assert saved.file_count() == (if step == .Partial { 2 } else { 1 })
+                        let access = file_access(chat)
+                        assert (try single_upload(next.engine, access)?.command(next.engine, access)) is .Err(.PendingWork)
+                    }
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

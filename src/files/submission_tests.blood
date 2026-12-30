@@ -1,0 +1,187 @@
+namespace vena_core
+
+priv fn submission_chat(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = text_chat(profile_setup(mut e)?)
+    e.register(chat, .None)?
+    chat
+}
+
+priv fn submission_result(rows: str) -> str {
+    profile_frame("newChatItems", SIMPLE_PROFILE, ",\"chatItems\":[$rows]")
+}
+
+priv fn single_upload(e: LocalEngine, a: AttachmentAccess) -> PendingAttachments fails { LocalError } {
+    e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+}
+
+test "staged attachment commands protect the entire private review and resolve once" {
+    let e = LocalEngine.new()
+    let chat = submission_chat(mut e)?
+    let a = file_access(chat)
+    let p = single_upload(e, a)?
+    let text = p.command(e, a)?
+    let smaller = media_input(.File)
+    smaller.size = 32
+    let changed = e.prepare_attachments(a, [smaller], FILE_LIMIT)?
+    assert changed.command(e, a)? == text
+    let review = reserve_file_messages(mut e, a, p.batch, .None)?
+    assert review.chat() == chat && review.file_count() == 1 && review.message_count() == 1 && review.access_revision() == 1
+    let saved = std.json.encode(e.state)
+    assert !saved.contains("demo.bin") && !saved.contains("caption") && !saved.contains("/_send")
+    assert (try p.command(e, a)) is .Err(.PendingWork)
+    let resolved = p.for_recovery(review)
+    assert (try resolved.command(e, a)) is .Err(.PendingWork)
+    assert (try reserve_file_messages(mut e, a, p.batch, .None)) is .Err(.PendingWork)
+    assert (try require_idle_chat(e.state.chats[0])) is .Err(.PendingWork)
+    let reply = submission_result(media_entry(8, 91, "sndStored"))
+    assert (try e.apply_attachments(a, p, reply)) is .Err(.PendingWork)
+    assert (try e.apply_attachments(a, changed.for_recovery(review), reply)) is .Err(.InvalidRequest)
+    let loose = e.prepare_attachments(a, [media_input(.File)], AttachmentLimits { max_bytes: 45 })?
+    assert (try e.apply_attachments(a, loose.for_recovery(review), reply)) is .Err(.InvalidRequest)
+    let newer = AttachmentAccess { chat, revision: 2, allowed: true }
+    let other = single_upload(e, newer)?
+    assert (try e.apply_attachments(newer, other.for_recovery(review), reply)) is .Err(.StaleSession)
+    for bad in [reply.replace("folder/", "other/"), reply.replace("profileId\":37", "profileId\":38"),
+        reply.replace("contactId\":42", "contactId\":43")] {
+        assert bad != reply && (try e.apply_attachments(a, resolved, bad)) is .Err(_)
+    }
+    assert e.apply_attachments(a, resolved, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+    assert e.apply_attachments(a, resolved, MUTATION_API_ERROR)? is .ApiError(_)
+    assert saved == std.json.encode(e.state)
+    assert e.apply_attachments(a, resolved, reply)? is .Accepted(_)
+    assert e.file_transfer(chat, 8)?.file_id == 91 && submission_review(e, chat)? is .None
+    assert (try e.apply_attachments(a, resolved, reply)) is .Err(.StaleSession)
+    assert (try reserve_file_messages(mut e, a, p.batch, .None)) is .Err(.StaleSession)
+    let fresh = single_upload(e, a)?
+    let second = reserve_file_messages(mut e, a, fresh.batch, .None)?
+    assert (try abandon_submission(mut e, review)) is .Err(.StaleSession)
+    assert e.apply_attachments(a, fresh.for_recovery(second), reply)? is .Replay(_)
+    assert submission_review(e, chat)? is .Some(_)
+    abandon_submission(mut e, second)?
+    assert e.file_jobs(chat)?.len() == 1 && submission_review(e, chat)? is .None
+}
+
+test "partial attachment recovery distinguishes missing evidence, ambiguity and a paired refusal" {
+    let e = LocalEngine.new()
+    let chat = submission_chat(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let reply = submission_result(media_entry(8, 91, "sndStored"))
+    let pair = e.prepare_attachments(a, [media_input(.File), media_input(.File)], FILE_LIMIT)?
+    let review = reserve_file_messages(mut e, a, pair.batch, .None)?
+    let pending = pair.for_recovery(review)
+    let before = e.state.clone()
+    assert e.apply_attachments(a, pending, reply)? is .Incomplete { requested: 2, returned: 1 }
+    assert e.reconcile_attachments(r, a, pending, reply, STORE_EVENT)? is .Ambiguous { .. }
+    assert (try e.reconcile_attachments(r, a, pending, MUTATION_COMMAND_ERROR, STORE_EVENT)) is .Err(_)
+    assert e.state == before
+    assert e.reconcile_attachments(r, a, pending, MUTATION_COMMAND_ERROR, FILE_ERRORS)? is .Refused(_)
+    assert submission_review(e, chat)? is .None && e.file_jobs(chat)?.is_empty()
+    let p = file_pair(e, a)?
+    let next = reserve_file_messages(mut e, a, p.batch, .None)?
+    let recovery = p.for_recovery(next)
+    assert (try e.reconcile_attachments(r, a, recovery, reply, FILE_ERRORS)) is .Err(_)
+    let .Applied { missing_indexes, .. } = e.reconcile_attachments(r, a, recovery, reply, STORE_EVENT)? else {
+        fail LocalError.InvalidItem
+    }
+    assert missing_indexes == [1] && submission_review(e, chat)? is .None
+    assert e.file_jobs(chat)?.len() == 1 && e.item(chat, 8)?.text == "caption"
+    e.end_receive(r)?
+}
+
+test "mixed attachment recovery requires the reviewed raw route and active receiver" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    let text = typed.command(e, a)?
+    let inputs: Vec<AttachmentInput> = [media_input(.File), media_input(.Image(PREVIEW)),
+        media_input(.Video { preview: PREVIEW, seconds: 20 }), media_input(.Voice(65))]
+    let p = raw.prepare_messages(e, a, text, inputs, FILE_LIMIT)?
+    let review = reserve_file_messages(mut e, a, p, .None)?
+    assert review.file_count() == 4 && review.message_count() > 4
+    let reply = ordinary_reply(info, mixed_reply())
+    assert (try e.apply_messages(a, typed.for_recovery(review), reply)) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+    let current = e.begin_receive(chat.session)?
+    assert (try e.apply_messages(a, p.for_recovery(review), reply)) is .Err(.InvalidReceiver)
+    let fresh = e.local_commands(current)?.prepare_messages(e, a, text, inputs, FILE_LIMIT)?
+    let .Accepted(batch) = e.apply_messages(a, fresh.for_recovery(review), reply)? else { fail LocalError.InvalidItem }
+    assert batch.files.len() == 4 && submission_review(e, chat)? is .None
+    e.end_receive(current)?
+}
+
+test "file reservations isolate private support from the parent, direct chats and note folders" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let a = file_access(chat)
+    let folder = note_folder(s)
+    e.register(folder, .None)?
+    let b = file_access(folder)
+    let r = e.begin_receive(s)?
+    let p = file_pair(e, a)?
+    let q = single_upload(e, b)?
+    let review = reserve_file_messages(mut e, a, p.batch, .None)?
+    let independent = reserve_file_messages(mut e, b, q.batch, .None)?
+    let scope = support_info(info, .Some(row.clone()))
+    let entry = media_entry(8, 91, "sndStored").replace(DIRECT, scope).replace("directSnd", "groupSnd")
+    let reply = support_batch(entry)
+    let empty = submission_result("")
+    assert (try e.reconcile_attachments(r, b, q.for_recovery(review), empty, STORE_EVENT)) is .Err(.StaleSession)
+    assert e.reconcile_attachments(r, b, q.for_recovery(independent), empty, STORE_EVENT)? is .NoItems { .. }
+    assert submission_review(e, folder)? is .None && submission_review(e, chat)? is .Some(_)
+    let recover = p.for_recovery(review)
+    for wrong in [reply.replace(scope, GROUP), reply.replace(scope, support_info(info, .None)), reply.replace(scope, DIRECT)] {
+        assert (try e.reconcile_attachments(r, a, recover, wrong, STORE_EVENT)) is .Err(_)
+    }
+    assert e.reconcile_attachments(r, a, recover, reply, STORE_EVENT)? is .Applied { .. }
+    assert e.file_transfer(chat, 8)?.file_id == 91 && submission_review(e, chat)? is .None
+    e.end_receive(r)?
+}
+
+test "a public file submission cannot change its sender or signature option" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let a = file_access(chat)
+    let post = PublicSend { sender: .Group, sign: true }
+    let p = e.prepare_public_messages(a, post, mixed_inputs(), FILE_LIMIT)?
+    let review = reserve_file_messages(mut e, a, p, .None)?
+    let reply = posted_mixed(info)
+    for other in [PublicSend { sender: .Member, sign: true }, PublicSend { sender: .Group, sign: false }] {
+        let changed = e.prepare_public_messages(a, other, mixed_inputs(), FILE_LIMIT)?
+        assert (try e.apply_messages(a, changed.for_recovery(review), reply)) is .Err(.InvalidRequest)
+    }
+    assert e.apply_messages(a, p.for_recovery(review), reply)? is .Accepted(_)
+    assert e.file_jobs(chat)?.len() == 4 && submission_review(e, chat)? is .None
+}
+
+test "resolving a mixed share keeps the quoted source, timer and file paired" {
+    let e = LocalEngine.new()
+    let chat = reply_setup(mut e)?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let now: Option<i64> = .Some(LIVE_NOW)
+    let p = e.prepare_messages(a, share_inputs(share), FILE_LIMIT, .None, now)?
+    let body = share.content(e, chat)?
+    let frame = mixed_share_result(body)
+    assert (try reserve_file_messages(mut e, a, p, .None)) is .Err(.InvalidRequest)
+    let review = reserve_file_messages(mut e, a, p, now)?
+    let pending = p.for_recovery(review)
+    assert !std.json.encode(e.state).contains("demo.bin")
+    assert (try e.apply_messages(a, pending, frame)) is .Err(.InvalidRequest)
+    for bad in [frame.replace("source", "other"), frame.replace("ttl\":30", "ttl\":31"), frame.replace("demo.bin", "other.bin")] {
+        assert (try e.apply_messages(a, pending, bad, now)) is .Err(_)
+    }
+    assert e.apply_messages(a, pending, frame, now)? is .Accepted(_)
+    assert e.resolve_direct_quote(chat, 12)? == .Some(7) && e.file_transfer(chat, 8)?.file_id == 91
+    assert submission_review(e, chat)? is .None
+    e.end_receive(r)?
+}

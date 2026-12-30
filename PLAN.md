@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [55 of 83 milestones verified (66%)](PROGRESS.md) · Stage 4 live integration on hold.** [Later invitations](docs/independent.md#later-member-invitations) preserve the original contact until confirmation. Next is [attachment submission recovery](#next-change).
+**30 December 2026 · [55 of 83 milestones verified (66%)](PROGRESS.md) · Stage 4 live integration on hold.** [Outgoing attachment submissions](docs/independent.md#recovering-attachment-submissions) can survive a lost reply. Next is [checking file status](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,496 | 1,496 |
-| Isolated SDK without relay code or sender/recipient state | 1,458 | 1,458 |
+| Offline SDK including relay files | 1,506 | 1,506 |
+| Isolated SDK without relay code or sender/recipient state | 1,468 | 1,468 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Recover unresolved outgoing attachment submissions after restart.** Start with [outgoing attachments](src/files/outgoing_file.blood), [partial results](src/files/attachment_partial.blood) and [the transfer journal](src/files/file_journal.blood).
+**Check unresolved receive and cancellation requests against XFTP file status.** Start with [file actions](src/files/file_actions.blood), [transfer results](src/files/file_events.blood), [the journal](src/files/file_journal.blood) and the [native response declarations](docs/sdk-7.1.3/core-index.md).
 
-1. Reserve the reviewed attachment batch before submission. Keep command text, private paths and file contents out of the reservation.
-2. Check the user, destination, access revision and complete batch again on recovery. Reconcile complete and explicitly paired partial replies. Never infer success from a missing reply.
-3. Exercise altered submissions, restart and interrupted writes. Keep local acceptance separate from transfer and recipient confirmation.
+1. Bind the numeric file status request to the registered chat, receiver, item and current transfer. Check the pinned XFTP response shape.
+2. Compare direction, destination, content, counters and cancellation state. Preserve uncertainty when an observation cannot settle an outstanding request.
+3. Test stale results, restart and interrupted writes. Treat byte publication and independent recipient confirmation separately.
 
 ### Later local work
 
@@ -43,7 +43,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
-| 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
+| 4 · Stage 8 | Check unresolved receive and cancellation requests after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
@@ -112,7 +112,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 42](docs/local-engine.md#conversion-to-schema-42) records displaced member connections. [Schema 41](docs/local-engine.md#conversion-to-schema-41) saves group moderation alongside the affected history. [Schema 40](docs/local-engine.md#conversion-to-schema-40) retains the business and customer fingerprints through profile changes. [Schema 39](docs/local-engine.md#conversion-to-schema-39) adds reservations for ordinary and public group creation. [Schema 38](docs/local-engine.md#conversion-to-schema-38) records which local profile an accepted connection uses. [Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–41 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
+[Schema 43](docs/local-engine.md#conversion-to-schema-43) retains outstanding attachment batches. [Schema 42](docs/local-engine.md#conversion-to-schema-42) records displaced member connections. [Schema 41](docs/local-engine.md#conversion-to-schema-41) saves group moderation alongside the affected history. [Schema 40](docs/local-engine.md#conversion-to-schema-40) retains the business and customer fingerprints through profile changes. [Schema 39](docs/local-engine.md#conversion-to-schema-39) adds reservations for ordinary and public group creation. [Schema 38](docs/local-engine.md#conversion-to-schema-38) records which local profile an accepted connection uses. [Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–42 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -172,13 +172,13 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 8. Files and media
 
-**Local transfer tracking implemented.** [Outgoing attachments](docs/independent.md#outgoing-attachments) match returned file, image, video and voice records. [Partial sends](src/files/attachment_partial.blood) require explicit error pairing. [File forwards](src/messages/forwarding/forward_plan.blood) require a reviewed plan. [Mixed sends](src/messages/message_batch.blood) share the direct timer and attachment checks. Direct attachments can carry [a quote](src/messages/message_quote_tests.blood). [Caption changes](src/messages/edits/direct_caption.blood) preserve the reviewed media and transfer state. [Direct deletion](docs/independent.md#direct-deletion) can stop or retire a local job. [Reactions](docs/independent.md#direct-reactions) verify the job without changing it. A direct destination can apply timers.
+**Local transfer tracking implemented.** [Outgoing attachments](docs/independent.md#outgoing-attachments) match returned file, image, video and voice records. [Partial sends](src/files/attachment_partial.blood) require explicit error pairing. [File forwards](src/messages/forwarding/forward_plan.blood) require a reviewed plan. [Mixed sends](src/messages/message_batch.blood) share the direct timer and attachment checks. Direct attachments can carry [a quote](src/messages/message_quote_tests.blood). [Caption changes](src/messages/edits/direct_caption.blood) preserve the reviewed media and transfer state. [Direct deletion](docs/independent.md#direct-deletion) can stop or retire a local job. [Reactions](docs/independent.md#direct-reactions) verify the job without changing it. A direct destination can apply timers. [Staging](docs/independent.md#recovering-attachment-submissions) binds the reviewed inputs before returning the command. A matching complete or explicitly paired partial result can resolve it after restart.
 
 [Ordinary groups](src/messages/groups/group_send_tests.blood) and [public destinations](docs/independent.md#posting-to-public-groups-and-channels) check file and voice permissions independently. [Group captions](docs/independent.md#forwarding-group-mentions) support reviewed mentions on [new sends](docs/independent.md#composing-group-mentions), full copies, previews and text fallbacks. [Note files](src/messages/notes/note_media_tests.blood) stay stored locally and reject network actions.
 
 [Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Complete transfer checks](src/files/transfer_records_tests.blood) bind nested descriptions to the saved job and check optional item records, progress and errors. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata.
 
-Open local cases include uncertain submissions, group timers, restricted links, live and channel media variants, redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
+Open local cases include uncertain receipt and cancellation, group timers, restricted links, live and channel media variants, redirects, inline transfers, per-recipient changes and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
 
 ### 9. Raw operations, remote control and platforms
 
@@ -244,7 +244,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-42) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-43) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

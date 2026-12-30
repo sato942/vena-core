@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 42](docs/local-engine.md#conversion-to-schema-42) records replaced member connections. Older stores require explicit migration.
+[Schema 43](docs/local-engine.md#conversion-to-schema-43) preserves unresolved attachment submissions. Older stores require explicit migration.
 
-**Next up** · [Recover unresolved outgoing attachment submissions after restart](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check unresolved receive and cancellation requests against XFTP file status](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

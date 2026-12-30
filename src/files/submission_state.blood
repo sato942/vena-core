@@ -1,0 +1,97 @@
+namespace vena_core
+
+// One unresolved file-bearing message batch per destination. The caller
+// keeps the original inputs privately. Paths, commands, captions, previews
+// and file bytes never enter this record.
+@derive(Eq, std.Json)
+priv struct StoredSubmission {
+    serial: u64
+    user: UserIdentity
+    profile_revision: u64
+    access_revision: u64
+    messages: u64
+    files: u64
+    fingerprint: str
+    binding: str
+}
+
+priv fn submission_binding(target: ChatRef, entry: StoredSubmission) -> str {
+    let scope = "${std.json.encode(entry.user)}/${std.json.encode(target)}/${entry.serial}"
+    let revision = "${entry.profile_revision}/${entry.access_revision}"
+    file_digest("vena/file-submission/1/$scope/$revision/${entry.messages}/${entry.files}/${entry.fingerprint}")
+}
+
+priv fn check_submission_layout(chat: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 43 {
+        if chat.get("attachment_epoch") is .Some(_) || chat.get("submission") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(epoch) = chat.get("attachment_epoch") else { fail .InvalidStore }
+    if epoch.as_u64() is .None { fail .InvalidStore }
+    let .Some(entry) = chat.get("submission") else { fail .InvalidStore }
+    if entry.is_null() { return }
+    let decoded = std.json.decode<StoredSubmission>(entry.to_value().encode()) catch { _ => fail .InvalidStore }
+    let expected = direct_document(std.json.encode(decoded))?
+    if !same_fields(expected.to_value(), entry.to_value()) { fail .InvalidStore }
+}
+
+priv fn validate_submission(state: LocalState, stored: StoredChat) fails { LocalError } {
+    let .Some(entry) = stored.submission else { return }
+    let .Some(i) = profile_index(state, stored.user_id) else { fail .InvalidStore }
+    let profile = state.profiles[i]
+    if entry.user != profile.user.identity || entry.profile_revision == 0 || entry.profile_revision > profile.revision ||
+        entry.serial != next_epoch(stored.attachment_epoch)? || entry.files == 0 || entry.files > entry.messages ||
+        entry.messages > MAX_TEXT_BATCH_SIZE || !valid_digest(entry.fingerprint) ||
+        entry.binding != submission_binding(stored.target, entry) { fail .InvalidStore }
+}
+
+// A list refresh after restart can advance the local revision. Compare
+// the actor, saved member identities, roles and connection versions.
+priv fn submission_group(engine: LocalEngine, chat: LocalChat) -> str fails { LocalError } {
+    let i = require_roster(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let group = file_digest(std.json.encode(data))
+    let members = file_digest(std.json.encode(roster.members))
+    let versions = file_digest(std.json.encode(roster.versions))
+    "${std.json.encode(chat.target)}/$group/$members/$versions"
+}
+
+// The formatted command alone omits the approved source sizes, policy
+// limits, quote body, inherited timer and some source identities.
+priv fn submission_fingerprint(engine: LocalEngine, pending: PendingMessages) -> (str, u64) fails { LocalError } {
+    let chat = pending.access.chat
+    let limits = pending.limits
+    let data = "${file_digest(pending.command_text)}/${pending.revision}/${limits.max_bytes}/${limits.max_preview_bytes}"
+    if pending.raw { data.push("/raw") }
+    if pending.ttl is .Some(seconds) { data.push("/ttl/$seconds") }
+    if pending.group is .Some(_) { data.push("/group/${submission_group(engine, chat)?}") }
+    if pending.support is .Some(read) { data.push("/support/${submission_group(engine, read.chat)?}") }
+    if pending.quote is .Some(q) {
+        data.push("/quote/${file_digest(std.json.encode(q.source.row))}")
+        if q.source.file_id is .Some(id) { data.push("/file/$id") }
+    }
+    let count: u64 = 0
+    let source_groups: Map<str, str> = Map.new()
+    for i in 0..pending.reviewed.len() {
+        let item = pending.reviewed[i]
+        if item is .Attachment(file) {
+            data.push("/$i/size/${file.size}")
+            count += 1
+            if file.binding is .Some(binding) { data.push("/${file_digest(std.json.encode(binding))}") }
+        }
+        if item is .Share(card) {
+            data.push("/$i/share/${card.request.link_revision}")
+            if card.request.group is .Some(read) {
+                let key = std.json.encode(read.chat.target)
+                if !source_groups.contains(key) {
+                    source_groups.insert(key.clone(), file_digest(submission_group(engine, read.chat)?))
+                }
+                let digest = source_groups.get(key) catch { _ => fail .InvalidItem }
+                data.push("/$digest")
+            }
+        }
+    }
+    if count == 0 { fail .InvalidRequest }
+    (file_digest(data), count)
+}

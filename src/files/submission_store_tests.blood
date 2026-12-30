@@ -1,0 +1,144 @@
+namespace vena_core
+
+test "abandoned and partial attachment batches reopen with distinct serials and fresh authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-submit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 1064, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try submission_chat(mut e) }?
+            let a = file_access(chat)
+            let pending = file_pair(first.engine, a)?
+            let command = pending.command(first.engine, a)?
+            let (review, submitted) = first.stage_attachments(a, pending)?
+            assert submitted == command
+            assert (try first.stage_attachments(a, pending)) is .Err(.PendingWork)
+            assert first.engine.file_jobs(chat)?.is_empty()
+            review
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 1064, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let chat = text_chat(s)
+            let a = file_access(chat)
+            let .Some(fresh) = next.pending_attachment_submission(chat)? else { fail LocalError.InvalidStore }
+            assert fresh.file_count() == 2 && old.chat() != chat
+            let receiver = next.transaction { mut e => try e.begin_receive(s) }?
+            let pending = file_pair(next.engine, a)?
+            let reply = submission_result(media_entry(8, 91, "sndStored"))
+            let before = std.sys.Fs.read(path)?
+            assert (try next.abandon_attachment_submission(old)) is .Err(_)
+            assert (try next.apply_attachments(a, pending.for_recovery(old), reply)) is .Err(.StaleSession)
+            let checked = pending.for_recovery(fresh)
+            assert next.apply_attachments(a, checked, reply)? is .Incomplete { .. }
+            assert std.sys.Fs.read(path)? == before
+            assert next.reconcile_attachments(receiver, a, checked, reply, STORE_EVENT)? is .Applied { .. }
+            assert next.pending_attachment_submission(chat)? is .None
+            next.end_receive(receiver)?
+            let again = file_pair(next.engine, a)?
+            let (second, _) = next.stage_attachments(a, again)?
+            assert (try next.abandon_attachment_submission(fresh)) is .Err(.StaleSession)
+            next.abandon_attachment_submission(second)?
+            assert (try again.command(next.engine, a)) is .Err(.StaleSession)
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 1064, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            assert last.pending_attachment_submission(chat)? is .None
+            assert last.engine.file_jobs(chat)?.len() == 1 && last.engine.file_transfer(chat, 8)?.file_id == 91
+        }
+        close_clean(move last)?
+    }
+}
+
+test "mixed group attachments reopen against the same roster and reject substituted roles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", true)?
+        let row = roster_row(17)
+        let changed_role = row.replace("memberRole\":\"member", "memberRole\":\"observer")
+        for (changed, peer) in [(true, changed_role), (false, row.clone())] {
+            let temp = std.r#test.TempDir.with_prefix("vena-file-group-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let first = LocalStore.open(dir, 1065, key, .Create)?
+            {
+                errdefer LocalStore.release(move first)
+                let chat = first.transaction { mut e => try peer_setup(mut e, info, row) }?
+                let a = file_access(chat)
+                let p = first.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+                let (_, command) = first.stage_file_messages(a, p)?
+                assert command.contains("demo.bin")
+            }
+            close_clean(move first)?
+            let store = LocalStore.open(dir, 1065, key, .Existing)?
+            {
+                errdefer LocalStore.release(move store)
+                let chat = roster_room(store.transaction { mut e => try startup(mut e) }?)
+                let a = file_access(chat)
+                assert (try store.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)) is .Err(_)
+                let list = store.engine.prepare_roster(chat)?
+                let _ = store.transaction { mut e => try e.record_roster(list, peer_list(info, peer)) }?
+                let .Some(review) = store.pending_attachment_submission(chat)? else { fail LocalError.InvalidStore }
+                let p = store.engine.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?.for_recovery(review)
+                let reply = ordinary_reply(info, mixed_reply())
+                if changed {
+                    assert (try store.apply_messages(a, p, reply)) is .Err(.InvalidRequest)
+                    assert store.pending_attachment_submission(chat)? is .Some(_) && store.engine.file_jobs(chat)?.is_empty()
+                } else {
+                    assert store.apply_messages(a, p, reply)? is .Accepted(_)
+                    assert store.pending_attachment_submission(chat)? is .None && store.engine.file_jobs(chat)?.len() == 4
+                }
+            }
+            close_clean(move store)?
+        }
+    }
+}
+
+test "schema 42 migrates without inventing submissions and malformed reservations fail closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-submit-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1066)
+        let chat = submission_chat(mut e)?
+        let a = file_access(chat)
+        let prior = before_submissions(std.json.encode(e.state)).replace("\"version\":$LOCAL_SCHEMA", "\"version\":42")
+        publish_snapshot(path, 1066, key.expose_bytes(), prior)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1066, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 1066, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move migrated)
+            let fresh = text_chat(migrated.transaction { mut engine => try startup(mut engine) }?)
+            assert migrated.pending_attachment_submission(fresh)? is .None
+        }
+        close_clean(move migrated)?
+        let p = file_pair(e, a)?
+        let review = reserve_file_messages(mut e, a, p.batch, .None)?
+        let encoded = std.json.encode(e.state)
+        let digest = review.entry.fingerprint
+        for bad in [encoded.replace("attachment_epoch", "other"), encoded.replace("\"submission\":{", "\"submission\":{\"extra\":true,"),
+            encoded.replace(digest, file_digest("altered")), encoded.replace("\"access_revision\":1", "\"access_revision\":2"),
+            encoded.replace("\"messages\":2", "\"messages\":1"), encoded.replace("\"serial\":1", "\"serial\":2"),
+            encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":42")] {
+            assert bad != encoded
+            publish_snapshot(path, 1066, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 1066, key, .Migrate)? == LocalError.InvalidStore
+        }
+    }
+}

@@ -1,0 +1,119 @@
+namespace vena_core
+
+/// A reservation records an unresolved operation, not a delivery receipt.
+/// Renew the review on reopen. Rebuild the batch from separately held inputs.
+pub struct AttachmentSubmission {
+    priv chat: LocalChat
+    priv entry: StoredSubmission
+    priv users: UserRead
+    priv revision: u64
+}
+
+pub fn AttachmentSubmission.chat(review: AttachmentSubmission) -> LocalChat { review.chat }
+pub fn AttachmentSubmission.file_count(review: AttachmentSubmission) -> u64 { review.entry.files }
+pub fn AttachmentSubmission.message_count(review: AttachmentSubmission) -> u64 { review.entry.messages }
+pub fn AttachmentSubmission.access_revision(review: AttachmentSubmission) -> u64 { review.entry.access_revision }
+
+priv fn submission_review(engine: LocalEngine, chat: LocalChat) -> Option<AttachmentSubmission> fails { LocalError } {
+    let index = locate_chat(engine, chat)?
+    let .Some(entry) = engine.state.chats[index].submission else { return .None }
+    let .Some(profile) = engine.profile_snapshot(chat.session)? else { fail .InvalidProfile }
+    if entry.user != profile.user.identity { fail .InvalidProfile }
+    .Some(AttachmentSubmission { chat, entry: entry.clone(), users: engine.prepare_user_read()?, revision: profile.revision })
+}
+
+pub fn LocalStore.pending_attachment_submission(store: LocalStore, chat: LocalChat)
+    -> Option<AttachmentSubmission> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    submission_review(store.engine, chat)?
+}
+
+priv fn attachment_submission_index(engine: LocalEngine, review: AttachmentSubmission) -> u64 fails { LocalError } {
+    check_user_read(engine, review.users)?
+    let index = locate_chat(engine, review.chat)?
+    let .Some(entry) = engine.state.chats[index].submission else { fail .StaleSession }
+    if entry != review.entry { fail .StaleSession }
+    let .Some(profile) = engine.profile_snapshot(review.chat.session)? else { fail .InvalidProfile }
+    if profile.user.identity != entry.user || profile.revision != review.revision { fail .StaleSession }
+    index
+}
+
+priv fn check_file_submission(engine: LocalEngine, index: u64, pending: PendingMessages) fails { LocalError } {
+    let .Some(epoch) = pending.attachment_epoch else {
+        if pending.recovery is .Some(_) { fail .InvalidRequest }
+        return
+    }
+    let stored = engine.state.chats[index]
+    if epoch != stored.attachment_epoch { fail .StaleSession }
+    let .Some(review) = pending.recovery else {
+        if stored.submission is .Some(_) { fail .PendingWork }
+        return
+    }
+    if review.chat != pending.access.chat || attachment_submission_index(engine, review)? != index ||
+        review.revision != review.entry.profile_revision || review.entry.access_revision != pending.access.revision ||
+        review.entry.messages != pending.reviewed.len() { fail .StaleSession }
+    let (fingerprint, count) = submission_fingerprint(engine, pending)?
+    if fingerprint != review.entry.fingerprint || count != review.entry.files { fail .InvalidRequest }
+}
+
+priv fn reserve_file_messages(mut engine: LocalEngine, access: AttachmentAccess, pending: PendingMessages,
+    now_us: Option<i64>) -> AttachmentSubmission fails { LocalError } {
+    if pending.recovery is .Some(_) || pending.attachment_epoch is .None { fail .InvalidRequest }
+    let index = check_messages(engine, access, pending, now_us)?
+    let .Some(profile) = engine.profile_snapshot(access.chat.session)? else { fail .InvalidProfile }
+    let (fingerprint, count) = submission_fingerprint(engine, pending)?
+    let entry = StoredSubmission {
+        serial: next_epoch(engine.state.chats[index].attachment_epoch)?, user: profile.user.identity
+        profile_revision: profile.revision, access_revision: access.revision, messages: pending.reviewed.len()
+        files: count, fingerprint: move fingerprint, binding: ""
+    }
+    entry.binding = submission_binding(access.chat.target, entry)
+    let review = AttachmentSubmission {
+        chat: access.chat, entry: entry.clone(), users: pending.users.clone(), revision: profile.revision
+    }
+    engine.state.chats[index].submission = .Some(move entry)
+    review
+}
+
+/// Return sensitive command text only after saving the reservation.
+pub fn LocalStore.stage_file_messages(mut store: LocalStore, access: AttachmentAccess, pending: PendingMessages,
+    now_us: Option<i64> = .None) -> (AttachmentSubmission, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let review = store.transaction { mut e => try reserve_file_messages(mut e, access, pending, now_us) }?
+    (move review, pending.command_text.clone())
+}
+
+pub fn LocalStore.stage_attachments(mut store: LocalStore, access: AttachmentAccess, pending: PendingAttachments)
+    -> (AttachmentSubmission, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.stage_file_messages(access, pending.batch)?
+}
+
+/// Bind a fresh preparation to an existing submission for result matching.
+/// This never permits formatting or staging a second command.
+pub fn PendingMessages.for_recovery(pending: PendingMessages, review: AttachmentSubmission) -> PendingMessages {
+    let copy = pending.clone()
+    copy.recovery = .Some(review.clone())
+    move copy
+}
+
+pub fn PendingAttachments.for_recovery(pending: PendingAttachments, review: AttachmentSubmission) -> PendingAttachments {
+    PendingAttachments { batch: pending.batch.for_recovery(review) }
+}
+
+// Only call after check_file_submission or attachment_submission_index has verified
+// this exact reservation. No fallible step follows a successful insertion.
+priv fn finish_submission(mut stored: StoredChat, review: AttachmentSubmission) {
+    stored.attachment_epoch = review.entry.serial
+    stored.submission = .None
+}
+
+priv fn abandon_submission(mut engine: LocalEngine, review: AttachmentSubmission) fails { LocalError } {
+    let i = attachment_submission_index(engine, review)?
+    finish_submission(mut engine.state.chats[i], review)
+}
+
+/// Release a reviewed reservation explicitly. This neither cancels the
+/// controller operation nor establishes that repeating it is safe.
+pub fn LocalStore.abandon_attachment_submission(mut store: LocalStore, review: AttachmentSubmission)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try abandon_submission(mut e, review) }?
+}

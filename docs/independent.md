@@ -1948,6 +1948,16 @@ A [link data event](sdk-7.1.3/events.md#which-events-vena-can-consume) invalidat
 
 [Batch tests](../src/files/outgoing_file_tests.blood) cover all four kinds, permission revisions, exact 64-bit sizes and IDs, partial results, collisions and support isolation. Direct attachments support one [quoted reply](#quoted-direct-replies) per batch. Use [mixed messages](#mixed-message-batches) for text alongside files. Send a single [live direct attachment](#live-direct-attachment-captions) with `prepare_live_attachment`. Encrypted sources, group timers and existing file expiry metadata remain unsupported. [Forwarded items](#direct-attachment-forwarding) use their own review. Neither path verifies bytes, server access or delivery.
 
+### Recovering attachment submissions
+
+With a selected profile, [stage](../src/files/submission.blood) an attachment batch with `store.stage_attachments` or a mixed batch containing files with `store.stage_file_messages`. Both return an `AttachmentSubmission` and command after saving the reservation. Submit that command once. A chat can have one unresolved file batch. The [stored record](../src/files/submission_state.blood) keeps counts, revisions and digests. Keep the original inputs separately if recovery will be needed.
+
+After reopening, look up `store.pending_attachment_submission(chat)`, prepare the same inputs again and pass `pending.for_recovery(review)` to `apply_attachments` or `apply_messages`. Match the original identity, access, sender, limits, sizes, quoted source and timing. A raw command also requires its original receiver. A lost reply alone supplies no file or item IDs.
+
+An accepted result clears the reservation with the new rows. For a partial result and its separately matched `chatErrors`, use `reconcile_attachments` or `reconcile_messages`. A paired refusal, no items or an applied subset resolves the batch. Replay, ambiguous or incomplete evidence and unpaired errors leave it pending. Explicit `store.abandon_attachment_submission(review)` releases the reservation without establishing whether delivery occurred. Recheck the destination before deciding to retry.
+
+See [review cases](../src/files/submission_tests.blood), [reopen checks](../src/files/submission_store_tests.blood), [interrupted writes](../src/files/submission_interruption_tests.blood) and [schema 43 migration](local-engine.md#conversion-to-schema-43).
+
 ### Partial attachment results
 
 [Direct sends](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4917-L4929) and [group sends](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4999-L5015) separate successful items from errors. A `chatErrors` event carries no user or request ID. Pair it explicitly. Never infer a match from arrival order.

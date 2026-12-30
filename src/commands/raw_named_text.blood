@@ -1,0 +1,166 @@
+namespace vena_core
+
+priv fn named_destination(chat: LocalChat) -> LocalChat {
+    match chat.target {
+        .GroupSupport(id) | .MemberSupport { group_id: id, .. } => LocalChat { session: chat.session, target: .Group(id) }
+        _ => chat
+    }
+}
+
+// Other registrations can invalidate a name without changing this chat.
+// The interactive note command has no operand to select a second folder.
+priv fn check_named_destination(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    let target = named_destination(chat)
+    match target.target {
+        .Direct(_) => check_contact_lookup(engine, engine.prepare_metadata(target)?)?
+        .Group(_) => check_group_lookup(engine, engine.prepare_metadata(target)?)?
+        .Local(_) => {
+            for stored in engine.state.chats {
+                if stored.user_id == chat.session.user_id && stored.target is .Local(_) && stored.target != chat.target {
+                    fail .AlreadyExists
+                }
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn named_send_names(engine: LocalEngine, group: LocalChat, list: Option<str>) -> Map<i64, str> fails { LocalError } {
+    let .Some(envelope) = list else { fail .Unavailable }
+    member_command_names(engine, group, envelope)?
+}
+
+// The controller derives mentions from Markdown. Require a caller-approved
+// ID for every visible reference and refuse ambiguous or unreviewed markers.
+priv fn named_send_mentions(engine: LocalEngine, group: LocalChat, message: DirectText, list: Option<str>)
+    fails { LocalError } {
+    if message.mentions.len() > MAX_SEND_MENTIONS { fail .LimitExceeded }
+    if !message.text.contains("@") && message.mentions.is_empty() { return }
+    if message.mentions.is_empty() { fail .InvalidRequest }
+    let names = named_send_names(engine, group, list)?
+    let keys: Vec<MentionKey> = []
+    for pick in message.mentions {
+        check_mention_label(pick.label)?
+        let .Some(local) = names.lookup(pick.member_id) else { fail .Unauthorized }
+        if local != pick.label { fail .Unauthorized }
+        keys.push(MentionKey { label: pick.label.clone(), member: "" })
+    }
+    let offsets = visible_mentions(message.text, keys)?
+    let markers: u64 = 0
+    for c in message.text.chars() { if c == '@' { markers += 1 } }
+    if offsets.len() != markers { fail .InvalidRequest }
+}
+
+priv fn named_text_prefix(engine: LocalEngine, chat: LocalChat, live: bool, text: str, list: Option<str>)
+    -> (str, Option<str>) fails { LocalError } {
+    if chat.target is .Local(_) { return ("/*", .None) }
+    let group = named_destination(chat)
+    let .Some(data) = engine.chat_metadata(group)? else { fail .Unavailable }
+    let sigil = if chat.target is .Direct(_) { "@" } else { "#" }
+    let prefix = if live { "/live $sigil" } else { sigil.clone() }
+    let token = command_name_token(data.local_name, text.starts_with("$prefix'"))?
+    // Otherwise #Room(support) can name a public group even though the
+    // caller appears to have selected a private thread.
+    if sigil == "#" && !token.starts_with("'") && token.contains("(support") { fail .InvalidRequest }
+    let target = "$prefix$token"
+    if !is_support(chat.target) { return (move target, .None) }
+    // Unquoted displayNameP consumes parentheses. Require a space before
+    // the scope unless the closing quote delimits the group name.
+    if token.starts_with("'") && text.starts_with("$target(support") { target.push("(support") }
+    else { target.push(" (support") }
+    if chat.target is .MemberSupport { member_id, .. } {
+        let names = named_send_names(engine, group, list)?
+        let .Some(name) = names.lookup(member_id) else { fail .Unauthorized }
+        let member = command_name_token(name, false)?
+        if member != name || member.contains(")") { fail .Unsupported }
+        if text.starts_with("$target: ") { target.push(": ") } else { target.push(":") }
+        target.push(member)
+        return ("$target)", .Some(member.clone()))
+    }
+    ("$target)", .None)
+}
+
+// A reduced contact can report just its ID. A supplied local name must
+// still identify the reviewed destination, including in private threads.
+priv fn check_named_send_result(engine: LocalEngine, batch: PendingTextBatch, items: std.json.DocNode)
+    fails { LocalError } {
+    if items.len() == 0 || batch.chat.target is .Local(_) { return }
+    let .Some(data) = engine.chat_metadata(named_destination(batch.chat))? else { fail .Unavailable }
+    let rows = items.elems()
+    let .Some(row) = rows.next(items) else { fail .InvalidItem }
+    let .Some(info) = row.get("chatInfo") else { fail .InvalidItem }
+    if batch.chat.target is .Direct(_) {
+        let .Some(contact) = info.get("contact") else { fail .InvalidItem }
+        if contact.len() > 1 && contact_string(contact, "localDisplayName")? != data.local_name { fail .StaleSession }
+        return
+    }
+    let .Some(group) = info.get("groupInfo") else { fail .InvalidItem }
+    if contact_string(group, "localDisplayName")? != data.local_name { fail .StaleSession }
+    if batch.named_member is .Some(name) {
+        let .Some(scope) = info.get("groupChatScope") else { fail .InvalidItem }
+        let .Some(member) = scope.get("groupMember_") else { fail .InvalidItem }
+        if contact_string(member, "localDisplayName")? != name { fail .StaleSession }
+    }
+}
+
+priv fn check_named_body(prefix: str, body: str, text: str, chat: LocalChat, live: bool) fails { LocalError } {
+    // The native shortcut permits an empty draft. Vena requires a
+    // nonempty original for later text edits and version recovery.
+    if live && body.is_empty() { fail .Unsupported }
+    if text == "$prefix ${std.json.encode(body)}" { return }
+    if body.is_empty() || body.trim() != body || body.starts_with("\"") || text != "$prefix $body" {
+        fail .InvalidRequest
+    }
+    for c in body.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    // Forwarding precedes SendMessage. Live sends have no private scope,
+    // so require explicit JSON text for support-like bodies in either mode.
+    if !live && body.starts_with("<- ") { fail .InvalidRequest }
+    if chat.target is .Group(_) && body.starts_with("(support") { fail .InvalidRequest }
+}
+
+priv fn named_group_text(engine: LocalEngine, chat: LocalChat, message: DirectText, live: bool,
+    post: Option<PublicSend>, list: Option<str>) -> PendingTextBatch fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    named_send_mentions(engine, chat, message, list)?
+    if post is .Some(choice) {
+        if !actor.use_relays || choice.sign || (choice.sender == .Group) != (actor.role == .Owner) { fail .InvalidRequest }
+        if live { return engine.prepare_live_public_text(chat, choice, message)? }
+        return engine.prepare_public_text(chat, choice, [message.clone()])?
+    }
+    if actor.use_relays { fail .Unauthorized }
+    // A shortcut has no TTL override. When timing is enabled without
+    // a default the reviewed result must still be untimed.
+    let policy = group_send_policy(engine, chat, .None, true)?
+    let batch = build_text(engine, chat, [message.clone()], .None, .None, .None, live)?
+    finish_group_text(move batch, move policy)?
+}
+
+/// Compare a single interactive send against an independently chosen
+/// destination and message. Only the typed numeric command can be issued.
+pub fn LocalCommands.review_named_text(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    message: DirectText, live: bool, text: str, post: Option<PublicSend> = .None, roster_envelope: Option<str> = .None)
+    -> PendingTextBatch fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    let _ = locate_chat(engine, chat)?
+    if message.text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if message.quoted_item_id is .Some(_) { fail .Unsupported }
+    if !(chat.target is .Group(_)) && (post is .Some(_) || !message.mentions.is_empty()) { fail .Unauthorized }
+    if live && !(chat.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    check_named_destination(engine, chat)?
+    let (prefix, member) = named_text_prefix(engine, chat, live, text, roster_envelope)?
+    check_named_body(prefix, message.text, text, chat, live)?
+    let pending = match chat.target {
+        .Direct(_) => if live { engine.prepare_live_text(chat, message)? } else { engine.prepare_text(chat, [message.text.clone()])? }
+        .Group(_) => named_group_text(engine, chat, message, live, post, roster_envelope)?
+        .Local(_) => engine.prepare_notes(chat, [message.text.clone()])?
+        .GroupSupport(_) | .MemberSupport { .. } => {
+            if message.text.contains("@") { fail .Unsupported }
+            engine.prepare_support_text(chat, [message.text.clone()])?
+        }
+    }
+    pending.named = true
+    pending.named_member = move member
+    pending.raw_owner = .Some(commands.owner)
+    pending
+}

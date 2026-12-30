@@ -1,37 +1,38 @@
 # Vena Core handover
 
-31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
+31 December 2026 · Dubai · `main` · Blood 0.0.28 · storage schema 44
 
-**[Named group profiles](docs/independent.md#named-group-profile-commands) check creation defaults, relay order, renamed groups and welcome changes. Staged creation recovers from the reviewed numeric command.** Next is [named text and live sends](#next-independent-task). Stage 4 live integration remains on hold.
+**[Named text sends](docs/independent.md#named-text-sends) compare the destination, body and live choice with a separate review before issuing a numeric command. Private support stays scoped to the selected thread.** Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 275 implementation files and 481 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 276 implementation files and 482 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
-The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.27) was published on 30 December at 03:19 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `7bcb4607` and Debian WSL build `b574eb11` without overrides. The [lockfile](package.lock) contains only first-party `regex` 0.1.0 from tag `v0.0.27`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
+The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) was published on 30 December at 09:29 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `905363dd` and Debian WSL build `de7e0ab5` without overrides. The [lockfile](package.lock) contains only first-party `regex` 0.1.0 from tag `v0.0.28`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
 
-The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives and release notes remain in `.tools/blood-0.0.27-assets/`. All five SHA-256 values matched the published release. The migration required no SDK implementation changes.
+The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives, migration sheet and API diff remain in `.tools/blood-0.0.28-assets/`. All five SHA-256 values matched the published release. The migration required no SDK implementation changes.
 
-A disposable schema 34 store created by Windows 0.0.26 reopened in sequence on Debian 0.0.27, Windows 0.0.27 and Debian 0.0.26. Each reader verified private support history, read state, attention and both queues before advancing the outbox. Keep the [storage limitations](docs/local-engine.md#protected-recovery) in mind.
+A disposable schema 44 store written on Windows 0.0.27 reopened in sequence on Debian 0.0.28, Windows 0.0.28 and Debian 0.0.27. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
 
 At the next development cycle, recheck [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) and follow the [required checks](AGENTS.md#start-every-development-cycle-with-blood).
 
 ## What was verified
 
-The [implementation audit](docs/compatibility.md#implementation-audit) records the last complete **Blood 0.0.27** run on Windows x64 and Debian x64 under WSL. Each cell shows the number passed on each platform.
+The [implementation audit](docs/compatibility.md#implementation-audit) records the last complete **Blood 0.0.28** run on Windows x64 and Debian x64 under WSL. Each cell shows the number passed on each platform.
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,824 | 1,824 |
-| Isolated SDK without relay code and sender or recipient state | 1,786 | 1,786 |
+| Full offline SDK including relay files | 1,835 | 1,835 |
+| Isolated SDK without relay code and sender or recipient state | 1,797 | 1,797 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
+Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) ran on both platforms. Debian also passed the full suite with AddressSanitizer. Peer delivery and live interoperability remain unverified.
 
+- [Named text and live send tests](src/commands/raw_named_text_tests.blood) compare typed commands and supplied responses for contacts, groups, channels, private support and notes. The review checks visible mentions and rejects ambiguous routing. Reopening preserves accepted text and its deadline and requires a new review.
 - [Named group profile tests](src/commands/raw_named_profiles_tests.blood) cover ordinary and public creation, restart, rename, welcome text and deletion. Channel and business updates preserve settings and cannot substitute access claims.
 - [Group prefix tests](src/commands/raw_group_prefix_tests.blood) cover mixed member lists, quoted names and mandatory markers. A duplicate group name invalidates earlier named link, public access and relay allowance reviews while leaving numeric requests independent.
 - [Group and member reads](src/commands/raw_group_info_tests.blood) match local names and separate information, profile and welcome replies. After reopening a group with session-only support details, refresh its roster explicitly before named member lookup.
@@ -157,13 +158,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Compare named text sends and live messages with independently selected chats.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Match direct reply shortcuts to independently selected source items.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [message commands](src/commands/raw_messages.blood) and [typed sends](src/messages/message_batch.blood).
+Use the [parser map](docs/raw-coverage.md), [named sends](src/commands/raw_named_text.blood) and [direct replies](src/messages/direct/text_quote.blood).
 
-1. Check how the pinned handlers resolve contacts, groups, private scopes and notes. Separate ordinary sends from live updates and forwarding syntax.
-2. Match the name, message text and any inferred mentions to independent choices before producing the typed request. Never fall back to an unintended member or group.
-3. Compare supplied results and stored effects. Reject stale receivers, changed names and unresolved or ambiguous targets. Document unsupported forms.
+1. Compare the pinned received and sent reply forms with the selected contact, message direction, source ID and reply text.
+2. Check how the controller matches text prefixes and chooses among items. Refuse ambiguous matches and unsupported patterns. Issue only the reviewed numeric reply.
+3. Recheck the receiver, destination and original before applying a result. Compare typed and reviewed outcomes for changed or removed items, replay and restart.
 
 ## Keep Stage 4 separate
 

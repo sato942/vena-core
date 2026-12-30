@@ -10,29 +10,29 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Named group profiles](docs/independent.md#named-group-profile-commands) check creation defaults, relay order, renamed groups and welcome changes. Staged creation recovers from the reviewed numeric command. Next is [named text and live sends](#next-change).
+**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Named text sends](docs/independent.md#named-text-sends) compare the destination, body and live choice with a separate review before issuing a numeric command. Private support stays scoped to the selected thread. Next, check [direct reply shortcuts](#next-change).
 
-The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
+The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.28. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.28`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
 The [implementation audit](docs/compatibility.md#implementation-audit) records these passing counts **per platform** on Windows x64 and Debian x64 under WSL.
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,824 | 1,824 |
-| Isolated SDK without relay code or sender/recipient state | 1,786 | 1,786 |
+| Offline SDK including relay files | 1,835 | 1,835 |
+| Isolated SDK without relay code or sender/recipient state | 1,797 | 1,797 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. All five [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.27 and 0.0.28. Debian also passed all 1,835 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Compare named text sends and live messages with independently selected chats.** Use the [parser map](docs/raw-coverage.md), [message commands](src/commands/raw_messages.blood) and [typed sends](src/messages/message_batch.blood).
+**Match direct reply shortcuts to independently selected source items.** Use the [parser map](docs/raw-coverage.md), [named sends](src/commands/raw_named_text.blood) and [direct replies](src/messages/direct/text_quote.blood).
 
-1. Check how the pinned handlers resolve contacts, groups, private scopes and notes. Separate ordinary sends from live updates and forwarding syntax.
-2. Match the name, message text and any inferred mentions to independent choices before producing the typed request. Never fall back to an unintended member or group.
-3. Compare supplied results and stored effects. Reject stale receivers, changed names and unresolved or ambiguous targets. Document unsupported forms.
+1. Compare the pinned received and sent reply forms with the selected contact, message direction, source ID and reply text.
+2. Check how the controller matches text prefixes and chooses among items. Refuse ambiguous matches and unsupported patterns. Issue only the reviewed numeric reply.
+3. Recheck the receiver, destination and original before applying a result. Compare typed and reviewed outcomes for changed or removed items, replay and restart.
 
 ### Later local work
 
@@ -55,7 +55,7 @@ As each family lands, update the [capability map](docs/compatibility.md#capabili
 
 **Live integration remains on hold.** The first three threads cover complementary parts of relay authentication. One Blood API could satisfy several of them. A closed issue or merged PR alone cannot unlock the stage. Use the [live prerequisites](docs/relay.md#live-prerequisites) and [provider decisions](docs/feasibility.md#provider-decisions) to assess any candidate.
 
-**Last attempt (Asia/Dubai)** 2026-12-30 · complete, seven threads checked. No new replies or linked changes affected the requirements. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) was current at the time of that check. The later [0.0.27 upgrade](docs/compatibility.md#implementation-audit) did not repeat the issue review.
+**Last attempt (Asia/Dubai)** 2026-12-30 · complete, seven threads checked. No new replies or linked changes affected the requirements. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) was current at the time of that check. The later [compiler upgrades through 0.0.28](docs/compatibility.md#implementation-audit) did not repeat the issue review.
 
 | Blood issue and contribution | Status | Required for | Evidence needed in Blood |
 | --- | --- | --- | --- |
@@ -184,7 +184,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [raw allowlist](docs/independent.md#local-raw-operations) distinguishes local execution from preparing a command.** [Local operations](src/commands/raw_commands.blood) cover history, item lookup, read markers, saved rosters, tags and network configuration snapshots.
 
-[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user. [File receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept the long and short verbs, check the exact selected file and preserve pending requests through reopen.
+[Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user. [File receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept the long and short verbs, check the exact selected file and preserve pending requests through reopen. [Named text and live sends](src/commands/raw_named_text.blood) require a separate destination and body. Group mentions and member support names require a matching roster response.
 
 [User commands](docs/independent.md#raw-user-commands) use a current read or directory. Selection and removal require an idle receiver. Only an independently approved removal can reach the survivor check. [List queries](docs/independent.md#raw-contact-and-group-lists) preserve the caller’s contact argument and search. The pinned query ignores the contact ID, so a returned group cannot prove shared membership. [Metadata changes](docs/independent.md#raw-metadata-commands) bind the original receiver to the contact or group and the independently selected values. [Connection commands](docs/independent.md#raw-connection-commands) check the selected route, link, incognito setting and any signature before preparation.
 
@@ -196,11 +196,11 @@ The [parser map](docs/raw-coverage.md) covers each alternative in the pinned ind
 
 ### 10. Release assessment
 
-**Release assessment remains open.** The [reference inventory](docs/compatibility.md#reference-contract) and [Blood 0.0.27 builds](docs/compatibility.md#implementation-audit) cover the pinned contracts and the current working tree. The [earlier clean builds](docs/independent.md#verification-on-2026-12-28) and [load figures](docs/independent.md#local-load-evidence) apply to their recorded revisions. Repeat clean builds and recovery for the intended release revision and complete the [interoperability, security, licensing, packaging and performance reviews](#what-counts-as-complete).
+**Release assessment remains open.** The [reference inventory](docs/compatibility.md#reference-contract) and [Blood 0.0.28 builds](docs/compatibility.md#implementation-audit) cover the pinned contracts and the current working tree. The [earlier clean builds](docs/independent.md#verification-on-2026-12-28) and [load figures](docs/independent.md#local-load-evidence) apply to their recorded revisions. Repeat clean builds and recovery for the intended release revision and complete the [interoperability, security, licensing, packaging and performance reviews](#what-counts-as-complete).
 
 ## Feasibility checks
 
-Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.27) remains a production blocker.
+Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.28) remains a production blocker.
 
 ## First peer demonstration
 
@@ -216,7 +216,7 @@ Record sender acceptance, recipient observation and post-restart history separat
 
 ## Performance
 
-The [Windows release measurements](docs/independent.md#local-load-evidence) cover query time and allocations for the five direct-history page modes. The [compiler comparison](docs/independent.md#compiler-comparison-on-2026-12-30) used `80268a8` with Blood 0.0.25 and 0.0.26. It gives no timing for the current 0.0.27 tree. The [in-memory workload](src/engine/history_load_tests.blood) excludes insertion, persistence and network work. Measure filtered queries, queue pressure and shutdown separately. Record the CPU, OS, compiler flags, data shape, security settings, durability, relay placement and sample count for each comparison.
+The [Windows release measurements](docs/independent.md#local-load-evidence) cover query time and allocations for the five direct-history page modes. The [compiler comparison](docs/independent.md#compiler-comparison-on-2026-12-30) used `80268a8` with Blood 0.0.25 and 0.0.26. It gives no timing for the current 0.0.28 tree. The [in-memory workload](src/engine/history_load_tests.blood) excludes insertion, persistence and network work. Measure filtered queries, queue pressure and shutdown separately. Record the CPU, OS, compiler flags, data shape, security settings, durability, relay placement and sample count for each comparison.
 
 | Workload | Measure | Correctness check |
 | --- | --- | --- |

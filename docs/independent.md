@@ -447,6 +447,24 @@ The [pinned direct send](https://github.com/simplex-chat/simplex-chat/blob/97646
 
 [Reopen tests](../src/messages/edits/live_caption_store_tests.blood) and [simulated interruptions](../src/messages/direct/live_interruption_tests.blood) cover the phase, transfer, retained captions and deadline. For a group, see [live captions](#sending-live-group-captions) and [live public media](#sending-live-public-media). Media replacement, file bytes and peer delivery remain open.
 
+### Named text sends
+
+[LocalCommands.review_named_text](../src/commands/raw_named_text.blood) compares one interactive line with an independently selected chat, `DirectText` and live flag. It returns a [PendingTextBatch](../src/messages/direct/text_batch.blood). Issue only its numeric command. Apply a supplied response with `apply_text`. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6982-L6994) has separate branches for sharing, forwarding, member contact creation and replies. This review accepts none of those operations.
+
+| Input | Required review |
+| --- | --- |
+| `@local hello` | A unique known contact name in the current profile. The [controller](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2612-L2643) can try a member when a contact lookup fails. This review stops instead. |
+| `#Room hello` | The group and current writer, including permissions and any default lifetime. When timing is enabled without a default, the result must be untimed. Public groups require an explicit `PublicSend` matching the [role rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L122-L125). Owners post as the group and other eligible writers as members. The shortcut never requests additional signing. |
+| `#Room (support) hello` or `#Room (support:Peer) hello` | The selected private thread and its recipients. A member name requires the current `groupMembers` response. Use a simple member name without spaces, commas or a closing parenthesis. The [scope parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7268-L7281) also permits `#'Room'(support: Peer) hello`. |
+| `/* hello` | One registered note folder for the user. The [controller query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/NoteFolders.hs#L34-L37) cannot distinguish two folders. |
+| `/live @local hello` or `/live #Room hello` | A nonempty direct or group start. The [live handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2663-L2667) takes a chat name without a private scope. Vena requires a nonempty original for edits and version recovery. Use the typed edit methods to continue or finish. |
+
+Use one space before plain text. For multiline bodies, leading or trailing whitespace, a leading double quote or a literal forwarding or support prefix, supply the exact JSON string from `std.json.encode(message.text)`. A group whose name contains `(support` must be quoted. A group body beginning with `(support` requires explicit JSON even on a live send. These rules prevent a private-looking line from silently becoming a public post.
+
+The [controller derives group mentions](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L358-L366) from Markdown. Supply the approved mention labels and member IDs plus a full roster response matching the saved group. Each visible reference must match the member’s local name. Unresolved markers, including ambiguous `@` characters in email addresses, are refused. Private support text containing `@` is unsupported.
+
+[Comparison tests](../src/commands/raw_named_text_tests.blood) check numeric requests, supplied item identity, timers, live state, replay and restart. The pending review expires with its receiver. A conflicting registration or changed destination invalidates it before issue or application, including error responses. Supplied local names must agree even when the numeric IDs match. Reopening preserves the accepted item and deadline and requires a new review. This is offline evidence.
+
 ### Direct text batches
 
 The [Blood implementation](../src/messages/direct/text_batch.blood) covers direct text with an optional reply in [APISendMessages](sdk-7.1.3/commands.md#apisendmessages). The [Python text helper](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/api.py#L196-L239) supplies `msgContent` followed by empty `mentions` and then `quotedItemId` when requested. The [core direct path](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L774-L778) checks the target and prohibits mentions.
@@ -2577,7 +2595,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.27, uses [one locked Blood dependency](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.
+The manifest pins Blood 0.0.28, uses [one locked Blood dependency](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. No release or publication is authorized by these results.
 
 ### Verification on 2026-12-28
 

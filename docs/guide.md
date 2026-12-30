@@ -8,7 +8,7 @@ Use this guide with the offline `vena_core` package and disposable profiles. The
 
 Follow the [build commands](../README.md#build-and-test) with the version in [package.blood](../package.blood). The first `blood pkg fetch` verifies the [locked Blood regex dependency](../package.lock). Once it is cached, the root tests run offline.
 
-On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.27\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.27-linux-x86_64/blood`.
+On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.28\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.28-linux-x86_64/blood`.
 
 For a first example, run `blood test --engine native src/engine/chat_ref_tests.blood`. The [three tests](../src/engine/chat_ref_tests.blood) show why a contact, group and private support thread with the same number have distinct identities.
 
@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,824 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,786 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,835 passing tests** on Blood 0.0.28 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,797 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -154,6 +154,8 @@ test "apply a supplied direct text response once" {
 ```
 
 For durable history, prepare the request in a store transaction. Use `LocalStore.apply_text` for [batches](independent.md#direct-text-batches) and [quoted replies](independent.md#quoted-direct-replies). Use `LocalStore.apply_edit` for [text edits](independent.md#direct-text-edits). In this example only the original message is applied. Applying the edit would invalidate the pending quote. See the [quote tests](../src/messages/direct/text_quote_tests.blood) and [edit tests](../src/messages/edits/text_edit_tests.blood) for complete examples using supplied responses.
+
+For [named text sends](independent.md#named-text-sends), call `commands.review_named_text(engine, chat, message, live, text, post, roster_envelope)` with a current receiver, a separately selected `LocalChat` and an approved `DirectText`. For example, compare `@local hello` with the selected contact and `DirectText { text: "hello" }`. Set `live` for `/live @local hello`. The two optional arguments supply a public sender decision and a `groupMembers` result for member names. Issue the returned batch’s `command(engine)` and use `apply_text` for the supplied result. See the [comparison tests](../src/commands/raw_named_text_tests.blood).
 
 For [live direct links](independent.md#live-direct-links), send one `DirectLink` with `prepare_live_link(access, message, limits, ttl)` and `apply_messages`. Use `prepare_live_link_edit` to continue with a preview and `prepare_link_edit` to finish with one. Both accept the complete preview before the clock. To switch to plain text, use the corresponding live text method. Receive previews with `record_direct_messages` and review the current item kind before each update. Use `prepare_missing_live_link` for an active link without a local original.
 

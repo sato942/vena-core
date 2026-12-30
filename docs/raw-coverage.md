@@ -122,8 +122,10 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | --- | --- | --- |
 | 6982–6985 | Gap | Interactive forwarding to a contact, group or notes. The reviewed forward requires explicit item IDs. |
 | 6986–6987 | Gap | Named sharing. See the reviewed numeric forms at 6777–6778. |
-| 6988–6990 | Gap | Named sends, member contact shortcuts and interactive acceptance. |
-| 6991–6997 | Gap | Live, quote, edit, deletion and reaction shortcuts. Matching by text or recency is outside the numeric reviews. |
+| 6988 | Review | [Named text](../src/commands/raw_named_text_tests.blood) for a known direct contact, group, private support thread or unique note folder. No fallback to member contact creation. |
+| 6989–6990 | Gap | Member contact shortcuts and interactive acceptance. |
+| 6991 | Review | [Live text](independent.md#named-text-sends) starts with nonempty direct or group text. Empty drafts and live support sends are unsupported. |
+| 6992–6997 | Gap | Quote, edit, deletion and reaction shortcuts. Matching by text or recency is outside the numeric reviews. |
 | 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
 | 7006–7010 | Gap | File and image shortcuts, forwarding by file ID and file descriptions. [Reviewed attachments](../src/files/outgoing_file.blood) require a supplied file input. |
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
@@ -154,6 +156,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare named text and live sends with independently selected targets and message bodies.
-2. Check quote and forward shortcuts against the pinned item selection rules. Keep ambiguous text matches separate from numeric review.
+1. Match direct reply shortcuts to independently selected source items. Check direction, prefix ambiguity and changes to the original before applying a result.
+2. Compare group quotes and named forwards with the pinned selection rules. Keep unsupported scopes and ambiguous text matches separate from numeric review.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

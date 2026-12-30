@@ -1,0 +1,321 @@
+namespace vena_core
+
+test "named direct sends require one reviewed contact and exact text with no member fallback" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let message = DirectText { text: "Hi" }
+    assert (try raw.review_named_text(e, chat, message, false, "@local Hi")) is .Err(.Unavailable)
+    record_initial(mut e, chat, direct_info_frame(invite_person()))?
+    let prior = e.state.clone()
+    let line = "@local Hi"
+    let numeric = e.prepare_text(chat, ["Hi"])?
+    let frame = timed_entry(item_batch(text_entry(8, "Hi")))
+    for text in [line.clone(), "@'local' Hi", "@local \"Hi\""] {
+        let pending = raw.review_named_text(e, chat, message, false, text)?
+        assert pending.command(e)? == numeric.command(e)?
+        let a = e.clone()
+        let b = e.clone()
+        assert (try a.apply_text(pending, item_batch(text_entry(8, "Hi")))) is .Err(.InvalidItem)
+        assert a.apply_text(pending, frame)? == .Accepted([8])
+        assert b.apply_text(numeric, frame)? == .Accepted([8])
+        assert a.apply_text(pending, frame)? == .Replay([8]) && a.state == b.state
+    }
+    for bad in ["local Hi", "@42 Hi", "@local Hi ", "@local Hello", "#local Hi", "@#Room @local Hi", "/live @local Hi",
+        "@local Hi\n/_quit", "@local  Hi"] {
+        assert (try raw.review_named_text(e, chat, message, false, bad)) is .Err(.InvalidRequest)
+    }
+    let pending = raw.review_named_text(e, chat, message, false, line)?
+    let full = frame.replace(DIRECT, "{\"type\":\"direct\",\"contact\":${invite_person()}}")
+    let copy = e.clone()
+    assert copy.apply_text(pending, full)? == .Accepted([8])
+    assert (try e.apply_text(pending, full.replace("\"local\"", "\"Other\""))) is .Err(.StaleSession)
+    assert e.state == prior
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    assert (try pending.command(e)) is .Err(.Unavailable)
+    let row = invite_person().replace("contactId\":42", "contactId\":43").replace("profileId\":5", "profileId\":6")
+        .replace("connId\":11", "connId\":12").replace("entityId\":42", "entityId\":43")
+    record_initial(mut e, other, direct_info_frame(row))?
+    assert (try e.apply_text(pending, frame)) is .Err(.AlreadyExists)
+    assert (try e.apply_text(pending, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    assert e.apply_text(numeric, frame)? == .Accepted([8])
+}
+
+test "named live sends check the live choice, empty start and current receiver" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    record_initial(mut e, chat, direct_info_frame(invite_person()))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let empty = DirectText { text: "" }
+    assert (try e.prepare_live_text(chat, empty)) is .Err(.InvalidRequest)
+    assert (try raw.review_named_text(e, chat, empty, true, "/live @local")) is .Err(.Unsupported)
+    for body in ["first", "first line\nsecond"] {
+        let message = DirectText { text: body.clone() }
+        let text = if body == "first" { "/live @local first" } else { "/live @local ${std.json.encode(body)}" }
+        let q = raw.review_named_text(e, chat, message, true, text)?
+        let typed = e.prepare_live_text(chat, message)?
+        assert q.command(e)? == typed.command(e)?
+        assert (try raw.review_named_text(e, chat, message, false, text)) is .Err(.InvalidRequest)
+        let frame = item_batch(live_timer(live_sent(body, true)))
+        let a = e.clone()
+        let b = e.clone()
+        assert a.apply_text(q, frame)? == .Accepted([8])
+        assert b.apply_text(typed, frame)? == .Accepted([8])
+        assert a.state == b.state && a.item(chat, 8)?.is_live()
+        let replaced = e.clone()
+        replaced.end_receive(r)?
+        let _ = replaced.begin_receive(chat.session)?
+        assert (try replaced.apply_text(q, frame)) is .Err(.InvalidReceiver)
+        assert (try replaced.apply_text(q, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    }
+}
+
+test "named sends distinguish forwards and private syntax from encoded literal text" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let room = peer_setup(mut e, info, roster_row(17))?
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    for body in ["<- #Room earlier", "<- * note", "(support) private", "(support:broken", "two\nlines", "\"hello\""] {
+        let message = DirectText { text: body.clone() }
+        assert (try raw.review_named_text(e, room, message, false, "#Room $body")) is .Err(.InvalidRequest)
+        let encoded = std.json.encode(body)
+        let q = raw.review_named_text(e, room, message, false, "#'Room' $encoded")?
+        assert q.command(e)? == e.prepare_group_text(room, [body.clone()])?.command(e)?
+    }
+    let msg = DirectText { text: "mine" }
+    let send = raw.review_named_text(e, room, msg, false, "#Room mine")?
+    let live = raw.review_named_text(e, room, msg, true, "/live #Room mine")?
+    let item = ordinary_reply(info, linked_media(text_entry(8, "mine"), 8))
+    let copy = e.clone()
+    assert copy.apply_text(send, support_batch(item))? == .Accepted([8])
+    let frame = support_batch(live_group_entry(info, "mine", true))
+    assert (try e.apply_text(send, frame)) is .Err(_)
+    assert e.apply_text(live, frame)? == .Accepted([8])
+    assert e.item(room, 8)?.is_live() && !copy.item(room, 8)?.is_live()
+}
+
+test "public and live sends cannot consume an apparent private scope as a name or body" {
+    let e = LocalEngine.new()
+    let info = support_actor("member", GROUP_SIMPLE)?
+    let room = peer_setup(mut e, info, roster_row(17))?
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    for body in ["(support) Hi", "(support:Peer) Hi", "(support:broken"] {
+        let message = DirectText { text: body.clone() }
+        assert (try raw.review_named_text(e, room, message, true, "/live #Room $body")) is .Err(.InvalidRequest)
+        let literal = raw.review_named_text(e, room, message, true, "/live #Room ${std.json.encode(body)}")?
+        assert literal.command(e)? == e.prepare_live_group_text(room, message)?.command(e)?
+    }
+    let other = LocalEngine.new()
+    let named = owned_group(GROUP_SIMPLE, "Room(support)", false)?
+    let group = peer_setup(mut other, named, roster_row(17))?
+    let commands = other.local_commands(other.begin_receive(group.session)?)?
+    let message = DirectText { text: "Hi" }
+    for live in [false, true] {
+        let prefix = if live { "/live " } else { "" }
+        assert (try commands.review_named_text(other, group, message, live, "$prefix#Room(support) Hi")) is .Err(.InvalidRequest)
+        let batch = commands.review_named_text(other, group, message, live, "$prefix#'Room(support)' Hi")?
+        let typed = if live { other.prepare_live_group_text(group, message)? } else { other.prepare_group_text(group, ["Hi"])? }
+        assert batch.command(other)? == typed.command(other)?
+    }
+}
+
+test "the note shortcut requires one selected folder through replay and error responses" {
+    let e = LocalEngine.new()
+    let folder = note_folder(client_fixture(mut e)?)
+    let r = e.begin_receive(folder.session)?
+    let raw = e.local_commands(r)?
+    let message = DirectText { text: "note" }
+    let pending = raw.review_named_text(e, folder, message, false, "/* note")?
+    assert (try raw.review_named_text(e, folder, message, true, "/live * note")) is .Err(.Unsupported)
+    assert (try raw.review_named_text(e, folder, message, false, "* note")) is .Err(.InvalidRequest)
+    let typed = e.prepare_notes(folder, ["note"])?
+    assert pending.command(e)? == typed.command(e)?
+    let frame = item_batch(note_entry(15, "note"))
+    assert e.apply_text(pending, frame)? == .Accepted([15])
+    assert e.apply_text(typed, frame)? == .Replay([15])
+    e.register(LocalChat { session: folder.session, target: .Local(43) }, .None)?
+    assert (try pending.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_text(pending, frame)) is .Err(.AlreadyExists)
+    assert (try e.apply_text(pending, MUTATION_COMMAND_ERROR)) is .Err(.AlreadyExists)
+    assert e.apply_text(typed, frame)? == .Replay([15])
+}
+
+test "named group mentions require an approved ID for each visible local name" {
+    let e = LocalEngine.new()
+    let info = mention_info()?.replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"Us\",")
+    let one = named_peer(18, "New").replace("\"memberProfile\":", "\"localDisplayName\":\"New\",\"memberProfile\":")
+    let two = named_peer(19, "New").replace("\"memberProfile\":", "\"localDisplayName\":\"New_1\",\"memberProfile\":")
+    let rows = "$one,$two"
+    let room = peer_setup(mut e, info, rows)?
+    let list = peer_list(info, rows)
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    let text = "#Room Hi @New!"
+    let message = addressed_text(18)
+    let typed = e.prepare_composed_group_text(room, [message.clone()])?
+    assert (try raw.review_named_text(e, room, message, false, text)) is .Err(.Unavailable)
+    for wrong in [DirectText { text: "Hi @New!" }, addressed_text(19), DirectText { text: "Hi @New! @New_1", mentions: [pick_mention("New", 18)] }] {
+        assert (try raw.review_named_text(e, room, wrong, false, "#Room ${wrong.text}", .None, .Some(list.clone()))) is .Err(_)
+    }
+    let duplicate = list.replace("New_1", "New")
+    assert (try raw.review_named_text(e, room, message, false, text, .None, .Some(duplicate))) is .Err(.InvalidItem)
+    let q = raw.review_named_text(e, room, message, false, text, .None, .Some(list.clone()))?
+    assert q.command(e)? == typed.command(e)?
+    let live = raw.review_named_text(e, room, message, true, "/live $text", .None, .Some(list.clone()))?
+    assert live.command(e)? == e.prepare_live_group_text(room, message)?.command(e)?
+    let frame = support_batch(addressed_entry(info, 8, 18))
+    assert (try e.apply_text(q, support_batch(addressed_entry(info, 8, 19)))) is .Err(_)
+    assert e.apply_text(q, frame)? == .Accepted([8])
+    assert e.apply_text(typed, frame)? == .Replay([8])
+    let changed = rows.replace("\"localDisplayName\":\"New\"", "\"localDisplayName\":\"New_2\"")
+        .replace("\"memberRole\":\"member\"", "\"memberRole\":\"observer\"")
+    let _ = refresh_support(mut e, room.session, info, changed)?
+    assert (try q.command(e)) is .Err(.StaleSession)
+}
+
+test "named private sends bind the exact support scope and refuse fallback to the public group" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?.replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"Me\",")
+    let row = named_member_row(17, "Peer")
+    let moderator = support_mod(21, "admin", 15).replace("\"memberProfile\":", "\"localDisplayName\":\"Admin\",\"memberProfile\":")
+    let s = support_setup(mut e, info, "$row,$moderator")?
+    let list = peer_list(info, "$row,$moderator")
+    assert e.support_recipients(own_thread(s), .Message)? == [21]
+    assert e.support_recipients(private_thread(s), .Message)? == [17, 21]
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let msg = DirectText { text: "Hi" }
+    for chat in [own_thread(s), private_thread(s)] {
+        let own = chat == own_thread(s)
+        let text = if own { "#Room (support) Hi" } else { "#Room (support:Peer) Hi" }
+        let alt = if own { "#'Room'(support) Hi" } else { "#'Room'(support: Peer) Hi" }
+        let selected = support_info(info, if own { .None } else { .Some(row.clone()) })
+        let request = raw.review_named_text(e, chat, msg, false, text, .None, .Some(list.clone()))?
+        let other = raw.review_named_text(e, chat, msg, false, alt, .None, .Some(list.clone()))?
+        assert request.command(e)? == e.prepare_support_text(chat, ["Hi"])?.command(e)?
+        assert other.command(e)? == request.command(e)?
+        assert (try raw.review_named_text(e, roster_room(s), msg, false, text)) is .Err(.InvalidRequest)
+        assert (try raw.review_named_text(e, chat, msg, false, "#Room Hi", .None, .Some(list.clone()))) is .Err(.InvalidRequest)
+        assert (try raw.review_named_text(e, chat, msg, true, "/live $text")) is .Err(.Unsupported)
+        let frame = support_batch(support_entry(selected, 9, "Hi"))
+        assert (try e.apply_text(request, frame.replace("localDisplayName\":\"Room", "localDisplayName\":\"Other"))) is .Err(.StaleSession)
+        if !own { assert (try e.apply_text(request, frame.replace("Peer", "Someone"))) is .Err(.StaleSession) }
+        assert e.apply_text(request, frame)? == .Accepted([9])
+        assert e.apply_text(other, frame)? == .Replay([9])
+    }
+    assert e.history(read_page(roster_room(s), .Last(2)))?.items.is_empty()
+    assert (try raw.review_named_text(e, private_thread(s), msg, false, "#Room (support:Peer) Hi")) is .Err(.Unavailable)
+    let wrong = "#Room (support:Me) Hi"
+    assert (try raw.review_named_text(e, private_thread(s), msg, false, wrong, .None, .Some(list))) is .Err(.InvalidRequest)
+}
+
+test "named channel posts require the native sender choice for each role and never infer signing" {
+    for role in ["owner", "author"] {
+        let e = LocalEngine.new()
+        let info = channel_info(role)?
+        let chat = public_setup(mut e, info)?
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let sender: PublicSender = if role == "owner" { .Group } else { .Member }
+        let wrong: PublicSender = if role == "owner" { .Member } else { .Group }
+        let post = PublicSend { sender }
+        let body = DirectText { text: "mine" }
+        for live in [true, false] {
+            let text = if live { "/live #Room mine" } else { "#Room mine" }
+            assert (try raw.review_named_text(e, chat, body, live, text)) is .Err(.Unauthorized)
+            for bad in [PublicSend { sender: wrong }, PublicSend { sender, sign: true }] {
+                assert (try raw.review_named_text(e, chat, body, live, text, .Some(bad))) is .Err(.InvalidRequest)
+            }
+            let q = raw.review_named_text(e, chat, body, live, text, .Some(post))?
+            let typed = if live { e.prepare_live_public_text(chat, post, body)? } else { e.prepare_public_text(chat, post, [body.clone()])? }
+            assert q.command(e)? == typed.command(e)?
+            let response = support_batch(if live { live_post_text(info, post, "mine") } else { posted_text(info, sender, false, 8, "mine") })
+            let copy = e.clone()
+            assert copy.apply_text(q, response)? == .Accepted([8])
+            assert copy.apply_text(typed, response)? == .Replay([8])
+        }
+    }
+}
+
+test "named group sends enforce the current timer and keep quotes out of unquoted shortcuts" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let room = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let message = DirectText { text: "Soon" }
+    let q = raw.review_named_text(e, room, message, false, "#Room Soon")?
+    let typed = e.prepare_timed_group_text(room, [message.clone()])?
+    assert q.command(e)? == typed.command(e)? && !q.command(e)?.contains("ttl=")
+    let quote = DirectText { text: "Soon", quoted_item_id: .Some(1) }
+    assert (try raw.review_named_text(e, room, quote, false, "#Room Soon")) is .Err(.Unsupported)
+    let row = linked_media(text_entry(8, "Soon"), 8)
+    assert (try e.apply_text(q, ordinary_reply(info, item_batch(row)))) is .Err(.InvalidItem)
+    let frame = timed_group_batch(info, item_batch(row))
+    assert e.apply_text(q, frame)? == .Accepted([8])
+    assert e.apply_text(typed, frame)? == .Replay([8])
+    assert e.next_group_expiry(room)? == .Some(GROUP_DUE)
+}
+
+test "named group sends stay untimed when timing is enabled without a default" {
+    let e = LocalEngine.new()
+    let info = owned_group(send_profile(r#""timedMessages":{"enable":"on"}"#), "Room", true)?
+    let room = peer_setup(mut e, info, "")?
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    let message = DirectText { text: "soon" }
+    let q = raw.review_named_text(e, room, message, false, "#Room soon")?
+    let access = file_access(room)
+    let typed = e.prepare_messages(access, [.Text(message.clone())], FILE_LIMIT, .None)?
+    assert q.command(e)? == typed.command(e, access)?
+    let live = raw.review_named_text(e, room, message, true, "/live #Room soon")?
+    assert live.command(e)? == e.prepare_live_group_text(room, message)?.command(e)?
+    let reply = ordinary_reply(info, item_batch(text_entry(11, "soon")))
+    let copy = e.clone()
+    assert (try e.apply_text(q, timed_entry(reply))) is .Err(_)
+    assert e.state == copy.state
+    assert e.apply_text(q, reply)? == .Accepted([11])
+    assert copy.apply_messages(access, typed, reply)? is .Accepted(_)
+    assert e.item(room, 11)? == copy.item(room, 11)? && e.next_group_expiry(room)? is .None
+}
+
+test "named send reviews expire at restart without losing the accepted item or its deadline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-named-text-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let message = DirectText { text: "Hi" }
+        let frame = timed_entry(item_batch(text_entry(8, "Hi")))
+        let store = LocalStore.open(dir, 1143, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let _ = store.transaction { mut e => try record_initial(mut e, chat, direct_info_frame(invite_person())) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let raw = store.engine.local_commands(r)?
+            let q = raw.review_named_text(store.engine, chat, message, false, "@local Hi")?
+            assert store.apply_text(q, frame)? == .Accepted([8])
+            store.end_receive(r)?
+            q
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 1143, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let raw = next.engine.local_commands(r)?
+            let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try next.apply_text(old, frame)) is .Err(.StaleSession)
+            let current = raw.review_named_text(next.engine, chat, message, false, "@'local' Hi")?
+            assert next.apply_text(current, frame)? == .Replay([8])
+            assert next.engine.item(chat, 8)?.timer is .Some(DirectTimer { ttl_seconds: 30, .. })
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == saved
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+    }
+}

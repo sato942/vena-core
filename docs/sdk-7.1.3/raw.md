@@ -67,6 +67,8 @@ Unrecorded tags or settings return `Unavailable`. See the [native Blood cases](.
 
 ## Reference parser coverage
 
+For the corresponding Vena routes and unsupported forms, see the [branch map](../raw-coverage.md).
+
 For individual operations, use the [native constructor index](core-index.md). It lists 357 command constructors and links 405 top-level parser alternatives to 356 of them across conditional builds. Multiple names in the same parser branch count once. [UpdateLiveMessage](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2726) has a handler but no direct branch in this parser. The `//` branch reaches [CustomChatCommand](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3807-L3810), which the default handler rejects. A hook can intercept it. The [dispatch path](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L433-L450) separates local and remote sources and can consult a hook before local execution.
 
 ## Input boundaries

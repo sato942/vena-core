@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Raw private support requests](docs/independent.md#private-support-results) expire when their receiver changes. A late list, read, deletion or error cannot affect a new receiver. Next is [the parser coverage audit](#next-change).
+**30 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [raw command map](docs/raw-coverage.md) accounts for 405 pinned parser alternatives. It distinguishes local execution, reviewed requests, typed equivalents and unsupported forms. Next is [receiver changes during group requests](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Map every pinned raw parser branch to its local behavior or remaining gap.** Use the [native index](docs/sdk-7.1.3/core-index.md#commands), [parser guide](docs/sdk-7.1.3/raw.md) and [local execution boundary](docs/independent.md#local-raw-operations).
+**Recheck the receiver for raw group changes and public group queries.** Follow the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) and [private support cases](src/groups/support/support_receiver_tests.blood).
 
-1. Account for the 405 pinned alternatives, including aliases, overloads and build conditions.
-2. Distinguish local execution, reviewed requests, typed-only paths, unsupported forms and operations outside the SDK boundary.
-3. Link the implementation and tests for each supported family. Prioritize remaining safe aliases with typed equivalents.
+1. Exercise stale raw leave, group link and group profile requests after replacing the receiver.
+2. Check public group creation, relay choices and queries through later results and uncertain submissions.
+3. Preserve typed requests and saved recovery evidence. Then compare the named membership and roster commands with the reviewed numeric paths.
 
 ### Later local work
 
@@ -44,7 +44,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
 | 4 · Stage 8 | Keep [local publication](docs/independent.md#publishing-received-bytes) separate from protected transfer. | A caller-supplied digest and a private directory cover local bytes. Transfer, resume and independent recipient evidence remain on hold. |
-| 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
+| 5 · Stage 9 | Check [outstanding raw command comparisons](docs/raw-coverage.md#what-still-needs-comparison) and extend the scoped allowlist. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
 As each family lands, update the [capability map](docs/compatibility.md#capability-map) against the [pinned inventory](docs/python-sdk-7.1.3.json). Record command formatting, local execution, decoding, restart and peer observations separately. Check all referenced tags and raw aliases before closing a family. Keep unsupported variants and missing providers visible.
@@ -190,7 +190,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Network changes and rollback](src/commands/network_changes.blood) and [server discovery](src/commands/user_servers.blood) compare supplied observations without changing host settings. [Controller pairing](src/client/remote_pairing.blood) applies supplied responses and events to a local review. Code approval, denial, timeout and revocation grant no device access. [Shutdown](src/client/remote_pairing_store_tests.blood) discards that review.
 
-Remaining parser branches and aliases, live pairing and revocation, and official platform and database combinations remain open. The [reference platform matrix](docs/sdk-7.1.3/native.md#native-loader-and-installation) describes upstream packaging only.
+The [parser map](docs/raw-coverage.md) covers each alternative in the pinned index once. Remaining argument and alias comparisons, live pairing and revocation, and official platform and database combinations remain open. The [reference platform matrix](docs/sdk-7.1.3/native.md#native-loader-and-installation) describes upstream packaging only.
 
 ### 10. Release assessment
 

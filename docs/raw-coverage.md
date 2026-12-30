@@ -1,0 +1,148 @@
+# Raw command coverage
+
+[Native index](sdk-7.1.3/core-index.md#commands) · [Argument grammar](sdk-7.1.3/raw.md#shared-grammar) · [SDK behavior](independent.md#local-raw-operations)
+
+The numbers below are starting lines in the [pinned command parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6672-L7096). Follow the native index for each spelling, constructor, argument type and build condition. The table covers the 405 alternatives listed there. Multiple aliases on one line share a row. Branches that consume more than one line count once. `UpdateLiveMessage` has no direct parser entry.
+
+**Local** means the [executor](../src/commands/raw_commands.blood) can run a scoped command against local state. **Review** means a specific API accepts exact command text with independently supplied choices. Some reviews reserve work. None forwards text to a native controller. **Typed** means there is related SDK behavior, with no general parser for that spelling. **Gap** marks unsupported forms. **Outside** covers host, process and database administration, client presentation and extensions. **Held** requires an external provider or peer. Each row describes only the stated subset, including its limitations.
+
+## Users, storage and messages
+
+| Parser lines | Route | Evidence and limits |
+| --- | --- | --- |
+| 6675–6680 | Gap | Named mute, receipts and member filtering. Group-wide blocking is a different operation. |
+| 6681 | Typed | [User creation](../src/users/user_creation.blood) builds the JSON request from reviewed fields. [Profile cases](../src/users/user_profile_creation_tests.blood) check the supplied user. |
+| 6682–6684 | Gap | Interactive creation, relay users and bot syntax. |
+| 6685–6686 | Typed | [User list](../src/users/user_reads_tests.blood) and [selection](../src/users/user_activation_tests.blood) use the reviewed roster. |
+| 6687–6692 | Gap | Selection by display name and receipt defaults. |
+| 6693–6696 | Review | [Profile commands](../src/commands/raw_profile_tests.blood) cover 6693 and 6695 with an explicit user. The implicit forms at 6694 and 6696 remain open. |
+| 6697–6705 | Gap | Hide, unhide, mute and client service changes. Reading a hidden profile does not implement these commands. |
+| 6706–6708 | Typed | [Removal](../src/users/user_removal_tests.blood) by ID and [active user](../src/users/user_reads_tests.blood). No deletion by name or bare `/u` review. |
+| 6709–6716 | Typed | [Local lifecycle](../src/engine/local_engine.blood) only. The two native starts use different defaults. There is no raw controller start or stop. |
+| 6717–6721 | Held | App activation, suspension, connection changes and resubscription. |
+| 6723–6729 | Outside | Host folders, file paths and default file encryption settings. |
+| 6730 | Gap | Contact merging. |
+| 6732–6746 | Outside | Database operations, app settings and SQL. The [store](local-engine.md) is private to Vena. |
+| 6747 | Local | [Saved tags](../src/commands/raw_commands_tests.blood) for the receiver's user. |
+| 6748 | Gap | Native chat list filters and paging. |
+| 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
+| 6756–6757 | Gap | Content-type summaries and cross-chat items. |
+| 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. |
+| 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. No free-form text fallback. |
+| 6760–6764 | Gap | Tag creation, assignment, deletion, changes and ordering. |
+| 6765 | Review | [Notes](../src/messages/notes/local_notes.blood) use the chosen local folder. [Attachment inputs](../src/messages/notes/note_media_tests.blood) require separate review. |
+| 6766–6767 | Gap | Numeric and named reports. |
+| 6768–6770 | Review | [Edits](../src/commands/raw_edit_tests.blood), [deletion](../src/commands/raw_direct_tests.blood) and [member item moderation](../src/commands/raw_groups_tests.blood) have separate authority checks. |
+| 6771–6772 | Gap | Archive and delete reports. |
+| 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood) require a supported original. |
+| 6774 | Gap | Reaction member lookup. |
+| 6775–6778 | Review | [Forward plans and copies](../src/commands/raw_forward.blood), [group sources](../src/messages/forwarding/group_forward_tests.blood) and [sharing](../src/messages/links/chat_share.blood) require reviewed scopes. |
+| 6779–6780 | Gap | Mark an entire user read. |
+| 6781 | Review | [Private support](../src/groups/support/support_receiver_tests.blood) only. A generic group result cannot confirm a private read. |
+| 6782 | Local | [Selected items](../src/commands/raw_commands_tests.blood) use scoped local IDs. Timed items require a clock. |
+| 6783–6785 | Gap | Mark unread, delete or clear an entire chat. |
+| 6786–6787 | Typed | [Contact decisions](../src/contacts/contact_requests.blood) and [recovery](../src/contacts/contact_recovery.blood) require an actual reviewed event. |
+| 6788–6796 | Gap | Service requests and badge operations. |
+| 6797 | Typed | [Service replies](../src/client/client_services.blood) use a saved request and [submission recovery](../src/client/service_recovery.blood). |
+| 6798–6806 | Gap | Call signaling and call lists. |
+| 6807–6808 | Review | [Profile fields and user domain](../src/commands/raw_profile.blood) require a matching action. [Domain reports](../src/profiles/user_domain_tests.blood) cannot prove verification. |
+| 6809–6811 | Gap | Contact, group and connection aliases. |
+| 6812 | Typed | [Contact preferences](../src/chats/metadata_changes_tests.blood) require a current contact. |
+| 6813–6814 | Outside | User and chat themes. |
+| 6815–6816 | Typed | [Group and contact custom data](../src/chats/metadata_changes.blood) require a registered chat. |
+| 6817–6823 | Held | Notification tokens and notification connection operations. |
+
+## Groups, service settings and identity
+
+| Parser lines | Route | Evidence and limits |
+| --- | --- | --- |
+| 6824–6825 | Review | [Group invitations](../src/commands/raw_groups.blood) check the contact or source group separately. [Invitation tests](../src/groups/invitations/group_invitations_tests.blood) cover role and authority. |
+| 6826–6827 | Review | [Joining](../src/groups/invitations/group_transition_tests.blood) and [member acceptance](../src/commands/raw_groups_tests.blood) use separate requests. |
+| 6828 | Review | [Named member thread deletion](../src/groups/support/support_results_tests.blood) requires a current member and the private scope. |
+| 6829–6832 | Review | [Roles, blocks, removals and leaving](../src/commands/raw_groups.blood) require a registered group. [Group action tests](../src/commands/raw_groups_tests.blood) exercise the numeric forms. |
+| 6833 | Local | [Members](../src/commands/raw_commands_tests.blood) returns a saved roster. No implicit refresh. |
+| 6836–6845 | Held | Server and relay testing or configuration. The SDK never tests an operator's servers via raw text. |
+| 6846–6847 | Review | [Relay allowance](../src/channels/relay_allowance_tests.blood) checks the reviewed group by ID or local name. |
+| 6848–6852 | Gap | User relay settings and global operator commands. |
+| 6853 | Review | [User servers](../src/commands/user_servers_tests.blood) accepts the read form for the current user. |
+| 6854–6858 | Gap | Changes, validation and operator conditions. |
+| 6859–6865 | Gap | User or chat retention commands. Timers on individual items are separate. |
+| 6866 | Outside | Host network information. |
+| 6867 | Review | [Network configuration](../src/commands/network_changes_tests.blood) checks JSON and rollback against supplied snapshots. No host effects. |
+| 6868 | Gap | Interactive network options. |
+| 6869 | Local | [Bare `/network` or `/net`](../src/commands/raw_commands_tests.blood) reads the saved snapshot. |
+| 6870–6871 | Held | Reconnect one server or all servers. |
+| 6872–6873 | Gap | Chat and member settings. |
+| 6874 | Review | [Group member details](../src/groups/member_info_tests.blood) require both group and member ID. |
+| 6875–6876 | Gap | Single group info and group link data. A group list is a different request. |
+| 6877 | Review | [Preference refresh](../src/chats/preference_refresh_tests.blood) or [member contact inspection](../src/commands/raw_member_chat_tests.blood) with a matching direct target. |
+| 6878–6880 | Gap | Interactive info by group, member or contact name. |
+| 6881–6908 | Held | Queue details, switching, synchronization, security codes and connection enablement. |
+| 6909–6918 | Outside | Interactive help topics and shortcuts. |
+| 6919 | Gap | Named group creation. |
+| 6920 | Review | [Group creation](../src/commands/raw_group_profiles_tests.blood) uses an explicit user and JSON profile. |
+| 6921 | Gap | Interactive public group creation. |
+| 6922–6924 | Review | [Public creation](../src/channels/public_group_creation_tests.blood), [relay list](../src/channels/channel_queries_tests.blood) and [addition](../src/channels/relay_addition_tests.blood) require independent choices. |
+| 6925 | Gap | Named invitation with `/add` or `/a`. |
+| 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
+| 6927–6932 | Gap | Named acceptance, roles, blocking, removal and leaving. See numeric requests at 6827 and 6829–6832. |
+| 6933–6937 | Gap | Deleting and clearing a chat or folder by name. |
+| 6938 | Gap | Named `/members` or `/ms`. |
+| 6939 | Review | [Private thread list](../src/groups/support/support_receiver_tests.blood) checks the group name, original receiver and member scope. |
+| 6940 | Typed | [Group list](../src/chats/metadata_reads.blood) takes a user, optional contact and search. |
+| 6941 | Gap | Named `/groups` or `/gs`. |
+| 6942 | Review | [Numeric group profile](../src/commands/raw_group_profiles_tests.blood) matches the registered group. |
+| 6943–6944 | Gap | Interactive rename and display. |
+| 6945 | Review | [Named public access](../src/commands/raw_group_profiles.blood) resolves a unique local group. |
+| 6946–6949 | Gap | Interactive description and welcome setters, deletion and display. |
+| 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
+| 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. |
+| 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
+| 6963–6964 | Gap | Interactive group quotes, including whitespace alternatives. |
+| 6965 | Typed | [Contacts](../src/contacts/contact_reads.blood) selects a numeric user. |
+| 6966 | Gap | Bare contact listing. |
+| 6967–6969 | Typed | [Link plan](../src/connections/connection_plan.blood) and [preparation](../src/connections/link_preparation.blood) require the reviewed link and session. |
+| 6970–6971 | Gap | Changing the user on a prepared contact or group. |
+| 6972–6973 | Review | [Prepared connections](../src/connections/connection_message_tests.blood) compare destination, options and optional content with the reviewed request. |
+| 6974–6975 | Typed | [Invitation or full link](../src/connections/connections.blood) depends on the presence of the link argument. |
+| 6976–6977 | Gap | Changing incognito or user on a pending connection. |
+| 6978–6979 | Typed | [Connection commands](../src/connections/connections.blood) can format a target. Bare invitation, shorthand and implicit options lack a general raw review. |
+| 6980 | Held | Independent contact domain verification. |
+| 6981 | Review | [Group domain reports](../src/channels/channel_queries_tests.blood) validate supplied data. No domain lookup occurs. |
+
+## Interactive messages, files and remote operations
+
+| Parser lines | Route | Evidence and limits |
+| --- | --- | --- |
+| 6982–6985 | Gap | Interactive forwarding to a contact, group or notes. The reviewed forward requires explicit item IDs. |
+| 6986–6987 | Gap | Named sharing. See the reviewed numeric forms at 6777–6778. |
+| 6988–6990 | Gap | Named sends, member contact shortcuts and interactive acceptance. |
+| 6991–6997 | Gap | Live, quote, edit, deletion and reaction shortcuts. Matching by text or recency is outside the numeric reviews. |
+| 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
+| 7006–7010 | Gap | File and image shortcuts, forwarding by file ID and file descriptions. [Reviewed attachments](../src/files/outgoing_file.blood) require a supplied file input. |
+| 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
+| 7012 | Gap | Marking a file for later receipt. It cannot authorize an immediate download. |
+| 7013–7014 | Review | [Cancellation](../src/commands/raw_files.blood) accepts `/fcancel` and `/fc`. [Status](../src/files/file_status_tests.blood) accepts `/fstatus` and `/fs` for an active XFTP job. |
+| 7015 | Typed | [Contact via address](../src/connections/connections.blood) requires both numeric user and contact. |
+| 7016 | Gap | Connecting to the default contact. |
+| 7017–7022 | Review | [Address commands](../src/commands/raw_profile_tests.blood) check numeric create, delete and show at 7017, 7019 and 7021. Named or implicit counterparts at 7018, 7020 and 7022 remain open. |
+| 7023–7024 | Gap | Short address and key rotation. |
+| 7025–7028 | Review | [Profile address and settings](../src/commands/raw_profile.blood) cover 7025 and 7027. Interactive profile address and auto-accept at 7026 and 7028 remain open. |
+| 7029–7030 | Gap | Contact acceptance or rejection by name, including `/ac` and `/rc`. |
+| 7031–7032 | Outside | Interactive Markdown and welcome display. |
+| 7033–7041 | Gap | Interactive image, profile, badge and bot command management. Profile JSON at 6807 has a different grammar. |
+| 7042–7065 | Gap | Individual feature toggles, layout and incognito. [Merged preferences](../src/chats/merged_preferences_tests.blood) evaluate settings without interpreting these shortcuts. |
+| 7066–7073 | Outside | Device settings, remote host administration and file operations. |
+| 7074–7080 | Typed and held | The [pairing model](../src/client/remote_pairing_tests.blood) formats a connection and code check at 7074 and 7077 and handles supplied observations. No raw remote sessions, discovery, controller list or remote control. |
+| 7081 | Review | [Standalone upload](../src/files/standalone_upload_tests.blood) checks the user and selected source. Progress and redirects are supplied observations. |
+| 7082–7083 | Gap | Standalone download info and download. The journaled offer path at 7011 is separate. |
+| 7084–7096 | Outside | Quit, version, debugging, server statistics, worker and queue inspection, and custom extension hooks. |
+
+## What still needs comparison
+
+The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and-platforms) stays open. The table accounts for parser entries. It does not establish equivalence for every optional operand, error or side effect.
+
+1. Check receiver replacement on group leave, group links, group profile review and public group requests. [Private support](../src/groups/support/support_receiver_tests.blood) already rejects obsolete requests.
+2. Compare named group membership, roster and leave forms with the numeric paths. Keep the separately selected registered group and role authoritative.
+3. Check user list, active user and profile or address aliases against independently selected sessions. Keep names, credentials and confirmation decisions outside untrusted command text.
+4. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

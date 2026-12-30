@@ -2,7 +2,7 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Raw private support requests](docs/independent.md#private-support-results) expire when their receiver changes. A late list, read, deletion or error cannot affect a new receiver.** Next is [the parser coverage audit](#next-independent-task). Stage 4 live integration remains on hold.
+**The [raw command map](docs/raw-coverage.md) accounts for 405 pinned parser alternatives. It distinguishes local execution, reviewed requests, typed equivalents and unsupported forms.** Next is [receiver changes during group requests](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
@@ -32,6 +32,7 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- The [raw command map](docs/raw-coverage.md) covers all 405 parser alternatives exactly once. Check the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) before extending a raw path.
 - [Private support](src/groups/support/support_receiver_tests.blood) now checks the raw receiver on command review, result handling and uncertain writes. A pre-fix replay after a lease change could read and delete private rows.
 - [Raw file commands](src/commands/raw_files_tests.blood) match receipt or cancellation to a caller-selected job. Short forms return canonical text. Reopening retains a pending cancellation and requires a fresh receiver.
 - [Private destination tests](src/files/file_publication_tests.blood) publish reviewed bytes through an exclusive link. Preserve existing names and require fresh approval after restart. The caller must control the directory and supply the expected digest.
@@ -144,13 +145,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Map every pinned raw parser branch to its local behavior or remaining gap.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Recheck the receiver for raw group changes and public group queries.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [native index](docs/sdk-7.1.3/core-index.md#commands), [parser guide](docs/sdk-7.1.3/raw.md) and [local execution boundary](docs/independent.md#local-raw-operations).
+Follow the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) and [private support cases](src/groups/support/support_receiver_tests.blood).
 
-1. Account for the 405 pinned alternatives, including aliases, overloads and build conditions.
-2. Distinguish local execution, reviewed requests, typed-only paths, unsupported forms and operations outside the SDK boundary.
-3. Link the implementation and tests for each supported family. Prioritize remaining safe aliases with typed equivalents.
+1. Exercise stale raw leave, group link and group profile requests after replacing the receiver.
+2. Check public group creation, relay choices and queries through later results and uncertain submissions.
+3. Preserve typed requests and saved recovery evidence. Then compare the named membership and roster commands with the reviewed numeric paths.
 
 ## Keep Stage 4 separate
 

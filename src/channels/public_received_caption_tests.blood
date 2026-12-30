@@ -1,0 +1,277 @@
+namespace vena_core
+
+priv fn public_edit_offer(info: str, kind: MsgContentTag, caption: str, named: bool) -> str {
+    if named { return group_edit_offer(info, kind, caption).replace(roster_row(17), chat_peer(true)) }
+    let file = source_media_entry(media_info_id(kind), kind).replace("sndStored", "rcvInvitation")
+        .replace(r#""fileSource":{"filePath":"folder/demo.bin"},"#, "").replace("caption", caption)
+    public_entry(info, file)
+}
+
+test "received public caption edits retain all four offers under channel and named authors" {
+    for named in [true, false] {
+        let e = LocalEngine.new()
+        let info = if named { channel_info("admin")?.replace("channel\"", "group\"") } else { channel_info("observer")? }
+        let group = public_setup(mut e, info)?
+        let r = e.begin_receive(group.session)?
+        for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+            let id = media_info_id(kind)
+            let offer = public_edit_offer(info, kind, "caption", named)
+            let report = e.record_public_posts(r, group, [id], support_batch(offer), FILE_LIMIT)?
+            assert report.inserted == [id] && report.offers.len() == 1
+            let old = e.item(group, id)?
+            let job = e.file_transfer(group, id)?
+            let entry = edited_note(public_edit_offer(info, kind, "next", named))
+            let frame = group_change(entry)
+            let before = e.state.clone()
+            assert (try e.decode_event(r, frame.replace(PUBLIC_ID_A, PUBLIC_ID_B))) is .Err(.WrongTarget)
+            for bad in [frame.replace("fileSize\":33", "fileSize\":34"), frame.replace("rcvInvitation", "rcvComplete"),
+                frame.replace("file-$id", "wrong"),
+                frame.replace("itemEdited\":true", "itemEdited\":true,\"editable\":true")] {
+                let event = e.decode_event(r, bad)?
+                assert bad != frame && (try e.record_group_edit(group, id, event)) is .Err(_)
+                assert before == e.state
+            }
+            let update = e.decode_event(r, frame)?
+            let .Updated(row) = e.record_group_edit(group, id, update)? else { fail LocalError.InvalidItem }
+            assert e.record_group_edit(group, id, update)? == .Replay(row.clone())
+            assert row.public_post == old.public_post && row.group_edit_origin == old.group_edit_origin
+            assert row.unread && !row.viewed && !row.editable && row.edit_revision == 1
+            assert (row.direction == .GroupReceived(17)) == named && (row.direction == .ChannelReceived) != named
+            let history = e.text_versions(group, id)?
+            assert history.len() == 2 && history[0].text == row.text && history[1].text == old.text
+            assert job.phase == .Offered && e.file_transfer(group, id)? == job
+            assert (try e.record_public_posts(r, group, [id], support_batch(offer), FILE_LIMIT)) is .Err(.AlreadyExists)
+        }
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "public caption checks distinguish late offers and real returns with the same signer and stamped versions" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let commands = e.local_commands(r)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let offer = public_edit_offer(info, kind, "caption", false)
+        let _ = e.record_public_posts(r, group, [id], support_batch(offer), FILE_LIMIT)?
+        let job = e.file_transfer(group, id)?
+        let second = edited_note(public_edit_offer(info, kind, "second", false))
+        let event = e.decode_event(r, group_change(second))?
+        let line = "/_get item info #42 $id"
+        let read = commands.prepare_group_edit_check(e, group, event, line)?
+        assert read.command(e)? == line
+        let detail = profile_observation(caption_info(second, kind, "second"))
+        let before = e.state.clone()
+        for bad in [detail.replace("verified", "signedNoKey"), detail.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+            detail.replace("caption", "wrong"), detail.replace("file-$id", "other")] {
+            assert bad != detail && (try e.record_group_edit_check(read, bad)) is .Err(_)
+            assert e.state == before
+        }
+        assert e.record_group_edit_check(read, detail)? is .Success(.Updated(_))
+        let again = edited_note(offer)
+        let repeated = e.decode_event(r, group_change(again))?
+        assert (try e.record_group_edit(group, id, repeated)) is .Err(.PendingWork)
+        let pending = e.prepare_group_edit_check(group, id, repeated)?
+        assert e.record_group_edit_check(pending, detail)? is .Success(.Superseded(_))
+        let one = note_media_version(16, kind, "caption", "2026-01-01T00:00:00Z")
+        let two = note_media_version(19, kind, "second", "2026-01-01T00:00:01Z")
+        let three = note_media_version(21, kind, "caption", "2026-01-01T00:00:02Z")
+        let changed = profile_observation(info_response(again, "$three,$two,$one"))
+        assert (try e.record_group_edit_check(pending, changed.replace("VersionId\":19", "VersionId\":18"))) is .Err(_)
+        assert e.record_group_edit_check(pending, changed)? is .Success(.Updated(_))
+        let history = e.text_versions(group, id)?
+        assert history[0].text == history[2].text && history[1].stamp is .Some(VersionStamp { version_id: 19, .. })
+        assert e.file_transfer(group, id)? == job && job.phase == .Offered
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "channel caption changes recheck the original signature report, relay, consent and completed destination" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let original = public_voice(info)
+    let offer = e.decode_event(r, support_batch(original))?
+    assert e.record_file_offer(offer, 0, FILE_LIMIT)? is .Accepted(_)
+    let frame = group_change(edited_note(public_edit_offer(info, .Voice, "later", false)))
+    let prior = e.decode_event(r, frame)?
+    let slot = check_receipt(e, r, group, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+    assert (try e.record_group_edit(group, 14, prior)) is .Err(.StaleSession)
+    let after = frame.replace("rcvInvitation", "rcvComplete")
+    let early = e.decode_event(r, after)?
+    let complete = original.replace("rcvInvitation", "rcvComplete")
+    let result = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert e.observe_file(r, group, 14, .Event, result)?
+    assert (try e.record_group_edit(group, 14, early)) is .Err(.PendingWork)
+    let job = e.file_transfer(group, 14)?
+    let before = e.state.clone()
+    for bad in [after.replace("verified", "signedNoKey"), after.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+        after.replace("duration\":65", "duration\":64")] {
+        let changed = e.decode_event(r, bad)?
+        assert bad != after && (try e.record_group_edit(group, 14, changed)) is .Err(_)
+        assert before == e.state
+    }
+    let current = e.decode_event(r, after)?
+    assert e.record_group_edit(group, 14, current)? is .Updated(_)
+    assert e.file_transfer(group, 14)? == job && job.phase == .Completed
+    assert e.text_versions(group, 14)?[1].text == "voice message (01:05); caption"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "named public caption events require the same member, current roster and permitted targets" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("admin")?.replace("channel\"", "group\"")
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let offer = public_edit_offer(info, .File, "caption", true)
+    let _ = e.record_public_posts(r, group, [11], support_batch(offer), FILE_LIMIT)?
+    let good = edited_note(public_edit_offer(info, .File, "new", true))
+    let before = e.state.clone()
+    for bad in [good.replace(chat_peer(true), channel_peer(20, "author")), supplied_target(good, "simplex:/contact#demo"),
+        edited_note(public_edit_offer(info, .File, "simplex:/contact#demo", true)),
+        with_mentions(edited_note(public_edit_offer(info, .File, "@test", true)),
+            mention_key("test", 17, "test").replace("demo-token-17", "demo-token-20"), mention_part("test", "@test"))] {
+        let event = e.decode_event(r, group_change(bad))?
+        assert bad != good && (try e.record_group_edit(group, 11, event)) is .Err(_)
+        assert e.state == before
+    }
+    let pending = e.decode_event(r, group_change(good))?
+    let observer = chat_peer(true).replace("\"memberRole\":\"member\"", "\"memberRole\":\"observer\"")
+    let _ = refresh_support(mut e, group.session, info, channel_rows().replace(chat_peer(true), observer))?
+    assert (try e.record_group_edit(group, 11, pending)) is .Err(.StaleSession)
+    let demoted = e.decode_event(r, group_change(good.replace(chat_peer(true), observer)))?
+    assert (try e.record_group_edit(group, 11, demoted)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, group.session, info, channel_rows())?
+    let updated = e.decode_event(r, group_change(good))?
+    assert e.record_group_edit(group, 11, updated)? is .Updated(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn public_received_setup(mut e: LocalEngine, info: str, id: i64, entry: str)
+    -> (LocalChat, Receiver) fails { LocalError } {
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let _ = e.record_public_posts(r, group, [id], support_batch(entry), FILE_LIMIT)?
+    (group, r)
+}
+
+test "received public captions recover the reviewed offer and stamps without reviving a receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-rcv-public-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("observer")?
+        let entry = edited_note(public_edit_offer(info, .Image, "second", false))
+        let detail = profile_observation(caption_info(entry, .Image, "second"))
+        let offer = public_edit_offer(info, .Image, "caption", false)
+        let first = LocalStore.open(dir, 922, key, .Create)?
+        let (old, versions, job) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try public_received_setup(mut e, info, 12, offer) }?
+            let event = first.engine.decode_event(r, group_change(entry))?
+            let pending = first.engine.prepare_group_edit_check(group, 12, event)?
+            assert first.record_group_edit_check(pending, detail)? is .Success(.Updated(_))
+            first.end_receive(r)?
+            (pending, first.engine.text_versions(group, 12)?, first.engine.file_transfer(group, 12)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 922, key, .Existing)?
+        let (saved, origin) = {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            assert (try next.engine.text_versions(group, 12)) is .Err(.StaleSession)
+            let _ = next.transaction { mut e => try refresh_support(mut e, s, info, channel_rows()) }?
+            let r = next.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try next.record_group_edit_check(old, detail)) is .Err(.InvalidReceiver)
+            let fresh = next.engine.decode_event(r, group_change(entry))?
+            assert next.record_group_edit(group, 12, fresh)? is .Replay(_)
+            assert before == std.sys.Fs.read(path)?
+            assert next.engine.text_versions(group, 12)? == versions && versions[0].stamp is .Some(_)
+            assert next.engine.file_transfer(group, 12)? == job && job.phase == .Offered
+            let .Some(origin) = next.engine.item(group, 12)?.group_edit_origin else { fail LocalError.InvalidStore }
+            next.end_receive(r)?
+            (std.json.encode(next.engine.state), origin)
+        }
+        close_clean(move next)?
+        for bad in [saved.replace(origin, file_digest("incorrect")), saved.replace("file-12", "wrong")] {
+            assert bad != saved
+            publish_snapshot(path, 922, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 922, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+priv fn interrupted_public_update(info: str, id: i64, initial: str, changed: str, owner: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sim.Disk }
+    fails { LocalError, HistoryError, std.os.Errno, std.sys.IoError } {
+    let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+    defer std.crypto.Secret.wipe(move key)
+    let advanced: u64 = 0
+    let uncertain: u64 = 0
+    for edge in 1..=5 {
+        for before in [true, false] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let store = LocalStore.open(".", owner, key, .Create)?
+            let (original, jobs, expected) = {
+                errdefer LocalStore.release(move store)
+                let (group, r) = store.transaction { mut e => try public_received_setup(mut e, info, id, initial) }?
+                let event = store.engine.decode_event(r, group_change(changed))?
+                let prior = store.engine.state.clone()
+                let row = store.engine.item(group, id)?
+                let transfers = store.engine.file_jobs(group)?
+                let updated = inspect_group_edit(store.engine, group, id, event)?
+                let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                let .Err(err) = try store.record_group_edit(group, id, event) else { fail LocalError.InvalidStore }
+                let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                assert hit && prior == store.engine.state
+                if err == .CommitUncertain {
+                    uncertain += 1
+                    assert (try store.record_group_edit(group, id, event)) is .Err(.CommitUncertain)
+                } else { assert err == .StoreFailure }
+                (row, transfers, updated)
+            }
+            store.release()
+            let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+            let next = LocalStore.open(".", owner, key, .Existing)?
+            defer LocalStore.release(move next)
+            let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            let _ = next.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            let item = next.engine.item(group, id)?
+            let versions = next.engine.text_versions(group, id)?
+            assert next.engine.file_jobs(group)? == jobs && item.public_post == original.public_post
+            assert item.group_edit_origin == original.group_edit_origin
+            if item == original {
+                assert versions.len() == 1 && versions[0].text == original.text
+            } else {
+                advanced += 1
+                assert item == expected && item.edit_revision == 1
+                assert versions.len() == 2 && versions[0].text == item.text && versions[1].text == original.text
+            }
+        }
+    }
+    assert advanced > 0 && advanced < 10 && uncertain > 0
+}
+
+test "received public caption interruptions retain the offer with the old or new full history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let info = channel_info("observer")?
+        let offer = public_edit_offer(info, .Video, "caption", false)
+        let updated = edited_note(public_edit_offer(info, .Video, "second", false))
+        interrupted_public_update(info, 13, offer, updated, 923)?
+    }
+}

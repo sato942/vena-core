@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Sent public edits](docs/independent.md#editing-sent-public-text-and-previews) preserve the original sender, signing report and link flag across text and preview replacements.** Next is [received public caption edits](#next-independent-task). Stage 4 live integration remains on hold.
+**[Received public captions](docs/independent.md#received-public-caption-edits) preserve the sender, relay and signing report without changing file consent.** Next is [received public text and preview edits](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 452 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 453 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,650 | 1,650 |
-| Isolated SDK without relay code and sender or recipient state | 1,612 | 1,612 |
+| Full offline SDK including relay files | 1,656 | 1,656 |
+| Isolated SDK without relay code and sender or recipient state | 1,618 | 1,618 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Received public captions](src/channels/public_received_caption_tests.blood) exercise channel and named authors, changed roles and signing reports, all four media types, a completed destination, delayed versions, reopen and ten interrupted writes.
 - [Public text and preview edits](src/channels/public_edit_tests.blood) check the exact reviewed send and reported identity on both conversions. Versions preserve earlier forwarded previews. The on-disk cases include changed snapshots and ten interruptions.
 - [Sent public captions](src/channels/public_caption_tests.blood) preserve the sender, signing report, mentions and transfer across typed and raw changes to all four media kinds. A stale job, demotion or changed report blocks the edit.
 - [Public preview destinations](src/channels/public_preview_destination_tests.blood) check direct, ordinary group and public sources, retained or stripped mentions, changed identities, replay, snapshot damage and ten interruptions.
@@ -127,13 +128,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Record received caption edits in channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Record received text and preview edits in channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [public capture](src/channels/public_capture.blood), [group updates](src/messages/edits/received_group_edit.blood), [edit identity](src/messages/edits/group_edit.blood) and [transfer observations](src/files/file_events.blood).
+Start with [public capture](src/channels/public_capture.blood), [preview bindings](src/channels/public_preview.blood), [received edits](src/messages/edits/received_group_edit.blood) and [history](src/messages/edits/direct_history.blood).
 
-1. Bind received caption updates to an observed original, shared ID, visible sender or channel, current receiver and transfer. Keep signing reports separate from verification.
-2. Recheck the author, public identity, transfer and visible references. A caption cannot grant file consent. Require a separate read for uncertain ordering.
-3. Check ordered updates, delayed versions, replay, restart and interrupted writes before extending the same behavior to text or previews.
+1. Bind incoming text and preview updates to the original public identity, member or channel, relay, signing report and shared ID. Keep older imports read-only.
+2. Preserve the first link flag through both conversions. Recheck visible references, restricted targets and exact preview content, including opaque numeric tokens.
+3. Exercise replay, delayed and repeated versions, restart, damaged snapshots and interrupted saves. Keep live posts separate.
 
 ## Keep Stage 4 separate
 

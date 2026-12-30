@@ -1,0 +1,136 @@
+namespace vena_core
+
+priv fn named_member_row(id: i64, name: str) -> str {
+    roster_row(id).replace("\"memberProfile\":", "\"localDisplayName\":${std.json.encode(name)},\"memberProfile\":")
+}
+
+priv fn named_member_list(rows: str) -> str {
+    let info = roster_actor().replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"Myself\",")
+    roster_frame(info, rows)
+}
+
+priv fn member_action_case(mut e: LocalEngine) -> (LocalChat, Receiver, str) fails { LocalError } {
+    let room = roster_room(client_fixture(mut e)?)
+    let a = named_member_row(17, "First Name")
+    let b = named_member_row(18, "B")
+    let c = named_member_row(19, "C,D")
+    let d = named_member_row(20, "New").replace("connected", "pending_review")
+    let _ = e.record_roster(e.prepare_roster(room)?, named_member_list("$a,$b,$c,$d"))?
+    (room, e.begin_receive(room.session)?, named_member_list("$d,$c,$a,$b"))
+}
+
+test "named member actions resolve exact IDs in the supplied list with canonical numeric results" {
+    let e = LocalEngine.new()
+    let (room, r, frame) = member_action_case(mut e)?
+    let raw = e.local_commands(r)?
+    let saved = e.state.clone()
+    let roster = e.saved_roster(room)?
+    let cases: Vec<(GroupOperation, Vec<i64>, str)> = [
+        (.Assign(.Moderator), [17], "/mr #demo @'First Name' moderator"),
+        (.Assign(.Observer), [18], "/member role #'demo' @'B' observer"),
+        (.Approve(.Member), [20], "/accept member #demo @New"),
+        (.Approve(.Member), [20], "/accept member #demo @New member"),
+        (.Approve(.Moderator), [20], "/accept member #demo @New moderator"),
+        (.Block(true), [18], "/block for all #demo @B"),
+        (.Block(false), [17], "/unblock for all #demo @'First Name'"),
+        (.Remove(false), [19, 17], "/rm #demo @'C,D',@'First Name'"),
+        (.Remove(false), [18], "/remove #demo @B messages=off"),
+        (.Remove(true), [19, 18], "/remove #'demo' @'C,D',@B messages=on")
+    ]
+    for (operation, ids, text) in cases {
+        let action = raw.review_named_member_action(e, room, operation, ids, text, frame)?
+        let typed = roster.prepare(e, operation, ids)?
+        let numeric = typed.command(e, roster)?
+        assert action.command(e, roster)? == numeric
+        assert raw.prepare_group_action(e, room, numeric)?.command(e, roster)? == numeric
+        assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        assert e.state == saved
+    }
+    e.end_receive(r)?
+}
+
+test "member aliases cannot choose roles, actor, target order, block direction or deletion policy" {
+    let e = LocalEngine.new()
+    let (room, r, frame) = member_action_case(mut e)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let cases: Vec<(GroupOperation, Vec<i64>, str)> = [
+        (.Assign(.Member), [17], "/mr #demo @'First Name' moderator"),
+        (.Assign(.Moderator), [17], "/mr #demo @B moderator"),
+        (.Assign(.Moderator), [17, 18], "/mr #demo @'First Name',@B moderator"),
+        (.Approve(.Moderator), [20], "/accept member #demo @New"),
+        (.Approve(.Member), [18], "/accept member #demo @B"),
+        (.Block(true), [18], "/unblock for all #demo @B"),
+        (.Block(false), [18], "/unblock for all #Demo @B"),
+        (.Block(false), [18], "/unblock for all #demo @B "),
+        (.Block(true), [3], "/block for all #demo @Myself"),
+        (.Remove(false), [19, 18], "/rm #demo @B,@'C,D'"),
+        (.Remove(false), [18, 18], "/rm #demo @B,@B"),
+        (.Remove(false), [18], "/rm #demo @B messages=on"),
+        (.Remove(true), [18], "/rm #demo @B"),
+        (.Remove(false), [18], "/rm #demo @B\n/l #demo"),
+        (.Remove(false), [18], "/rm #42 @B"),
+        (.Remove(false), [19], "/rm #demo @C,D"),
+        (.Moderate, [18], "/rm #demo @B")
+    ]
+    for (operation, ids, text) in cases {
+        assert (try raw.review_named_member_action(e, room, operation, ids, text, frame)) is .Err(_)
+    }
+    assert (try raw.review_named_member_action(e, private_thread(room.session), .Remove(false), [18],
+        "/rm #demo @B", frame)) is .Err(.Unauthorized)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "a supplied name list must match all saved identities and cannot hide a name collision" {
+    let e = LocalEngine.new()
+    let (room, r, frame) = member_action_case(mut e)?
+    let raw = e.local_commands(r)?
+    let state = e.state.clone()
+    let text = "/block for all #demo @B"
+    for bad in [frame.replace("First Name", "B"), frame.replace("First Name", "Myself"),
+        frame.replace("First Name", ""), frame.replace("\"localDisplayName\":\"New\",", ""),
+        frame.replace("demo-token-19", "replaced"), frame.replace("userId\":7", "userId\":9"),
+        frame.replace("groupId\":42", "groupId\":43"), frame.replace("pending_review", "connected"),
+        frame.replace("localDisplayName\":\"demo", "localDisplayName\":\"another"),
+        named_member_list(named_member_row(18, "B")), NO_ACTIVE_USER] {
+        assert bad != frame
+        assert (try raw.review_named_member_action(e, room, .Block(true), [18], text, bad)) is .Err(_)
+    }
+    assert state == e.state && !std.json.encode(e.state).contains("First Name")
+    let action = raw.review_named_member_action(e, room, .Block(true), [18], text, frame)?
+    e.register(via_room(room.session), .None)?
+    assert (try action.command(e, e.saved_roster(room)?)) is .Err(.Unavailable)
+    invite_roster(mut e, via_room(room.session), invite_info(43), "")?
+    assert (try e.record_member_result(action, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}
+
+test "named role results require the same receiver and roster and match the typed refresh" {
+    let e = LocalEngine.new()
+    let (room, r, frame) = member_action_case(mut e)?
+    let raw = e.local_commands(r)?
+    let text = "/mr #demo @'First Name' moderator"
+    let action = raw.review_named_member_action(e, room, .Assign(.Moderator), [17], text, frame)?
+    let typed = e.saved_roster(room)?.prepare(e, .Assign(.Moderator), [17])?
+    let row = roster_row(17).replace("\"member\"", "\"moderator\"")
+    let result = role_response(row)
+    let other = e.clone()
+    other.end_receive(r)?
+    let fresh = other.begin_receive(room.session)?
+    assert (try other.record_member_result(action, result)) is .Err(.InvalidReceiver)
+    assert (try other.record_member_result(action, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    other.end_receive(fresh)?
+    let copy = e.clone()
+    assert e.record_member_result(action, NO_ACTIVE_USER)? is .ApiError(_)
+    let .Success(first) = e.record_member_result(action, result)? else { fail LocalError.InvalidItem }
+    let .Success(second) = copy.record_member_result(typed, result)? else { fail LocalError.InvalidItem }
+    assert e.state == copy.state && first.reported == second.reported && first.reported == [17]
+    assert (try e.record_member_result(action, result)) is .Err(.StaleSession)
+    let changed = frame.replace(named_member_row(17, "First Name"), row)
+    assert e.confirm_member_result(first, changed)? == .Applied
+    assert copy.confirm_member_result(second, changed)? == .Applied
+    assert e.state == copy.state && e.saved_member(room, 17)?.role == .Moderator
+    assert (try raw.review_named_member_action(e, room, .Assign(.Moderator), [17], text, frame)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}

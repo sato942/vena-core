@@ -2,11 +2,11 @@
 
 31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Named roster and leave reviews](docs/independent.md#named-rosters-and-leaving) match the registered group, recheck local names and preserve private work.** Next is [named member actions](#next-independent-task). Stage 4 live integration remains on hold.
+**[Named member actions](docs/independent.md#named-member-actions) compare local names against an independently chosen operation and ordered member IDs.** Next is [named group invitations](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 267 implementation files and 471 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 268 implementation files and 472 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,762 | 1,762 |
-| Isolated SDK without relay code and sender or recipient state | 1,724 | 1,724 |
+| Full offline SDK including relay files | 1,766 | 1,766 |
+| Isolated SDK without relay code and sender or recipient state | 1,728 | 1,728 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Named member actions](src/commands/raw_named_members_tests.blood) use a complete supplied roster to compare local names with ordered member IDs. The resulting numeric request keeps the original receiver and group revision.
 - [Named roster and leave cases](src/commands/raw_named_groups_tests.blood) compare the long and short forms with the numeric paths, including stored history, private work, ambiguous names and replay.
 - [Group receiver cases](src/commands/raw_group_receiver_tests.blood) cover leave, links, group profiles, access, relay reports and mutations, and staging ordinary and public creation. Saved submissions remain recoverable.
 - The [raw command map](docs/raw-coverage.md) covers all 405 parser alternatives exactly once. Check the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) before extending a raw path.
@@ -147,13 +148,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Match named member actions to independently reviewed roster identities.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Match named group invitations to the selected contact and role.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [group roles](src/groups/group_roles.blood) and [member detail review](src/groups/member_info.blood).
+Use the [parser map](docs/raw-coverage.md), [numeric group commands](src/commands/raw_groups.blood) and [invitation checks](src/groups/invitations).
 
-1. Match local member names against the full reviewed group. Reject missing, duplicate or withheld identities.
-2. Compare named role, approval, blocking and removal requests with the numeric operations, including order and defaults.
-3. Recheck the selected group, current receiver and roster before accepting a result. Then review named invitations.
+1. Match `/add` and `/a` against a separately chosen group, direct contact and invitation role.
+2. Check names, quoting, the default member role and the numeric invitation command. Reject unresolved and ambiguous names.
+3. Recheck both identities, the roster and the original receiver before applying a reply. Then review user commands.
 
 ## Keep Stage 4 separate
 

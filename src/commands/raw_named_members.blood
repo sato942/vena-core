@@ -1,0 +1,90 @@
+namespace vena_core
+
+// MemberRecord intentionally omits local display names. Require an explicit
+// list matching the current account, group, roster and visible identities.
+priv fn member_command_names(engine: LocalEngine, chat: LocalChat, envelope: str)
+    -> Map<i64, str> fails { LocalError } {
+    let read = engine.prepare_roster(chat)?
+    let i = require_roster(engine, chat)?
+    let .Some(saved) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Success((data, observed, support, names)) = read_members(engine, read, envelope)? else { fail .Unavailable }
+    if read.read.reviewed != .Some(data) || observed.members != saved.members || observed.versions != saved.versions ||
+        observed.identity != saved.identity || observed.channel_generation != saved.channel_generation ||
+        !same_support(engine, chat, support) || !same_public_names(engine, chat, names) { fail .StaleSession }
+
+    let doc = direct_document(envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(group) = result.get("group") else { fail .InvalidItem }
+    let .Some(info) = group.get("groupInfo") else { fail .InvalidItem }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    let .Some(rows) = group.get("members") else { fail .InvalidItem }
+    let seen: Map<str, bool> = Map.new()
+    let indexed: Map<i64, str> = Map.new()
+    let own = contact_string(actor, "localDisplayName")?
+    if own.is_empty() { fail .InvalidItem }
+    seen.insert(own, true)
+    let entries = rows.elems()
+    while entries.next(rows) is .Some(row) {
+        let id = contact_id_field(row, "groupMemberId")?
+        let name = contact_string(row, "localDisplayName")?
+        if name.is_empty() || seen.contains(name) || indexed.contains(id) { fail .InvalidItem }
+        seen.insert(name.clone(), true)
+        indexed.insert(id, name)
+    }
+    indexed
+}
+
+priv fn member_command_verb(operation: GroupOperation, text: str) -> str fails { LocalError } {
+    match operation {
+        .Approve(_) => "/accept member"
+        .Assign(_) => if text.starts_with("/mr ") { "/mr" } else { "/member role" }
+        .Block(blocked) => if blocked { "/block for all" } else { "/unblock for all" }
+        .Remove(_) => if text.starts_with("/rm ") { "/rm" } else { "/remove" }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn check_member_suffix(operation: GroupOperation, rest: str) fails { LocalError } {
+    let suffix = match operation {
+        .Approve(role) => {
+            if role == .Member && rest.is_empty() { return }
+            " ${role.argument()?}"
+        }
+        .Assign(role) => " ${role.argument()?}"
+        .Block(_) => ""
+        .Remove(messages) => {
+            if !messages && rest.is_empty() { return }
+            if messages { " messages=on" } else { " messages=off" }
+        }
+        _ => fail .Unsupported
+    }
+    if rest != suffix { fail .InvalidRequest }
+}
+
+/// Match names against independently selected IDs and the supplied complete
+/// member list. The resulting action issues only its reviewed numeric command.
+pub fn LocalCommands.review_named_member_action(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    operation: GroupOperation, ids: Vec<i64>, text: str, roster_envelope: str) -> GroupAction fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    let verb = member_command_verb(operation, text)?
+    if ids.len() != 1 && !(operation is .Remove(_)) { fail .InvalidRequest }
+    let roster = engine.saved_roster(chat)?
+    let action = roster.prepare(engine, operation, ids)?
+    action.receiver = .Some(commands.owner)
+    action.named = true
+    let _ = action.command(engine, roster)?
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let target = group_name_token(data.local_name, text.starts_with("$verb #'"))?
+    let body = text.strip_prefix("$verb #$target ") catch { _ => fail .InvalidRequest }
+    let names = member_command_names(engine, chat, roster_envelope)?
+    let rest = body.clone()
+    for i in 0..ids.len() {
+        let .Some(name) = names.lookup(ids[i]) else { fail .Unauthorized }
+        let prefix = if i == 0 { "@" } else { ",@" }
+        let token = group_name_token(name, rest.starts_with("$prefix'"))?
+        let after = rest.strip_prefix("$prefix$token") catch { _ => fail .InvalidRequest }
+        rest = after.clone()
+    }
+    check_member_suffix(operation, rest)?
+    action
+}

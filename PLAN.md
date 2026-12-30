@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Prepared welcomes](docs/independent.md#prepared-welcome-messages) now preserve unfamiliar preview content. The next task covers [address replies](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Address auto-replies](docs/independent.md#address-auto-replies) now preserve unfamiliar preview content through settings changes and restart. The next task covers [connection replies](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,312 | 1,312 |
-| Isolated SDK without relay code or sender/recipient state | 1,274 | 1,274 |
+| Offline SDK including relay files | 1,317 | 1,317 |
+| Isolated SDK without relay code or sender/recipient state | 1,279 | 1,279 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Preserve unfamiliar preview content in address auto-replies.** Start with [address settings](src/profiles/address_fields.blood) and [bot synchronization](src/client/bot_profile.blood).
+**Check connection replies against the active profile and pending connection.** Start with [connection results](src/connections/connection_results.blood) and the [pending connection record](docs/sdk-7.1.3/records.md#pendingcontactconnection).
 
-1. Require the reviewed preview object on typed, raw and bot settings changes. Compare the full settings and preserve opaque number tokens during repeated synchronization.
-2. Check acknowledgments, replay and later address reads against the active profile and link. Reject mismatched reviews and stale raw receivers.
-3. Reopen the stored reply after an interrupted write. Confirm that reading a welcome cannot create a file job, register a chat or authorize a message.
+1. Compare invitation, confirmation, address and existing-contact responses with the pinned fields. Bind each supplied result or refusal to the active user and intended route.
+2. Check complete pending connection records, incognito identity, link echoes, statuses and timestamps. Keep reduced observations distinct from complete SDK records.
+3. Exercise malformed and mixed results, repeated reads and stale sessions after restart. A supplied reply alone must leave chat registration unchanged.
 
 ### Later local work
 
@@ -150,7 +150,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The client dispatches supplied events synchronously or in caller-owned tasks.** [Dispatch](docs/independent.md#client-and-bot-behavior) covers the 54 SDK event tags, selected payload fields, [message filters](docs/independent.md#message-pattern-search), middleware, bounded subscriptions and FIFO waiter candidates. [Error events](src/client/event_errors.blood) check the diagnostic family before dispatch. The [receive loop and iterator](docs/independent.md#polling-a-supplied-source) distinguish timeouts, source failures and handler errors.
 
-[User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. [Share preparation](docs/independent.md#preparing-direct-chat-shares), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. Domain ownership remains unverified.
+[User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Share preparation](docs/independent.md#preparing-direct-chat-shares), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. Domain ownership remains unverified.
 
 [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt, remaining nested fields, filter differences, helper returns and callback order still need work.
 

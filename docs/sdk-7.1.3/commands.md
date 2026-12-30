@@ -93,7 +93,7 @@ Returns [userContactLinkUpdated](messages.md#response-usercontactlinkupdated), [
 
 ChatApi · [`api_set_address_settings`](helpers.md#addresses)
 
-**Vena** checks [business, incognito, chat layout and supported reply fields](../../src/profiles/address_fields.blood) against the supplied address. [Structured replies](../independent.md#address-auto-replies) cover eight message types including [public group and channel cards](../independent.md#welcome-chat-cards). [Raw preparation](../../src/commands/raw_profile.blood) binds the receiver, account and optional switch.
+**Vena** checks [business, incognito, chat layout and supported reply fields](../../src/profiles/address_fields.blood) against the supplied address. [Structured replies](../independent.md#address-auto-replies) cover eight message types including [public group and channel cards](../independent.md#welcome-chat-cards). [Raw preparation](../../src/commands/raw_profile.blood) binds the receiver, account and optional switch. Unfamiliar preview content requires an independent review. Repeated settings preserve the original number tokens.
 
 ## APISendMessages
 

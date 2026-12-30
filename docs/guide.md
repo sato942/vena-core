@@ -306,6 +306,8 @@ For [address auto-replies](independent.md#address-auto-replies), put one structu
 
 For [prepared welcome previews](independent.md#prepared-welcome-messages), pass the complete unfamiliar `content` object as `preview_extension` to `engine.prepare_link_chat(request, response, direct_group, preview_extension)`. Omit it for known content. `pending.welcome_preview(engine)` returns the reviewed display fields and fingerprints. The caller must prepare again after reopening.
 
+For [address auto-replies](independent.md#address-auto-replies), use the optional `preview_extension` argument on `prepare_profile`, `review_profile_command` or `prepare_address_settings` for an unfamiliar web preview. Use `BotOptions.preview_extension` with `welcome_content` during bot setup. Compare `pending.reply_preview(engine)` with `engine.address_reply_preview(session)` after a read or restart. `BotAction.UpdateAddressPreview` carries JSON text so a caller can preserve the original numbers.
+
 Use [`pending.reply_card(engine, limits)`](independent.md#welcome-chat-cards) before applying an address settings result. Compare it with `engine.address_reply_card(session, limits)` after a read, update or reopen. For a prepared contact, invitation or business chat, call `pending.welcome_card(engine, limits)` while the reviewed plan is current. A card exposes the shared chat’s names, kind and fingerprints. Its link grants no access.
 
 Inspect [`ObservedPlan.link_domain`](independent.md#contact-domain-claims) for an advertised contact domain. `decode_prepared_chat_details` returns the same link observation alongside the prepared page. `has_proof()` only reports the presence of proof fields. The domain, owner and badge remain unverified.

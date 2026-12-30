@@ -5,7 +5,8 @@ test "address replies reopen with the exact supplied settings and reject raw wor
         let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
         defer std.crypto.Secret.wipe(move key)
         for message in [WELCOME_LINK, WELCOME_REPORT, reply_card(SHARED_ROOM, SHARED_OWNER),
-            public_welcome("channel"), public_welcome("group"), reply_card(shared_address(), SHARED_OWNER), claimed_invite()] {
+            public_welcome("channel"), public_welcome("group"), reply_card(shared_address(), SHARED_OWNER), claimed_invite(),
+            reply_link(REACTION_OPAQUE)] {
             let temp = std.r#test.TempDir.with_prefix("vena-reply-")?
             defer std.r#test.TempDir.close_quiet(move temp)
             let dir = temp.path()
@@ -13,14 +14,17 @@ test "address replies reopen with the exact supplied settings and reject raw wor
             let store = LocalStore.open(dir, 719, key, .Create)?
             let reply = reply_ack(message)
             let options = reply_options(message)
-            let (pending, saved, card) = {
+            if message == reply_link(REACTION_OPAQUE) { options.preview_extension = .Some(EXTENSION_OTHER_ORDER) }
+            let (pending, saved, card, preview) = {
                 errdefer LocalStore.release(move store)
                 let s = store.transaction { mut e => try profile_setup(mut e) }?
                 store.transaction { mut e => try default_address(mut e, s) }?
                 let r = store.transaction { mut e => try e.begin_receive(s) }?
                 let raw = store.engine.local_commands(r)?
                 let .Some(step) = store.engine.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
-                let p = raw.prepare_address_settings(store.engine, s, .None, step.command(store.engine)?)?
+                let p = raw.prepare_address_settings(store.engine, s, .None, step.command(store.engine)?, options.preview_extension)?
+                let reviewed = p.reply_preview(store.engine)?
+                assert reviewed == step.reply_preview(store.engine)?
                 let wanted = p.reply_card(store.engine, FILE_LIMIT)?
                 assert wanted == step.reply_card(store.engine, FILE_LIMIT)?
                 assert store.engine.address_reply_card(s, FILE_LIMIT)? is .None
@@ -34,7 +38,7 @@ test "address replies reopen with the exact supplied settings and reject raw wor
                 assert store.apply_profile(p, duplicate)? == .Replay(.None)
                 assert bytes == std.sys.Fs.read(path)?
                 store.end_receive(r)?
-                (p, profile_data(store.engine, s)?, wanted)
+                (p, profile_data(store.engine, s)?, wanted, reviewed)
             }
             close_clean(move store)?
             let opened = LocalStore.open(dir, 719, key, .Existing)?
@@ -45,6 +49,12 @@ test "address replies reopen with the exact supplied settings and reject raw wor
                 let bytes = std.sys.Fs.read(path)?
                 assert (try opened.apply_profile(pending, reply)) is .Err(.InvalidReceiver)
                 assert (try pending.reply_card(opened.engine, FILE_LIMIT)) is .Err(.InvalidReceiver)
+                assert (try pending.reply_preview(opened.engine)) is .Err(.InvalidReceiver)
+                assert opened.engine.address_reply_preview(s)? == preview
+                if options.preview_extension is .Some(_) {
+                    assert (try opened.engine.prepare_profile(s, reply_action(message))) is .Err(.Unsupported)
+                    assert preview is .Some(view) && view.content == .Some(review_extension(REACTION_OPAQUE)?)
+                }
                 assert opened.engine.address_reply_card(s, FILE_LIMIT)? == card
                 assert saved == profile_data(opened.engine, s)? && opened.engine.next_bot_setup(s, options)? is .None
                 let read = opened.engine.local_commands(r)?.review_profile_command(opened.engine, s, .ShowAddress, "/_show_address 7")?
@@ -55,6 +65,69 @@ test "address replies reopen with the exact supplied settings and reject raw wor
             }
             close_clean(move opened)?
         }
+    }
+}
+
+test "ten interrupted address preview changes recover the old or new number token and reconcile a fresh read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old_message = reply_link(REACTION_OPAQUE)
+        let message = reply_link(EXTENSION_NEXT)
+        let options = extension_options(EXTENSION_NEXT)
+        let ack = reply_ack(message).replace("sample-short", "rotated")
+        let published: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 722, key, .Create)?
+                let (prior, expected, p) = {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try profile_setup(mut e) }?
+                    let read = store.engine.prepare_profile(s, .ShowAddress)?
+                    let old = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(old_message))
+                    assert store.apply_profile(read, old)? == .Applied(.None)
+                    let .Some(change) = store.engine.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+                    let previous = profile_data(store.engine, s)?
+                    let copy = store.engine.clone()
+                    assert copy.apply_profile(change, ack)? == .Applied(.None)
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.apply_profile(change, ack)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && profile_data(store.engine, s)? == previous
+                    match outcome {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.apply_profile(change, ack)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (previous, profile_data(copy, s)?, change)
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 722, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                let s = reopened.transaction { mut e => try startup(mut e) }?
+                assert (try reopened.apply_profile(p, ack)) is .Err(.StaleSession)
+                let saved = profile_data(reopened.engine, s)?
+                let .Some(view) = reopened.engine.address_reply_preview(s)? else { fail LocalError.InvalidItem }
+                if saved == expected {
+                    assert view.content == .Some(review_extension(EXTENSION_NEXT)?)
+                    published += 1
+                } else {
+                    assert saved == prior && view.content == .Some(review_extension(REACTION_OPAQUE)?)
+                }
+                let read = reopened.engine.prepare_profile(s, .ShowAddress)?
+                let outcome = reopened.apply_profile(read, ack.replace("userContactLinkUpdated", "userContactLink"))?
+                if saved == prior { assert outcome == .Applied(.None) } else { assert outcome == .Unchanged(.None) }
+                assert profile_data(reopened.engine, s)? == expected && reopened.engine.state.chats.is_empty()
+                assert reopened.engine.next_bot_setup(s, options)? is .None
+            }
+        }
+        assert published > 0 && published < 10 && uncertain > 0
     }
 }
 

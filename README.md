@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Prepared welcome messages](docs/independent.md#prepared-welcome-messages) can include an unfamiliar web preview when the caller supplies its original content for comparison.
+[Address auto-replies](docs/independent.md#address-auto-replies) preserve unfamiliar preview content across restart. Bot setup recognizes an unchanged reply even when the JSON keys move.
 
-**Next up** · [Preserve unfamiliar preview content in address auto-replies](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check connection replies against the active profile and pending connection](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

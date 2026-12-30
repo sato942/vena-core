@@ -22,6 +22,99 @@ priv fn reply_card(link: str, owner: str = "") -> str {
     "{\"type\":\"chat\",\"text\":\"hi\",\"chatLink\":$link$owner}"
 }
 
+priv fn extension_options(json: str) -> BotOptions {
+    let options = reply_options(reply_link(json))
+    options.preview_extension = .Some(json.clone())
+    options
+}
+
+test "bot and typed address changes preserve the reviewed extension through reordered acknowledgments and replay" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let options = extension_options(REACTION_OPAQUE)
+    let stale = BotAddress.Available { full: "long", short: .Some("short"), settings: DEFAULT_SETTINGS }
+    let .UpdateAddressPreview(fields) = e.bot_action(s, options, stale, SIMPLE_PROFILE)? else { fail LocalError.InvalidItem }
+    assert fields.contains("2.00, 9007199254740993")
+    let .Some(step) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+    let message = reply_link(REACTION_OPAQUE)
+    let p = e.prepare_profile(s, reply_action(message), .Some(EXTENSION_OTHER_ORDER))?
+    assert step.command(e)? == p.command(e)? && p.command(e)?.contains("2.00, 9007199254740993")
+    let view = step.reply_preview(e)?
+    assert view == p.reply_preview(e)? && e.address_reply_preview(s)? is .None
+    assert view is .Some(link) && link.content == .Some(review_extension(REACTION_OPAQUE)?)
+    let ack = reply_ack(message)
+    let before = e.state.clone()
+    for bad in [ack.replace("2.00,", "2.0,"), ack.replace("993,", "992,"), ack.replace("opaque", "other"),
+        ack.replace("day", "night"), ack.replace("audio", "image"), ack.replace("agentUserId\":17", "agentUserId\":18"),
+        ack.replace("userContactLinkId\":12", "userContactLinkId\":21"), ack.replace("simplex:/sample", "simplex:/other"),
+        ack.replace("\"result\":", "\"extra\":1,\"result\":")] {
+        assert bad != ack && (try e.apply_profile(step, bad)) is .Err(_)
+    }
+    assert before == e.state
+    assert e.apply_profile(step, reply_ack(reply_link(EXTENSION_OTHER_ORDER)))? == .Applied(.None)
+    let after = e.state.clone()
+    assert e.apply_profile(p, ack)? == .Replay(.None)
+    assert (try step.reply_preview(e)) is .Err(.StaleSession)
+    assert e.address_reply_preview(s)? == view && e.next_bot_setup(s, options)? is .None
+    assert after == e.state && e.state.chats.is_empty()
+    let changed = extension_options(EXTENSION_NEXT)
+    let .Some(new_step) = e.next_bot_setup(s, changed)? else { fail LocalError.InvalidItem }
+    assert (try e.apply_profile(new_step, ack)) is .Err(.InvalidItem)
+    assert e.apply_profile(new_step, reply_ack(reply_link(EXTENSION_NEXT)))? == .Applied(.None)
+    assert e.address_reply_preview(s)? != view && e.next_bot_setup(s, changed)? is .None
+    assert (try e.apply_profile(step, ack)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "observing an unfamiliar address preview preserves its numbers without approving a settings change" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let json = r#"{"type":"widget","info":{"x":"é","y":[1.20e+3,-0,true,null]}}"#
+    let message = reply_link(json)
+    let frame = address_frame("userContactLink", SIMPLE_PROFILE, reply_settings(message))
+    let read = e.prepare_profile(s, .ShowAddress)?
+    assert e.apply_profile(read, frame)? == .Applied(.None)
+    let .Available(address) = profile_data(e, s)?.address else { fail LocalError.InvalidItem }
+    assert address.settings.contains(r#""x": "\u00e9", "y": [1.20e+3, -0, true, null]"#)
+    let previous = e.address_reply_preview(s)?
+    let before = e.state.clone()
+    assert (try e.prepare_profile(s, reply_action(message))) is .Err(.Unsupported)
+    assert (try e.next_bot_setup(s, reply_options(message))) is .Err(.Unsupported)
+    assert e.next_bot_setup(s, extension_options(json))? is .None
+    let p = e.prepare_profile(s, reply_action(message), .Some(json.clone()))?
+    for changed in [json.replace("1.20e+3", "1200"), json.replace("-0,true", "0,true"), json.replace("true,null", "null,true")] {
+        assert (try e.prepare_profile(s, reply_action(message), .Some(changed.clone()))) is .Err(.InvalidRequest)
+        assert (try e.apply_profile(p, reply_ack(reply_link(changed)))) is .Err(.InvalidItem)
+        assert e.next_bot_setup(s, extension_options(changed))? is .Some(_)
+    }
+    assert e.state == before
+    let again = e.prepare_profile(s, .ShowAddress)?
+    assert e.apply_profile(again, frame.replace("-0,true", "0,true"))? == .Applied(.None)
+    assert e.address_reply_preview(s)? != previous
+    assert (try e.apply_profile(p, reply_ack(message))) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "address preview approval cannot authorize other actions, SDK wrappers or malformed replies" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    default_address(mut e, s)?
+    let before = e.state.clone()
+    assert (try e.prepare_profile(s, .ShowAddress, .Some(REACTION_OPAQUE))) is .Err(.InvalidRequest)
+    for msg in [WELCOME_TEXT, WELCOME_LINK, WELCOME_CHAT, reply_link(r#"{"type":"unknown","tag":"audio","json":{"type":"audio"}}"#),
+        reply_link(r#"{"type":"audio","type":"audio"}"#), reply_link(r#"{"type":"bad tag"}"#)] {
+        let options = reply_options(msg)
+        options.preview_extension = .Some(REACTION_OPAQUE)
+        assert (try e.next_bot_setup(s, options)) is .Err(_)
+        assert (try e.prepare_profile(s, reply_action(msg), .Some(REACTION_OPAQUE))) is .Err(_)
+    }
+    let options = extension_options(REACTION_OPAQUE)
+    options.welcome = .Some("conflict")
+    assert (try e.next_bot_setup(s, options)) is .Err(.InvalidRequest)
+    assert before == e.state
+}
+
 test "bot and address settings agree on all eight reply kinds and stop once the address matches" {
     let e = LocalEngine.new()
     let s = profile_setup(mut e)?

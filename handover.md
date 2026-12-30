@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Prepared welcomes preserve caller-reviewed preview extensions.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [address replies](#next-independent-task). Stage 4 live integration remains on hold.
+**Address auto-replies preserve caller-reviewed preview extensions.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [connection replies](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Welcome preview checks follow direct send result checks in `8cb3aac`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Address preview checks follow welcome previews in `61fc2d4`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,312 | 1,312 |
-| Isolated SDK without relay code and sender or recipient state | 1,274 | 1,274 |
+| Full offline SDK including relay files | 1,317 | 1,317 |
+| Isolated SDK without relay code and sender or recipient state | 1,279 | 1,279 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Address previews](src/profiles/address_reply_tests.blood) preserve number spelling in typed, bot and raw settings. A reordered echo can replay without another update. [Ten interrupted replacements](src/profiles/address_reply_store_tests.blood) recovered the exact earlier or later object. A separate current address read reconciled both states.
 - [Welcome previews](src/connections/link_welcome_tests.blood) check contact, invitation and business plans against the original JSON. Replacing a receiver preserves the session review. Reopening requires a fresh plan and review. The check leaves the saved bytes unchanged.
 - [Send results](src/client/send_result_tests.blood) distinguish caller-supplied acknowledgments, refusals, API errors and repeated events. Plain direct text checks the saved contact revision and expected timer before full or partial acceptance. [Restart](src/messages/links/share_batch_store_tests.blood) preserves the difference between observing a batch and replaying it.
 - [Direct preview extensions](docs/independent.md#direct-preview-extensions) use caller-supplied content. [Tests](src/messages/links/preview_extension_tests.blood) cover number tokens, earlier drafts, delayed reactions and partial responses. [Reopen](src/messages/links/preview_extension_store_tests.blood) retains the fingerprint. Migration from schema 36 leaves received and forwarded previews without a local composition record.
@@ -72,13 +73,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Preserve unfamiliar preview content in address auto-replies.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check connection replies against the active profile and pending connection.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [auto-reply validation](src/profiles/address_fields.blood), [profile results](src/profiles/profile_results.blood), [bot setup](src/client/bot_profile.blood) and [raw commands](src/commands/raw_profile.blood).
+Start with [connection result decoding](src/connections/connection_results.blood), [the intent formatter](src/connections/connections.blood) and [the pending connection declaration](docs/sdk-7.1.3/records.md#pendingcontactconnection).
 
-1. Require the reviewed preview object on typed, raw and bot settings changes. Compare the full settings and preserve opaque number tokens during repeated synchronization.
-2. Check acknowledgments, replay and later address reads against the active profile and link. Reject mismatched reviews and stale raw receivers.
-3. Reopen the stored reply after an interrupted write. Confirm that reading a welcome cannot create a file job, register a chat or authorize a message.
+1. Compare invitation, confirmation, address and existing-contact responses with the pinned fields. Bind each supplied result or refusal to the active user and intended route.
+2. Check complete pending connection records, incognito identity, link echoes, statuses and timestamps. Keep reduced observations distinct from complete SDK records.
+3. Exercise malformed and mixed results, repeated reads and stale sessions after restart. A supplied reply alone must leave chat registration unchanged.
 
 ## Keep Stage 4 separate
 

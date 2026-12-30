@@ -565,6 +565,14 @@ A repeated earlier caption needs [`prepare_group_edit_check`](../src/messages/ed
 
 [Six tests](../src/channels/public_received_caption_tests.blood) cover all four media types, changed senders and references, restricted links, transfer completion, delayed versions, restart, altered snapshots and ten interrupted saves.
 
+### Received public text and preview edits
+
+Capture an original with [`record_public_posts`](../src/channels/public_capture.blood). A received, unforwarded message with a shared ID and either a preview or nonempty text can establish the binding for later [`record_group_edit`](../src/messages/edits/received_group_edit.blood) calls. Match the visible member or channel, public identity, relay and signature report. Vena checks named senders against the current roster and link permissions. An older import without a binding stays read-only, including on replay.
+
+The original `hasLink` value survives changes between plain text and a preview. Compare the full `link_preview`, including the exact number tokens in unfamiliar content. For a repeated earlier body, pair the event with a separate current item and versions using [`prepare_group_edit_check` and `record_group_edit_check`](../src/messages/edits/group_edit_check.blood). A version marked `display_only` records a supplied display. It cannot establish what the original preview contained.
+
+[Tests](../src/channels/public_received_edit_tests.blood) cover both conversions, references, changed reports, restricted links in intervening history, stale reads, projected versions, restart and ten interrupted writes. The [schema 17 fixture](../src/messages/forwarding/remote_origin_store_tests.blood) also checks that migration rejects a later edit field and preserves the historical row without granting edit access.
+
 ### Recording public link previews
 
 After refreshing the public profile and roster, use [`record_public_posts(receiver, chat, ids, observation, limits)`](../src/channels/public_capture.blood) with the original `apiChat` or `newChatItems` observation. The [preview binding](../src/channels/public_preview.blood) includes the public identity and member references. A channel post can represent the group itself. For a named sender, match the member against the roster. A forwarding member and a [signature report](../src/channels/public_post.blood) remain separate observations.

@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,656 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,618 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,663 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,625 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -403,6 +403,8 @@ To [edit your own ordinary group message](independent.md#ordinary-group-edits), 
 For a [sent public caption](independent.md#editing-sent-public-captions), use `prepare_group_caption` with the media from the reviewed send. The post fixes the sender and signing choice. A changed transfer requires a fresh review. Use `prepare_group_edit` or `prepare_group_link_edit` for [sent public text and previews](independent.md#editing-sent-public-text-and-previews). Check the current preview separately from the original link flag.
 
 For a [received public caption](independent.md#received-public-caption-edits), decode the event on the active receiver and call `record_group_edit` with the original chat and item ID. Use `prepare_group_edit_check` and `record_group_edit_check` when a caption repeats an earlier version. File approval remains separate.
+
+For [received public text and previews](independent.md#received-public-text-and-preview-edits), apply the same event and paired-read checks to a captured original. Use `text_versions` to inspect earlier previews. A `display_only` entry cannot establish a complete earlier body.
 
 For [incoming group edits](independent.md#received-group-edits), record the original batch first. Decode each `chatItemUpdated` under the current receiver and call `record_group_edit(chat, id, event)` in order. A [rich link](independent.md#received-group-link-edits) can change without changing its text. The original link filter and read state survive conversion between a link and plain text. A caption change leaves file approval and progress alone. Use `text_versions` for the saved history. A version marked `display_only` gives no evidence of a preview.
 

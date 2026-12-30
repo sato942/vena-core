@@ -1,0 +1,244 @@
+namespace vena_core
+
+priv fn received_public_link(info: str, named: bool, kind: str = SAMPLE_VIDEO) -> str {
+    if named { return room_preview(info, 10, "look", kind).replace(roster_row(17), chat_peer(true)) }
+    channel_preview(info, 10, kind)
+}
+
+priv fn received_public_text(info: str, named: bool) -> str {
+    if named { return origin_text(info, false).replace(roster_row(17), chat_peer(true)) }
+    public_source(info)
+}
+
+test "received public edits retain the first link flag and author through plain revisions and both conversions" {
+    for named in [true, false] {
+        let e = LocalEngine.new()
+        let info = if named { channel_info("admin")?.replace("channel\"", "group\"") } else { channel_info("observer")? }
+        let original = received_public_text(info, named)
+        let (group, r) = public_received_setup(mut e, info, 7, original)?
+        let old = e.item(group, 7)?
+        assert !old.editable && old.group_edit_origin is .Some(_)
+        assert (try e.prepare_group_edit(group, 7, "replace", [], GROUP_EDIT_TIME)) is .Err(_)
+        let change = edited_note(original.replace("theirs", "fresh"))
+        let plain = e.decode_event(r, group_change(change))?
+        assert e.record_group_edit(group, 7, plain)? is .Updated(_)
+        let link = received_public_link(info, named)
+        let _ = e.record_public_posts(r, group, [10], support_batch(link), FILE_LIMIT)?
+        let converted = edited_note(link.replace("itemId\":10", "itemId\":7").replace("fake-10", "file-7")
+            .replace("hasLink\":true", "hasLink\":false"))
+        let to_link = e.decode_event(r, group_change(converted))?
+        let .Updated(rich) = e.record_group_edit(group, 7, to_link)? else { fail LocalError.InvalidItem }
+        assert rich.public_post == old.public_post && rich.group_edit_origin == old.group_edit_origin
+        assert rich.link_preview is .Some(_) && !rich.has_link && rich.content == .Some(.Link)
+        assert rich.unread && !rich.viewed && !rich.editable
+        assert e.record_group_edit(group, 7, to_link)? == .Replay(rich.clone())
+        let removed = edited_note(link.replace(quoted_link_body(), r#"{"type":"text","text":"look"}"#))
+        let to_text = e.decode_event(r, group_change(removed))?
+        let .Updated(text) = e.record_group_edit(group, 10, to_text)? else { fail LocalError.InvalidItem }
+        assert text.link_preview is .None && text.has_link && text.content == .Some(.Text)
+        let filter = read_page(group, .Last(20))
+        filter.content = .Some(.Link)
+        assert ids(e.history(filter)?) == [10]
+        assert e.text_versions(group, 10)?[1].link_preview is .Some(_)
+        let again = e.decode_event(r, group_change(change.replace("fresh", "last")))?
+        assert e.record_group_edit(group, 7, again)? is .Updated(_)
+        let history = e.text_versions(group, 7)?
+        assert history.len() == 4 && history[1].link_preview == rich.link_preview
+        assert history[2].text == "fresh" && history[3].text == old.text && !history[2].display_only
+        assert e.file_jobs(group)?.is_empty()
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "received channel updates retain exact opaque tokens and invalidate a stale read and different signing report" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let (group, r) = public_received_setup(mut e, info, 10, channel_preview(info, 10))?
+    let original = e.item(group, 10)?
+    let frame = group_change(edited_note(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)))
+    let before = e.state.clone()
+    for bad in [frame.replace("verified", "signedNoKey"), frame.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+        frame.replace("hasLink\":true", "hasLink\":false"), frame.replace("fake-10", "other"),
+        frame.replace("showGroupAsSender\":true", "showGroupAsSender\":false")] {
+        let changed = e.decode_event(r, bad)?
+        assert bad != frame && (try e.record_group_edit(group, 10, changed)) is .Err(_)
+        assert before == e.state
+    }
+    let event = e.decode_event(r, frame)?
+    let rounded = frame.replace(GROUP_UNKNOWN_PREVIEW, GROUP_UNKNOWN_PREVIEW.replace("9007199254740993", "9007199254740992"))
+    let stale = e.decode_event(r, rounded)?
+    let .Updated(row) = e.record_group_edit(group, 10, event)? else { fail LocalError.InvalidItem }
+    assert row.text == original.text && row.link_preview != original.link_preview
+    assert (try e.record_group_edit(group, 10, stale)) is .Err(.StaleSession)
+    let equivalent = frame.replace(GROUP_UNKNOWN_PREVIEW,
+        r#"{"parts":[9007199254740993,1.2500,"private-extension",false],"type":"future"}"#)
+    let repeat = e.decode_event(r, equivalent)?
+    assert e.record_group_edit(group, 10, repeat)? is .Replay(_)
+    let other = e.decode_event(r, rounded.replace("9007199254740993", "9007199254740992"))?
+    assert (try e.record_group_edit(group, 10, other)) is .Err(.StaleSession)
+    let fresh = e.decode_event(r, rounded)?
+    assert e.record_group_edit(group, 10, fresh)? is .Updated(_)
+    let changed = rounded.replace("1.2500", "1.25")
+    let early = e.decode_event(r, changed)?
+    assert e.mark_read(group, [10])? == 1
+    assert (try e.record_group_edit(group, 10, early)) is .Err(.StaleSession)
+    let late = e.decode_event(r, changed.replace("rcvNew", "rcvRead"))?
+    let .Updated(last) = e.record_group_edit(group, 10, late)? else { fail LocalError.InvalidItem }
+    assert last.viewed && !last.unread && last.edit_revision == 3 && last.public_post == original.public_post
+    assert e.text_versions(group, 10)?.len() == 4
+    let saved = std.json.encode(e.state)
+    assert !saved.contains("private-extension") && !saved.contains(SAMPLE_URI)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received public preview reads keep repeated displays distinct from known previews" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let initial = channel_preview(info, 10)
+    let (group, r) = public_received_setup(mut e, info, 10, initial)?
+    let entry = edited_note(initial)
+    let event = e.decode_event(r, group_change(entry))?
+    assert (try e.record_group_edit(group, 10, event)) is .Err(.PendingWork)
+    let read = e.local_commands(r)?.prepare_group_edit_check(e, group, event, "/_get item info #42 10")?
+    let detail = preview_sequence(entry, displayed_version(14))
+    let before = e.state.clone()
+    for bad in [preview_sequence(entry, link_version(14, "Title")), detail.replace("verified", "signedNoKey"),
+        detail.replace("Title", "Wrong"), detail.replace("VersionId\":12", "VersionId\":15")] {
+        assert bad != detail && (try e.record_group_edit_check(read, bad)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.record_group_edit_check(read, detail)? is .Success(.Updated(_))
+    let versions = e.text_versions(group, 10)?
+    assert versions.len() == 3 && versions[1].display_only && versions[1].link_preview is .None
+    assert versions[0].link_preview == versions[2].link_preview && !versions[2].display_only
+    let fresh = e.decode_event(r, group_change(entry))?
+    let confirm = e.prepare_group_edit_check(group, 10, fresh)?
+    assert e.record_group_edit_check(confirm, detail)? is .Success(.Confirmed(_))
+    assert (try e.record_group_edit_check(confirm, preview_sequence(entry, link_version(14, "Invented")))) is .Err(.InvalidItem)
+    assert e.text_versions(group, 10)? == versions
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "named public edits enforce member link restrictions across the event and intervening history" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("admin")?.replace("channel\"", "group\"")
+    let initial = received_public_link(info, true)
+    let (chat, r) = public_received_setup(mut e, info, 10, initial)?
+    let site = "https://example.invalid/page"
+    let entry = edited_note(initial.replace("\"look\"", "\"$site\""))
+    let before = e.state.clone()
+    for bad in [supplied_target(entry, "simplex:/contact#demo"), entry.replace(site, "https://example.invalid/cont act#demo"),
+        entry.replace(chat_peer(true), channel_peer(20, "author")), entry.replace(site, "s i m p l e x :/")] {
+        let event = e.decode_event(r, group_change(bad))?
+        assert bad != entry && (try e.record_group_edit(chat, 10, event)) is .Err(_)
+        assert e.state == before
+    }
+    let event = e.decode_event(r, group_change(entry))?
+    let pending = e.prepare_group_edit_check(chat, 10, event)?
+    let head = displayed_version(18, site)
+    let old = displayed_version(12)
+    let gap = displayed_version(14, "simplex:/")
+    let detail = profile_observation(info_response(entry, "$head,$gap,$old"))
+    assert (try e.record_group_edit_check(pending, detail)) is .Err(.Unauthorized)
+    assert before == e.state
+    assert e.record_group_edit_check(pending, profile_observation(info_response(entry, "$head,$old")))? is .Success(.Updated(_))
+    let original = e.decode_event(r, group_change(edited_note(initial)))?
+    assert (try e.record_group_edit(chat, 10, original)) is .Err(.PendingWork)
+    let late = e.prepare_group_edit_check(chat, 10, original)?
+    assert e.record_group_edit_check(late, profile_observation(info_response(entry, "$head,$old")))? is .Success(.Superseded(_))
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public replay leaves an older imported preview read only and a fresh edit requires matching references" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let initial = channel_preview(info, 10)
+    let (chat, r) = public_received_setup(mut e, info, 10, initial)?
+    let updated = edited_note(mentioned_channel_preview(info))
+    let i = locate_chat(e, chat)?
+    let j = find_row(e.state.chats[i], 10)?
+    let legacy = e.clone()
+    legacy.state.chats[i].rows[j].group_edit_origin = .None
+    validate_state(legacy.state)?
+    let before = legacy.state.clone()
+    assert legacy.record_public_posts(r, chat, [10], support_batch(initial), FILE_LIMIT)?.replayed == [10]
+    let blocked = legacy.decode_event(r, group_change(updated))?
+    assert (try legacy.record_group_edit(chat, 10, blocked)) is .Err(.Unavailable)
+    assert legacy.state == before
+    let wrong = e.decode_event(r, group_change(updated.replace("demo-token-17", "demo-token-20")))?
+    assert (try e.record_group_edit(chat, 10, wrong)) is .Err(_)
+    let event = e.decode_event(r, group_change(updated))?
+    let .Updated(row) = e.record_group_edit(chat, 10, event)? else { fail LocalError.InvalidItem }
+    assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    assert e.text_versions(chat, 10)?[1].text == "look"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "channel edit history survives restart with exact preview bodies, projected gaps and the same public identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-history-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("observer")?
+        let initial = channel_preview(info, 10)
+        let entry = edited_note(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)).replace("Title", "Next")
+        let detail = preview_sequence(entry, displayed_version(14))
+        let first = LocalStore.open(dir, 924, key, .Create)?
+        let (old, versions) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try public_received_setup(mut e, info, 10, initial) }?
+            let event = first.engine.decode_event(r, group_change(entry))?
+            let pending = first.engine.prepare_group_edit_check(group, 10, event)?
+            assert first.record_group_edit_check(pending, detail)? is .Success(.Updated(_))
+            first.end_receive(r)?
+            (pending, first.engine.text_versions(group, 10)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 924, key, .Existing)?
+        let (saved, proof, log) = {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let _ = next.transaction { mut e => try refresh_support(mut e, s, info, channel_rows()) }?
+            let r = next.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try next.record_group_edit_check(old, detail)) is .Err(.InvalidReceiver)
+            let fresh = next.engine.decode_event(r, group_change(entry))?
+            assert next.record_group_edit(group, 10, fresh)? is .Replay(_)
+            assert before == std.sys.Fs.read(path)?
+            assert next.engine.text_versions(group, 10)? == versions && versions[1].display_only
+            let .Some(proof) = next.engine.item(group, 10)?.group_preview_origin else { fail LocalError.InvalidStore }
+            next.end_receive(r)?
+            let i = locate_chat(next.engine, group)?
+            (std.json.encode(next.engine.state), proof, next.engine.state.chats[i].edits[0].clone())
+        }
+        close_clean(move next)?
+        let altered = log.clone()
+        altered.prior[1].display_only = false
+        for bad in [saved.replace("Title", "Other"), saved.replace("Next", "Wrong"), saved.replace(proof, file_digest("incorrect")),
+            saved.replace("fake-10", "wrong"), saved.replace(std.json.encode(log), std.json.encode(altered))] {
+            assert bad != saved
+            publish_snapshot(path, 924, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 924, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "public preview edit interruptions preserve a complete original or replacement and its references" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let info = channel_info("observer")?
+        let initial = channel_preview(info, 10)
+        let updated = edited_note(mentioned_channel_preview(info))
+        interrupted_public_update(info, 10, initial, updated, 925)?
+    }
+}

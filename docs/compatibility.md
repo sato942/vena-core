@@ -8,15 +8,15 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [recovering live group text](independent.md#recovering-live-group-text). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-30 · Blood 0.0.27 · Windows x64 and Debian x64 under WSL.** The latest run includes [sending live group previews](independent.md#sending-live-group-previews). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,582 passed on each platform | 1,582 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,544 passed on each platform | 1,544 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,589 passed on each platform | 1,589 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,551 passed on each platform | 1,551 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Live group recovery](../src/messages/groups/missing_live_group_tests.blood) adds six tests to the 1,576-test baseline at `ab49c76`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
+[Sent live group previews](../src/messages/links/live_group_link_tests.blood) add seven tests to the 1,582-test baseline at `5d59142`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. At the schema 34 baseline, Debian also passed the full 1,176-test suite with AddressSanitizer and all five [SDK guide examples](guide.md#examples) ran as native tests on each platform in a disposable copy.
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 
@@ -394,6 +394,7 @@ Twenty-three cases cover [direct attachment forwarding](independent.md#direct-at
 | [Sending live group text](independent.md#sending-live-group-text) | Verified a single sent message, raw receiver checks, replacement mentions, unchanged finalization, later edits, suspended TTL, restart and twenty simulated interruptions. |
 | [Receiving live group text](independent.md#receiving-live-group-text) | Checked author and receiver identity, same-name mentions, read timers, delayed versions, restart and ten simulated interruptions while finalizing. |
 | [Recovering live group text](independent.md#recovering-live-group-text) | Verified an independent active edited item, first version stamp, changed mention identities, later updates and finalization, retired senders, restart and ten simulated interruptions. |
+| [Sending live group previews](independent.md#sending-live-group-previews) | Checked raw and typed sends, conversion to and from text, preview-only changes, updated member references, timer finalization, reopen and ten simulated interruptions. |
 | [Partial attachment storage](../src/files/attachment_partial_store_tests.blood) | Refusals, ambiguity and replay left the file unchanged. Reopened a timed job, completed it and retired both IDs. Ten simulated interruptions preserved row and job together or neither. |
 | [Timed incoming offers](../src/files/file_timing_tests.blood) | Checked delayed offers, first-read activation, refusal at the deadline, transient ownership, cancellation and completion across reopen. Ten interrupted read and cancellation transactions recovered both changes or neither. Expiry preserved 33 caller-supplied synthetic bytes. |
 

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Live group text recovery](docs/independent.md#recovering-live-group-text) keeps the first observed version when the original is missing.** Next is [live group previews](#next-independent-task). Stage 4 live integration remains on hold.
+**[Sent live group previews](docs/independent.md#sending-live-group-previews) retain the full preview history through edits and finalization.** Next is [received live group previews](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 257 implementation files and 440 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 257 implementation files and 441 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,582 | 1,582 |
-| Isolated SDK without relay code and sender or recipient state | 1,544 | 1,544 |
+| Full offline SDK including relay files | 1,589 | 1,589 |
+| Isolated SDK without relay code and sender or recipient state | 1,551 | 1,551 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Sent live group previews](src/messages/links/live_group_link_tests.blood) cover conversions, changed references, display-only histories, original lifetime, restart and ten interrupted finalizations.
 - [Recovery without a live original](src/messages/groups/missing_live_group_tests.blood) checks the first real stamp, persistent edited flag, same-name members, timed retirement and ten interrupted publications.
 - [Receiving live group text](src/messages/groups/received_live_group_tests.blood) covers incoming batches, competing updates, a delayed middle version, unaltered read deadlines and ten interrupted writes.
 - [Live group sends](src/messages/groups/live_group_tests.blood) cover single-item commands, changes to mentions, finalization, active timers, restart and twenty interrupted writes.
@@ -115,13 +116,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Support live link previews in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Receive live link previews in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [live group text](src/messages/groups/live_group.blood), [outgoing previews](src/messages/links/outgoing_link.blood), [group link edits](src/messages/links/group_link_edit.blood) and [received previews](src/messages/links/received_group_link.blood).
+Start with [group intake](src/messages/groups/incoming_group_messages.blood), [received edits](src/messages/edits/received_group_edit.blood), [preview identities](src/messages/links/received_group_link.blood) and [version reads](src/messages/direct/live_text.blood).
 
-1. Bind a single supplied preview to the group, author, permissions, mentions and original lifetime. Check typed and raw sends.
-2. Check preview-only changes and conversions to and from text. Keep the link flag, live phase and known versions across finalization.
-3. Exercise received changes, delayed reads, missing originals and protected recovery separately. Keep remote retrieval outside the SDK.
+1. Bind a received live preview to the full sender, item identity, roster, receiver and original lifetime. Keep unknown preview kinds exact.
+2. Check preview changes, conversions, changed references, unchanged finalization and first-read expiry. Retain known previews when a read supplies only display text.
+3. Exercise delayed updates, missing originals, restart and interrupted publication.
 
 ## Keep Stage 4 separate
 

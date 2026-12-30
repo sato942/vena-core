@@ -1,0 +1,279 @@
+namespace vena_core
+
+priv fn send_recipient(connection: i64, member: Option<i64>, status: str) -> str {
+    let owner = match member {
+        .Some(id) => ",\"groupMemberId\":$id"
+        .None => ""
+    }
+    let file = r#""fileId":91,"fileName":"demo.bin","filePath":"folder/demo.bin","fileSize":33,"chunkSize":8"#
+    let destination = "\"recipientDisplayName\":\"peer\",\"connId\":$connection,\"agentConnId\":\"agent-$connection\""
+    "{$file,$destination$owner,\"fileStatus\":\"$status\",\"fileDescrId\":$connection}"
+}
+
+priv fn recipient_cancel(rows: str) -> str {
+    transfer_frame("sndFileCancelled", "$SEND_META,\"sndFileTransfers\":[$rows]")
+}
+
+priv fn group_cancel_setup(mut e: LocalEngine, info: str, rows: str) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = peer_setup(mut e, info, rows)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let p = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    let _ = e.apply_attachments(a, p, ordinary_reply(info, file_batch()))?
+    let _ = e.cancel_file(r, chat, 8)?
+    (chat, r)
+}
+
+priv fn recipient_peer(id: i64, conn: i64, role: str = "member") -> str {
+    let fields = "\"activeConn\":{\"connId\":$conn,\"connType\":\"member\",\"connStatus\":{\"type\":\"ready\"},\"entityId\":$id,\"peerChatVRange\":{\"minVersion\":1,\"maxVersion\":15}}"
+    roster_row(id).replace("\"member\"", "\"$role\"").replace("\"groupId\":42", "\"groupId\":42,$fields")
+}
+
+test "outgoing group cancellation binds every member connection and descriptor before resolving the request" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let (chat, r) = group_cancel_setup(mut e, info, "${chat_peer(false)},${recipient_peer(21, 22)}")?
+    let first = send_recipient(18, .Some(17), "complete")
+    let second = send_recipient(22, .Some(21), "connected")
+    let saved = e.state.clone()
+    for extra in [send_recipient(456, .Some(987), "connected"), send_recipient(22, .None, "new"),
+        send_recipient(22, .Some(17), "accepted"), send_recipient(18, .Some(21), "cancelled"),
+        second.replace("agent-22", "agent-18"), second.replace("agent-22", ""),
+        second.replace("fileDescrId\":22", "fileDescrId\":18"), second.replace("chunkSize\":8", "chunkSize\":7"),
+        second.replace("connected", "downloaded"), second.replace("folder/", "other/"),
+        second.replace("\"fileName\"", "\"fileInline\":\"sent\",\"fileName\"")] {
+        let bad = profile_observation(recipient_cancel("$first,$extra"))
+        assert (try e.observe_file(r, chat, 8, .CancelResult, bad)) is .Err(_)
+        assert (try e.observe_send_cancellation(r, chat, 8, bad)) is .Err(_)
+        assert e.state == saved
+    }
+    let reply = profile_observation(recipient_cancel("$second,$first"))
+    let .Some(rows) = e.observe_send_cancellation(r, chat, 8, reply)? else { fail LocalError.InvalidItem }
+    assert rows == [FileRecipient { member_id: .Some(21), status: .Connected },
+        FileRecipient { member_id: .Some(17), status: .Complete }]
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled
+    assert e.observe_send_cancellation(r, chat, 8, reply)? is .None
+    assert !e.observe_file(r, chat, 8, .CancelResult, reply)?
+    assert !std.json.encode(e.state).contains("agent-22")
+    validate_state(e.state)?
+}
+
+test "an outgoing report cannot use an earlier group connection or a replaced receiver" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let (chat, r) = group_cancel_setup(mut e, info, recipient_peer(17, 18))?
+    let reply = profile_observation(recipient_cancel(send_recipient(18, .Some(17), "accepted")))
+    let _ = refresh_support(mut e, chat.session, info, recipient_peer(17, 44))?
+    assert (try e.observe_file(r, chat, 8, .CancelResult, reply)) is .Err(.Unauthorized)
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try e.observe_send_cancellation(r, chat, 8, reply)) is .Err(.InvalidReceiver)
+    assert (try e.observe_send_cancellation(next, chat, 8, reply)) is .Err(.Unauthorized)
+    assert e.file_transfer(chat, 8)?.cancel_pending
+    assert e.observe_send_cancellation(next, chat, 8, profile_observation(send_cancelled()))? == .Some([])
+}
+
+test "direct cancellation distinguishes reduced file evidence from one matching observed contact connection" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = sample_send(mut e, chat)?
+    let _ = e.cancel_file(r, chat, 8)?
+    let row = send_recipient(11, .None, "cancelled")
+    let reply = recipient_cancel(row)
+    assert (try e.observe_send_cancellation(r, chat, 8, reply)) is .Err(.Unavailable)
+    record_initial(mut e, chat, direct_info_frame(metadata_direct(30, "")))?
+    let saved = e.state.clone()
+    for bad in [recipient_cancel("$row,$row"), recipient_cancel(send_recipient(17, .None, "new")),
+        recipient_cancel(send_recipient(11, .Some(17), "complete")), reply.replace("demo.bin", "wrong.bin"),
+        reply.replace("agent-11", ""), reply.replace("fileDescrId\":11", "fileDescrId\":-1")] {
+        assert (try e.observe_file(r, chat, 8, .CancelResult, bad)) is .Err(_)
+        assert (try e.observe_send_cancellation(r, chat, 8, bad)) is .Err(_)
+        assert e.state == saved
+    }
+    let .Some(rows) = e.observe_send_cancellation(r, chat, 8, reply)? else { fail LocalError.InvalidItem }
+    assert rows == [FileRecipient { member_id: .None, status: .Cancelled }]
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled
+    validate_state(e.state)?
+}
+
+test "support cancellation allows the reviewed moderators only when the original member scope includes them" {
+    for approval in [true, false] {
+        let e = LocalEngine.new()
+        let info = support_actor("admin", GROUP_SIMPLE)?
+        let state = if approval { "pending_approval" } else { "pending_review" }
+        let peer = recipient_peer(17, 18).replace("connected", state)
+        let mod_row = recipient_peer(21, 22, "moderator")
+        let older = recipient_peer(23, 24, "admin").replace("maxVersion\":15", "maxVersion\":14")
+        let s = support_setup(mut e, info, "$peer,$mod_row,$older")?
+        let r = e.begin_receive(s)?
+        let chat = private_thread(s)
+        let a = file_access(chat)
+        let p = e.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+        let entry = media_entry(8, 91, "sndStored").replace(DIRECT, support_info(info, .Some(peer))).replace("directSnd", "groupSnd")
+        let _ = e.apply_attachments(a, p, support_batch(entry))?
+        let _ = e.cancel_file(r, chat, 8)?
+        let first = send_recipient(18, .Some(17), "new")
+        let second = send_recipient(22, .Some(21), "accepted")
+        let invalid = send_recipient(24, .Some(23), "complete")
+        let bad = profile_observation(recipient_cancel("$first,$invalid"))
+        assert (try e.observe_send_cancellation(r, chat, 8, bad)) is .Err(.Unauthorized)
+        let both = profile_observation(recipient_cancel("$first,$second"))
+        if approval {
+            assert (try e.observe_file(r, chat, 8, .CancelResult, both)) is .Err(.Unauthorized)
+            assert e.file_transfer(chat, 8)?.cancel_pending
+        }
+        let valid = if approval { profile_observation(recipient_cancel(first)) } else { both.clone() }
+        let .Some(rows) = e.observe_send_cancellation(r, chat, 8, valid)? else { fail LocalError.InvalidItem }
+        assert rows[0] == FileRecipient { member_id: .Some(17), status: .New }
+        if approval { assert rows.len() == 1 }
+        else { assert rows.len() == 2 && rows[1] == FileRecipient { member_id: .Some(21), status: .Accepted } }
+        validate_state(e.state)?
+    }
+}
+
+test "a channel transfer can report the relay and cannot substitute a subscriber connection" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let peers = channel_rows().replace(channel_peer(19, "relay"), recipient_peer(19, 22, "relay"))
+    let group = peer_setup(mut e, info, peers)?
+    let r = e.begin_receive(group.session)?
+    let post = PublicSend { sender: .Group, sign: true }
+    let a = file_access(group)
+    let p = e.prepare_public_attachments(a, post, [media_input(.File)], FILE_LIMIT)?
+    let batch = posted(ordinary_reply(info, linked_media(file_batch(), 8)), post.sender, post.sign)
+    let _ = e.apply_attachments(a, p, batch)?
+    let _ = e.cancel_file(r, group, 8)?
+    let member = profile_observation(recipient_cancel(send_recipient(18, .Some(17), "new")))
+    assert (try e.observe_file(r, group, 8, .CancelResult, member)) is .Err(.Unauthorized)
+    let relay = profile_observation(recipient_cancel(send_recipient(22, .Some(19), "complete")))
+    let .Some(rows) = e.observe_send_cancellation(r, group, 8, relay)? else { fail LocalError.InvalidItem }
+    assert rows == [FileRecipient { member_id: .Some(19), status: .Complete }]
+    assert e.file_transfer(group, 8)?.phase == .Cancelled
+    validate_state(e.state)?
+}
+
+test "a pending group cancellation needs fresh recipient evidence after restart and keeps no recipient list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-recipients-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", true)?
+        let peer = recipient_peer(17, 18)
+        let reply = profile_observation(recipient_cancel(send_recipient(18, .Some(17), "complete")))
+        let initial = LocalStore.open(dir, 946, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move initial)
+            let (_, r) = initial.transaction { mut e => try group_cancel_setup(mut e, info, peer) }?
+            initial.end_receive(r)?
+            r
+        }
+        close_clean(move initial)?
+        let store = LocalStore.open(dir, 946, key, .Existing)?
+        {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let bytes = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try store.transaction { mut e => try e.observe_send_cancellation(old, group, 8, reply) }) is .Err(.InvalidReceiver)
+            assert (try store.transaction { mut e => try e.observe_send_cancellation(r, group, 8, reply) }) is .Err(.Unavailable)
+            assert store.engine.file_transfer(group, 8)?.cancel_pending
+            assert bytes == std.sys.Fs.read("$dir/vena.snapshot")?
+            let _ = store.transaction { mut e => try refresh_support(mut e, s, info, peer) }?
+            let result = store.transaction { mut e => try e.observe_send_cancellation(r, group, 8, reply) }?
+            assert result == .Some([FileRecipient { member_id: .Some(17), status: .Complete }])
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 946, key, .Existing)?
+        defer LocalStore.release(move next)
+        let s = next.transaction { mut e => try startup(mut e) }?
+        let group = roster_room(s)
+        let r = next.transaction { mut e => try e.begin_receive(s) }?
+        let _ = next.transaction { mut e => try refresh_support(mut e, s, info, peer) }?
+        assert next.engine.file_transfer(group, 8)?.phase == .Cancelled
+        let repeated = next.transaction { mut e => try e.observe_send_cancellation(r, group, 8, reply) }?
+        assert repeated is .None && !std.json.encode(next.engine.state).contains("agent-18")
+        next.end_receive(r)?
+    }
+}
+
+test "a public author cannot test a withheld relay connection through the cancellation response" {
+    let e = LocalEngine.new()
+    let info = channel_info("member")?.replace("channel\"", "group\"")
+    let peers = channel_rows().replace(channel_peer(19, "relay"), recipient_peer(19, 22, "relay"))
+    let group = peer_setup(mut e, info, peers)?
+    assert e.saved_member(group, 19)?.connection_id is .None
+    let r = e.begin_receive(group.session)?
+    let post = PublicSend { sender: .Member }
+    let a = file_access(group)
+    let p = e.prepare_public_attachments(a, post, [media_input(.File)], FILE_LIMIT)?
+    let batch = posted(ordinary_reply(info, linked_media(file_batch(), 8)), post.sender, post.sign)
+    let _ = e.apply_attachments(a, p, batch)?
+    let _ = e.cancel_file(r, group, 8)?
+    for candidate in [22i64, 43] {
+        let report = profile_observation(recipient_cancel(send_recipient(candidate, .Some(19), "connected")))
+        assert (try e.observe_file(r, group, 8, .CancelResult, report)) is .Err(.Unauthorized)
+        assert (try e.observe_send_cancellation(r, group, 8, report)) is .Err(.Unauthorized)
+    }
+    assert e.file_transfer(group, 8)?.cancel_pending
+    validate_state(e.state)?
+}
+
+test "interrupting a cancellation with recipient reports preserves the pending or terminal job" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(GROUP_SIMPLE, "Room", true)?
+        let peer = recipient_peer(17, 18)
+        let reply = profile_observation(recipient_cancel(send_recipient(18, .Some(17), "accepted")))
+        let uncertain: u64 = 0
+        let completed: u64 = 0
+        for edge in 1..=5 {
+            for before in [false, true] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 947, key, .Create)?
+                let prior = {
+                    errdefer LocalStore.release(move store)
+                    let (chat, r) = store.transaction { mut e => try group_cancel_setup(mut e, info, peer) }?
+                    let pending = store.engine.file_transfer(chat, 8)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.transaction { mut e => try e.observe_send_cancellation(r, chat, 8, reply) }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.file_transfer(chat, 8)? == pending
+                    match outcome {
+                        .Err(.CommitUncertain) => uncertain += 1
+                        .Err(.StoreFailure) => {}
+                        _ => fail LocalError.InvalidStore
+                    }
+                    store.end_receive(r)?
+                    pending
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 947, key, .Existing)?
+                defer LocalStore.release(move next)
+                let s = next.transaction { mut e => try startup(mut e) }?
+                let group = roster_room(s)
+                let job = next.engine.file_transfer(group, 8)?
+                let expected = prior.clone()
+                expected.phase = .Cancelled
+                expected.cancel_pending = false
+                assert job == prior || job == expected
+                let r = next.transaction { mut e => try e.begin_receive(s) }?
+                let _ = next.transaction { mut e => try refresh_support(mut e, s, info, peer) }?
+                let result = next.transaction { mut e => try e.observe_send_cancellation(r, group, 8, reply) }?
+                if job == expected {
+                    completed += 1
+                    assert result is .None
+                } else { assert result == .Some([FileRecipient { member_id: .Some(17), status: .Accepted }]) }
+                assert next.engine.file_transfer(group, 8)? == expected
+                next.end_receive(r)?
+            }
+        }
+        assert completed > 0 && completed < 10 && uncertain > 0
+    }
+}

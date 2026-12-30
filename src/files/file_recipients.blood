@@ -1,0 +1,123 @@
+namespace vena_core
+
+/// Each row is the controller's observation just before local cancellation.
+/// A completed descriptor is not confirmation of a peer's download.
+@derive(Copy, Eq)
+pub enum RecipientFileStatus { New, Accepted, Connected, Complete, Cancelled }
+
+@derive(Copy, Eq)
+pub struct FileRecipient {
+    pub member_id: Option<i64>
+    pub status: RecipientFileStatus
+}
+
+priv fn recipient_status(node: std.json.DocNode) -> RecipientFileStatus fails { LocalError } {
+    match file_text(node, "fileStatus")? {
+        "new" => .New
+        "accepted" => .Accepted
+        "connected" => .Connected
+        "complete" => .Complete
+        "cancelled" => .Cancelled
+        _ => fail .InvalidItem
+    }
+}
+
+// Compare with the current connection of each eligible member. A support
+// reply can include compatible moderators as well as the named member.
+priv fn recipient_connections(engine: LocalEngine, chat: LocalChat, kind: MsgContentTag)
+    -> Map<i64, i64> fails { LocalError } {
+    let group = chat
+    let support: Map<i64, bool> = Map.new()
+    if is_support(chat.target) {
+        let .Some(index) = support_index(engine, chat)? else { fail .Unavailable }
+        let review = engine.support[index]
+        group = review.group
+        let content: SupportContent = if kind == .Voice { .Voice } else { .Message }
+        for member in support_route(review, chat.target, content)? { support.insert(member, true) }
+    } else { group_read_authority(engine, chat)? }
+    let stored = engine.state.chats[require_roster(engine, group)?]
+    let .Some(data) = stored.metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    // The public roster withholds connection details below moderator.
+    if actor.use_relays && rank(actor.role) < rank(.Moderator) { fail .Unauthorized }
+    let .Some(roster) = stored.roster else { fail .Unavailable }
+    let allowed: Map<i64, i64> = Map.new()
+    for row in roster.members {
+        if row.blocked || row.member_id == actor.member_id { continue }
+        let .Some(conn) = row.connection_id else { continue }
+        if is_support(chat.target) {
+            if !support.contains(row.member_id) { continue }
+        } else {
+            if member_state(row.status) != .Current || !visible_participant(actor, row) { continue }
+            if actor.use_relays != (row.role == .Relay) { continue }
+        }
+        allowed.insert(row.member_id, conn)
+    }
+    move allowed
+}
+
+priv fn cancellation_recipients(engine: LocalEngine, chat: LocalChat, job: FileTransfer,
+    result: std.json.DocNode, report: bool) -> Vec<FileRecipient> fails { LocalError } {
+    only_fields(result, ["type", "user", "chatItem_", "fileTransferMeta", "sndFileTransfers"])?
+    let .Some(meta) = result.get("fileTransferMeta") else { fail .InvalidItem }
+    complete_send_transfer(meta, "sndFileCancelled")?
+    let chunk = file_number(meta, "chunkSize")?
+    let .Some(list) = result.get("sndFileTransfers") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > MAX_FILE_JOBS { fail .InvalidItem }
+    if list.len() == 0 { return [] }
+    let direct = chat.target is .Direct(_)
+    let contact: Option<i64> = .None
+    let allowed: Map<i64, i64> = Map.new()
+    if direct {
+        if list.len() != 1 { fail .InvalidItem }
+        if engine.chat_metadata(chat)? is .Some(data) {
+            let .Direct(peer) = data.subject else { fail .Unauthorized }
+            if peer.chat_deleted || peer.status != .Active || peer.connection_id is .None { fail .Unauthorized }
+            contact = peer.connection_id
+        } else if report || engine.complete_events {
+            // Reduced file-only observations cannot identify a recipient.
+            fail .Unavailable
+        }
+    } else { allowed = recipient_connections(engine, chat, job.kind)? }
+    let recipients: Vec<FileRecipient> = []
+    let connections: Map<i64, bool> = Map.new()
+    let agents: Map<str, bool> = Map.new()
+    let descriptors: Map<i64, bool> = Map.new()
+    let items = list.elems()
+    while items.next(list) is .Some(row) {
+        only_fields(row, ["fileId", "fileName", "filePath", "fileSize", "chunkSize", "recipientDisplayName",
+            "connId", "agentConnId", "groupMemberId", "fileStatus", "fileDescrId"])?
+        check_send_metadata(row, job)?
+        if file_number(row, "chunkSize")? != chunk { fail .InvalidItem }
+        let _ = transfer_text(row, "recipientDisplayName")?
+        let conn = file_number(row, "connId")?
+        let agent = transfer_text(row, "agentConnId")?
+        if connections.contains(conn) || agents.contains(agent) { fail .InvalidItem }
+        connections.insert(conn, true)
+        agents.insert(move agent, true)
+        if row.get("fileDescrId") is .Some(_) {
+            let descriptor = file_number(row, "fileDescrId")?
+            if descriptors.contains(descriptor) { fail .InvalidItem }
+            descriptors.insert(descriptor, true)
+        }
+        let member = optional_contact_id(row, "groupMemberId")?
+        if direct {
+            if member is .Some(_) || (contact is .Some(expected) && conn != expected) { fail .Unauthorized }
+        } else {
+            let .Some(id) = member else { fail .Unauthorized }
+            let expected = allowed.get(id) catch { _ => fail .Unauthorized }
+            if conn != expected { fail .Unauthorized }
+        }
+        recipients.push(FileRecipient { member_id: member, status: recipient_status(row)? })
+    }
+    move recipients
+}
+
+/// Apply the same cancellation as observe_file. Return recipient statuses
+/// only for the transition, with a reviewed connection for every row.
+/// A repeat yields None.
+pub fn LocalEngine.observe_send_cancellation(mut engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    item_id: i64, envelope: str) -> Option<Vec<FileRecipient>> fails { LocalError } {
+    let (changed, recipients) = apply_file_observation(mut engine, receiver, chat, item_id, .CancelResult, envelope, true)?
+    if changed { .Some(move recipients) } else { .None }
+}

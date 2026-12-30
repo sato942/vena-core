@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Already accepted inline voice](docs/independent.md#already-accepted-inline-voice) can be followed through completion or sender cancellation without issuing a second receive command.** Next is [per-recipient transfer reports](#next-independent-task). Stage 4 live integration remains on hold.
+**[Outgoing cancellations](docs/independent.md#recipients-in-an-outgoing-cancellation) check the reported file recipients against current contact, group, support and channel connections.** Next is [individual inline starts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 262 implementation files and 462 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 263 implementation files and 463 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **56/83 (67%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **5/9** after restricted links and local live and public media. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,718 | 1,718 |
-| Isolated SDK without relay code and sender or recipient state | 1,680 | 1,680 |
+| Full offline SDK including relay files | 1,726 | 1,726 |
+| Isolated SDK without relay code and sender or recipient state | 1,688 | 1,688 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Recipient checks](src/files/file_recipients_tests.blood) reject the unrelated group member reproduced on `a65725c` and preserve eligible moderators on support replies. Only the overall cancellation persists. The individual reports cannot confirm a download.
 - [Already accepted inline voice](src/files/inline_voice_tests.blood) can be reviewed under the current receiver in direct chats, ordinary groups, public groups and channels. A reported path grants no local consent. A restart drops the review.
 - [SMP offers](src/files/inline_offer_tests.blood) reject an explicit inline refusal without saving a request. The journal checks the approved path, and a transient review binds the first reported path. Two reopens preserve receipt and completion without creating a destination file.
 - [Standalone upload tests](src/files/standalone_upload_tests.blood) cover typed and raw source review, transfer identity, progress, one redirect and completion under the original file ID. The review expires with its receiver. No upload or link access was performed.
@@ -138,13 +139,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check per-recipient file transfer reports against the reviewed group.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Review individual inline starts for outgoing XFTP images and voice.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [file events](src/files/file_events.blood), [transfer records](src/files/transfer_records.blood) and [status reads](src/files/file_status.blood).
+Start with [recipient checks](src/files/file_recipients.blood), [file events](src/files/file_events.blood) and the [native event index](docs/sdk-7.1.3/core-index.md).
 
-1. Compare the pinned sender records with direct, group and support recipients. Distinguish one recipient’s status from the overall transfer.
-2. Reject duplicate, unrelated or replaced recipients and conflicting file and connection details. Preserve the job when a supplied report fails.
-3. Check replay, receiver changes and reopening. Keep recipient reports separate from proof of delivery.
+1. Check the pinned inline start and completion events against the existing XFTP jobs. Distinguish emitted events from declarations.
+2. Match the exact item, media, connection, inline mode and recipient. Reject switched identities, ineligible file types and stale observations.
+3. Keep individual reports separate from upload progress, whole-job completion and peer delivery. Check cancellation and reopening.
 
 ## Keep Stage 4 separate
 

@@ -549,6 +549,14 @@ Use `command_at` and check the supplied reply with `apply_edit`. A transfer that
 
 [Caption tests](../src/channels/public_caption_tests.blood) cover both sender choices, restricted links, current membership, altered file and signature records, a completed transfer, restart and ten interrupted writes. No attachment bytes or signature keys are needed.
 
+### Editing sent public text and previews
+
+Use [`prepare_group_edit`](../src/messages/edits/group_edit.blood) for nonempty plain text and [`prepare_group_link_edit`](../src/messages/links/group_link_edit.blood) for a complete replacement preview. As with [caption changes](#editing-sent-public-captions), the original public send must explicitly report edit permission and a shared ID. The update reuses the original sender and signing choice. A raw command cannot override either. Importing a post or forwarding a copy grants no permission to edit it.
+
+The reported `hasLink` flag stays at its original value. Read `row.link_preview` for the current preview. Editing a preview can change the title alone. Changing only the mention map on a non-live post leaves the earlier map intact. Use [`text_versions`](../src/messages/edits/direct_history.blood) to inspect prior bodies after refreshing the public roster. A [forwarded preview](#forwarding-public-link-previews) may match a retained earlier version even if the original now contains plain text.
+
+[Tests](../src/channels/public_edit_tests.blood) exercise both conversions, signing and identity changes, current membership, restricted links, raw edits, original reads, damaged stored versions and ten interrupted writes.
+
 ### Recording public link previews
 
 After refreshing the public profile and roster, use [`record_public_posts(receiver, chat, ids, observation, limits)`](../src/channels/public_capture.blood) with the original `apiChat` or `newChatItems` observation. The [preview binding](../src/channels/public_preview.blood) includes the public identity and member references. A channel post can represent the group itself. For a named sender, match the member against the roster. A forwarding member and a [signature report](../src/channels/public_post.blood) remain separate observations.

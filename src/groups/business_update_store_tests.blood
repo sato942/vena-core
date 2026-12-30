@@ -1,0 +1,101 @@
+namespace vena_core
+
+test "business owner edits reopen separately from the roster and survive a lost follow-up result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-business-owner-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let initial = customer_group()?
+        let revised = business_edit_info(GROUP_RICH, "مجموعة ٢_1")?
+        let response = group_update_frame(initial, revised, false)
+        let store = LocalStore.open(dir, 1052, key, .Create)?
+        let pending = {
+            errdefer LocalStore.release(move store)
+            let room = store.transaction { mut e => try business_owner_room(mut e) }?
+            let edit = store.engine.prepare_business_group_profile(room, BusinessProfileUpdate.parse(GROUP_RICH)?)?
+            let before = std.sys.Fs.read(path)?
+            assert (try store.apply_group_profile(edit, response.replace("demo-token-8", "other"))) is .Err(.Unauthorized)
+            assert before == std.sys.Fs.read(path)?
+            assert store.apply_group_profile(edit, response)? is .Success(GroupWriteReport { change: .Applied, .. })
+            let saved = std.sys.Fs.read(path)?
+            assert saved != before && store.apply_group_profile(edit, response)? is .Success(GroupWriteReport { change: .Replay, .. })
+            assert saved == std.sys.Fs.read(path)?
+            edit
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 1052, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let room = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert (try second.apply_group_profile(pending, response)) is .Err(.StaleSession)
+            let profile = current_business(second.engine, room)?
+            assert equal_settings(profile.profile_json(), GROUP_RICH)? && profile.chat_type == .Customer
+            assert (try second.engine.saved_roster(room)) is .Err(.StaleSession)
+            let _ = second.record_roster(second.engine.prepare_roster(room)?, peer_list(revised, customer_member()))?
+            let edit = second.engine.prepare_business_group_profile(room, BusinessProfileUpdate.parse(GROUP_SIMPLE)?)?
+            second.mark_group_profile_uncertain(edit)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 1052, key, .Existing)?
+        defer LocalStore.release(move third)
+        let room = roster_room(third.transaction { mut e => try startup(mut e) }?)
+        assert (try third.engine.saved_roster(room)) is .Err(.StaleSession)
+        assert equal_settings(current_business(third.engine, room)?.profile_json(), GROUP_RICH)?
+        let actual = business_edit_info(GROUP_SIMPLE, "Room_2")?
+        let _ = third.record_roster(third.engine.prepare_roster(room)?, peer_list(actual, customer_member()))?
+        assert equal_settings(current_business(third.engine, room)?.profile_json(), GROUP_SIMPLE)?
+    }
+}
+
+test "business owner profile publication keeps a changed profile and stale roster together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let reply = group_update_frame(customer_group()?, business_edit_info(GROUP_SIMPLE, "Room_2")?, true)
+        let update = BusinessProfileUpdate.parse(GROUP_SIMPLE)?
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 1053, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let room = store.transaction { mut e => try business_owner_room(mut e) }?
+                    let edit = store.engine.prepare_business_group_profile(room, update)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_group_profile(edit, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == prior
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            assert (try store.apply_group_profile(edit, reply)) is .Err(.CommitUncertain)
+                            uncertain += 1
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let restored = LocalStore.open(".", 1053, key, .Existing)?
+                defer LocalStore.release(move restored)
+                let room = roster_room(restored.transaction { mut e => try startup(mut e) }?)
+                let profile = current_business(restored.engine, room)?
+                assert profile.business == file_digest("demo-creator") && profile.customer == file_digest("demo-token-8")
+                if equal_settings(profile.profile_json(), GROUP_SIMPLE)? {
+                    committed += 1
+                    assert (try restored.engine.saved_roster(room)) is .Err(.StaleSession)
+                } else {
+                    assert equal_settings(profile.profile_json(), customer_projection_fixture())?
+                    assert restored.engine.saved_member(room, 8)?.fingerprint == profile.customer
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

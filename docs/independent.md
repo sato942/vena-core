@@ -326,6 +326,18 @@ Read `ChatMetadata.business_group` after registration or a supplied group or ros
 
 An `Unresolved` [older observation](local-engine.md#conversion-to-schema-40) needs an explicit type choice. Pass `.Some(.Customer)`, `.Some(.Business)` or `.Some(.Ordinary)` as the second argument to `prepare_roster` and supply the corresponding complete list to `record_roster`. The choice describes the expected controller record. Where prior membership evidence exists, the business pair must match that record. Later reads use the usual single-argument form.
 
+### Business owner updates
+
+Use [`BusinessProfileUpdate.parse(json)`](../src/groups/business_update.blood) with a full group profile and call `prepare_business_group_profile(chat, update)` under the active owner. This accepts the native moderator-only deletion default. Ordinary profile parsing stays separate. The [raw reviewer](../src/commands/raw_group_profiles.blood) checks `/_group_profile #42 …` against the selected group. Review the exact command before use.
+
+Pass the paired `groupUpdated` response to [`apply_group_profile`](../src/groups/group_update.blood). Both parties, the owner, domain claim and unrelated settings must match. A successful change expires the list. Errors also require a new list since the [core changes the local profile first](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4207-L4217). For a lost result call `mark_group_profile_uncertain(pending)`. See the [owner checks](../src/groups/business_update_tests.blood) and [storage and interruption cases](../src/groups/business_update_store_tests.blood).
+
+Before applying a result, `pending.business_notice(engine, member_id, roster_envelope)` compares the supplied list with the reviewed one. The [notification branch](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4217-L4231) uses the maximum of `memberChatVRange`. The connection version alone is insufficient.
+
+- For current and pending members below [version 11](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L110-L111), `LegacyProfile` identifies the older notification. The core substitutes business member details. Vena does not reconstruct private fields.
+- For version 11 or higher, `Preferences` returns the proposed preferences or the [business defaults](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L608-L625) if omitted. An explicit empty object remains empty. The local [full preferences](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L2729-L2744) use the ordinary merge defaults.
+- Other listed members return `Excluded`. None of these results proves a send or delivery.
+
 ### Live direct text
 
 A live message lets a sender update one item while composing it. These operations consume supplied responses and events. They never open a connection. The [pinned send rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5073-L5081) permits one message. Vena supports direct text and [direct links](#live-direct-links), including a reviewed quote.

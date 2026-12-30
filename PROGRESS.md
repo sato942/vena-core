@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**64% overall · 53 of 83 milestones verified** · 30 December 2026
+**65% overall · 54 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [applying business group profile changes from a reviewed owner](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking profile size limits across chat version ranges and JSON encodings](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -93,7 +93,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 7. Groups and channels
 
-**64% · 7/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
+**73% · 8/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
 
 - [x] Review [rosters and member authority](docs/independent.md#reviewed-group-members) and invalidate them after relevant events.
 - [x] Apply supplied [group creation and profile updates](docs/independent.md#group-creation-and-profile-updates) and check [group links](docs/independent.md#group-links).
@@ -102,7 +102,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Verify scoped [support sends](docs/independent.md#private-support), [lists, reads and deletions](docs/independent.md#private-support-results).
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
 - [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).
-- [ ] Reconcile unresolved creation and relay requests, account-specific links and business profile variants. [Creation recovery](src/groups/creation_recovery_tests.blood) and [interrupted writes](src/groups/creation_interruption_tests.blood) cover ordinary and public groups. [Related relay requests](src/channels/related_relay_tests.blood) require new evidence. [Owner and relay links](src/channels/relay_account_link_tests.blood) use separate reviews. [Business profile reads](src/groups/business_profile_tests.blood) retain both identities. Owner changes remain open.
+- [x] Reconcile unresolved creation and relay requests, account-specific links and business profile variants. [Creation recovery](src/groups/creation_recovery_tests.blood) and [interrupted writes](src/groups/creation_interruption_tests.blood) cover ordinary and public groups. [Related relay requests](src/channels/related_relay_tests.blood) require new evidence. [Owner and relay links](src/channels/relay_account_link_tests.blood) use separate reviews. [Business profile reads](src/groups/business_profile_tests.blood) retain both identities. [Owner edits](src/groups/business_update_tests.blood) cover both member version branches and [recovery](src/groups/business_update_store_tests.blood).
 - [ ] Resolve remaining moderation cases and later invitations on established contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood).
 - [ ] Verify domains, sender identity and post signing with independent evidence.
 - [ ] Confirm delivery, withheld content and privacy separately for each peer role.

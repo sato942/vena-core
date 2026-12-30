@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities across group refreshes.** Next are [owner profile changes](#next-independent-task). Stage 4 live integration remains on hold.
+**[Business owner updates](docs/independent.md#business-owner-updates) now distinguish the saved profile from the expected member notification.** Next are [profile size checks](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 242 implementation files and 413 sibling test files. Business identity checks follow relay account links in `a38a9e4`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 243 implementation files and 415 sibling test files. Owner edits follow business profile recovery in `1e9f91a`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **53/83 (64%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **54/83 (65%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **8/11** after creation recovery, relay request checks, account-specific links and business profile changes. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,446 | 1,446 |
-| Isolated SDK without relay code and sender or recipient state | 1,408 | 1,408 |
+| Full offline SDK including relay files | 1,453 | 1,453 |
+| Isolated SDK without relay code and sender or recipient state | 1,415 | 1,415 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Business owner commands](src/groups/business_update_tests.blood) check both parties and the member’s declared version range. [Recovery](src/groups/business_update_store_tests.blood) covers replay, a lost result, reopening and ten interrupted writes. The notification comparison conveys no delivery evidence.
 - [Business profile refresh](src/groups/business_profile_tests.blood) rejects customer substitution and conversion to an ordinary group. Both were reproduced on the schema 39 writer. [Reopen and migration](src/groups/business_profile_store_tests.blood) cover unresolved legacy groups and ten interrupted list changes.
 - [Relay account links](src/channels/relay_account_link_tests.blood) use existing typed and raw lookups, short-link updates and deletion. Tests cover two users, separate owner and relay links, changes in status and ten interrupted updates. A schema 39 reader from before this change can reject a saved relay link.
 - [Related relay requests](src/channels/related_relay_tests.blood) retain their reported status but require fresh lists after an allowance, error or missing result. Restart and [ten interrupted publications](src/channels/relay_management_store_tests.blood) cover the two-group change.
@@ -96,13 +97,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Apply business group profile changes from a reviewed owner.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check profile size limits across chat version ranges and JSON encodings.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [the saved pair](src/groups/business_profile.blood), [group changes](src/groups/group_update.blood) and [raw commands](src/commands/raw_group_profiles.blood).
+Start with [group profile limits](src/groups/group_profile.blood), [channel access](src/channels/channel_profile.blood) and [user creation](src/users/user_creation.blood).
 
-1. Check the pinned owner command and distinguish the local result from the two member notification formats. Keep ordinary and business profile rules separate.
-2. Check the actor, both participants, the exact before and after profiles and effective permissions. Require a fresh review after an error or missing result.
-3. Verify default and explicit preferences, wrong-user replies, repeated results, stale work, interruptions and recovery. Leave delivery unverified.
+1. Verify the pinned event envelope, version string and JSON escaping against the source. Distinguish command bytes from the compact event body.
+2. Compare ordinary, business and relayed profiles at the exact limit, one byte over and with a caller-supplied version range. Keep the default range intact.
+3. Check non-ASCII text, control characters, short and large images, access updates and the corresponding user profile calculation. Record any limits of local evidence.
 
 ## Keep Stage 4 separate
 

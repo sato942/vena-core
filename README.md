@@ -24,7 +24,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**64% overall · 53 of 83 milestones verified** · 30 December 2026
+**65% overall · 54 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
@@ -34,7 +34,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
 | [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 9/11 | 82% |
 | [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 7/9 | 78% |
-| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 7/11 | 64% |
+| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 8/11 | 73% |
 | [8. Files and media](PROGRESS.md#8-files-and-media) | 4/9 | 44% |
 | [9. Raw operations, remote control and platforms](PROGRESS.md#9-raw-operations-remote-control-and-platforms) | 5/8 | 63% |
 | [10. Release assessment](PROGRESS.md#10-release-assessment) | 3/8 | 38% |
@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities. Older stores require explicit migration.
 
-**Next up** · [Apply business group profile changes from a reviewed owner](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check profile size limits across chat version ranges and JSON encodings](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

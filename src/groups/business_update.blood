@@ -1,0 +1,82 @@
+namespace vena_core
+
+/// A business edit can preserve the native moderator-only deletion default.
+/// It cannot be used to create an ordinary group or edit a public channel.
+pub struct BusinessProfileUpdate {
+    priv base: GroupProfile
+}
+
+pub fn BusinessProfileUpdate.parse(json: str) -> BusinessProfileUpdate fails { LocalError } {
+    if json.len() > 131072 { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    BusinessProfileUpdate { base: checked_group_fields(doc.root(), true)? }
+}
+
+pub fn BusinessProfileUpdate.json(update: BusinessProfileUpdate) -> str { update.base.json() }
+
+pub fn LocalEngine.prepare_business_group_profile(engine: LocalEngine, chat: LocalChat, update: BusinessProfileUpdate)
+    -> PendingGroupProfile fails { LocalError } {
+    let read = group_profile_owner(engine, chat, .Business)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let doc = direct_document(update.base.fields)?
+    let name = contact_string(doc.root(), "displayName")?
+    if name != data.display_name { group_display_name(name)? }
+    PendingGroupProfile { read: move read, profile: update.base.clone() }
+}
+
+priv fn check_business_update(identity: UserIdentity, pending: PendingGroupProfile,
+    before: ChatMetadata, after: ChatMetadata, from: std.json.DocNode, to: std.json.DocNode) fails { LocalError } {
+    for node in [from, to] {
+        if node.get("preparedGroup") is .Some(_) || node.get("relayOwnStatus") is .Some(_) { fail .Unsupported }
+    }
+    check_group_identity(before, .Some(identity))?
+    check_group_identity(after, .Some(identity))?
+    let .Some(.Observed(profile)) = after.business_group else { fail .Unauthorized }
+    if !equal_settings(profile.fields, pending.profile.fields)? { fail .InvalidItem }
+}
+
+/// A comparison against a supplied roster, without reconstructing a legacy
+/// member's private profile or claiming the controller sent a notification.
+@derive(Eq)
+pub enum BusinessProfileNotice {
+    LegacyProfile
+    Preferences { json: str }
+    Excluded
+}
+
+pub fn PendingGroupProfile.business_notice(pending: PendingGroupProfile, engine: LocalEngine, member_id: i64,
+    envelope: str) -> BusinessProfileNotice fails { LocalError } {
+    let _ = pending.command(engine)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    if !(data.business_group is .Some(.Observed(_))) { fail .Unsupported }
+    let chat = pending.read.chat
+    let i = require_roster(engine, chat)?
+    let .Some(stored) = engine.state.chats[i].roster else { fail .Unavailable }
+    let read = engine.prepare_roster(chat)?
+    let .Success(pair) = read_members(engine, read, envelope)? else { fail .Unavailable }
+    let (observed, roster, _, _) = move pair
+    if observed != data || roster.members != stored.members || roster.versions != stored.versions ||
+        roster.identity != stored.identity { fail .StaleSession }
+    let member = engine.saved_member(chat, member_id)?
+    if !(member_state(member.status) is .Current | .PendingApproval | .PendingReview) { return .Excluded }
+    // The pinned handler uses memberChatVRange, not the connection's
+    // peerChatVRange. The stored invitation version cannot substitute.
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let _ = group_writer_result(engine, chat.session, result)?
+    let .Some(group) = result.get("group") else { fail .InvalidItem }
+    let .Some(rows) = group.get("members") else { fail .InvalidItem }
+    let iter = rows.elems()
+    while iter.next(rows) is .Some(row) {
+        if contact_id_field(row, "groupMemberId")? != member_id { continue }
+        let .Some(range) = row.get("memberChatVRange") else { fail .Unavailable }
+        if range.len() != 2 { fail .InvalidItem }
+        if member_version_range(range, member_id)?.maximum < 11 { return .LegacyProfile }
+        let proposed = direct_document(pending.profile.fields)?
+        if proposed.root().get("groupPreferences") is .Some(prefs) { return .Preferences(settings_json(prefs)?) }
+        let defaults = direct_document("{}")?
+        return .Preferences(business_settings(defaults.root())?.encode())
+    }
+    fail .UnknownItem
+}

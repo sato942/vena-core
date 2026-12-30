@@ -1,0 +1,193 @@
+namespace vena_core
+
+priv fn detailed_request() -> str {
+    let extra = r#""localDisplayName":"test","userContactLinkId_":4,"createdAt":"1970-01-01T00:00:00Z","xContactId":"example","pqSupport":true,"welcomeSharedMsgId":"welcome","requestSharedMsgId":"request","rejectionSupported":true"#
+    REQUEST_FIELDS.replace("contactId_\":49", "contactId_\":42,$extra,\"cReqChatVRange\":$COMPLETE_RANGE")
+        .replace("\"displayName\":\"test\"", r#""displayName":"test","localAlias":"","fullName":"""#)
+}
+
+priv fn decision_row() -> str fails { LocalError } {
+    read_contact_example()?.replace("\"contactId\":42", "\"contactId\":42,\"contactRequestId\":33")
+}
+
+priv fn detailed_preview(item: str) -> str fails { LocalError } {
+    let fields = detailed_request()
+    let info = observed_contact_info(decision_row()?)
+    let stats = if item.is_empty() { STATS }
+        else { STATS.replace("unreadCount\":0", "unreadCount\":1").replace("minUnreadItemId\":0", "minUnreadItemId\":71") }
+    let chat = "{\"chatInfo\":$info,\"chatItems\":[$item],\"chatStats\":$stats}"
+    connection_answer("receivedContactRequest", "$fields,\"chat_\":$chat")
+}
+
+priv fn request_item_example() -> str {
+    full_page_item(r#"{"type":"directRcv"}"#, false).replace("\"itemId\":71", "\"itemId\":71,\"itemSharedMsgId\":\"request\"")
+}
+
+test "contact request preview checks the one received message, profile, target, shared id and statistics without importing a chat" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let before = e.state.clone()
+    let item = request_item_example()
+    let answer = detailed_preview(item)?
+    let sent = full_page_item(r#"{"type":"directSnd"}"#, true)
+    for bad in [answer.replace("contactId_\":42", "contactId_\":43"), answer.replace("contactId\":42,\"contactRequestId\":33", "contactId\":42,\"contactRequestId\":34"),
+        answer.replace("entityId\":42", "entityId\":43"), answer.replace("itemSharedMsgId\":\"request", "itemSharedMsgId\":\"other"),
+        answer.replace("minUnreadItemId\":71", "minUnreadItemId\":72"), answer.replace("unreadCount\":1", "unreadCount\":0"),
+        answer.replace("unreadChat\":false", "unreadChat\":true"), answer.replace("reactions\":[]", "reactions\":{}"),
+        answer.replace("chatStats", "stats"), answer.replace(item, "$item,$item"), answer.replace(item, sent)] {
+        assert bad != answer && (try e.review_contact_request(r, bad, true)) is .Err(_)
+    }
+    assert e.contact_requests.is_empty() && e.state == before
+    let review = e.review_contact_request(r, answer, true)?
+    assert review.rejection_supported == .Some(true) && review.contact_id == .Some(42)
+    assert e.review_contact_request(r, detailed_preview("")?, true)? == review
+    assert e.review_contact_request(r, connection_answer("receivedContactRequest", detailed_request()), true)? == review
+    assert e.state == before && (try e.contact_info_command(text_chat(s))) is .Err(.Unauthorized)
+    e.end_receive(r)?
+}
+
+test "request field errors cannot reserve an invitation or reach a registered handler" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    client.register(Handler { id: 1, route: .Event("receivedContactRequest") })?
+    let answer = detailed_preview(request_item_example())?
+    let calls: u64 = 0
+    for bad in [answer.replace("rejectionSupported\":true", "rejectionSupported\":0"), answer.replace("pqSupport\":true", "pqSupport\":null"),
+        answer.replace("userContactLinkId_\":4", "userContactLinkId_\":-1"), answer.replace("cReqChatVRange", "unknown"),
+        answer.replace("minVersion\":1", "minVersion\":23"), answer.replace("1970-01-01T00:00:00Z", "bad"),
+        answer.replace("welcomeSharedMsgId\":\"welcome", "welcomeSharedMsgId\":\""), answer.replace("xContactId\":\"example\"", "xContactId\":{}"),
+        answer.replace("localAlias\":\"\"", "localAlias\":4"), answer.replace("directRcv", "directSnd")] {
+        assert bad != answer
+        let input = delivery_input(r, bad, 1)
+        let observed = try client.receive(mut e, input, { _, _ =>
+            calls += 1
+            .Continue
+        })
+        assert observed is .Err(_) && calls == 0 && e.contact_requests.is_empty()
+    }
+    let partial = connection_response("receivedContactRequest", REQUEST_FIELDS)
+    assert (try e.review_contact_request(r, partial, true)) is .Err(_)
+    let report = deliver_sample(mut client, mut e, delivery_input(r, answer, 2))?
+    assert report.event.effect() is .ContactRequest(_)
+    let _ = client.finish(mut e)?
+}
+
+test "a full direct acceptance and connected event retain their separate profile and registration checks" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let req = e.review_contact_request(r, detailed_preview("")?, true)?
+    let changed = req.clone()
+    changed.rejection_supported = .Some(false)
+    assert (try e.decide_contact(changed, .Accept)) is .Err(.InvalidItem)
+    let pending = e.decide_contact(req, .Accept)?
+    let row = decision_row()?.replace("\"connId\":11", "\"connId\":11,\"customUserProfileId\":13")
+    let accepting = connection_answer("acceptingContactRequest", "\"contact\":$row")
+    let connected = connection_answer("contactConnected", "\"contact\":$row,\"userCustomProfile\":$LINK_PROFILE")
+    let initial = e.state.clone()
+    for bad in [accepting.replace("profileId\":37", "profileId\":38"), accepting.replace("\"agentConnId\":\"example\",", ""),
+        accepting.replace("contactUsed\":true", "contactUsed\":0"), accepting.replace("minVersion\":1", "minVersion\":88"),
+        accepting.replace("contactRequestId\":33", "contactRequestId\":34"), accepting.replace("ready", "failed")] {
+        assert bad != accepting && (try e.apply_contact_decision(pending, bad, true)) is .Err(_)
+    }
+    assert initial == e.state
+    assert e.apply_contact_decision(pending, accepting, true)? is .Success(.Accepting { .. })
+    let before = e.state.clone()
+    assert (try e.contact_info_command(text_chat(s))) is .Err(.Unauthorized)
+    for bad in [connected.replace(LINK_PROFILE, "{}"), connected.replace(",\"customUserProfileId\":13", ""),
+        connected.replace(",\"userCustomProfile\":$LINK_PROFILE", ""), connected.replace("entityId\":42", "entityId\":45"),
+        connected.replace("\"contactUsed\":true,", ""), connected.replace("agentUserId\":17", "agentUserId\":18")] {
+        assert bad != connected && (try e.register_accepted_contact(pending, bad, true)) is .Err(_)
+    }
+    assert e.state == before && e.state.chats.is_empty()
+    assert e.register_accepted_contact(pending, connected, true)?
+    assert !e.register_accepted_contact(pending, connected, true)?
+    assert e.contact_info_command(text_chat(s))? == "/_info @42"
+    e.end_receive(r)?
+}
+
+test "rejection requires the original request and a valid optional contact both before and after a receiver change" {
+    for recover in [false, true] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let request = detailed_request()
+        let event = connection_answer("receivedContactRequest", request)
+        let req = e.review_contact_request(r, event, true)?
+        let pending = e.decide_contact(req, .Reject)?
+        assert pending.command(e)? == "/_reject 33"
+        let row = decision_row()?
+        let result = connection_answer("contactRequestRejected", "$request,\"contact_\":$row")
+        let review = if recover { recover_after_release(mut e, r)? } else { e.contact_decision(r, 33)? }
+        let before = e.state.clone()
+        for bad in [result.replace("profileId\":37", "profileId\":38"), result.replace("connLevel\":0", "connLevel\":-1"),
+            result.replace("pqSupport\":true", "pqSupport\":0"), result.replace("\"rejectionSupported\":true,", ""),
+            result.replace("contactRequestId\":33", "contactRequestId\":31"), result.replace("\"contactUsed\":true,", "")] {
+            assert bad != result
+            if recover { assert (try e.reconcile_contact_decision(review, bad, true)) is .Err(_) }
+            else { assert (try e.apply_contact_decision(pending, bad, true)) is .Err(_) }
+        }
+        assert before == e.state
+        if recover { assert e.reconcile_contact_decision(review, result, true)? is .Success(.Rejected) }
+        else { assert e.apply_contact_decision(pending, result, true)? is .Success(.Rejected) }
+        assert e.state.chats.is_empty() && e.contact_decision(review.receiver, 33)?.status() == .Rejected
+        e.end_receive(review.receiver)?
+    }
+}
+
+test "reopened decisions validate every supplied list entry and connected event before writing or granting access" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-decision-read-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let row = decision_row()?
+        let first = LocalStore.open(dir, 726, key, .Create)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let r = first.transaction { mut e => try e.begin_receive(s) }?
+            let input = detailed_preview(request_item_example())?
+            let req = first.transaction { mut e => try e.review_contact_request(r, input, true) }?
+            let decision = first.decide_contact(req, .Accept)?
+            let acceptance = connection_answer("acceptingContactRequest", "\"contact\":$row")
+            assert first.apply_contact_decision(decision, acceptance, true)? is .Success(.Accepting { .. })
+            check_decision_privacy(first.engine.state)?
+            decision
+        }
+        first.release()
+        let second = LocalStore.open(dir, 726, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            let chat = text_chat(s)
+            let connected = connection_answer("contactConnected", "\"contact\":$row")
+            assert (try second.register_accepted_contact(pending, connected, true)) is .Err(.InvalidReceiver)
+            let another = read_contact_example()?.replace("contactId\":42", "contactId\":43")
+                .replace("entityId\":42", "entityId\":43").replace("connId\":11", "connId\":12").replace("profileId\":5", "profileId\":6")
+            let list = connection_answer("contactsList", "\"contacts\":[$row,$another]")
+            let review = second.engine.contact_decision(r, 33)?
+            let before = std.sys.Fs.read(path)?
+            for bad in [another.replace("ready", "failed"), another.replace("authErrCounter\":0", "authErrCounter\":false"),
+                another.replace("\"contactUsed\":true,", ""), another.replace("connId\":12", "connId\":11")] {
+                assert bad != another && (try second.reconcile_contact_decision(review, list.replace(another, bad), true)) is .Err(_)
+            }
+            assert std.sys.Fs.read(path)? == before
+            assert second.reconcile_contact_decision(review, list, true)? is .Success(.Ready { .. })
+            let ready = second.engine.contact_decision(r, 33)?
+            let after = std.sys.Fs.read(path)?
+            assert (try second.register_reconciled_contact(ready, chat, list, connected.replace("ready", "failed"), true)) is .Err(_)
+            assert (try second.register_reconciled_contact(ready, chat, list.replace("maxVersion\":22", "maxVersion\":0"), connected, true)) is .Err(_)
+            assert after == std.sys.Fs.read(path)? && second.engine.state.chats.is_empty()
+            assert second.register_reconciled_contact(ready, chat, list, connected, true)?
+            check_decision_privacy(second.engine.state)?
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}

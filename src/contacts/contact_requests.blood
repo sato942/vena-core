@@ -13,6 +13,7 @@ pub struct ContactRequestReview {
     pub profile_id: i64
     pub display_name: str
     pub updated_at: i64
+    pub rejection_supported: Option<bool>
 }
 
 @derive(Copy, Eq)
@@ -31,9 +32,10 @@ pub struct PendingContactDecision {
     priv decision: ContactDecision
 }
 
-priv fn request_fields(engine: LocalEngine, receiver: Receiver, node: std.json.DocNode) -> ContactRequestReview fails { LocalError } {
+priv fn request_fields(engine: LocalEngine, receiver: Receiver, node: std.json.DocNode, complete: bool) -> ContactRequestReview fails { LocalError } {
     if node.get("businessGroupId_") is .Some(_) { fail .Unsupported }
     let .Some(profile) = node.get("profile") else { fail .InvalidItem }
+    check_request_fields(node, profile, complete)?
     let profile_id = contact_id_field(node, "profileId")?
     if contact_id_field(profile, "profileId")? != profile_id { fail .InvalidItem }
     let invitation = contact_string(node, "agentInvitationId")?
@@ -45,6 +47,7 @@ priv fn request_fields(engine: LocalEngine, receiver: Receiver, node: std.json.D
         request_id: contact_id_field(node, "contactRequestId")?
         contact_id: optional_contact_id(node, "contactId_")?
         updated_at: text_micros(contact_string(node, "updatedAt")?)?
+        rejection_supported: if node.get("rejectionSupported") is .Some(_) { .Some(contact_flag(node, "rejectionSupported")?) } else { .None }
     }
 }
 
@@ -63,19 +66,19 @@ priv fn request_index(engine: LocalEngine, review: ContactRequestReview) -> u64 
 
 /// Track at most 256 requests, including terminal decisions, per receive lease.
 /// Reusing an ID with changed identity or review fields requires reconciliation.
-pub fn LocalEngine.review_contact_request(mut engine: LocalEngine, receiver: Receiver, event: str) -> ContactRequestReview fails { LocalError } {
+pub fn LocalEngine.review_contact_request(mut engine: LocalEngine, receiver: Receiver, event: str, complete: bool = false)
+    -> ContactRequestReview fails { LocalError } {
     local_scope(engine, receiver)?
     let doc = direct_document(event)?
     let result = scoped_result(doc.root(), receiver.session, "receivedContactRequest")?
     if doc.root().len() != 1 { fail .InvalidItem }
     only_fields(result, ["type", "user", "contactRequest", "chat_"])?
-    metadata_user(engine, receiver.session, result)?
+    connection_user(engine, receiver.session, result, complete)?
     let .Some(request) = result.get("contactRequest") else { fail .InvalidItem }
-    let review = request_fields(engine, receiver, request)?
+    let review = request_fields(engine, receiver, request, complete)?
     check_decision_binding(engine.state, contact_reservation(review), .AwaitingResult)?
     if result.get("chat_") is .Some(chat) {
-        let .Some(id) = review.contact_id else { fail .Unsupported }
-        direct_info(chat, LocalChat { session: receiver.session, target: .Direct(id) })?
+        check_request_preview(review, request, chat, complete)?
     }
     for tracker in engine.contact_requests {
         if tracker.review.request_id == review.request_id {
@@ -128,19 +131,20 @@ priv fn verify_request_contact(review: StoredContactRequest, contact: ContactRec
     }
 }
 
-priv fn match_contact_rejection(engine: LocalEngine, receiver: Receiver, key: StoredContactRequest, result: std.json.DocNode)
+priv fn match_contact_rejection(engine: LocalEngine, receiver: Receiver, key: StoredContactRequest, result: std.json.DocNode, complete: bool)
     fails { LocalError } {
     only_fields(result, ["type", "user", "contactRequest", "contact_"])?
     let .Some(value) = result.get("contactRequest") else { fail .InvalidItem }
-    if contact_reservation(request_fields(engine, receiver, value)?) != key { fail .InvalidItem }
+    if contact_reservation(request_fields(engine, receiver, value, complete)?) != key { fail .InvalidItem }
     if result.get("contact_") is .Some(node) {
         if key.contact_id is .None { fail .InvalidItem }
-        verify_request_contact(key, contact_record(receiver.session, node)?)?
+        verify_request_contact(key, read_observed_contact(receiver.session, node, complete)?)?
     } else if key.contact_id is .Some(_) { fail .InvalidItem }
 }
 
 /// Accepting is an intermediate observation. It never registers a chat.
-pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: PendingContactDecision, response: str) -> ConnectionResult<ContactOutcome> fails { LocalError } {
+pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: PendingContactDecision, response: str, complete: bool = false)
+    -> ConnectionResult<ContactOutcome> fails { LocalError } {
     let i = decision_index(engine, pending)?
     let previous = engine.state.contact_decisions[i].status
     let key = engine.state.contact_decisions[i].request
@@ -153,7 +157,7 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
     let result = direct_result(doc.root(), session, tag) catch {
         DirectFailure.Command(kind) => {
             if previous != .AwaitingResult { fail .InvalidItem }
-            check_command_refusal(engine, session, doc.root())?
+            connection_refusal(engine, session, doc.root(), complete)?
             return .CommandError(kind)
         }
         DirectFailure.Api(kind) => {
@@ -162,11 +166,11 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
         }
         _ => fail .InvalidItem
     }
-    metadata_user(engine, session, result)?
+    connection_user(engine, session, result, complete)?
     if accepting {
         only_fields(result, ["type", "user", "contact"])?
         let .Some(value) = result.get("contact") else { fail .InvalidItem }
-        let contact = contact_record(session, value)?
+        let contact = read_observed_contact(session, value, complete)?
         verify_request_contact(key, contact)?
         if contact.status != .Active || contact.chat_deleted { fail .InvalidItem }
         let .Some(connection_id) = contact.connection_id else { fail .InvalidItem }
@@ -179,7 +183,7 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
         } else if previous != next && previous != (.Registered { contact_id, connection_id }) { fail .InvalidItem }
         return .Success(.Accepting { chat: contact.chat, connection_id })
     }
-    match_contact_rejection(engine, review.receiver, key, result)?
+    match_contact_rejection(engine, review.receiver, key, result, complete)?
     if previous != .AwaitingResult && previous != .Rejected { fail .InvalidItem }
     engine.state.contact_decisions[i].status = .Rejected
     .Success(.Rejected)
@@ -187,14 +191,16 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
 
 /// Explicitly authorize the matched chat after a separate contactConnected
 /// event. This never re-enables a disabled chat or grants group membership.
-pub fn LocalEngine.register_accepted_contact(mut engine: LocalEngine, pending: PendingContactDecision, event: str) -> bool fails { LocalError } {
+pub fn LocalEngine.register_accepted_contact(mut engine: LocalEngine, pending: PendingContactDecision, event: str,
+    complete: bool = false) -> bool fails { LocalError } {
     let i = decision_index(engine, pending)?
     let status = engine.state.contact_decisions[i].status
     if !(status is .Accepting { .. } | .Registered { .. }) { fail .InvalidRequest }
-    register_decided_contact(mut engine, i, pending.review.receiver, event)?
+    register_decided_contact(mut engine, i, pending.review.receiver, event, complete)?
 }
 
-priv fn register_decided_contact(mut engine: LocalEngine, i: u64, receiver: Receiver, event: str) -> bool fails { LocalError } {
+priv fn register_decided_contact(mut engine: LocalEngine, i: u64, receiver: Receiver, event: str, complete: bool)
+    -> bool fails { LocalError } {
     let saved = engine.state.contact_decisions[i]
     let .Some(binding) = decision_binding(saved.status) else { fail .InvalidRequest }
     let (contact_id, connection_id) = binding
@@ -203,12 +209,17 @@ priv fn register_decided_contact(mut engine: LocalEngine, i: u64, receiver: Rece
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = scoped_result(doc.root(), chat.session, "contactConnected")?
     only_fields(result, ["type", "user", "contact", "userCustomProfile"])?
-    if result.get("userCustomProfile") is .Some(custom) && !custom.is_object() { fail .InvalidItem }
-    metadata_user(engine, chat.session, result)?
+    connection_user(engine, chat.session, result, complete)?
     let .Some(node) = result.get("contact") else { fail .InvalidItem }
+    let .Some(conn) = node.get("activeConn") else { fail .InvalidItem }
+    let private_profile = conn.get("customUserProfileId") is .Some(_)
+    if result.get("userCustomProfile") is .Some(custom) {
+        if !private_profile { fail .InvalidItem }
+        shared_contact_profile(custom)?
+    } else if complete && private_profile { fail .InvalidItem }
     if node.get("preparedContact") is .Some(_) || node.get("contactGroupMemberId") is .Some(_) ||
         node.get("groupDirectInv") is .Some(_) { fail .InvalidItem }
-    let contact = contact_record(chat.session, node)?
+    let contact = read_observed_contact(chat.session, node, complete)?
     verify_request_contact(saved.request, contact)?
     if contact.chat != chat || contact.connection_id != .Some(connection_id) { fail .InvalidItem }
     if contact.connection_status != .Some(.Ready) { fail .InvalidItem }

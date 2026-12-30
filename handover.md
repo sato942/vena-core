@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Complete contact reads check the active user, each contact and associated queue reports.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [contact decisions](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct requests check chat previews, supplied profiles and recovery lists.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [incognito identity across restart](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 233 implementation files and 390 sibling test files. Complete contact reads follow structured first messages in `3f3ff64`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 234 implementation files and 391 sibling test files. Complete decisions follow contact reads in `9d3c17d`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,335 | 1,335 |
-| Isolated SDK without relay code and sender or recipient state | 1,297 | 1,297 |
+| Full offline SDK including relay files | 1,340 | 1,340 |
+| Isolated SDK without relay code and sender or recipient state | 1,302 | 1,302 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Contact decision tests](src/contacts/complete_decision_tests.blood) checked preview scope, pre-dispatch rejection, registration and recovery. Schema 37 saves the connection ID but omits its custom profile ID.
 - [Complete contact reads](src/contacts/complete_contact_reads_tests.blood) cover list ordering, queue reports, custom profiles, errors and fresh sessions after reopen. Reads leave stored bytes unchanged.
 - [First messages](src/connections/connection_message_tests.blood) cover eight kinds, Unicode, opaque previews, receiver changes, relayed group limits and reopen. Start replies and message events remain separate.
 - [Prepared starts](src/connections/prepared_connection_tests.blood) preserve the supplied relay order. The complete reader checks each diagnostic and rejects a group start with only failures. Profile, contact, roster or owner changes invalidate the request. Reopening requires a new review.
@@ -77,13 +78,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check direct contact requests and decisions before registration or recovery.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Preserve the accepted connection’s custom profile ID through recovery.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [direct requests](src/contacts/contact_requests.blood), [contact observations](src/contacts/contact_reads.blood) and [recovery](src/contacts/contact_recovery.blood).
+Start with [decision records](src/contacts/contact_decision_state.blood), [acceptance](src/contacts/contact_requests.blood), [recovery](src/contacts/contact_recovery.blood) and the [store layout](src/engine/local_store.blood).
 
-1. Compare supplied request, acceptance, rejection and connected records with the pinned declarations. Keep the original receiver and profile identity together.
-2. Recheck each contact and any incognito profile, including every row in a recovery list. Preserve the distinction between accepting, ready and explicitly registered.
-3. Exercise malformed nested fields, wrong profiles, repeated decisions and restart. Verify a failed review leaves the earlier decision and chat access unchanged.
+1. Bind the first reported connection to its ordinary or incognito profile. Reject changed or missing IDs in repeated replies, subsequent lists and connected events.
+2. Preserve that association across restart without saving a custom profile, command or invitation. Handle older decisions without guessing which profile was used.
+3. Check migration, malformed snapshots, stale reviews, repeated registration and interrupted writes. Keep approval separate from observing a ready contact.
 
 ## Keep Stage 4 separate
 

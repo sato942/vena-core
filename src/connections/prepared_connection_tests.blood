@@ -1,5 +1,158 @@
 namespace vena_core
 
+priv fn relay_start_fields() -> str fails { LocalError } {
+    let public = link_group_profile("channel", "", "")
+    let info = full_page_group()?.replace(GROUP_SIMPLE, public).replace("useRelays\":false", "useRelays\":true")
+    let first = full_page_peer().replace("memberRole\":\"member", "memberRole\":\"relay").replace("invitee", "host")
+    let second = first.replace("demo-token-17", "demo-token-12").replace("groupMemberId\":17", "groupMemberId\":12")
+        .replace("indexInGroup\":2", "indexInGroup\":3").replace("profileId\":19", "profileId\":14").replace("memberContactProfileId\":19", "memberContactProfileId\":14")
+    let error = agent_problem(r#"{"type":"NO_USER"}"#, "")
+    let relays = "[{\"relayMember\":$first,\"relayError\":$error},{\"relayMember\":$second}]"
+    "\"groupInfo\":$info,\"customUserProfile\":$LINK_PROFILE,\"relayResults\":$relays"
+}
+
+test "complete prepared group starts preserve ordered partial results and check every relay and membership" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = roster_room(s)
+    e.register(chat, .None)?
+    let p = e.prepare_connection(chat, PreparedOptions { incognito: true })?
+    let before = e.state.clone()
+    let reply = connection_answer("startedConnectionToGroup", relay_start_fields()?)
+    let .Success(.Group { chat: target, relays }) = e.decode_complete_connection_start(p, reply)? else { fail LocalError.InvalidItem }
+    assert chat == target && relays.len() == 2
+    assert relays[0].member_id == 17 && relays[0].error == .Some(.Agent)
+    assert relays[1].member_id == 12 && relays[1].error is .None
+    let error = chat_problem(r#"{"type":"noActiveUser"}"#)
+    for bad in [reply.replace("groupMemberId\":12", "groupMemberId\":17"), reply.replace("groupMemberId\":12", "groupMemberId\":3"),
+        reply.replace("demo-token-12", "demo-token-17"), reply.replace("demo-token-12", "demo-creator"),
+        reply.replace("memberRole\":\"relay", "memberRole\":\"member"), reply.replace("memberCategory\":\"host", "memberCategory\":\"user"),
+        reply.replace("relayMember\":", "extra\":{},\"relayMember\":"), reply.replace("useRelays\":true", "useRelays\":false"),
+        reply.replace("minVersion\":1", "minVersion\":50"), reply.replace("NO_USER", "unsupported"),
+        reply.replace("},{\"relayMember\":", "},{\"relayError\":$error,\"relayMember\":"),
+        reply.replace("memberContactId\":27", "memberContactId\":28"), reply.replace("profileId\":98", "profileId\":37"),
+        reply.replace("agentUserId\":17", "agentUserId\":18"), reply.replace(",\"customUserProfile\":$LINK_PROFILE", "")] {
+        assert bad != reply && (try e.decode_complete_connection_start(p, bad)) is .Err(_)
+    }
+    let short = reply.replace("\"memberSettings\":{\"showMessages\":true},", "")
+    assert short != reply && e.decode_connection_start(p, short)? is .Success(.Group { .. })
+    assert (try e.decode_complete_connection_start(p, short)) is .Err(_)
+    let ordinary = full_page_group()?
+    let empty = connection_answer("startedConnectionToGroup", "\"groupInfo\":$ordinary,\"customUserProfile\":$LINK_PROFILE,\"relayResults\":[]")
+    assert e.decode_complete_connection_start(p, empty)? is .Success(.Group { .. })
+    assert (try e.decode_connection_start(p, empty.replace("useRelays\":false", "useRelays\":true"))) is .Err(.InvalidItem)
+    assert before == e.state
+}
+
+test "prepared direct starts bind the user, incognito profile, target and connection without changing stored state" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let p = e.prepare_connection(chat, PreparedOptions { incognito: true })?
+    let current = e.prepare_connection(chat, PreparedOptions {})?
+    let info = full_page_contact()
+    let fragment = info.strip_prefix(r#"{"type":"direct","#) catch { _ => fail LocalError.InvalidItem }
+    let fields = fragment.strip_suffix("}") catch { _ => fail LocalError.InvalidItem }
+    let record = fields.replace("\"connId\":11", "\"connId\":11,\"customUserProfileId\":9")
+    let private = connection_answer("startedConnectionToContact", "$record,\"customUserProfile\":$LINK_PROFILE")
+    let public = connection_answer("startedConnectionToContact", fields)
+    let exists = connection_answer("contactAlreadyExists", fields)
+    let before = e.state.clone()
+    assert e.decode_complete_connection_start(p, private)? is .Success(.Contact(_))
+    assert e.decode_complete_connection_start(current, public)? is .Success(.Contact(_))
+    assert e.decode_complete_connection_start(p, exists)? is .Success(.AlreadyExists(_))
+    assert (try e.decode_complete_connection_start(p, public)) is .Err(_)
+    assert (try e.decode_connection_start(current, private)) is .Err(_)
+    for bad in [private.replace("\"result\":", "\"extra\":1,\"result\":"), private.replace("profileId\":37", "profileId\":40"),
+        private.replace("contactId\":42", "contactId\":43"), private.replace("chatDeleted\":false", "chatDeleted\":true"),
+        private.replace("startedConnectionToContact", "contactAlreadyExists"), private.replace("ready", "deleted"),
+        private.replace("\"customUserProfileId\":9,", ""), private.replace("agentConnId\":\"example\"", "agentConnId\":false")] {
+        assert bad != private && (try e.decode_complete_connection_start(p, bad)) is .Err(_)
+    }
+    let user = complete_connection_user()
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$user,\"chatError\":")
+    assert e.decode_complete_connection_start(current, refusal)? is .CommandError(.Store)
+    assert (try e.decode_connection_start(current, refusal.replace("profileId\":37", "profileId\":40"))) is .Err(_)
+    assert e.state == before
+}
+
+test "profile, owner and destination revisions invalidate prepared commands and replies" {
+    let e = LocalEngine.new()
+    let contact = missing_setup(mut e)?
+    let s = contact.session
+    let group = roster_room(s)
+    e.register(group, .None)?
+    let details = channel_info("owner")?
+    record_initial(mut e, group, channel_list(details))?
+    let direct = e.prepare_connection(contact, PreparedOptions {})?
+    let options = PreparedOptions { owner: .Some(GroupOwnerContact { contact_id: 42, member_id: "owner" }) }
+    let joined = e.prepare_connection(group, options)?
+    let card = metadata_direct(30, "")
+    let reply = profile_frame("startedConnectionToContact", SIMPLE_PROFILE, ",\"contact\":$card")
+    let group_reply = profile_frame("startedConnectionToGroup", SIMPLE_PROFILE, ",\"groupInfo\":$details,\"relayResults\":[{\"relayMember\":{\"groupId\":42,\"groupMemberId\":17}}]")
+    assert e.decode_connection_start(direct, reply)? is .Success(.Contact(_))
+    assert e.decode_connection_start(joined, group_reply)? is .Success(.Group { .. })
+    let reduced = group_reply.replace(details, "{\"groupId\":42}")
+    assert e.decode_connection_start(joined, reduced)? is .Success(.Group { .. })
+    for bad in [reduced.replace("groupMemberId\":17", "groupMemberId\":3"),
+        reduced.replace("\"groupMemberId\":17", "\"groupMemberId\":17,\"memberId\":\"demo-creator\""),
+        reduced.replace("{\"relayMember\":{\"groupId\":42,\"groupMemberId\":17}}", "")] {
+        assert bad != reduced && (try e.decode_connection_start(joined, bad)) is .Err(.InvalidItem)
+    }
+    assert (try e.decode_connection_start(joined, group_reply.replace(PUBLIC_ID_A, PUBLIC_ID_B))) is .Err(.StaleSession)
+    assert (try e.decode_connection_start(direct, reply.replace("connId\":11", "connId\":12"))) is .Err(.StaleSession)
+    let profile_change = e.clone()
+    default_address(mut profile_change, s)?
+    assert (try direct.command(profile_change)) is .Err(.StaleSession)
+    assert (try profile_change.decode_connection_start(joined, group_reply)) is .Err(.StaleSession)
+    let group_change = e.clone()
+    record_initial(mut group_change, group, channel_list(details.replace("rosterVersion\":22", "rosterVersion\":23")))?
+    assert (try joined.command(group_change)) is .Err(.StaleSession)
+    assert (try group_change.decode_connection_start(joined, group_reply)) is .Err(.StaleSession)
+    let replacement = card.replace("connId\":11", "connId\":13")
+    record_initial(mut e, contact, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$replacement"))?
+    assert (try direct.command(e)) is .Err(.StaleSession)
+    assert (try joined.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_connection_start(joined, group_reply)) is .Err(.StaleSession)
+}
+
+test "reopening invalidates a prepared group start and replaying a new read leaves the snapshot unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("vena-connection-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let reply = connection_answer("startedConnectionToGroup", relay_start_fields()?)
+        let options = PreparedOptions { incognito: true }
+        let first = LocalStore.open(dir, 724, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let chat = roster_room(s)
+            first.transaction { mut e => try e.register(chat, .None) }?
+            let pending = first.engine.prepare_connection(chat, options)?
+            assert first.engine.decode_complete_connection_start(pending, reply)? is .Success(.Group { .. })
+            pending
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 724, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let prior = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try old.command(second.engine)) is .Err(.StaleSession)
+            assert (try second.engine.decode_connection_start(old, reply)) is .Err(.StaleSession)
+            let p = second.engine.prepare_connection(roster_room(s), options)?
+            assert second.engine.decode_complete_connection_start(p, reply)? is .Success(.Group { .. })
+            assert second.engine.decode_complete_connection_start(p, reply)? is .Success(.Group { .. })
+            assert prior == std.sys.Fs.read("$dir/vena.snapshot")?
+        }
+        close_clean(move second)?
+    }
+}
+
 test "prepared messages preserve the direct or public group target and recheck owner availability" {
     let engine = LocalEngine.new()
     let session = client_fixture(mut engine)?

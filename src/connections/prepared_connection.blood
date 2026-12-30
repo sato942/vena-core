@@ -13,8 +13,9 @@ pub struct PreparedOptions {
 }
 
 pub struct PreparedConnection {
-    priv chat: LocalChat
-    priv owner: Option<LocalChat>
+    priv target: MetadataRead
+    priv owner: Option<MetadataRead>
+    priv incognito: bool
     priv command_text: str
 }
 
@@ -31,8 +32,8 @@ pub struct RelayObservation {
 }
 
 priv fn ensure_prepared_scope(engine: LocalEngine, request: PreparedConnection) fails { LocalError } {
-    let _ = locate_chat(engine, request.chat)?
-    if request.owner is .Some(chat) { let _ = locate_chat(engine, chat)? }
+    check_metadata_read(engine, request.target)?
+    if request.owner is .Some(read) { check_metadata_read(engine, read)? }
 }
 
 /// The trusted application identifies an existing prepared chat and any
@@ -45,13 +46,12 @@ pub fn LocalEngine.prepare_connection(engine: LocalEngine, chat: LocalChat, opti
         _ => fail .Unsupported
     }
     let command = engine.connection_command(chat.session, intent)?
-    let owner: Option<LocalChat> = .None
+    let owner: Option<MetadataRead> = .None
     if options.owner is .Some(info) {
         if !(chat.target is .Group(_)) { fail .InvalidRequest }
         check_link_token(info.member_id)?
         let direct = LocalChat { session: chat.session, target: .Direct(info.contact_id) }
-        let _ = locate_chat(engine, direct)?
-        owner = .Some(direct)
+        owner = .Some(engine.prepare_metadata(direct)?)
         command.push(" contact=${info.contact_id} owner=${info.member_id}")
     }
     if options.message is .Some(message) {
@@ -63,7 +63,7 @@ pub fn LocalEngine.prepare_connection(engine: LocalEngine, chat: LocalChat, opti
         bytes.push_str("}")
         command.push(bytes.to_str() catch { _ => fail .InvalidRequest })
     }
-    PreparedConnection { chat, owner, command_text: command }
+    PreparedConnection { target: engine.prepare_metadata(chat)?, owner, incognito: options.incognito, command_text: command }
 }
 
 pub fn PreparedConnection.command(request: PreparedConnection, engine: LocalEngine) -> str fails { LocalError } {
@@ -71,35 +71,111 @@ pub fn PreparedConnection.command(request: PreparedConnection, engine: LocalEngi
     request.command_text.clone()
 }
 
-priv fn relay_observations(result: std.json.DocNode, group_id: i64) -> Vec<RelayObservation> fails { LocalError } {
+priv fn relay_observations(result: std.json.DocNode, group: std.json.DocNode, group_id: i64, complete: bool, read: MetadataRead)
+    -> Vec<RelayObservation> fails { LocalError } {
     let .Some(list) = result.get("relayResults") else { fail .InvalidItem }
     if !list.is_array() { fail .InvalidItem }
     if list.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    if group.get("useRelays") is .Some(_) && contact_flag(group, "useRelays")? != (list.len() > 0) { fail .InvalidItem }
     let relays: Vec<RelayObservation> = []
     let known: Map<i64, bool> = Map.new()
+    let tokens: Map<str, bool> = Map.new()
+    // A reduced reply may omit the local membership entirely.
+    if read.reviewed is .Some(saved) && saved.subject is .Group(local) {
+        if local.use_relays != (list.len() > 0) { fail .InvalidItem }
+        known.insert(local.member_id, true)
+        tokens.insert(local.member_fingerprint.clone(), true)
+    }
+    if group.get("membership") is .Some(actor) {
+        if optional_contact_id(actor, "groupMemberId")? is .Some(id) { known.insert(id, true) }
+        if actor.get("memberId") is .Some(_) { tokens.insert(file_digest(public_token(actor, "memberId")?), true) }
+    }
+    let success = false
     let iterator = list.elems()
     while iterator.next(list) is .Some(entry) {
+        only_fields(entry, ["relayMember", "relayError"]) catch { _ => fail .InvalidItem }
         let .Some(member) = entry.get("relayMember") else { fail .InvalidItem }
         let id = member_id(member, group_id) catch { _ => fail .InvalidItem }
+        if complete { complete_history_member(member) catch { _ => fail .InvalidItem } }
         if known.contains(id) { fail .InvalidItem }
         known.insert(id, true)
+        if member.get("memberId") is .Some(_) {
+            let token = file_digest(public_token(member, "memberId")?)
+            if tokens.contains(token) { fail .InvalidItem }
+            tokens.insert(token, true)
+        }
+        if member.get("memberRole") is .Some(_) && contact_string(member, "memberRole")? != "relay" { fail .InvalidItem }
+        if member.get("memberCategory") is .Some(_) && contact_string(member, "memberCategory")? == "user" { fail .InvalidItem }
         let error: Option<HistoryErrorKind> = .None
         if entry.get("relayError") is .Some(node) {
             let kind = error_kind(node) catch { _ => fail .InvalidItem }
+            if kind == .Other { fail .InvalidItem }
+            if complete || node.get("agentConnId") is .Some(_) {
+                event_error(node) catch { _ => fail .InvalidItem }
+            } else if node.len() != 2 { fail .InvalidItem }
             error = .Some(kind)
-        }
+        } else { success = true }
         relays.push(RelayObservation { member_id: id, error })
     }
+    // When every relay failed the core throws instead of returning a start.
+    if !relays.is_empty() && !success { fail .InvalidItem }
     relays
+}
+
+priv fn check_started_group(request: PreparedConnection, result: std.json.DocNode,
+    group: std.json.DocNode, id: i64, complete: bool) fails { LocalError } {
+    let group_id = observed_group_info(group) catch { _ => fail .InvalidItem }
+    if group_id != id { fail .InvalidItem }
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    if complete { complete_group_fields(user, group) catch { _ => fail .InvalidItem } }
+    if group.get("preparedGroup") is .Some(prepared) && !contact_flag(prepared, "connLinkStartedConnection")? {
+        fail .InvalidItem
+    }
+    if group.get("membership") is .Some(member) {
+        if optional_contact_id(member, "memberContactId")? is .Some(contact) &&
+            optional_contact_id(user, "userContactId")? is .Some(active) && active != contact { fail .InvalidProfile }
+        if optional_contact_id(member, "memberContactProfileId")? is .Some(profile) {
+            if user.get("profile") is .Some(current) && contact_id_field(current, "profileId")? != profile { fail .InvalidProfile }
+            if member.get("memberProfile") is .Some(local) &&
+                (contact_id_field(local, "profileId")? != profile) != request.incognito { fail .InvalidProfile }
+        }
+    }
+    let .Some(saved) = request.target.reviewed else { return }
+    let .Group(actor) = saved.subject else { fail .InvalidItem }
+    if group.get("useRelays") is .Some(_) && contact_flag(group, "useRelays")? != actor.use_relays { fail .StaleSession }
+    if group.get("createdAt") is .Some(_) && text_micros(contact_string(group, "createdAt")?)? != saved.created_at { fail .StaleSession }
+    if group.get("updatedAt") is .Some(_) && text_micros(contact_string(group, "updatedAt")?)? < saved.updated_at { fail .StaleSession }
+    if group.get("membership") is .Some(member) {
+        if optional_contact_id(member, "groupMemberId")? is .Some(local) && local != actor.member_id { fail .StaleSession }
+        if member.get("memberId") is .Some(_) && file_digest(public_token(member, "memberId")?) != actor.member_fingerprint {
+            fail .StaleSession
+        }
+    }
+    if saved.public_group is .Some(public) && group.get("groupProfile") is .Some(profile) {
+        let .Some(fields) = profile.get("publicGroup") else { fail .StaleSession }
+        let current = public_profile_fields(fields)?
+        if current.identity != public.identity || current.kind != public.kind { fail .StaleSession }
+    }
 }
 
 /// Only observes a start response. A contact may already exist, and
 /// individual reported group relay attempts may have failed.
 pub fn LocalEngine.decode_connection_start(engine: LocalEngine, request: PreparedConnection, envelope: str) -> ConnectionResult<ConnectionStart> fails { LocalError } {
+    connection_start(engine, request, envelope, false)?
+}
+
+pub fn LocalEngine.decode_complete_connection_start(engine: LocalEngine, request: PreparedConnection, envelope: str)
+    -> ConnectionResult<ConnectionStart> fails { LocalError } {
+    connection_start(engine, request, envelope, true)?
+}
+
+priv fn connection_start(engine: LocalEngine, request: PreparedConnection, envelope: str, complete: bool)
+    -> ConnectionResult<ConnectionStart> fails { LocalError } {
     ensure_prepared_scope(engine, request)?
-    let chat = request.chat
+    let chat = request.target.chat
     let doc = direct_document(envelope)?
     let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
     let tag = "startedConnectionToContact"
     if chat.target is .Group(_) { tag = "startedConnectionToGroup" }
     else if root.get("result") is .Some(value) {
@@ -108,20 +184,33 @@ pub fn LocalEngine.decode_connection_start(engine: LocalEngine, request: Prepare
         }
     }
     let result = direct_result(root, chat.session, tag) catch {
-        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, chat.session, root, complete)?
+            return .CommandError(kind)
+        }
         DirectFailure.Api(kind) => return .ApiError(kind)
         _ => fail .InvalidItem
     }
+    connection_user(engine, chat.session, result, complete)?
+    if tag != "contactAlreadyExists" { connection_profile(result, request.incognito, complete)? }
     if chat.target is .Group(id) {
-        if result.get("contact") is .Some(_) { fail .InvalidItem }
+        only_fields(result, ["type", "user", "customUserProfile", "groupInfo", "relayResults"]) catch { _ => fail .InvalidItem }
         let .Some(group) = result.get("groupInfo") else { fail .InvalidItem }
-        if contact_id_field(group, "groupId")? != id { fail .InvalidItem }
-        return .Success(.Group { chat, relays: relay_observations(result, id)? })
+        check_started_group(request, result, group, id, complete)?
+        return .Success(.Group { chat, relays: relay_observations(result, group, id, complete, request.target)? })
     }
-    if result.get("groupInfo") is .Some(_) || result.get("relayResults") is .Some(_) { fail .InvalidItem }
-    let .Some(value) = result.get("contact") else { fail .InvalidItem }
-    let contact = contact_record(chat.session, value)?
+    only_fields(result, ["type", "user", "contact", "customUserProfile"]) catch { _ => fail .InvalidItem }
+    let contact = connection_contact(engine, chat.session, result, complete)?
     if contact.chat != chat || contact.status != .Active || contact.chat_deleted { fail .InvalidItem }
-    if tag == "contactAlreadyExists" { return .Success(.AlreadyExists(contact)) }
+    if tag == "contactAlreadyExists" {
+        if result.len() != 3 { fail .InvalidItem }
+        return .Success(.AlreadyExists(contact))
+    }
+    if contact.connection_status is .Some(.Deleted) | .Some(.Failed) { fail .InvalidItem }
+    let .Some(value) = result.get("contact") else { fail .InvalidItem }
+    if value.get("activeConn") is .Some(conn) {
+        let private_id = optional_contact_id(conn, "customUserProfileId")?
+        if (complete || private_id is .Some(_)) && (private_id is .Some(_)) != request.incognito { fail .InvalidItem }
+    } else if complete { fail .InvalidItem }
     .Success(.Contact(contact))
 }

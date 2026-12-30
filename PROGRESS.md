@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [validating prepared contact and group connection starts](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preparing structured first messages for contact and group connections](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -65,7 +65,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **82% · 9/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
-- [x] Prepare [connections](docs/independent.md#connection-plans), check [supplied replies](src/connections/connection_results_tests.blood) and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
+- [x] Prepare [connections](docs/independent.md#connection-plans), check [supplied replies](src/connections/connection_results_tests.blood) and [prepared starts](src/connections/prepared_connection_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
 - [x] Record [incoming batches](docs/independent.md#receiving-direct-batches) and reconcile [partial outcomes](docs/independent.md#partial-direct-results).
 - [x] Preserve [edit history](docs/independent.md#retained-edit-history) and check [delayed changes](docs/independent.md#checking-delayed-direct-edits).

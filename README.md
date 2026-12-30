@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Connection replies](docs/independent.md#prepared-connections) can require complete user, contact and pending connection records. Reading a reply leaves chat registration unchanged.
+[Prepared connection starts](docs/independent.md#prepared-connections) check the current user and target. A group result can include individual relay failures in the supplied order.
 
-**Next up** · [Validate prepared contact and group connection starts](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Prepare structured first messages for contact and group connections](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Connection replies](docs/independent.md#prepared-connections) support complete and reduced records. The next task covers [prepared connection starts](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Prepared connection starts](docs/independent.md#prepared-connections) check each relay result and the saved target. The next task covers [structured first messages](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,322 | 1,322 |
-| Isolated SDK without relay code or sender/recipient state | 1,284 | 1,284 |
+| Offline SDK including relay files | 1,326 | 1,326 |
+| Isolated SDK without relay code or sender/recipient state | 1,288 | 1,288 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Validate prepared contact and group connection starts.** Compare the [start decoder](src/connections/prepared_connection.blood) with the [pinned group response](docs/sdk-7.1.3/messages.md#response-startedconnectiontogroup).
+**Prepare structured first messages for contact and group connections.** Compare [prepared connections](src/connections/prepared_connection.blood) with the [contact](docs/sdk-7.1.3/commands.md#apiconnectpreparedcontact) and [group](docs/sdk-7.1.3/commands.md#apiconnectpreparedgroup) command declarations.
 
-1. Bind prepared connections to the active user, target and optional owner. Check changes to the saved profile, contact and group before returning a command or reading a result.
-2. Compare contact and group replies with the pinned records. Inspect every supplied member, error and incognito profile while preserving relay result order.
-3. Test reduced and complete observations, partial relay failures and stale work across reopen. Keep registration, independent relay verification and delivery separate.
+1. Compare the two pinned prepared connection commands with supported message types. Keep plain text commands stable and validate all nested message fields.
+2. Preserve caller-reviewed preview extensions, chat cards and media descriptions. Keep file transfer, domain ownership and receipt separate from preparing the message.
+3. Check conflicting inputs, stale targets, optional group owners and restart. Distinguish the start response from a separate message event.
 
 ### Later local work
 
@@ -124,7 +124,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 5. Direct conversations
 
-**Direct messaging uses supplied results.** [Connection intents](src/connections/connections.blood) separate invitation creation from connecting. [Connection observations](src/connections/connection_results_tests.blood) check pending records and the active profile before returning the scoped result. [Text](src/messages/direct/text_batch.blood) and [mixed batches](src/messages/message_batch.blood) can include one [quoted reply](src/messages/direct/text_quote.blood) and a TTL. [Direct links](docs/independent.md#outgoing-direct-links) can share the batch with text and attachments. [Text, file and voice replies](docs/independent.md#quoted-direct-links) retain a quoted link preview.
+**Direct messaging uses supplied results.** [Connection intents](src/connections/connections.blood) separate invitation creation from connecting. [Connection observations](src/connections/connection_results_tests.blood) check pending records and the active profile before returning the scoped result. [Prepared starts](src/connections/prepared_connection_tests.blood) recheck contact and membership revisions and retain partial relay failures in order. [Text](src/messages/direct/text_batch.blood) and [mixed batches](src/messages/message_batch.blood) can include one [quoted reply](src/messages/direct/text_quote.blood) and a TTL. [Direct links](docs/independent.md#outgoing-direct-links) can share the batch with text and attachments. [Text, file and voice replies](docs/independent.md#quoted-direct-links) retain a quoted link preview.
 
 [Edits](src/messages/edits/text_edit.blood) preserve saved quotes and have a clock-aware path. [Direct link edits](docs/independent.md#direct-link-edits) compare the text and the full preview across each version. [Direct captions](docs/independent.md#direct-attachment-captions) share edit history and check the original media and any transfer on sent or received updates. [Deletion](docs/independent.md#direct-deletion), [reactions](docs/independent.md#direct-reactions), [item versions](docs/independent.md#direct-item-versions) and [reconciliation](docs/independent.md#partial-direct-results) cover direct text and attachments. Incoming reactions require a [separate review](src/messages/direct/received_reaction.blood). [Expiry](docs/independent.md#timed-direct-messages) also handles sent and received direct files once their jobs finish.
 

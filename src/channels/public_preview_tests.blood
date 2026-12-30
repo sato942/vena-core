@@ -1,0 +1,245 @@
+namespace vena_core
+
+priv fn channel_preview(info: str, id: i64, kind: str = SAMPLE_VIDEO) -> str {
+    public_entry(info, sent_link_entry(id, kind)).replace("editable\":true", "editable\":false")
+}
+
+test "channel preview capture preserves exact unfamiliar content across batches reads and replay" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let entry = channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)
+    let batch = support_batch(entry)
+    let result = e.record_public_posts(r, chat, [10], batch, FILE_LIMIT)?
+    assert result.inserted == [10] && result.offers.is_empty()
+    let row = e.item(chat, 10)?
+    assert row.unread && row.direction == .ChannelReceived && !row.editable && row.has_link && row.content == .Some(.Link)
+    let .Some(post) = row.public_post else { fail LocalError.InvalidItem }
+    assert post.as_group() && post.signature_report == .Some(.Verified) && post.via is .Some(_)
+    let .Some(preview) = row.link_preview else { fail LocalError.InvalidItem }
+    assert preview.matches_uri(SAMPLE_URI) && preview.has_image() && preview.content is .Some(.Unknown { .. })
+    assert !requires_file_job(row) && e.file_jobs(chat)?.is_empty()
+    let filter = read_page(chat, .Last(10))
+    filter.content = .Some(.Link)
+    assert ids(e.history(filter)?) == [10]
+    let original = e.state.clone()
+    for bad in [batch.replace("9007199254740993", "9007199254740992"), batch.replace("1.2500", "1.25"),
+        batch.replace("Title", "Other"), batch.replace(SAMPLE_URI, "https://other.invalid"),
+        batch.replace("verified", "signedNoKey"), batch.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+        batch.replace("itemId\":10", "itemId\":11")] {
+        assert bad != batch && (try e.record_public_posts(r, chat, [10], bad, FILE_LIMIT)) is .Err(_)
+        assert original == e.state
+    }
+    assert e.mark_read(chat, [10])? == 1
+    let equivalent = batch.replace(GROUP_UNKNOWN_PREVIEW,
+        r#"{"parts":[9007199254740993,1.2500,"private-extension",false],"type":"future"}"#)
+    assert e.record_public_posts(r, chat, [10], equivalent, FILE_LIMIT)?.replayed == [10]
+    assert !e.item(chat, 10)?.unread
+    let encoded = std.json.encode(e.state)
+    assert !encoded.contains("private-extension") && !encoded.contains(SAMPLE_URI) && !encoded.contains(PREVIEW)
+    e.end_receive(r)?
+    assert (try e.record_public_posts(r, chat, [10], batch, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "public preview capture keeps channel sender named author and local sender separate" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?.replace("channel\"", "group\"")
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let member = room_preview(info, 10, "look").replace(roster_row(17), chat_peer(true))
+    let own = sent_room_link(info, 11, "mine")
+    let channel = sent_room_link(info, 12, "post").replace("showGroupAsSender\":false", "showGroupAsSender\":true")
+    let batch = support_batch("$member,$own,$channel")
+    let report = e.record_public_posts(r, chat, [12, 10, 11], batch, FILE_LIMIT)?
+    assert report.inserted == [10, 11, 12] && report.offers.is_empty()
+    let peer = e.item(chat, 10)?
+    assert peer.direction == .GroupReceived(17) && peer.public_post is .Some(PublicPost { member: .Some(_), .. })
+    let me = e.item(chat, 11)?
+    assert me.direction == .GroupSent && me.public_post is .Some(PublicPost { member: .Some(_), .. })
+    let post = e.item(chat, 12)?
+    assert post.direction == .GroupSent && post.public_post is .Some(PublicPost { member: .None, .. })
+    assert peer.group_preview_origin != me.group_preview_origin && post.group_preview_origin != me.group_preview_origin
+    assert e.record_public_posts(r, chat, [11], origin_page(info, own)?, FILE_LIMIT)?.replayed == [11]
+    assert (try e.prepare_group_edit(chat, 11, "replace", [], GROUP_EDIT_TIME)) is .Err(_)
+    assert e.file_jobs(chat)?.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn mentioned_channel_preview(info: str) -> str {
+    let entry = channel_preview(info, 10).replace("\"look\"", "\"@Old\"")
+    with_mentions(entry, mention_key("Old", 17, "test"), mention_part("Old", "@Old"))
+}
+
+test "channel preview capture validates a mixed offer and references before installing any item" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let text = public_source(info)
+    let voice = public_voice(info)
+    let preview = mentioned_channel_preview(info)
+    let ids: Vec<i64> = [7, 10, 14]
+    let batch = support_batch("$voice,$text,$preview")
+    let before = e.state.clone()
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_public_posts(r, chat, ids, batch, small)) is .Err(.LimitExceeded)
+    for bad in [preview.replace(PUBLIC_ID_A, PUBLIC_ID_B), preview.replace("hasLink\":true", "hasLink\":false"),
+        preview.replace("itemEdited\":false", "itemEdited\":true"), live_entry(preview, true),
+        preview.replace("demo-token-17", "unknown"), preview.replace("editable\":false", "editable\":true"),
+        preview.replace("fake-10", "file-7"), preview.replace("itemId\":10", "itemId\":7"),
+        preview.replace("forwardedByMember\":19", "forwardedByMember\":99"),
+        preview.replace("showGroupAsSender\":true", "showGroupAsSender\":false"),
+        preview.replace("duration\":19", "duration\":-1"), preview.replace(PREVIEW, "data:image/png;base64,%%%"),
+        preview.replace("type\":\"link\"", "type\":\"image\"")] {
+        assert bad != preview && (try e.record_public_posts(r, chat, ids, support_batch("$voice,$text,$bad"), FILE_LIMIT)) is .Err(_)
+        assert e.state == before
+    }
+    let report = e.record_public_posts(r, chat, ids, batch, FILE_LIMIT)?
+    assert report.inserted == [14, 7, 10] && report.offers == [AttachmentId { item_id: 14, file_id: 104 }]
+    assert e.file_jobs(chat)?.len() == 1 && e.file_transfer(chat, 14)?.phase == .Offered
+    assert (try check_receipt(e, r, chat, 10, .Approve)) is .Err(_)
+    let row = e.item(chat, 10)?
+    assert row.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    assert e.record_public_posts(r, chat, ids, batch, FILE_LIMIT)?.offers.is_empty()
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public preview capture checks restricted connection paths in the body and the supplied destination" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("admin")?.replace("channel\"", "group\"")
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let member = room_preview(info, 10, "shown").replace(roster_row(17), chat_peer(true))
+    let path = "https://example.invalid/contact#demo"
+    let before = e.state.clone()
+    for bad in [member.replace("shown", path), supplied_target(member, path)] {
+        assert bad != member && (try e.record_public_posts(r, chat, [10], support_batch(bad), FILE_LIMIT)) is .Err(.Unauthorized)
+        assert e.state == before
+    }
+    let safe = supplied_target(member, "https://example.invalid/ordinary")
+    assert e.record_public_posts(r, chat, [10], support_batch(safe), FILE_LIMIT)?.inserted == [10]
+    let hidden = support_batch(supplied_target(member, path))
+    assert (try e.record_public_posts(r, chat, [10], hidden, FILE_LIMIT)) is .Err(.Unauthorized)
+    let own = sent_room_link(info, 11, path)
+    assert e.record_public_posts(r, chat, [11], support_batch(own), FILE_LIMIT)?.inserted == [11]
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "channel preview restart requires a fresh roster and refuses altered authors attribution and references" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-channel-preview-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("admin")?
+        let channel = mentioned_channel_preview(info)
+        let named = room_preview(info, 11, "look", GROUP_UNKNOWN_PREVIEW).replace(roster_row(17), chat_peer(true))
+        let frame = support_batch("$channel,$named")
+        let first = LocalStore.open(dir, 910, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try public_setup(mut e, info) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert first.record_public_posts(r, chat, [10, 11], frame, FILE_LIMIT)?.inserted == [10, 11]
+            assert first.transaction { mut e => try e.mark_read(chat, [10]) }? == 1
+            first.end_receive(r)?
+            r
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 910, key, .Existing)?
+        let (saved, a, b) = {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try second.record_public_posts(old, chat, [10], frame, FILE_LIMIT)) is .Err(.InvalidReceiver)
+            assert (try second.record_public_posts(r, chat, [10], frame, FILE_LIMIT)) is .Err(_)
+            let _ = second.transaction { mut e => try refresh_support(mut e, chat.session, info, channel_rows()) }?
+            let before = std.sys.Fs.read(path)?
+            assert second.record_public_posts(r, chat, [10, 11], frame, FILE_LIMIT)?.replayed == [10, 11]
+            assert before == std.sys.Fs.read(path)?
+            second.end_receive(r)?
+            (std.json.encode(second.engine.state), second.engine.item(chat, 10)?, second.engine.item(chat, 11)?)
+        }
+        close_clean(move second)?
+        assert a.viewed && !a.unread && b.unread && !b.viewed
+        let .Some(proof) = a.group_preview_origin else { fail LocalError.InvalidItem }
+        let .Some(refs) = a.forward_mentions else { fail LocalError.InvalidItem }
+        let .Some(report) = a.public_post else { fail LocalError.InvalidItem }
+        let .Some(via) = report.via else { fail LocalError.InvalidItem }
+        let changed = b.clone()
+        changed.direction = .GroupReceived(18)
+        let wrong = report.clone()
+        wrong.signature_report = .Some(.Missing)
+        let swapped = a.clone()
+        swapped.link_preview = b.link_preview.clone()
+        for bad in [saved.replace("Title", "other"), saved.replace(proof, file_digest("other")),
+            saved.replace(std.json.encode(b), std.json.encode(changed)), saved.replace(refs.source, file_digest("other")),
+            saved.replace(std.json.encode(report), std.json.encode(wrong)), saved.replace(via, file_digest("bad")),
+            saved.replace(std.json.encode(a), std.json.encode(swapped)), saved.replace("fake-11", "fake-12")] {
+            assert bad != saved
+            publish_snapshot(path, 910, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 910, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "channel preview interruptions retain both the named and channel post or neither" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("admin")?
+        let channel = channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)
+        let named = room_preview(info, 11, "named").replace(roster_row(17), chat_peer(true))
+        let frame = support_batch("$channel,$named")
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 911, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let chat = store.transaction { mut e => try public_setup(mut e, info) }?
+                    let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(err) = try store.record_public_posts(r, chat, [10, 11], frame, FILE_LIMIT)
+                        else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    if err == .CommitUncertain {
+                        uncertain += 1
+                        assert (try store.record_public_posts(r, chat, [10, 11], frame, FILE_LIMIT)) is .Err(.CommitUncertain)
+                    } else { assert err == .StoreFailure }
+                    store.end_receive(r)?
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 911, key, .Existing)?
+                defer LocalStore.release(move next)
+                let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let rows = next.engine.state.chats[locate_chat(next.engine, chat)?].rows
+                assert next.engine.file_jobs(chat)?.is_empty()
+                if !rows.is_empty() {
+                    advanced += 1
+                    assert rows.len() == 2
+                    let a = next.engine.item(chat, 10)?
+                    let b = next.engine.item(chat, 11)?
+                    assert a.direction == .ChannelReceived && b.direction == .GroupReceived(17)
+                    assert a.link_preview is .Some(ReceivedLinkPreview { content: .Some(.Unknown { .. }), .. })
+                    assert b.link_preview is .Some(ReceivedLinkPreview { title: "Title", .. }) && b.text == "named"
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

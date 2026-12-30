@@ -1,0 +1,265 @@
+namespace vena_core
+
+priv fn live_post_text(info: str, post: PublicSend, body: str, live: bool = true) -> str {
+    posted(live_group_entry(info, body, live), post.sender, post.sign)
+}
+
+priv fn start_live_post(mut e: LocalEngine, info: str, post: PublicSend) -> LocalChat fails { LocalError } {
+    let group = public_setup(mut e, info)?
+    let pending = e.prepare_live_public_text(group, post, DirectText { text: "mine" })?
+    let reply = support_batch(live_post_text(info, post, "mine"))
+    assert e.apply_text(pending, reply)? == .Accepted([8])
+    assert e.apply_text(pending, reply)? == .Replay([8])
+    group
+}
+
+test "live public text keeps the sender switch inside the reference and signing after live" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let post = PublicSend { sender: .Group, sign: true }
+    let send = e.prepare_live_public_text(chat, post, DirectText { text: "mine" })?
+    let line = r#"/_send #42(as_group=on) live=on sign=on json [{"msgContent": {"type": "text", "text": "mine"}, "mentions": {}}]"#
+    assert send.command(e)? == line
+    let parsed = raw.prepare_live_public_text(e, chat, post, line)?
+    let body = line.split_once(" json [")?.after.strip_suffix("]")?
+    for bad in [line.replace(" live=on", ""), line.replace("live=on sign=on", "sign=on live=on"),
+        line.replace(" sign=on", ""), line.replace("(as_group=on)", ""), line.replace("sign=on", "ttl=1 sign=on"),
+        line.replace(body, "$body, $body"), line.replace(body, ""), "$line "] {
+        assert (try raw.prepare_live_public_text(e, chat, post, bad)) is .Err(_)
+    }
+    assert (try raw.prepare_public_text(e, chat, post, line)) is .Err(_)
+    assert (try raw.prepare_live_group_text(e, chat, line)) is .Err(_)
+    let entry = live_post_text(info, post, "mine")
+    let before = e.state.clone()
+    for bad in [entry.replace("itemLive\":true", "itemLive\":false"), entry.replace("editable\":true", "editable\":false"),
+        entry.replace("itemEdited\":false", "itemEdited\":true"), entry.replace("verified", "signedNoKey"),
+        entry.replace("itemSharedMsgId", "missing"), entry.replace("showGroupAsSender\":true", "showGroupAsSender\":false"),
+        entry.replace(PUBLIC_ID_A, PUBLIC_ID_B), live_timer(entry)] {
+        assert bad != entry && (try e.apply_text(parsed, support_batch(bad))) is .Err(_)
+        assert e.state == before
+    }
+    assert e.apply_text(parsed, support_batch(entry))? == .Accepted([8])
+    assert e.apply_text(send, support_batch(entry))? == .Replay([8])
+    let edit = e.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)?
+    let update = r#"/_update item #42 8 live=on json {"msgContent": {"type": "text", "text": "new"}, "mentions": {}}"#
+    assert edit.command_at(e, LIVE_NOW)? == update
+    let exact = raw.prepare_edit(e, chat, update, LIVE_NOW)?
+    for bad in [update.replace("live=on", "live=on sign=on"), update.replace("#42", "#42(as_group=on)")] {
+        assert (try raw.prepare_edit(e, chat, bad, LIVE_NOW)) is .Err(_)
+    }
+    let answer = group_change(live_post_text(info, post, "new"))
+    assert e.apply_edit(exact, answer)? is .Updated(_)
+    assert e.apply_edit(edit, answer)? is .Replay(_)
+    e.end_receive(r)?
+    assert (try e.apply_edit(exact, answer)) is .Err(.InvalidReceiver)
+    assert (try e.apply_text(parsed, support_batch(entry))) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "live public text finalization preserves channel and member signing reports and the unchanged revision" {
+    for sender in [PublicSender.Member, .Group] {
+        for signed in [true, false] {
+            let e = LocalEngine.new()
+            let info = if sender == .Group { channel_info("owner")? }
+                else { channel_info("author")?.replace("channel\"", "group\"") }
+            let post = PublicSend { sender, sign: signed }
+            let chat = start_live_post(mut e, info, post)?
+            let initial = e.item(chat, 8)?
+            assert initial.is_live() && !initial.item_edited() && initial.editable
+            let .Some(report) = initial.public_post else { fail LocalError.InvalidItem }
+            assert report.as_group() == (sender == .Group) && (report.signature_report == .Some(.Verified)) == signed
+            let edit = e.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)?
+            let next = live_post_text(info, post, "new")
+            let wrong = PublicSend { sender, sign: !signed }
+            let before = e.state.clone()
+            for bad in [live_post_text(info, wrong, "new"), next.replace("file-8", "other"),
+                next.replace("itemLive\":true", "itemLive\":false"), next.replace("itemEdited\":false", "itemEdited\":true")] {
+                assert bad != next && (try e.apply_edit(edit, group_change(bad))) is .Err(_)
+                assert e.state == before
+            }
+            let .Updated(active) = e.apply_edit(edit, group_change(next))? else { fail LocalError.InvalidItem }
+            assert active.public_post == initial.public_post && active.edit_revision == 1 && active.is_live()
+            let read = e.prepare_group_item_info(chat, 8)?
+            let detail = group_versions(next, "new")
+            assert e.record_group_item_info(read, detail)? is .Success(_)
+            let history = e.text_versions(chat, 8)?
+            let finish = e.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)?
+            let final = group_change(live_post_text(info, post, "new", false))
+            assert (try e.apply_edit(finish, group_change(next))) is .Err(_)
+            let .Updated(done) = e.apply_edit(finish, final)? else { fail LocalError.InvalidItem }
+            assert done.live_text == .Some(.Finalized(1)) && !done.item_edited() && done.public_post == initial.public_post
+            assert e.text_versions(chat, 8)? == history && history[0].stamp is .Some(_)
+            assert e.apply_edit(finish, final)? is .Replay(_)
+            assert (try e.apply_edit(edit, group_change(next))) is .Err(_)
+            assert (try e.record_group_item_info(read, detail)) is .Err(_)
+            assert (try e.prepare_live_group_edit(chat, 8, "later", [], LIVE_NOW)) is .Err(.Unsupported)
+            let later = e.prepare_group_edit(chat, 8, "after", [], LIVE_NOW)?
+            let changed = posted(live_entry(group_edit_entry(info, "after", true), false), sender, signed)
+            let .Updated(row) = e.apply_edit(later, group_change(changed))? else { fail LocalError.InvalidItem }
+            assert row.edit_revision == 2 && row.item_edited() && row.public_post == initial.public_post
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "live public text checks sender roles, mandatory signing, links and mention changes before finalization" {
+    let e = LocalEngine.new()
+    let info = posting_info("member", r#""simplexLinks":{"enable":"on","role":"admin"},"signMessages":{"enable":"on"}"#)?
+    let chat = public_setup(mut e, info)?
+    let post = PublicSend { sender: .Member }
+    let body = DirectText { text: "@test" }
+    assert (try e.prepare_live_public_text(chat, PublicSend { sender: .Group }, body)) is .Err(.Unauthorized)
+    assert (try e.prepare_live_public_text(chat, post, DirectText { text: "simplex:/contact#demo" })) is .Err(.Unauthorized)
+    assert (try e.prepare_live_public_text(chat, post, DirectText { text: "reply", quoted_item_id: .Some(1) })) is .Err(.Unsupported)
+    let send = e.prepare_live_public_text(chat, post, body)?
+    assert send.command(e)?.starts_with("/_send #42 live=on json ")
+    let unsigned = live_post_text(info, post, "@test")
+    assert (try e.apply_text(send, support_batch(unsigned))) is .Err(_)
+    let required = PublicSend { sender: .Member, sign: true }
+    let signed = live_post_text(info, required, "@test")
+    assert e.apply_text(send, support_batch(signed))? == .Accepted([8])
+    let initial = e.item(chat, 8)?
+    let forbidden = "https://example.invalid/contact#demo"
+    assert (try e.prepare_live_group_edit(chat, 8, forbidden, [], LIVE_NOW)) is .Err(.Unauthorized)
+    let edit = e.prepare_live_group_edit(chat, 8, "@test", [pick_mention("test", 17)], LIVE_NOW)?
+    let valid = with_mentions(signed, mention_key("test", 17, "test"), mention_part("test", "@test"))
+    let before = e.state.clone()
+    for bad in [signed.clone(), supplied_target(signed, forbidden), valid.replace("demo-token-17", "demo-token-20")] {
+        assert (try e.apply_edit(edit, group_change(bad))) is .Err(_)
+        assert e.state == before
+    }
+    let .Updated(row) = e.apply_edit(edit, group_change(valid))? else { fail LocalError.InvalidItem }
+    assert row.is_live() && row.forward_mentions != initial.forward_mentions && row.edit_revision == 0
+    let finish = e.prepare_group_edit(chat, 8, "@test", [], LIVE_NOW)?
+    let done = group_change(live_post_text(info, required, "@test", false))
+    let .Updated(final) = e.apply_edit(finish, done)? else { fail LocalError.InvalidItem }
+    assert final.live_text == .Some(.Finalized(0)) && final.forward_mentions == initial.forward_mentions
+    assert e.text_versions(chat, 8)?.len() == 1 && !final.item_edited()
+    validate_state(e.state)?
+}
+
+test "live group identity posts recheck the owner and exact public identity for updates and completion" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let post = PublicSend { sender: .Group, sign: true }
+    let chat = start_live_post(mut e, info, post)?
+    let edit = e.prepare_live_group_edit(chat, 8, "new", [], LIVE_NOW)?
+    let finish = e.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)?
+    let entry = live_post_text(info, post, "new")
+    for bad in [entry.replace("showGroupAsSender\":true", "showGroupAsSender\":false"),
+        entry.replace("verified", "signedNoKey"), entry.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        entry.replace("\"itemStatus\":", "\"forwardedByMember\":19,\"itemStatus\":")] {
+        assert bad != entry && (try e.apply_edit(edit, group_change(bad))) is .Err(_)
+    }
+    let _ = refresh_support(mut e, chat.session, channel_info("admin")?, channel_rows())?
+    assert (try edit.command_at(e, LIVE_NOW)) is .Err(.StaleSession)
+    assert (try e.apply_edit(edit, group_change(entry))) is .Err(.StaleSession)
+    assert (try e.apply_edit(finish, group_change(live_post_text(info, post, "new", false)))) is .Err(.StaleSession)
+    assert (try e.prepare_group_edit(chat, 8, "new", [], LIVE_NOW)) is .Err(.Unauthorized)
+    assert e.item(chat, 8)?.is_live() && e.text_versions(chat, 8)?.len() == 1
+    validate_state(e.state)?
+}
+
+test "live public text needs a fresh review after restart and keeps its final phase through another reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-public-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let first = LocalStore.open(dir, 926, key, .Create)?
+        let (old, initial) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try start_live_post(mut e, info, post) }?
+            let change = first.engine.prepare_live_group_edit(group, 8, "new", [], LIVE_NOW)?
+            assert first.apply_edit(change, group_change(live_post_text(info, post, "new")))? is .Updated(_)
+            let broken = first.engine.state.clone()
+            let i = locate_chat(first.engine, group)?
+            broken.chats[i].rows[0].live_text = .None
+            assert (try validate_state(broken)) is .Err(.InvalidStore)
+            (first.engine.prepare_group_edit(group, 8, "new", [], LIVE_NOW)?, first.engine.item(group, 8)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 926, key, .Existing)?
+        let saved = {
+            errdefer LocalStore.release(move second)
+            let group = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert second.engine.item(group, 8)? == initial && initial.is_live()
+            let final = group_change(live_post_text(info, post, "new", false))
+            assert (try second.apply_edit(old, final)) is .Err(.StaleSession)
+            assert (try second.engine.prepare_group_edit(group, 8, "new", [], LIVE_NOW)) is .Err(_)
+            let _ = second.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            let finish = second.engine.prepare_group_edit(group, 8, "new", [], LIVE_NOW)?
+            assert second.apply_edit(finish, final)? is .Updated(_)
+            second.engine.text_versions(group, 8)?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 926, key, .Existing)?
+        {
+            errdefer LocalStore.release(move third)
+            let group = roster_room(third.transaction { mut e => try startup(mut e) }?)
+            let _ = third.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            let current = third.engine.item(group, 8)?
+            assert current.live_text == .Some(.Finalized(1)) && current.public_post == initial.public_post
+            assert third.engine.text_versions(group, 8)? == saved && saved.len() == 2
+            assert (try third.engine.prepare_live_group_edit(group, 8, "another", [], LIVE_NOW)) is .Err(.Unsupported)
+        }
+        close_clean(move third)?
+    }
+}
+
+test "interrupted live public text finalization keeps the phase and body together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let response = group_change(live_post_text(info, post, "done", false))
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 927, key, .Create)?
+                let original = {
+                    errdefer LocalStore.release(move store)
+                    let group = store.transaction { mut e => try start_live_post(mut e, info, post) }?
+                    let edit = store.engine.prepare_group_edit(group, 8, "done", [], LIVE_NOW)?
+                    let prior = store.engine.state.clone()
+                    let row = store.engine.item(group, 8)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(err) = try store.apply_edit(edit, response) else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    if err == .CommitUncertain {
+                        uncertain += 1
+                        assert (try store.apply_edit(edit, response)) is .Err(.CommitUncertain)
+                    } else { assert err == .StoreFailure }
+                    row
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 927, key, .Existing)?
+                defer LocalStore.release(move next)
+                let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let _ = next.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+                let item = next.engine.item(group, 8)?
+                let versions = next.engine.text_versions(group, 8)?
+                assert item.group_edit_origin == original.group_edit_origin && item.public_post == original.public_post
+                if item == original {
+                    assert item.is_live() && versions.len() == 1
+                } else {
+                    advanced += 1
+                    assert item.live_text == .Some(.Finalized(1)) && !item.item_edited() && item.text == "done"
+                    assert versions.len() == 2 && versions[0].text == item.text && versions[1].text == original.text
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

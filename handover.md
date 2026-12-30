@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Received public edits](docs/independent.md#received-public-text-and-preview-edits) retain the original sender, link flag and exact preview history across text and link changes.** Next is [live public text sends](#next-independent-task). Stage 4 live integration remains on hold.
+**[Live public text](docs/independent.md#sending-live-public-text) preserves the chosen sender and signing report through edits and finalization.** Next is [live public previews and attachment captions](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 454 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 455 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,663 | 1,663 |
-| Isolated SDK without relay code and sender or recipient state | 1,625 | 1,625 |
+| Full offline SDK including relay files | 1,669 | 1,669 |
+| Isolated SDK without relay code and sender or recipient state | 1,631 | 1,631 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Live public text](src/channels/public_live_text_tests.blood) covers the native order of the sender, live and signing options, owner demotion, mention-only changes, retained versions, restart and ten interrupted finalizations.
 - [Received public edits](src/channels/public_received_edit_tests.blood) cover text and preview conversions, changed signature reports, exact opaque numbers, delayed versions, read-only legacy imports, restart and ten interrupted saves.
 - [Received public captions](src/channels/public_received_caption_tests.blood) exercise channel and named authors, changed roles and signing reports, all four media types, a completed destination, delayed versions, reopen and ten interrupted writes.
 - [Public text and preview edits](src/channels/public_edit_tests.blood) check the exact reviewed send and reported identity on both conversions. Versions preserve earlier forwarded previews. The on-disk cases include changed snapshots and ten interruptions.
@@ -129,13 +130,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Prepare and finalize live text posts in channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Prepare and finalize live public previews and attachment captions.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [public sends](src/channels/public_send.blood), [group text](src/messages/groups/group_send.blood), [live changes](src/messages/groups/live_group.blood) and [group edit policy](src/messages/edits/group_edit.blood).
+Start with [public sends](src/channels/public_send.blood), [message preparation](src/messages/message_batch.blood), [raw messages](src/commands/raw_messages.blood) and [preview identity](src/channels/public_preview.blood).
 
-1. Require a single live message with an explicit public sender and a current roster. Compare the typed and raw commands, including the signing option.
-2. Preserve the original sender and signing report through updates. Finalization can leave the body and revision unchanged.
-3. Exercise stale reviews, denied links, replay, restart and interrupted writes. Keep live previews, captions and public intake separate.
+1. Review one live public preview or attachment at a time. Require the selected sender, current role, signing policy and independent media approval.
+2. Keep the full preview or transfer identity during updates and finalization. Check references even when the visible text does not change.
+3. Compare typed and raw requests, changed transfers, stale work, recovery and interrupted writes. Keep received live posts separate.
 
 ## Keep Stage 4 separate
 

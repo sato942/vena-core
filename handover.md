@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Live public media](docs/independent.md#sending-live-public-media) supports one preview or approved attachment with an explicit sender. A restricted member’s public text and attachment intake can still bypass connection link checks.** Next is [connection link checks on public intake](#next-independent-task). Stage 4 live integration remains on hold.
+**[Public intake](docs/independent.md#connection-links-in-public-posts-and-file-offers) now checks connection links in text and captions, including hidden targets and replays.** Next is [received live public posts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 456 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 457 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,675 | 1,675 |
-| Isolated SDK without relay code and sender or recipient state | 1,637 | 1,637 |
+| Full offline SDK including relay files | 1,682 | 1,682 |
+| Isolated SDK without relay code and sender or recipient state | 1,644 | 1,644 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Public intake](src/channels/public_link_policy_tests.blood) checks restricted text, named and channel authors, formatted media and ordinary web links. [Single-file cases](src/messages/links/restricted_link_tests.blood) close a separate bypass in ordinary groups and preserve existing consent.
 - [Live public media](src/channels/public_live_media_tests.blood) covers raw and typed sends, reference-only updates, changed transfer status, staged recovery, restart and twenty interrupted writes.
 - [Live public text](src/channels/public_live_text_tests.blood) covers the native order of the sender, live and signing options, owner demotion, mention-only changes, retained versions, restart and ten interrupted finalizations.
 - [Received public edits](src/channels/public_received_edit_tests.blood) cover text and preview conversions, changed signature reports, exact opaque numbers, delayed versions, read-only legacy imports, restart and ten interrupted saves.
@@ -131,13 +132,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Enforce connection link permissions on public text and attachment intake.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Record live text, previews and attachment captions in channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [public capture](src/channels/public_capture.blood), [preview checks](src/channels/public_preview.blood), [formatted targets](src/messages/links/received_group_link.blood) and [web links](src/messages/links/group_web_link.blood).
+Start with [public capture](src/channels/public_capture.blood), [received changes](src/messages/edits/received_group_edit.blood), [live history](src/messages/groups/live_group.blood) and [file offers](src/files/outgoing_file.blood).
 
-1. Apply the original sender’s connection link permission to public text and captions. A restricted member’s plain connection link and a hidden caption target were both accepted in a disposable reproduction.
-2. Compare the supplied body, visible formatting and underlying targets. Preserve ordinary web links and distinguish a named sender from the group.
-3. Exercise event and page intake, mixed batches, separate file offers and replay. Resume received live posts after these checks.
+1. Capture an active original under a current public roster, including the actual sender, signing report, relay, shared ID and any file offer.
+2. Recheck member references, connection link permissions, transfer phase and user consent on each change. Distinguish active updates, finalization and later edits.
+3. Check replay, delayed versions, restart and interrupted finalization on supplied observations. Keep missing originals separate.
 
 ## Keep Stage 4 separate
 

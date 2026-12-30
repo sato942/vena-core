@@ -728,6 +728,14 @@ The [local check](../src/messages/links/received_group_link.blood) recognizes po
 
 The [short forms](https://github.com/simplex-chat/simplexmq/blob/71179c4d4e96893fbddc25770d279a0f52fc41f7/src/Simplex/Messaging/Agent/Protocol.hs#L1765-L1805) use either case of `a`, `c`, `g` and `r` for contacts, channels, groups and relays, and lowercase `i` for invitations. A web page ending in `/contact` without a fragment stays distinct from a connection path. Checks do not grant download, sharing or posting permission.
 
+### Connection links in public posts and file offers
+
+At `77472b7`, a disposable public group accepted a restricted member’s connection link in plain text and behind a caption hyperlink while rejecting the same link in a preview. In an ordinary group, the single-file path accepted a hidden target that the batch path rejected.
+
+[`record_public_posts`](../src/channels/public_capture.blood) checks the supplied sender’s link permissions before installing any selected post. A named member’s role determines access even when an administrator reads the message. A channel post represents the group. A restricted sender’s ordinary web link needs consistent body text, formatting and link flag. These checks apply to supplied events, history pages and replays.
+
+[`record_file_offer`](../src/files/outgoing_file.blood) requires the public roster for channel files. For an ordinary group offer with a possible connection or formatting, it applies the group message checks even without a timer or mention. A replay cannot change approval or turn an older unbound offer into an editable original. [Public](../src/channels/public_link_policy_tests.blood) and [ordinary group cases](../src/messages/links/restricted_link_tests.blood) exercise both paths. The [local detector](#restricted-group-links) remains conservative.
+
 ### Saving received group previews
 
 The original JSON supplies each preview. A middleware replacement is visible only to callbacks. Unknown preview kinds retain a fingerprint that ignores object order and preserves array order and number tokens. The image must fit `limits.max_preview_bytes`. A preview creates no file job. Each link keeps its sender and [mention bindings](#forwarding-group-mentions), even on a forwarded observation or one without a shared ID. The latter two have no edit authority. A conflicting replay rejects the whole batch.

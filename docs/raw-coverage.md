@@ -142,7 +142,8 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 
 The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and-platforms) stays open. The table accounts for parser entries. It does not establish equivalence for every optional operand, error or side effect.
 
-1. Check receiver replacement on group leave, group links, group profile review and public group requests. [Private support](../src/groups/support/support_receiver_tests.blood) already rejects obsolete requests.
-2. Compare named group membership, roster and leave forms with the numeric paths. Keep the separately selected registered group and role authoritative.
-3. Check user list, active user and profile or address aliases against independently selected sessions. Keep names, credentials and confirmation decisions outside untrusted command text.
-4. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).
+[Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
+
+1. Compare named group membership, roster and leave forms with the numeric paths. Keep the separately selected registered group and role authoritative.
+2. Check user list, active user and profile or address aliases against independently selected sessions. Keep names, credentials and confirmation decisions outside untrusted command text.
+3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

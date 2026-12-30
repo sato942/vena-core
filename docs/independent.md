@@ -2373,6 +2373,12 @@ For a [public destination](#posting-to-public-groups-and-channels), use `LocalCo
 
 Tag and network snapshots are in memory. Unobserved tags and network settings return `Unavailable`. A rejected update preserves the last accepted value. Do not log network configuration. This code cannot establish running host, proxy or relay policy. The [native tests](../src/commands/raw_commands_tests.blood) compare all 25 raw and typed history cases, check canonical parsing, enforce the allowlist and verify marker rollback and persistence through a disposable store reopen. The tags and network results are synthetic. Live pairing, remote sessions, real backend configuration, SQLite and PostgreSQL remain open.
 
+### Receiver changes during group requests
+
+[Group request tests](../src/commands/raw_group_receiver_tests.blood) replace the receiver while retaining the same session, selected group and metadata. A command prepared through the old raw interface can no longer change a profile, leave the group, inspect or change links, or use public group access, queries, additions or allowance. A raw relay lookup also binds a typed addition derived from its answer. A fresh raw addition still needs a valid query. Replays and uncertain submissions use the same receiver check.
+
+A raw creation must retain its receiver through staging. Once staged, the [separate recovery review](../src/groups/creation_recovery.blood) can match the original command and reply after the receiver ends. A new receiver cannot stage an old unsaved request. Typed preparations remain bound to their original session and revisions.
+
 ## Network changes and server lists
 
 The [native setter](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1926-L1932) returns an acknowledgement without the applied settings. Keep one [local command context](#local-raw-operations) for the review. The [configuration response](sdk-7.1.3/messages.md#response-networkconfig) has no user. The caller must pair the reads and response with that receiver.

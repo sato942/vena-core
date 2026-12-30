@@ -1,0 +1,151 @@
+namespace vena_core
+
+test "raw group leave, profile and link lose authority with the original receiver" {
+    let e = LocalEngine.new()
+    let room = link_setup(mut e, owned_group(GROUP_SIMPLE, "Room_2", false)?)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let leave = raw.prepare_leave(e, room, "/_leave #42")?
+    let link = raw.prepare_group_link(e, room, "/create link #Room_2")?
+    let inspect = raw.prepare_group_link(e, room, "/_get link #42")?
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(GROUP_RICH)?)?
+    let cmd = typed.command(e)?
+    let edit = raw.prepare_group_profile(e, room, cmd)?
+    assert leave.command(e)? == "/_leave #42" && link.command(e)? == "/_create link #42 member"
+    e.end_receive(r)?
+    let fresh = e.begin_receive(room.session)?
+    let before = e.state.clone()
+    assert (try leave.command(e)) is .Err(.InvalidReceiver)
+    assert (try link.command(e)) is .Err(.InvalidReceiver)
+    assert (try inspect.command(e)) is .Err(.InvalidReceiver)
+    assert (try edit.command(e)) is .Err(.InvalidReceiver)
+    for reply in [NO_ACTIVE_USER, MUTATION_COMMAND_ERROR] {
+        assert (try e.record_group_transition(leave, reply)) is .Err(.InvalidReceiver)
+        assert (try e.apply_group_link(link, reply)) is .Err(.InvalidReceiver)
+        assert (try e.apply_group_link(inspect, reply)) is .Err(.InvalidReceiver)
+        assert (try e.apply_group_profile(edit, reply)) is .Err(.InvalidReceiver)
+    }
+    assert (try e.mark_group_link_uncertain(link)) is .Err(.InvalidReceiver)
+    assert (try e.mark_group_profile_uncertain(edit)) is .Err(.InvalidReceiver)
+    assert e.state == before && typed.command(e)? == cmd
+    let commands = e.local_commands(fresh)?
+    let next = commands.prepare_group_link(e, room, "/_create link #42")?
+    let _ = e.mark_group_link_uncertain(next)?
+    assert e.state != before
+    e.end_receive(fresh)?
+}
+
+test "a relay addition retains the raw receiver from either the query or the mutation" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = reviewed_owner(mut e, info)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let query = raw.prepare_public_group_query(e, room, "/_get relays #42")?
+    let typed = e.prepare_public_group_query(room, .Relays)?
+    let frame = relay_frame(info, channel_relay("active"))
+    let cmd = "/_add relays #42 12,13"
+    let raw_add = raw.prepare_relay_addition(e, typed, frame, [12, 13], cmd)?
+    let derived = e.prepare_relay_addition(query, frame, [12, 13])?
+    let both = raw.prepare_relay_addition(e, query, frame, [12, 13], cmd)?
+    e.end_receive(r)?
+    let fresh = e.begin_receive(room.session)?
+    let before = e.state.clone()
+    let result = relays_added(info)
+    assert (try query.decode(e, frame)) is .Err(.InvalidReceiver)
+    assert (try e.prepare_relay_addition(query, frame, [12, 13])) is .Err(.InvalidReceiver)
+    for pending in [raw_add, derived, both] {
+        assert (try pending.command(e)) is .Err(.InvalidReceiver)
+        assert (try e.mark_relay_addition_uncertain(pending)) is .Err(.InvalidReceiver)
+        assert (try e.apply_relay_addition(pending, result)) is .Err(.InvalidReceiver)
+    }
+    assert e.state == before && typed.decode(e, frame)? is .Success(_)
+    let current = e.local_commands(fresh)?.prepare_relay_addition(e, typed, frame, [12, 13], cmd)?
+    assert e.apply_relay_addition(current, result)? is .Added(_)
+    e.end_receive(fresh)?
+}
+
+test "both public group access forms reject stale commands and uncertainty" {
+    let e = LocalEngine.new()
+    let info = edited_channel(channel_info("owner")?)
+    let room = peer_setup(mut e, info, channel_rows())?
+    let old = e.begin_receive(room.session)?
+    let commands = e.local_commands(old)?
+    let named = commands.prepare_public_group_access(e, room, "/public group access #'Study Hall' domain_page=off embed=off")?
+    let numeric = commands.prepare_public_group_access(e, room, named.command(e)?)?
+    e.end_receive(old)?
+    let r = e.begin_receive(room.session)?
+    let prior = e.state.clone()
+    for pending in [named, numeric] {
+        assert (try pending.command(e)) is .Err(.InvalidReceiver)
+        assert (try e.mark_group_profile_uncertain(pending)) is .Err(.InvalidReceiver)
+        assert (try e.apply_group_profile(pending, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    }
+    assert e.state == prior
+    e.end_receive(r)?
+}
+
+test "relay allowance replay checks the original receiver even after the metadata changed" {
+    let e = LocalEngine.new()
+    let left = operator_info("left", "rejected")?
+    let inactive = operator_info("left", "inactive")?
+    let room = peer_setup(mut e, left, channel_rows())?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let pending = raw.prepare_relay_allowance(e, room, "/group allow #Room")?
+    let typed = e.prepare_relay_allowance(room)?
+    let answer = operator_result("relayGroupAllowed", inactive)
+    let unchanged = e.clone()
+    unchanged.end_receive(r)?
+    assert (try unchanged.mark_relay_allowance_uncertain(pending)) is .Err(.InvalidReceiver)
+    assert e.apply_relay_allowance(pending, answer)? == .Applied
+    e.end_receive(r)?
+    let current = e.begin_receive(room.session)?
+    let saved = e.state.clone()
+    assert (try e.apply_relay_allowance(pending, answer)) is .Err(.InvalidReceiver)
+    assert (try e.mark_relay_allowance_uncertain(pending)) is .Err(.StaleSession)
+    assert e.apply_relay_allowance(typed, answer)? == .Replay && e.state == saved
+    e.end_receive(current)?
+}
+
+test "an obsolete receiver cannot stage group creation but a saved submission remains recoverable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for channel in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-group-owner-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let store = LocalStore.open(dir, 1120, key, .Create)?
+            defer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let old = store.transaction { mut e => try e.begin_receive(s) }?
+            let profile = GroupProfile.parse(GROUP_SIMPLE)?
+            let ids: Vec<i64> = [11, 9007199254740993]
+            let ordinary = store.engine.prepare_group_creation(s, profile, false)?.command(store.engine)?
+            let public_cmd = store.engine.prepare_public_group_creation(s, profile, false, ids)?.command(store.engine)?
+            let raw = store.engine.local_commands(old)?
+            let first = raw.prepare_group_creation(store.engine, s, false, ordinary)?
+            let second = raw.prepare_public_group_creation(store.engine, s, false, ids, public_cmd)?
+            store.end_receive(old)?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try store.stage_group_creation(first)) is .Err(.InvalidReceiver)
+            assert (try store.stage_public_group_creation(second)) is .Err(.InvalidReceiver)
+            assert (try store.apply_group_creation(first, created_result(false, false)?)) is .Err(.InvalidReceiver)
+            assert (try store.apply_public_group_creation(second, created_result(true, false)?)) is .Err(.InvalidReceiver)
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            let current = store.engine.local_commands(r)?
+            let (review, command) = if channel {
+                let p = current.prepare_public_group_creation(store.engine, s, false, ids, public_cmd)?
+                store.stage_public_group_creation(p)?
+            } else {
+                let p = current.prepare_group_creation(store.engine, s, false, ordinary)?
+                store.stage_group_creation(p)?
+            }
+            store.end_receive(r)?
+            let report = confirm_creation(mut store, review, command, created_result(channel, false)?)?
+            assert report.change == .Applied && store.pending_group_creation(s)? is .None
+        }
+    }
+}

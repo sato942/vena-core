@@ -1,12 +1,12 @@
 # Vena Core handover
 
-30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
+31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**The [raw command map](docs/raw-coverage.md) accounts for 405 pinned parser alternatives. It distinguishes local execution, reviewed requests, typed equivalents and unsupported forms.** Next is [receiver changes during group requests](#next-independent-task). Stage 4 live integration remains on hold.
+**[Group requests](docs/independent.md#receiver-changes-during-group-requests) retain their raw receiver through replay and uncertainty. Staged creations have a separate recovery path.** Next is [named roster and leave commands](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 267 implementation files and 469 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 267 implementation files and 470 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,753 | 1,753 |
-| Isolated SDK without relay code and sender or recipient state | 1,715 | 1,715 |
+| Full offline SDK including relay files | 1,758 | 1,758 |
+| Isolated SDK without relay code and sender or recipient state | 1,720 | 1,720 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Group receiver cases](src/commands/raw_group_receiver_tests.blood) cover leave, links, group profiles, access, relay reports and mutations, and staging ordinary and public creation. Saved submissions remain recoverable.
 - The [raw command map](docs/raw-coverage.md) covers all 405 parser alternatives exactly once. Check the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) before extending a raw path.
 - [Private support](src/groups/support/support_receiver_tests.blood) now checks the raw receiver on command review, result handling and uncertain writes. A pre-fix replay after a lease change could read and delete private rows.
 - [Raw file commands](src/commands/raw_files_tests.blood) match receipt or cancellation to a caller-selected job. Short forms return canonical text. Reopening retains a pending cancellation and requires a fresh receiver.
@@ -145,17 +146,17 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Recheck the receiver for raw group changes and public group queries.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Match named group rosters and leave requests to the registered group.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Follow the [remaining comparisons](docs/raw-coverage.md#what-still-needs-comparison) and [private support cases](src/groups/support/support_receiver_tests.blood).
+Use the [parser map](docs/raw-coverage.md), [named join review](src/commands/raw_groups.blood) and [typed transitions](src/groups/invitations/group_transition.blood).
 
-1. Exercise stale raw leave, group link and group profile requests after replacing the receiver.
-2. Check public group creation, relay choices and queries through later results and uncertain submissions.
-3. Preserve typed requests and saved recovery evidence. Then compare the named membership and roster commands with the reviewed numeric paths.
+1. Compare `/members` and `/ms` against the current saved roster for a separately selected group.
+2. Match `/leave` and `/l` to the same group and apply the numeric leave checks, including outstanding work and replay.
+3. Reject ambiguous names, changed receivers, support scopes and stale roster revisions. Then review named member actions.
 
 ## Keep Stage 4 separate
 
-The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed seven-thread check for 30 December Dubai time. Reuse that attempt under the [once-daily rule](AGENTS.md#daily-stage-4-check). The subsequent compiler release check does not authorize a second issue review. Check the [live prerequisites](docs/relay.md#live-prerequisites) before any future change in scope. No live relay tests or publication were performed.
+The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records the latest combined issue check. Follow the [once-daily rule](AGENTS.md#daily-stage-4-check) and reuse any attempt already recorded for the current Dubai day. A compiler check does not trigger an issue review. Check the [live prerequisites](docs/relay.md#live-prerequisites) before any future change in scope. No live relay tests or publication were performed.
 
 ## Earlier implementation notes
 

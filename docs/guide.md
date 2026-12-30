@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,753 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,715 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,758 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,720 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -469,6 +469,8 @@ For [private support](independent.md#private-support), register the exact thread
 [Private support results](independent.md#private-support-results) cover a moderator's thread list, whole-thread reads and deletion of a named member's thread. Use `prepare_support_list` for a supplied list and `prepare_support_change` with `apply_support_change` for a read or deletion. A changed thread or lost reply requires review. The item-by-item group response omits the private scope and cannot confirm these changes. If you prepared a raw request, keep the original receiver through result handling or prepare a new request.
 
 For a contact or member of another group, use [`prepare_group_invitation`](../src/groups/invitations/group_invitations.blood) or the [raw preview](../src/commands/raw_groups.blood). Before submission, call `store.stage_group_invitation(pending)`. Pair the original command and response with `store.reconcile_group_invitation` and confirm the returned member against a fresh list. For a missing reply, [inspect the saved reservation](independent.md#recovering-outgoing-group-invitations) before making another decision. The SDK performs no network send.
+
+For [raw group requests](independent.md#receiver-changes-during-group-requests), keep the original receiver active until the result or uncertainty is recorded. After a restart, use the saved submission review for an already staged group creation.
 
 For [incoming invitations](../src/groups/invitations/incoming_invitation.blood), approve the exact public group before registration. Review the host in a fresh member list before [joining](../src/groups/invitations/group_transition.blood). A leave result preserves saved history.
 

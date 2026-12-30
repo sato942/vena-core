@@ -1,13 +1,15 @@
 namespace vena_core
 
 /// Supplied by the caller. No preview retrieval, network access or file job.
-/// Unknown content in history is a fingerprint and cannot be submitted.
+/// For an unfamiliar direct preview, supply its original content object
+/// in extension_json and leave content empty. A fingerprint cannot be sent.
 pub struct LinkPreviewInput {
     pub uri: str
     pub title: str
     pub description: str
     pub image: str = ""
     pub content: Option<LinkPreviewContent> = .None
+    pub extension_json: Option<str> = .None
 }
 
 /// A supplied preview for a direct chat or an ordinary group. Quotes
@@ -41,16 +43,43 @@ priv fn reviewed_preview(input: LinkPreviewInput, limits: AttachmentLimits) -> R
         if n < 0 { fail .InvalidItem }
         if n > 2147483647 { fail .LimitExceeded }
     }
+    let content: Option<LinkPreviewContent> = if input.extension_json is .Some(json) {
+        if input.content is .Some(_) { fail .InvalidRequest }
+        .Some(review_extension(json)?)
+    } else { input.content.clone() }
     ReceivedLinkPreview {
-        title: input.title.clone(), description: input.description.clone(), content: input.content.clone()
+        title: input.title.clone(), description: input.description.clone(), content
         uri_digest: file_digest(input.uri)
         image_digest: if input.image.is_empty() { .None } else { .Some(preview_digest(input.image, limits)?) }
     }
 }
 
-priv fn raw_message_link(entry: std.json.DocNode, message: std.json.DocNode) -> DirectLink fails { LocalError } {
+// The native encoder emits the extension itself, including its type.
+// An SDK "unknown" wrapper would encode only its inner object.
+priv fn review_extension(json: str) -> LinkPreviewContent fails { LocalError } {
+    if json.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let doc = direct_document(json)?
+    let kind = contact_string(doc.root(), "type")?
+    if kind == "unknown" { fail .Unsupported }
+    validate_preview_tag(kind)?
+    unknown_preview(doc.root(), kind)?
+}
+
+priv fn attach_extension(mut preview: LinkPreviewInput, json: str) fails { LocalError } {
+    if preview.content != .Some(review_extension(json)?) { fail .InvalidRequest }
+    preview.content = .None
+    preview.extension_json = .Some(json.clone())
+}
+
+priv fn raw_message_link(entry: std.json.DocNode, message: std.json.DocNode, extensions: Vec<str>, mut used: u64)
+    -> DirectLink fails { LocalError } {
+    let preview = link_preview_input(message, used < extensions.len())?
+    if preview.content is .Some(.Unknown { .. }) {
+        attach_extension(mut preview, extensions[used])?
+        used += 1
+    }
     DirectLink {
-        text: contact_string(message, "text")?, preview: link_preview_input(message, false)?
+        text: contact_string(message, "text")?, preview
         quoted_item_id: optional_contact_id(entry, "quotedItemId")?
         mentions: raw_mentions(entry)?
     }
@@ -65,7 +94,13 @@ priv fn put_link_preview(mut out: std.bytes.Bytes, input: LinkPreviewInput) fail
     put_link_string(mut out, input.description)?
     out.push_str(r#", "image": "#)
     put_link_string(mut out, input.image)?
-    if input.content is .Some(kind) {
+    if input.extension_json is .Some(json) {
+        let doc = direct_document(json)?
+        out.push_str(r#", "content": "#)
+        let start = out.len()
+        put_settings_json(mut out, doc.root(), 0, true)?
+        if out.len() - start > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    } else if input.content is .Some(kind) {
         out.push_str(r#", "content": {"type": "#)
         match kind {
             .Page => out.push_str(r#""page""#)
@@ -98,6 +133,7 @@ priv fn add_message_link(mut builder: MessageBuilder, engine: LocalEngine, chat:
     input: DirectLink, limits: AttachmentLimits) fails { LocalError } {
     if !(chat.target is .Direct(_) | .Group(_)) || builder.post is .Some(_) { fail .Unsupported }
     if input.preview.content is .Some(.Unknown { .. }) { fail .Unsupported }
+    if input.preview.extension_json is .Some(_) && !(chat.target is .Direct(_)) { fail .Unsupported }
     check_size(0, limits)?
     let preview = reviewed_preview(input.preview, limits)?
     if !builder.reviewed.is_empty() { builder.out.push_str(", ") }

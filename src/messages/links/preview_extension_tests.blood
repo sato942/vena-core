@@ -1,0 +1,142 @@
+namespace vena_core
+
+priv const EXTENSION_NEXT: str = r#"{"type":"audio","data":[2.0,9007199254740993,"opaque"]}"#
+priv const EXTENSION_OTHER_ORDER: str = r#"{"data":[2.00,9007199254740993,"opaque"],"type":"audio"}"#
+
+priv fn extended_link(json: str = REACTION_OPAQUE) -> DirectLink {
+    let input = sample_direct_link(.None)
+    input.preview.extension_json = .Some(json.clone())
+    input
+}
+
+test "direct preview extensions preserve exact tokens and require independent ordered raw inputs" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let raw = e.local_commands(r)?
+    let custom = r#"{"type":"widget","info":{"x":"é","y":[1.20e+3,-0,true,null]}}"#
+    let inputs: Vec<MessageInput> = [.Link(extended_link()), .Link(sample_direct_link()), .Link(extended_link(custom))]
+    let p = e.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+    let cmd = p.command(e, a)?
+    assert cmd.contains(r#""content": {"type": "audio", "data": [2.00, 9007199254740993, "opaque"]}"#)
+    assert cmd.contains(r#"{"type": "widget", "info": {"x": "\u00e9", "y": [1.20e+3, -0, true, null]}}"#)
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)) is .Err(_)
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT, [custom.clone(), REACTION_OPAQUE])) is .Err(_)
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT, [REACTION_OPAQUE])) is .Err(_)
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT, [REACTION_OPAQUE, custom.clone(), custom.clone()])) is .Err(_)
+    let line = cmd.replace("2.00,", "2.0,")
+    assert (try raw.prepare_messages(e, a, line, [], FILE_LIMIT, [REACTION_OPAQUE, custom.clone()])) is .Err(.InvalidRequest)
+    let approved = raw.prepare_messages(e, a, cmd, [], FILE_LIMIT, [REACTION_OPAQUE, custom.clone()])?
+    let one = sent_link_entry(9, EXTENSION_OTHER_ORDER)
+    let two = sent_link_entry(10)
+    let three = sent_link_entry(8, custom)
+    let frame = item_batch("$one,$two,$three")
+    let before = e.state.clone()
+    for bad in [frame.replace("2.00,", "2.0,"), frame.replace("993,", "992,"), frame.replace("1.20e+3", "1200"),
+        frame.replace("-0,true", "0,true"), frame.replace("true,null", "null,true"), frame.replace("widget", "other"),
+        frame.replace("opaque", "different"), frame.replace(EXTENSION_OTHER_ORDER, SAMPLE_VIDEO)] {
+        assert bad != frame && (try e.apply_messages(a, approved, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.apply_messages(a, approved, frame)? == .Accepted(SentBatch { item_ids: [9, 10, 8], files: [] })
+    assert e.apply_messages(a, p, frame.replace(EXTENSION_OTHER_ORDER, REACTION_OPAQUE))? is .Replay(_)
+    assert e.item(chat, 9)?.link_preview is .Some(link) && link.content is .Some(.Unknown { tag: "audio", .. })
+    assert e.file_jobs(chat)?.is_empty() && !std.json.encode(e.state).contains("opaque")
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct preview extensions reject wrappers, known tags, duplicate keys, unapproved groups and excessive size" {
+    let e = LocalEngine.new()
+    let room = share_setup(mut e, channel_info("owner")?)?
+    let chat = text_chat(room.session)
+    let a = file_access(chat)
+    let before = e.state.clone()
+    for bad in ["[]", "{}", "null", SAMPLE_VIDEO, r#"{"type":"image"}"#, r#"{"type":"page","extra":2}"#,
+        r#"{"type":"not valid"}"#, r#"{"type":"unknown","tag":"x","json":{"type":"x"}}"#,
+        r#"{"type":"one","type":"two"}"#, r#"{"type":"one","inner":{"k":1,"\u006b":2}}"#,
+        r#"{"type":"one","items":[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]}"#] {
+        assert (try e.prepare_messages(a, [.Link(extended_link(bad))], FILE_LIMIT, .None)) is .Err(_)
+    }
+    let conflict = extended_link()
+    conflict.preview.content = .Some(.Video(.None))
+    assert (try e.prepare_live_link(a, conflict, FILE_LIMIT)) is .Err(.InvalidRequest)
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: 4 }
+    assert (try e.prepare_messages(a, [.Link(extended_link())], small, .None)) is .Err(.LimitExceeded)
+    assert (try e.prepare_messages(file_access(room), [.Link(extended_link())], FILE_LIMIT, .None)) is .Err(.Unsupported)
+    assert e.state == before
+}
+
+test "direct preview extensions identify a unique partial match and preserve genuine ambiguity with repeated previews" {
+    let e = LocalEngine.new()
+    let chat = mixed_store_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let first = extended_link()
+    first.quoted_item_id = .Some(7)
+    let ack = item_batch(quoted_file_entry(sent_link_entry(8, EXTENSION_OTHER_ORDER), SOURCE_QUOTE))
+    let p = e.prepare_messages(a, [.Link(extended_link(EXTENSION_NEXT)), .Link(first)], FILE_LIMIT, .None)?
+    let same = e.prepare_messages(a, [.Link(extended_link()), .Link(extended_link(EXTENSION_OTHER_ORDER))], FILE_LIMIT, .None)?
+    let different = e.prepare_messages(a, [.Link(extended_link(EXTENSION_NEXT)), .Link(extended_link())], FILE_LIMIT, .None)?
+    let bare = item_batch(sent_link_entry(9, REACTION_OPAQUE))
+    let before = e.state.clone()
+    assert e.apply_messages(a, p, ack)? == .Incomplete { requested: 2, returned: 1 }
+    assert e.reconcile_messages(r, a, same, bare, STORE_EVENT)? is .Ambiguous { .. }
+    assert e.state == before
+    let .Applied { missing_indexes, .. } = e.reconcile_messages(r, a, different, bare, STORE_EVENT)?
+        else { fail LocalError.InvalidItem }
+    assert missing_indexes == [0]
+    assert e.reconcile_messages(r, a, p, ack, STORE_EVENT)? is .Applied { .. }
+    assert e.resolve_direct_quote(chat, 8)? == .Some(7)
+    assert e.reconcile_messages(r, a, p, ack, STORE_EVENT)? is .Replay { .. }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn extended_live_entry(json: str, active: bool) -> str {
+    live_link_entry(true, "Title", active).replace(SAMPLE_VIDEO, json)
+}
+
+test "direct preview extensions on a live draft retain exact earlier bodies through finalization and delayed reactions" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let line = e.prepare_live_link(a, extended_link(), FILE_LIMIT)?.command(e, a)?
+    assert (try raw.prepare_messages(e, a, line, [], FILE_LIMIT)) is .Err(_)
+    let send = raw.prepare_messages(e, a, line, [], FILE_LIMIT, [REACTION_OPAQUE])?
+    let initial = extended_live_entry(REACTION_OPAQUE, true)
+    assert e.apply_messages(a, send, item_batch(initial))? is .Accepted(_)
+    let next = e.prepare_live_link_edit(chat, 8, "look", extended_link(EXTENSION_NEXT).preview, LIVE_NOW)?
+    let cmd = next.command_at(e, LIVE_NOW)?
+    assert (try raw.prepare_edit(e, chat, cmd, LIVE_NOW)) is .Err(_)
+    assert (try raw.prepare_edit(e, chat, cmd, LIVE_NOW, .Some(REACTION_OPAQUE))) is .Err(.InvalidRequest)
+    let change = raw.prepare_edit(e, chat, cmd, LIVE_NOW, .Some(EXTENSION_NEXT))?
+    assert (try e.apply_edit(change, live_response(initial))) is .Err(_)
+    assert e.apply_edit(change, live_response(extended_live_entry(EXTENSION_NEXT, true)))? is .Updated(_)
+    let end = raw.prepare_edit(e, chat, cmd.replace(" live=on", ""), LIVE_NOW, .Some(EXTENSION_NEXT))?
+    let done = extended_live_entry(EXTENSION_NEXT, false)
+    assert e.apply_edit(end, live_response(done))? is .Updated(_)
+    assert e.item(chat, 8)?.live_text == .Some(.Finalized(1))
+    let old = link_version(11, "Title", REACTION_OPAQUE)
+    let current = link_version(12, "Title", EXTENSION_NEXT)
+    let versions = "$current,$old"
+    let read = e.prepare_item_info(chat, 8)?
+    assert (try e.record_item_info(read, info_response(done, "$current,$current"))) is .Err(_)
+    assert e.record_item_info(read, info_response(done, versions))? is .Versions(_)
+    let events = two_peer_events(initial.replace(REACTION_OPAQUE, EXTENSION_OTHER_ORDER))
+    let review = e.review_received_reaction(r, chat, 8, LIVE_NOW)?
+    let pending = e.prepare_received_reaction_batch(review, LIVE_NOW, events, .SavedLive)?
+    let detail = info_response(two_peer_counts(done), versions)
+    let prior = e.state.clone()
+    assert (try e.record_received_reaction_check(pending, LIVE_NOW, detail.replace("2.00,", "2.0,"))) is .Err(_)
+    assert prior == e.state
+    assert e.record_received_reaction_check(pending, LIVE_NOW, detail)? is .Success(.Updated(_))
+    let row = e.item(chat, 8)?
+    assert row.reaction_batch.len() == 2 && row.edit_revision == 1 && row.text == "look"
+    assert e.text_versions(chat, 8)?.len() == 2
+    e.end_receive(r)?
+    validate_state(e.state)?
+}

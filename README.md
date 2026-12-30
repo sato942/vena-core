@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Mixed direct sends](docs/independent.md#mixed-direct-batches-with-cards) can include reviewed contact or public group cards alongside text, links and approved files. A partial result needs a unique match before anything is saved.
+[Direct web previews](docs/independent.md#direct-preview-extensions) can carry an unfamiliar content type through ordinary and live edits. The caller supplies the original object. Saved history retains its fingerprint.
 
-**Next up** · [Send direct links with unfamiliar preview content](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check direct send results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

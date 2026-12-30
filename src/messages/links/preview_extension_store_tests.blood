@@ -1,0 +1,127 @@
+namespace vena_core
+
+test "direct preview extensions survive partial send, replay and ordinary edit across two reopens without saving private data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-preview-extension-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let inputs: Vec<MessageInput> = [mixed_text("start"), .Link(extended_link())]
+        let initial = item_batch(sent_link_entry(8, REACTION_OPAQUE))
+        let first = LocalStore.open(dir, 747, key, .Create)?
+        let (old, original) = {
+            errdefer LocalStore.release(move first)
+            let chat = text_chat(first.transaction { mut e => try client_fixture(mut e) }?)
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = first.engine.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+            let before = std.sys.Fs.read(path)?
+            assert first.apply_messages(a, p, initial)? is .Incomplete { .. }
+            assert std.sys.Fs.read(path)? == before
+            assert first.reconcile_messages(r, a, p, initial, STORE_EVENT)? is .Applied { .. }
+            first.end_receive(r)?
+            (p, first.engine.item(chat, 8)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 747, key, .Existing)?
+        let (saved, log) = {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            let a = file_access(chat)
+            let p = second.engine.prepare_messages(a, inputs, FILE_LIMIT, .None)?
+            let prior = std.sys.Fs.read(path)?
+            assert (try second.apply_messages(a, old, initial)) is .Err(.StaleSession)
+            let reordered = initial.replace(REACTION_OPAQUE, EXTENSION_OTHER_ORDER)
+            assert second.reconcile_messages(r, a, p, reordered, STORE_EVENT)? is .Replay { .. }
+            let edit = second.engine.prepare_link_edit(chat, 8, "look", extended_link(EXTENSION_NEXT).preview, LIVE_NOW)?
+            let cmd = edit.command_at(second.engine, LIVE_NOW)?
+            let raw = second.engine.local_commands(r)?.prepare_edit(second.engine, chat, cmd, LIVE_NOW, .Some(EXTENSION_NEXT))?
+            let result = live_response(edited_note(sent_link_entry(8, EXTENSION_NEXT)))
+            assert (try second.apply_edit(raw, result.replace(EXTENSION_NEXT, REACTION_OPAQUE))) is .Err(_)
+            assert std.sys.Fs.read(path)? == prior && second.engine.item(chat, 8)? == original
+            assert second.apply_edit(raw, result)? is .Updated(_)
+            assert second.apply_edit(edit, result)? is .Replay(_)
+            second.end_receive(r)?
+            (second.engine.state.clone(), second.engine.text_versions(chat, 8)?)
+        }
+        close_clean(move second)?
+        let state = std.json.encode(saved)
+        assert (try validate_state(saved, 36)) is .Err(.InvalidStore)
+        for field in ["opaque", "9007199254740993", PREVIEW, SAMPLE_URI] { assert !state.contains(field) }
+        let last = LocalStore.open(dir, 747, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            assert last.engine.text_versions(chat, 8)? == log && log.len() == 2
+            assert log[0].link_preview != log[1].link_preview && original.link_preview == log[1].link_preview
+            assert last.engine.item(chat, 8)?.link_preview == log[0].link_preview
+            assert last.engine.file_jobs(chat)?.is_empty()
+        }
+        close_clean(move last)?
+        let .Some(preview) = original.link_preview else { fail LocalError.InvalidStore }
+        let .Some(.Unknown { fingerprint, .. }) = preview.content else { fail LocalError.InvalidStore }
+        let .Some(origin) = saved.chats[0].rows[0].direct_preview_origin else { fail LocalError.InvalidStore }
+        for damaged in [state.replace(fingerprint, "broken"), state.replace(origin, file_digest("other")),
+            state.replace("\"$origin\"", "null"), state.replace(",\"direct_preview_origin\":\"$origin\"", "")] {
+            assert damaged != state
+            publish_snapshot(path, 747, key.expose_bytes(), damaged)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 747, key, .Existing)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "direct preview extensions migrate schema 36 while preserving received and forwarded identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-preview-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(748)
+        let a = forward_fixture(mut e)?
+        let r = e.begin_receive(a.source.session)?
+        add_quote_source(mut e, a.source, r, REACTION_OPAQUE)?
+        e.end_receive(r)?
+        let pending = e.prepare_forward(a, [10], .None, 0)?
+        let _ = e.apply_forward(a, pending, 0, item_batch(forwarded_link(21, 10, "rcv", REACTION_OPAQUE)))?
+        let old = e.state.clone()
+        old.version = 36
+        let mixed = std.json.encode(old)
+        let legacy = before_direct_preview_origin(mixed)
+        assert legacy != mixed
+        publish_snapshot(path, 748, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 748, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 748, key.expose_bytes(), legacy)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 748, key, .Existing)? == LocalError.MigrationRequired
+        assert before == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 748, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            assert store.engine.state.version == LOCAL_SCHEMA && store.engine.state.chats == old.chats
+            let session = store.transaction { mut v => try startup(mut v) }?
+            let next = fresh_forward_access(store.engine, session)?
+            let access = file_access(next.source)
+            let send = store.engine.prepare_messages(access, [.Link(extended_link())], FILE_LIMIT, .None)?
+            assert store.apply_messages(access, send, item_batch(sent_link_entry(11, REACTION_OPAQUE)))? is .Accepted(_)
+            assert store.engine.item(next.source, 11)?.direct_preview_origin is .Some(_)
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 748, key, .Existing)?
+        {
+            errdefer LocalStore.release(move again)
+            let session = again.transaction { mut v => try startup(mut v) }?
+            let next = fresh_forward_access(again.engine, session)?
+            assert again.engine.item(next.source, 10)?.direct_preview_origin is .None
+            assert again.engine.item(next.destination, 21)?.direct_preview_origin is .None
+            assert again.engine.item(next.source, 11)?.direct_preview_origin is .Some(_)
+        }
+        close_clean(move again)?
+    }
+}

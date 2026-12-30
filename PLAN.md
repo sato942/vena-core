@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Mixed direct batches](docs/independent.md#mixed-direct-batches-with-cards) accept reviewed cards alongside text, previews and files. The next task covers [unfamiliar preview content](#next-change).
+**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Direct preview extensions](docs/independent.md#direct-preview-extensions) preserve caller-supplied content through ordinary and live edits. The next task checks [send results](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,297 | 1,297 |
-| Isolated SDK without relay code or sender/recipient state | 1,259 | 1,259 |
+| Offline SDK including relay files | 1,303 | 1,303 |
+| Isolated SDK without relay code or sender/recipient state | 1,265 | 1,265 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Send direct links with unfamiliar preview content.** Extend [outgoing links](docs/independent.md#outgoing-direct-links) under the [pinned LinkContent rules](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L265-L280).
+**Check direct send results against the active profile.** Compare the [pinned send helper](docs/sdk-7.1.3/helpers.md) with [response and event decoding](src/client/client_events.blood).
 
-1. Accept an explicitly supplied preview object on an ordinary or live direct send. Keep a history fingerprint insufficient for composing a message.
-2. Preserve unknown fields, array order and exact number tokens in the canonical command. Check the typed and raw forms, preview limits, duplicates, and known variants.
-3. Match returned content before saving complete or partial batches. Check replay, restart and interrupted publication without storing the original object.
+1. Match the full bound user identity and registered chat in read-only send results. Reject extra envelope fields and conflicting item identities before returning a batch.
+2. Compare ordered helper results with local application for complete, partial and empty lists. Exercise direct text, media, cards and web previews with the pinned response and error variants.
+3. Keep event order and duplicate observations separate from command results. Check stale receivers, mixed scopes and replay after reopening.
 
 ### Later local work
 
@@ -113,7 +113,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–35 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
+[Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–36 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -139,7 +139,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Missing direct originals](docs/independent.md#direct-edits-without-a-local-original) have a separate recovery path for text, links, [live cards](docs/independent.md#recovering-live-chat-cards) and [attachment captions](docs/independent.md#recovering-direct-captions). [Missing ordinary group text, links and captions](docs/independent.md#group-edits-without-a-local-original) also require independent history evidence.
 
-[Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate. [Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish an existing text or link. A card-only change creates a version even when the displayed text stays the same.
+[Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Unfamiliar preview content](docs/independent.md#direct-preview-extensions) needs the original JSON for a send or edit. The stored fingerprint suffices to compare an earlier reaction. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate. [Live card edits](docs/independent.md#live-direct-card-edits) can continue or finish an existing text or link. A card-only change creates a version even when the displayed text stays the same.
 
 [Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Mixed batches](docs/independent.md#mixed-direct-batches-with-cards) check each review, disambiguate partial responses and commit successful items and transfers together. [Ordinary and live replies](docs/independent.md#direct-card-replies) preserve a rendered quote after subsequent edits. [Card timers](docs/independent.md#direct-card-timers) allow an explicit lifetime under the current policy. [Initial live cards](docs/independent.md#initial-live-chat-cards) defer a sent deadline and preserve received reactions. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display. [Missing originals](docs/independent.md#recovering-direct-card-edits) start with a stamped observation at revision one. [Live recovery](docs/independent.md#recovering-live-chat-cards) accepts a paired update or an explicitly reviewed reaction.
 
@@ -245,7 +245,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-36) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-37) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

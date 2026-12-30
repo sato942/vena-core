@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Mixed direct batches accept reviewed cards.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task covers [unfamiliar preview content](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct sends and edits support supplied preview extensions.** The store writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task checks [send results](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 385 sibling test files. Mixed card batches follow the timer work in `85ec5e3`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 387 sibling test files. Preview extensions follow mixed card batches in `8c8f3ec`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,297 | 1,297 |
-| Isolated SDK without relay code and sender or recipient state | 1,259 | 1,259 |
+| Full offline SDK including relay files | 1,303 | 1,303 |
+| Isolated SDK without relay code and sender or recipient state | 1,265 | 1,265 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Direct preview extensions](docs/independent.md#direct-preview-extensions) use caller-supplied content. [Tests](src/messages/links/preview_extension_tests.blood) cover number tokens, earlier drafts, delayed reactions and partial responses. [Reopen](src/messages/links/preview_extension_store_tests.blood) retains the fingerprint. Migration from schema 36 leaves received and forwarded previews without a local composition record.
 - [Mixed card batches](docs/independent.md#mixed-direct-batches-with-cards) check each reviewed source, one optional quote and the entire response order. [Partial results](src/messages/links/share_batch_tests.blood) need a unique match. [Store tests](src/messages/links/share_batch_store_tests.blood) cover replay after progress and 20 simulated interruptions.
 - [Direct card timers](docs/independent.md#direct-card-timers) require known contact timing and explicit approval. [Tests](src/messages/links/share_timer_tests.blood) cover live finalization, separate source and reply clocks, stale approvals and restart.
 - [Direct card replies](docs/independent.md#direct-card-replies) require a current clock, the reviewed share and a rendered quote. An edited reply resolves its quote using the original reply type. [Restart checks](src/messages/links/share_reply_store_tests.blood) cover replay, source removal and twenty interrupted writes.
@@ -64,18 +65,18 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 36](docs/local-engine.md#conversion-to-schema-36) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–35 explicitly. An old display cannot establish a card identity.
+- [Schema 37](docs/local-engine.md#conversion-to-schema-37) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–36 explicitly. An old display cannot establish a card identity.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Send direct links with unfamiliar preview content.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check direct send results against the active profile.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [outgoing links](src/messages/links/outgoing_link.blood), [received preview identity](src/messages/links/received_link.blood), [raw composition](src/commands/raw_messages.blood) and [batch results](src/messages/message_results.blood).
+Start with the [client boundary](src/client/client_events.blood), [event validation](src/client/event_observations.blood), [existing tests](src/client/client_events_tests.blood) and [pinned helper](docs/sdk-7.1.3/helpers.md).
 
-1. Accept an explicitly supplied preview object on an ordinary or live direct send. Keep a history fingerprint insufficient for composing a message.
-2. Preserve unknown fields, array order and exact number tokens in the canonical command. Check the typed and raw forms, preview limits, duplicates, and known variants.
-3. Match returned content before saving complete or partial batches. Check replay, restart and interrupted publication without storing the original object.
+1. Match the full bound user identity and registered chat in read-only send results. Reject extra envelope fields and conflicting item identities before returning a batch.
+2. Compare ordered helper results with local application for complete, partial and empty lists. Exercise direct text, media, cards and web previews with the pinned response and error variants.
+3. Keep event order and duplicate observations separate from command results. Check stale receivers, mixed scopes and replay after reopening.
 
 ## Keep Stage 4 separate
 
@@ -86,7 +87,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed se
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-36) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-37) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 
@@ -128,7 +129,7 @@ These notes describe earlier work. Use the [current audit](docs/compatibility.md
 
 [Received direct links](docs/independent.md#received-direct-links) use [mixed ingestion](src/messages/direct/incoming_messages.blood). [Eight behavior cases](src/messages/links/received_link_tests.blood) check known and opaque content, contact changes, exact replay, quote reduction, callback replacement, attachment isolation and timing. [Three storage cases](src/messages/links/received_link_store_tests.blood) cover migration from schema 21, stale leases, reopen and ten interrupted writes. Only fingerprints of the preview URI, inline image and unfamiliar content payload persist with the display fields. Plain text with a URL can still match a link filter.
 
-[Outgoing direct links](docs/independent.md#outgoing-direct-links) use `MessageInput.Link` with [caller-supplied fields](src/messages/links/outgoing_link.blood). [Nine behavior cases](src/messages/links/outgoing_link_tests.blood) cover typed and canonical raw requests, unique partial matches, contact and shared identities, direct timing, media and link quote reduction, independent file permission and ordered replay. [Three storage cases](src/messages/links/outgoing_link_store_tests.blood) cover reopen, expiry, stale requests, malformed state and twenty interrupted writes. Previous schema 22 readers that only allowed received previews reject the new sent rows. Unknown content remains receive-only.
+[Outgoing direct links](docs/independent.md#outgoing-direct-links) use `MessageInput.Link` with [caller-supplied fields](src/messages/links/outgoing_link.blood). [Nine behavior cases](src/messages/links/outgoing_link_tests.blood) cover typed and canonical raw requests, unique partial matches, contact and shared identities, direct timing, media and link quote reduction, independent file permission and ordered replay. [Three storage cases](src/messages/links/outgoing_link_store_tests.blood) cover reopen, expiry, stale requests, malformed state and twenty interrupted writes. Previous schema 22 readers that only allowed received previews reject the new sent rows. [Unfamiliar direct previews](docs/independent.md#direct-preview-extensions) now require the complete extension for composition.
 
 [Quoted link previews](docs/independent.md#quoted-direct-links) are saved for direct text, file and voice replies. The [capture](src/messages/links/quoted_link.blood) reads the original JSON before unfamiliar numbers can change. [Nine behavior cases](src/messages/links/quoted_link_tests.blood) check missing sources, replay, partial results, replacement, permissions, edits and completion. [Three storage cases](src/messages/links/quoted_link_store_tests.blood) exercise stale requests, migration from schema 22, replay after reopen, source removal and twenty interrupted writes. The preview belongs to the quote and cannot authorize a transfer.
 

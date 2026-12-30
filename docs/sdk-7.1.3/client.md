@@ -42,6 +42,8 @@ The nine message aliases narrow the generic content parameter. `TextMessage`, `L
 5. `stop` sets a sticky event, visible as `stop_requested` even during startup. It does not close the database or explicitly settle pending application waits. The stop flag is never reset. Polling checks it between iterations. A callback or an in-flight poll can delay exit.
 6. Context exit calls stop, detaches the API and awaits [close](helpers.md#controller-lifecycle). If that fails while the handle remains initialized, it restores the API for retry and propagates the failure.
 
+[Vena’s lifecycle comparison](../independent.md#client-startup-and-profile-sync) uses explicit active-user observations and a caller-owned cancellation token. The [profile tests](../../src/client/client_profile_tests.blood) distinguish setup from explicit sync. The [store tests](../../src/client/client_lifecycle_tests.blood) release the sole receiver and retry a busy close.
+
 `install_signal_handlers` is guarded against repeated calls and absent SIGINT. On supporting loops the first interrupt requests stop, a second forces process exit with status 130 and SIGTERM requests stop. The unsupported-loop fallback installs only a SIGINT handler. These are process-level behaviors of the reference.
 
 ## Profile and address synchronization

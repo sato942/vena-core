@@ -1,0 +1,106 @@
+namespace vena_core
+
+test "ordinary and bot setup start from a reviewed first user without an address" {
+    for bot in [false, true] {
+        let e = LocalEngine.with_owner(521)
+        let read = e.prepare_user_read()?
+        assert e.decode_active_user(read, NO_ACTIVE_USER)? is .Absent
+        let options = ClientProfile { display_name: "first", update_profile: false }
+        let settings = BotOptions { display_name: "first", update_profile: false }
+        let initial = if bot { ProfileSync.Bot(settings.clone()) } else { ProfileSync.Client(options.clone()) }
+        let profile = initial.for_creation()?
+        let create = e.prepare_user_creation(empty_users(e)?, .Some(profile.clone()))?
+        let text = create.command(e)?
+        assert !text.contains("contactLink") && text.contains("peerType") == bot
+        let wire = if bot { settings.profile(.None)? } else { options.profile()? }
+        assert equal_settings(profile.json()?, wire.encode())?
+        let active = active_result(profile_user(wire.encode()))
+        let .Activated { session, .. } = e.apply_user_creation(create, active)? else { fail LocalError.InvalidProfile }
+        assert (try e.next_client_setup(session, options)) is .Err(.NotStarted)
+        assert e.start(session, StartOptions {})? is .Started
+        if bot {
+            let .Some(first) = e.next_bot_setup(session, settings)? else { fail LocalError.InvalidItem }
+            assert first.command(e)? == "/_show_address 7"
+        } else {
+            assert e.next_client_setup(session, options)? is .None
+            assert e.prepare_profile_sync(session, e.prepare_user_read()?, active, initial)? is .None
+        }
+        assert (try e.decode_active_user(read, active)) is .Err(.StaleSession)
+        e.close()?
+    }
+}
+
+test "ordinary profile comparison follows the seven public fields and ignores private metadata" {
+    let desired = ClientProfile { display_name: "first" }.profile()?
+    assert desired.encode() == SIMPLE_PROFILE
+    assert client_profile_matches(desired, r#"{"displayName":"first","localAlias":"alias","profileId":88,"description":"keep"}"#)?
+    for different in [r#"{"displayName":"other"}"#, r#"{"displayName":"first","fullName":"One"}"#,
+        r#"{"displayName":"first","shortDescr":""}"#, r#"{"displayName":"first","image":"data:image/png;base64,"}"#,
+        r#"{"displayName":"first","preferences":{}}"#, r#"{"displayName":"first","peerType":"human"}"#,
+        r#"{"displayName":"first","contactLink":"sample"}"#] {
+        assert !client_profile_matches(desired, different)?
+    }
+    let rich = ClientProfile { display_name: "first", short_description: .Some(""), image: .Some("data:image/jpg;base64,") }
+    assert rich.profile()?.encode() == r#"{"displayName":"first","fullName":"","shortDescr":"","image":"data:image/jpg;base64,"}"#
+    assert (try client_profile_matches(desired, r#"{"displayName":"first","displayName":"first"}"#)) is .Err(.InvalidItem)
+}
+
+test "explicit sync bypasses startup opt out and requires a paired current active user before comparison" {
+    let e = LocalEngine.with_owner(522)
+    let s = profile_setup(mut e)?
+    let options = ClientProfile { display_name: "first", short_description: .Some("new"), update_profile: false }
+    assert e.next_client_setup(s, options)? is .None
+    let read = e.prepare_user_read()?
+    let active = active_result(profile_user(SIMPLE_PROFILE))
+    let after = options.profile()?.encode()
+    let changed = active_result(profile_user(after))
+    let saved = profile_data(e, s)?
+    for bad in [changed.clone(), active.replace("profileId\":37", "profileId\":39"), NO_ACTIVE_USER, MUTATION_API_ERROR] {
+        assert (try e.prepare_profile_sync(s, read, bad, .Client(options.clone()))) is .Err(_)
+    }
+    assert profile_data(e, s)? == saved
+    let .Some(step) = e.prepare_profile_sync(s, read, active, .Client(options.clone()))? else { fail LocalError.InvalidItem }
+    options.update_profile = true
+    let .Some(startup) = e.next_client_setup(s, options)? else { fail LocalError.InvalidItem }
+    assert step.command(e)? == startup.command(e)?
+    assert step.command(e)? == r#"/_profile 7 {"displayName": "first", "fullName": "", "shortDescr": "new"}"#
+    let unchanged = profile_frame("userProfileNoChange", SIMPLE_PROFILE, "")
+    assert (try e.apply_profile(step, unchanged)) is .Err(.InvalidItem)
+    assert e.apply_profile(step, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert profile_data(e, s)? == saved
+    assert e.apply_profile(step, changed_frame(SIMPLE_PROFILE, after, ""))? is .Applied(_)
+    assert (try step.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_profile_sync(s, read, active, .Client(options.clone()))) is .Err(.StaleSession)
+    assert e.prepare_profile_sync(s, e.prepare_user_read()?, changed, .Client(options.clone()))? is .None
+    let same = e.prepare_profile(s, .Update(after.clone()))?
+    assert e.apply_profile(same, profile_frame("userProfileNoChange", after, ""))? == .Unchanged(.None)
+}
+
+test "explicit bot sync requires a known address and skips unrelated settings changes" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let options = setup_options()
+    options.update_profile = false
+    let active = active_result(profile_user(SIMPLE_PROFILE))
+    let sync = ProfileSync.Bot(options.clone())
+    let old = e.prepare_user_read()?
+    assert (try e.prepare_profile_sync(s, old, active, sync)) is .Err(.Unavailable)
+    let show = e.prepare_profile(s, .ShowAddress)?
+    assert e.apply_profile(show, ADDRESS_ABSENT)? is .Applied(_)
+    let read = e.prepare_user_read()?
+    let .Some(absent) = e.prepare_profile_sync(s, read, active, sync)? else { fail LocalError.InvalidItem }
+    assert !absent.command(e)?.contains("contactLink")
+    let create = e.prepare_profile(s, .CreateAddress(.None))?
+    let _ = e.apply_profile(create, address_creation())?
+    assert (try e.prepare_profile_sync(s, e.prepare_user_read()?, active, sync)) is .Err(.Unavailable)
+    assert (try absent.command(e)) is .Err(.StaleSession)
+    default_address(mut e, s)?
+    let .Some(settings) = e.next_bot_setup(s, options)? else { fail LocalError.InvalidItem }
+    assert settings.command(e)?.starts_with("/_address_settings 7 ")
+    let .Some(step) = e.prepare_profile_sync(s, e.prepare_user_read()?, active, sync)? else { fail LocalError.InvalidItem }
+    assert step.command(e)?.starts_with("/_profile 7 ") && step.command(e)?.contains("sample-short")
+    let after = options.profile(.Some("sample-short"))?.encode()
+    assert e.apply_profile(step, changed_frame(SIMPLE_PROFILE, after, ""))? is .Applied(_)
+    assert e.prepare_profile_sync(s, e.prepare_user_read()?, active_result(profile_user(after)), sync)? is .None
+    assert (try settings.command(e)) is .Err(.StaleSession)
+}

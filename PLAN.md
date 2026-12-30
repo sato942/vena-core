@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [54 of 83 milestones verified (65%)](PROGRESS.md) · Stage 4 live integration on hold.** [Business owner edits](docs/independent.md#business-owner-updates) now distinguish local saves from member notifications. Next are [profile size checks](#next-change).
+**30 December 2026 · [54 of 83 milestones verified (65%)](PROGRESS.md) · Stage 4 live integration on hold.** [Profile limits](docs/independent.md#profile-event-sizes) now count escaped controls, version ranges and retained fields. Next is [group moderation](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,453 | 1,453 |
-| Isolated SDK without relay code or sender/recipient state | 1,415 | 1,415 |
+| Offline SDK including relay files | 1,463 | 1,463 |
+| Isolated SDK without relay code or sender/recipient state | 1,425 | 1,425 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check profile size limits across chat version ranges and JSON encodings.** Start with [group profile limits](src/groups/group_profile.blood), [channel access](src/channels/channel_profile.blood) and [user creation](src/users/user_creation.blood).
+**Align group moderation with the pinned role and message rules.** Start with [group roles](src/groups/group_roles.blood), [existing cases](src/groups/group_roles_tests.blood) and [the deletion command](docs/sdk-7.1.3/commands.md#apideletememberchatitem).
 
-1. Verify the pinned event envelope, version string and JSON escaping against the source. Distinguish command bytes from the compact event body.
-2. Compare ordinary, business and relayed profiles at the exact limit, one byte over and with a caller-supplied version range. Keep the default range intact.
-3. Check non-ASCII text, control characters, short and large images, access updates and the corresponding user profile calculation. Record any limits of local evidence.
+1. Compare shared message identity, sender direction and equal roles with the pinned controller. Keep private support scopes separate.
+2. Check typed and raw batches for changed roles, missing IDs, withheld authors, replacement rows and stale reviews.
+3. Check supplied deletion results, partial responses and reopening independently. Leave signing, relay behavior and peer deletion unverified.
 
 ### Later local work
 
@@ -42,7 +42,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | --- | --- | --- |
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
-| 3 · Stage 7 | Check profile sizes under different chat version ranges and JSON encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
+| 3 · Stage 7 | Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
@@ -156,7 +156,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 7. Groups and channels
 
-**A current roster determines what a caller may do locally.** [Roster reads](src/groups/roster_reads.blood) and [member records](src/groups/group_members.blood) support [group actions](docs/independent.md#group-operations). [Sixteen notifications](src/client/event_groups.blood) invalidate a review. [Result checks](src/groups/member_results_tests.blood) distinguish partial batches and pending review from completed admission. [Creation](src/groups/group_creation.blood), [profile changes](src/groups/group_update.blood) and [group links](src/groups/links/group_links.blood) use supplied results. [Staged creation](docs/independent.md#recovering-group-creation) rechecks the profile, target list and command before atomically registering a group and clearing the reservation. [Interruption tests](src/groups/creation_interruption_tests.blood) cover 70 publication failures. [Business observations](docs/independent.md#business-group-profiles) keep the original parties and chat type separate from ordinary permissions. [Owner updates](src/groups/business_update.blood) distinguish the saved profile from the expected notification for each reported member version.
+**A current roster determines what a caller may do locally.** [Roster reads](src/groups/roster_reads.blood) and [member records](src/groups/group_members.blood) support [group actions](docs/independent.md#group-operations). [Sixteen notifications](src/client/event_groups.blood) invalidate a review. [Result checks](src/groups/member_results_tests.blood) distinguish partial batches and pending review from completed admission. [Creation](src/groups/group_creation.blood), [profile changes](src/groups/group_update.blood) and [group links](src/groups/links/group_links.blood) use supplied results. [Staged creation](docs/independent.md#recovering-group-creation) rechecks the profile, target list and command before atomically registering a group and clearing the reservation. [Interruption tests](src/groups/creation_interruption_tests.blood) cover 70 publication failures. [Business observations](docs/independent.md#business-group-profiles) keep the original parties and chat type separate from ordinary permissions. [Owner updates](src/groups/business_update.blood) distinguish the saved profile from the expected notification for each reported member version. [Size tests](src/profiles/profile_size_tests.blood) cover group and user events across version ranges and JSON spellings.
 
 [Outgoing invitation staging](src/groups/invitations/invitation_submissions.blood) blocks duplicate typed and raw requests across restart. [Recovery](docs/independent.md#recovering-outgoing-group-invitations) can establish a new direct invitation or a role change on a known invitee from a matching list. A first via-group association or a same-role reissue still needs a paired reply. [Joining and leaving](src/groups/invitations/group_transition.blood) require matching responses and a roster refresh. [Named joins](docs/independent.md#joining-by-local-name) require an unambiguous name. Check notification settings after refreshing the roster.
 
@@ -168,7 +168,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Channel views](src/channels/channel_views.blood) separate subscriber details from the public roster. [Public post capture](src/channels/public_capture.blood) and [forwarding](docs/independent.md#forwarding-from-public-groups-and-channels) require fresh roster evidence. [Relay and domain reports](src/channels/channel_queries.blood) are read-only. [Public group creation](src/channels/public_group_creation.blood) checks the link and relay batch before registration. [Adding relays](src/channels/relay_addition.blood) requires the current owner. [Operator allowance](src/channels/relay_allowance.blood) preserves the departed membership and expires [potentially related reviews](src/channels/related_relay_tests.blood) for this user. [Account links](src/channels/relay_account_link_tests.blood) keep the owner and each active relay separate. [Owner edits](src/channels/channel_profile.blood) cover relayed profiles and public access. [Public sends and forwards](docs/independent.md#posting-to-public-groups-and-channels) check posting permissions and reported signing status.
 
-Open cases include moderation, later invitations on established contacts and profile size checks across encodings. Domain ownership, sender identity, signing, delivery and role-specific privacy still require independent evidence.
+Open cases include moderation, member details and later invitations on established contacts. Domain ownership, sender identity, signing, delivery and role-specific privacy still require independent evidence.
 
 ### 8. Files and media
 
@@ -281,7 +281,7 @@ The [direct text path](docs/independent.md#direct-text-batches) connects a typed
 
 [Public group creation](docs/independent.md#public-group-creation) now checks the selected profile, incognito identity, channel link and ordered relay outcomes. Only a complete result registers a chat. [Relay management](docs/independent.md#channel-relay-management) covers owner additions, partial failures, reported lost replies, channel departure and clearing an operator rejection. [Recovery cases](src/channels/relay_management_store_tests.blood) keep permissions separate from the last observed status.
 
-[Channel profile updates](docs/independent.md#channel-profile-updates) now check the complete proposed public identity, link, settings and access fields. The [access-only path](src/channels/channel_profile.blood) applies the separate domain-report rule. [Recovery checks](src/channels/channel_profile_store_tests.blood) cover both replacements and a lost response. The default compact profile budget is exercised locally. Differences in controller encoding and configuration still need independent comparison.
+[Channel profile updates](docs/independent.md#channel-profile-updates) now check the complete proposed public identity, link, settings and access fields. The [access-only path](src/channels/channel_profile.blood) applies the separate domain-report rule. [Recovery checks](src/channels/channel_profile_store_tests.blood) cover both replacements and a lost response. [Profile limits](docs/independent.md#profile-event-sizes) count the actual version string and escaped UTF-8. A configured controller comparison remains open.
 
 [Private support results](docs/independent.md#private-support-results) now cover the core-only member list, whole-thread reads and deletion of a current member's thread. [Scope checks](src/groups/support/support_results_tests.blood) keep item-by-item read replies without a thread identity from changing private rows. [Recovery](src/groups/support/support_change_store_tests.blood) preserves local attention, rows and revoked authority together.
 

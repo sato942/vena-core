@@ -7,15 +7,6 @@ pub struct GroupProfile {
     priv fields: str
 }
 
-// Budget a compact x.grp.info with the pinned default chat range and no
-// message ID. Command escaping and whitespace do not consume this budget.
-priv const GROUP_INFO_LIMIT: u64 = 14694
-priv const GROUP_INFO_OVERHEAD: str = r#"{"v":"9-22","event":"x.grp.info","params":{"groupProfile":}}"#
-
-priv fn check_group_profile_size(profile: std.json.DocNode) fails { LocalError } {
-    if profile.to_value().encode().len() + GROUP_INFO_OVERHEAD.len() > GROUP_INFO_LIMIT { fail .LimitExceeded }
-}
-
 priv const GROUP_DEFAULTS: str = r#"{"timedMessages":{"enable":"off","ttl":86400},"directMessages":{"enable":"off"},"fullDelete":{"enable":"off"},"reactions":{"enable":"on"},"voice":{"enable":"on"},"files":{"enable":"on"},"simplexLinks":{"enable":"on"},"reports":{"enable":"on"},"history":{"enable":"off"},"support":{"enable":"on"},"sessions":{"enable":"off"},"comments":{"enable":"off"},"signMessages":{"enable":"off"},"commands":[]}"#
 
 priv fn group_preferences(prefs: std.json.DocNode, business: bool = false) fails { LocalError } {
@@ -69,9 +60,11 @@ priv fn merged_group_settings(profile: std.json.DocNode) -> std.json.Value fails
     merged.finish()
 }
 
-priv fn checked_group_fields(profile: std.json.DocNode, business: bool = false) -> GroupProfile fails { LocalError } {
-    only_fields(profile, ["displayName", "fullName", "shortDescr", "description", "image",
-        "groupPreferences", "memberAdmission", "chatLayout"])?
+priv fn validate_group_fields(profile: std.json.DocNode, business: bool, relayed: bool) fails { LocalError } {
+    let keys: Vec<str> = ["displayName", "fullName", "shortDescr", "description", "image",
+        "groupPreferences", "memberAdmission", "chatLayout"]
+    if relayed { keys.push("publicGroup") }
+    only_fields(profile, keys)?
     let name = contact_string(profile, "displayName")?
     if name.is_empty() { fail .InvalidItem }
     let _ = contact_string(profile, "fullName")?
@@ -85,14 +78,28 @@ priv fn checked_group_fields(profile: std.json.DocNode, business: bool = false) 
     }
     if profile.get("memberAdmission") is .Some(admission) {
         only_fields(admission, ["review"])?
-        if admission.get("review") is .Some(_) && contact_string(admission, "review")? != "all" { fail .Unsupported }
+        if admission.get("review") is .Some(_) && (relayed || contact_string(admission, "review")? != "all") { fail .Unsupported }
     }
     if profile.get("chatLayout") is .Some(_) {
         let layout = contact_string(profile, "chatLayout")?
         if layout != "classic" && layout != "terminal" { fail .Unsupported }
     }
     if profile.get("groupPreferences") is .Some(prefs) { group_preferences(prefs, business)? }
+}
+
+priv fn checked_group_fields(profile: std.json.DocNode, business: bool = false) -> GroupProfile fails { LocalError } {
+    validate_group_fields(profile, business, false)?
     check_group_profile_size(profile)?
+    GroupProfile { fields: settings_json(profile)? }
+}
+
+// Stored projections and the old side of an update may have been
+// accepted under the original compact JSON bound. Preserve that read
+// limit so the owner can replace an oversized profile. Every outgoing
+// profile must still pass the event budget in checked_group_fields.
+priv fn group_projection_fields(profile: std.json.DocNode, business: bool = false) -> GroupProfile fails { LocalError } {
+    validate_group_fields(profile, business, false)?
+    if profile.to_value().encode().len() + GROUP_INFO_OVERHEAD.len() > PROFILE_INFO_LIMIT { fail .LimitExceeded }
     GroupProfile { fields: settings_json(profile)? }
 }
 
@@ -103,7 +110,7 @@ pub fn GroupProfile.parse(json: str) -> GroupProfile fails { LocalError } {
 }
 
 pub fn GroupProfile.named(display_name: str, full_name: str) -> GroupProfile fails { LocalError } {
-    if display_name.len() > GROUP_INFO_LIMIT || full_name.len() > GROUP_INFO_LIMIT { fail .LimitExceeded }
+    if display_name.len() > PROFILE_INFO_LIMIT || full_name.len() > PROFILE_INFO_LIMIT { fail .LimitExceeded }
     let name = std.json.encode(display_name)
     let title = std.json.encode(full_name)
     GroupProfile.parse("{\"displayName\":$name,\"fullName\":$title}")?
@@ -125,7 +132,7 @@ priv fn observed_group_profile(info: std.json.DocNode, profile: std.json.DocNode
     if relays || info.get("businessChat") is .Some(_) || profile.get("publicGroup") is .Some(_) ||
         profile.get("fullName") is .None { return .None }
     let .Some(settings) = info.get("fullGroupPreferences") else { return .None }
-    let checked = checked_group_fields(profile)?
+    let checked = group_projection_fields(profile)?
     if !same_fields(merged_group_settings(profile)?, settings.to_value()) { fail .InvalidItem }
     .Some(move checked)
 }
@@ -134,7 +141,7 @@ priv fn validate_saved_group_profile(data: ChatMetadata) fails { LocalError } {
     let .Some(profile) = data.group_profile else { return }
     let .Group(actor) = data.subject else { fail .InvalidItem }
     let doc = direct_document(profile.fields)?
-    if actor.use_relays || checked_group_fields(doc.root())? != profile ||
+    if actor.use_relays || group_projection_fields(doc.root())? != profile ||
         contact_string(doc.root(), "displayName")? != data.display_name { fail .InvalidItem }
     if data.invitation is .Some(.Group { direct_messages, .. }) {
         let full = direct_document(profile.effective_preferences()?)?

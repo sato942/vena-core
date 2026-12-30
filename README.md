@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities. Older stores require explicit migration.
 
-**Next up** · [Check profile size limits across chat version ranges and JSON encodings](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Align group moderation with the pinned role and message rules](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

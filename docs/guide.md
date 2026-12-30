@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,453 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,415 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,463 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,425 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -347,6 +347,8 @@ For [creation across restart](independent.md#recovering-group-creation), stage t
 For [business groups](independent.md#business-group-profiles), inspect `metadata.business_group`. An `Unresolved` legacy group needs a fresh roster with an explicit expected kind. Use `prepare_roster(chat, .Some(.Customer))` when the business sees its customer, `.Some(.Business)` when the customer sees the business or `.Some(.Ordinary)` for an ordinary group.
 
 For an [owner edit of a business group](independent.md#business-owner-updates), pass `BusinessProfileUpdate.parse(json)` to `engine.prepare_business_group_profile(chat, update)`. Review `pending.command(engine)`. To compare expected notifications, call `pending.business_notice(engine, member_id, roster_envelope)` before applying the paired result with `apply_group_profile`. Use `mark_group_profile_uncertain` if the result is lost.
+
+For a [profile size check](independent.md#profile-event-sizes), construct `ProfileVersionRange {}` for 9–22 or supply `minimum` and `maximum`. Call `group_info_bytes(json)` or `user_info_bytes(json)` with the complete outgoing fields. Compare the returned byte count with `PROFILE_INFO_LIMIT`. Preparing a command always checks the default range.
 
 For a [member-contact invitation](independent.md#member-invitation-cards), choose the group, member, direct chat and message separately. Use `commands.review_member_invitation(mut engine, group, member_id, contact, message, text)` to check a raw command against those choices before reserving the send. Keep the receiver active through application. After an uncertain send, inspect the contact before taking further action. The saved reservation omits the message.
 

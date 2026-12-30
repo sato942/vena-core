@@ -24,11 +24,11 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**59% overall · 49 of 83 milestones verified** · 30 December 2026
+**60% overall · 50 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
-| [1. Offline history](PROGRESS.md#1-offline-history) | 4/6 | 67% |
+| [1. Offline history](PROGRESS.md#1-offline-history) | 5/6 | 83% |
 | [2. Blood dependencies](PROGRESS.md#2-blood-dependencies) | 4/6 | 67% |
 | [3. Local engine and recovery](PROGRESS.md#3-local-engine-and-recovery) | 7/8 | 88% |
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-The [group reader](docs/independent.md#groups-and-members-in-history-and-events) checks members in messages, quotes, moderation records and support threads. Group item and reaction events reject a changed local membership identity.
+Use [`decode_complete`](docs/independent.md#complete-history-pages) when a history page should contain every required SDK field. The existing `decode` method still accepts partial records.
 
-**Next up** · [Validate complete history pages across all five supported targets](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support live edits to direct chat cards](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

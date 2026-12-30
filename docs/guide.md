@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,239 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,201 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,245 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,207 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -95,7 +95,9 @@ test "check a supplied private history page" {
 }
 ```
 
-The [decoder tests](../src/engine/history_tests.blood) exercise empty and populated pages for all 25 pairs. `HistoryResponse.Page` preserves nested private records, statistics and optional navigation. A `chatCmdError` without a user or with a matching, valid user returns `CommandError`. An outer error fails with `HistoryError.ApiError`. Decoding alone never changes stored history. The [record checks](independent.md#history-and-event-records) cover [groups and members](independent.md#groups-and-members-in-history-and-events), [contacts](independent.md#contacts-and-connections-in-history-and-events), [users and note folders](independent.md#users-and-note-folders-in-history-and-events), message bodies, quotes, files and all 30 non-message variants. A notice cannot authorize a transfer or change local permissions.
+The [decoder tests](../src/engine/history_tests.blood) exercise empty and populated pages for all 25 pairs. `HistoryResponse.Page` preserves nested private records, statistics and optional navigation. A `chatCmdError` without a user or with a matching, valid user returns `CommandError`. An outer error fails with `HistoryError.ApiError`. Decoding alone never changes stored history.
+
+Use `request.decode_complete(session, reply)` for a complete SDK page. The example above uses a partial observation and therefore calls `decode`. For reviewed private threads use `pending.decode_complete(engine, reply)` so the current member and access review are checked as well. Both forms share the [nested value checks](independent.md#history-and-event-records). The [complete reader](independent.md#complete-history-pages) additionally requires every mandatory field on a successful page.
 
 ## Execute a local history query
 

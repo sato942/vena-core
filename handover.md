@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**The decoder now checks group and member observations.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [complete history records](#next-independent-task). Stage 4 live integration remains on hold.
+**Complete history reads now check all five supported scopes.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [live chat card edits](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 230 implementation files and 366 sibling test files. Group checks follow contact validation in `b0ef561`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 367 sibling test files. Complete page checks follow group validation in `6d8e68b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,239 | 1,239 |
-| Isolated SDK without relay code and sender or recipient state | 1,201 | 1,201 |
+| Full offline SDK including relay files | 1,245 | 1,245 |
+| Isolated SDK without relay code and sender or recipient state | 1,207 | 1,207 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Complete page tests](src/engine/history_complete_tests.blood) check the required SDK fields in every target and pagination pair, including the actor, scope member, sender, quoted author and moderator. Partial observations still use `decode`.
 - [Group tests](src/engine/history_group_tests.blood) cover ordinary, public and business records, support peers and a replaced local actor in items and reactions. The existing edit test now checks rejection at decode. The preview replay case changes only the description.
 - [Contact tests](src/engine/history_contact_tests.blood) cover preferences, invitations, request references, connections and a substituted profile ID on a direct reaction.
 - [User and folder tests](src/engine/history_owner_tests.blood) cover signed activation order, private fields, bound identity, scoped errors and malformed note folders in mixed batches.
@@ -58,13 +59,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Validate complete history pages across all five supported targets.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support live edits to direct chat cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare [AChat](docs/sdk-7.1.3/records.md#achat) and [ChatItem](docs/sdk-7.1.3/records.md#chatitem) with the [projection reader](src/engine/history.blood).
+Use [direct card edits](src/messages/links/direct_card_edit.blood), [live phase checks](src/messages/direct/live_text.blood) and the [pinned handlers](docs/independent.md#direct-chat-card-edits).
 
-1. Check that complete pages include required fields on every nested record.
-2. Exercise all five scopes and malformed combined records while retaining partial observations.
-3. Recount the Stage 1 evidence separately from controller comparisons.
+1. Bind the destination, receiver and share to the current live item.
+2. Recheck the entire card on sent and received changes, including an unchanged final display.
+3. Exercise version order, expiry, replay, interrupted saves and restart.
 
 ## Keep Stage 4 separate
 

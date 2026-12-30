@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [group reader](docs/independent.md#groups-and-members-in-history-and-events) checks members across senders, quotes, moderation and support scopes. The next task is [complete history records](#next-change).
+**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Complete history pages](docs/independent.md#complete-history-pages) now have separate required-field checks for all 25 combinations. The next task is [live chat card edits](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,239 | 1,239 |
-| Isolated SDK without relay code or sender/recipient state | 1,201 | 1,201 |
+| Offline SDK including relay files | 1,245 | 1,245 |
+| Isolated SDK without relay code or sender/recipient state | 1,207 | 1,207 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Validate complete history pages across all five supported targets.** Compare [AChat](docs/sdk-7.1.3/records.md#achat) and [ChatItem](docs/sdk-7.1.3/records.md#chatitem) with the current partial observations.
+**Support live edits to direct chat cards.** Extend [direct card edits](docs/independent.md#direct-chat-card-edits) to an existing live text or link. Preserve the [live phase](docs/independent.md#live-direct-text) and the original quote.
 
-1. Check required fields on a complete supplied page, including user, chat, member, connection and item metadata. Keep the existing projection reader available.
-2. Exercise omissions and malformed nested records across direct chats, groups, notes and both support scopes. Preserve opaque extension data only where supported.
-3. Reconcile the offline history checklist with the pinned declarations. Keep the independent controller comparison separate.
+1. Accept a destination-bound share as a continuation or final edit. Recheck the receiver, clock, share and contact before applying the result.
+2. Require explicit review of incoming cards. Compare the entire card when the display stays the same. Check stale, repeated and reordered observations.
+3. Verify versions, timers, finalization, interrupted writes and reopen on disposable stores. Keep missing originals and initial live sends separate.
 
 ### Later local work
 
@@ -42,7 +42,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | --- | --- | --- |
 | 1 · Stages 5–6 | Extend rich content, live edits and out-of-order reconciliation beyond the [covered direct cases](#5-direct-conversations). | Compare response variants, helper returns and event order. Reject stale changes, mixed scopes and repeated effects after reopen. |
 | 2 · Stages 3 and 6 | Cover remaining profile, address, share, welcome, domain and contact variants. | Exercise concurrent changes, partial sends, repeated synchronization and recovery from uncertain results. Treat domain claims as supplied observations. |
-| 3 · Stages 1 and 6 | Validate remaining nested history, event, group and transfer records. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before returning pages or dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
+| 3 · Stage 6 | Validate remaining nested event, group and transfer records. Compare filters, helpers, callback order and lifecycle behavior with the pinned client. | Reject malformed records before dispatching events. Check Unicode and assertion differences, handler order and uncertain service submissions after restart. |
 | 4 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 5 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 6 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
@@ -103,7 +103,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 1. Offline history
 
-**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. The [page structure and identity checks](docs/independent.md#item-directions-and-page-structure) and [nested item checks](docs/independent.md#history-and-event-records) run before returning a page. These include [groups and members](docs/independent.md#groups-and-members-in-history-and-events), [contacts](docs/independent.md#contacts-and-connections-in-history-and-events) and [users and note folders](docs/independent.md#users-and-note-folders-in-history-and-events). Checking complete SDK records and comparing with an official controller remain open.
+**Implemented for synthetic input.** [ChatRef](src/engine/chat_ref.blood) and [HistoryRequest](src/engine/history.blood) format all 25 combinations and decode both empty and populated supplied pages. The typed result keeps the user, item records, statistics and optional navigation. The [reference helper](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) returns only the chat. The [boundaries](docs/compatibility.md#offline-history) include stale sessions, wrong owners, private scope, unknown directions, malformed JSON and error families. The [page structure and identity checks](docs/independent.md#item-directions-and-page-structure) and [nested item checks](docs/independent.md#history-and-event-records) run before returning a page. These include [groups and members](docs/independent.md#groups-and-members-in-history-and-events), [contacts](docs/independent.md#contacts-and-connections-in-history-and-events) and [users and note folders](docs/independent.md#users-and-note-folders-in-history-and-events). [Complete record tests](src/engine/history_complete_tests.blood) check required fields across all five targets and five page modes. Comparison with an isolated official controller remains open.
 
 ### 2. Blood dependencies
 

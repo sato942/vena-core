@@ -1244,6 +1244,14 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Contacts and connections](#contacts-and-connections-in-history-and-events) | Profile, settings, reported permissions, connection owner and invitation details |
 | [Groups and members](#groups-and-members-in-history-and-events) | Group profile, membership, settings, member identity, inviter and support summary |
 
+### Complete history pages
+
+Use [`HistoryRequest.decode_complete`](../src/engine/history.blood) for a supplied `apiChat` response that should contain a complete [AChat](sdk-7.1.3/records.md#achat). It applies the same value checks as `decode`, then checks the [required fields](../src/engine/history_complete.blood) on the user, local profiles, chat, settings and each item. If an optional connection, request reference or prepared group is present, its required fields also apply. An unknown metadata key fails. A declared unknown message can still carry an opaque JSON object.
+
+The five supported targets are direct, ordinary group, local folder and the two group support scopes. Group pages check the actor's contact profile against the user while allowing a different incognito member profile. Scope members, senders, quoted authors and moderators each need their own complete records. [Reviewed support history](../src/groups/support/support_access.blood) has a matching `decode_complete` that rechecks the current review and saved member. A standalone request cannot establish access.
+
+The [six tests](../src/engine/history_complete_tests.blood) exercise empty and populated pages, omissions in later items, preserved private fields, rich content and stale reviews. Error handling still returns only the error family. Complete page validation adds no controller or peer evidence.
+
 ### Groups and members in history and events
 
 The [group reader](../src/engine/history_group.blood) checks supplied settings, profiles, dates, summaries, relay state, prepared links and business records. A native business projection can report moderator-only deletion. Ordinary profile commands retain their existing field limits. A prepared business membership can carry only the group ID and member token.

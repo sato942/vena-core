@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**59% overall · 49 of 83 milestones verified** · 30 December 2026
+**60% overall · 50 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [validating complete history pages across all five supported targets](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [supporting live edits to direct chat cards](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -16,13 +16,13 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 1. Offline history
 
-**67% · 4/6** · [Scope](PLAN.md#1-offline-history) · [Decoder evidence](docs/compatibility.md#offline-history)
+**83% · 5/6** · [Scope](PLAN.md#1-offline-history) · [Decoder evidence](docs/compatibility.md#offline-history)
 
 - [x] Distinguish contacts, groups, notes and both support scopes even when [numeric IDs overlap](src/engine/chat_ref_tests.blood).
 - [x] Format all [25 target and pagination combinations](src/engine/history_tests.blood), including filter and search placement.
 - [x] Decode [empty and populated pages](docs/compatibility.md#offline-history) with exact IDs, statistics and optional navigation.
 - [x] Reject [stale sessions, wrong scope, conflicting records and malformed replies](src/engine/history_tests.blood).
-- [ ] Validate the remaining nested history records against the [pinned types](docs/sdk-7.1.3/records.md). The [offline checks](docs/independent.md#history-and-event-records) cover the five chat scopes, including [groups and members](docs/independent.md#groups-and-members-in-history-and-events), and supplied item fields. Complete records still need required-field checks.
+- [x] Validate nested history records against the [pinned types](docs/sdk-7.1.3/records.md) across all five supported targets. [Complete page tests](src/engine/history_complete_tests.blood) cover required fields and [shared checks](docs/independent.md#history-and-event-records) cover supplied nested values.
 - [ ] Compare pages, errors and helper results with an isolated official controller.
 
 ## 2. Blood dependencies

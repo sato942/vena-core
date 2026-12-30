@@ -1,0 +1,142 @@
+namespace vena_core
+
+test "ordinary group shares enforce the link permission and pair an unsigned body with one destination" {
+    let limited = send_profile(r#""simplexLinks":{"enable":"on","role":"admin"}"#)
+    let e = LocalEngine.new()
+    let chat = peer_setup(mut e, support_actor("admin", limited)?, roster_row(17))?
+    default_address(mut e, chat.session)?
+    let r = e.begin_receive(chat.session)?
+    let local = e.local_commands(r)?
+    let before = e.state.clone()
+    let pending = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+    assert pending.command(e)? == "/_share address #42"
+    let raw = local.review_share_command(e, .MyAddress, chat, pending.command(e)?, FILE_LIMIT)?
+    assert (try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT, .Some(.Member))) is .Err(.Unsupported)
+    assert (try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT, .Some(.Group))) is .Err(.Unsupported)
+    for bad in ["#42(as_group=on)", "#42(_support)", "#042", "@42", "#43", "#42 sign=on"] {
+        assert (try local.review_share_command(e, .MyAddress, chat, "/_share address $bad", FILE_LIMIT)) is .Err(.InvalidRequest)
+    }
+    assert (try e.decode_chat_share(raw, address_reply(ADDRESS_SIG))) is .Err(.InvalidItem)
+    let .Success(card) = e.decode_chat_share(pending, address_reply())? else { fail LocalError.InvalidItem }
+    assert card.content(e, chat)?.contains("sample-short")
+    assert (try card.content(e, own_thread(chat.session))) is .Err(.Unauthorized)
+    assert (try e.prepare_share_send(chat, card)) is .Err(.Unsupported)
+    assert (try e.prepare_messages(file_access(chat), [mixed_share(card)], FILE_LIMIT, .None)) is .Err(.Unsupported)
+    assert e.state == before && e.history(read_page(chat, .Last(1)))?.items.is_empty()
+    let _ = refresh_support(mut e, chat.session, support_actor("author", limited)?, roster_row(17))?
+    assert (try raw.command(e)) is .Err(.StaleSession)
+    assert (try card.link(e)) is .Err(.StaleSession)
+    assert (try e.decode_chat_share(pending, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    assert (try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)) is .Err(.Unauthorized)
+    let _ = refresh_support(mut e, chat.session, support_actor("observer", GROUP_SIMPLE)?, roster_row(17))?
+    assert (try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)) is .Err(.Unauthorized)
+}
+
+test "group shares retain each private support route and lose access when the reviewed member changes" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let mod = support_mod(21, "moderator", 15)
+    let s = support_setup(mut e, info, "${roster_row(17)},$mod")?
+    default_address(mut e, s)?
+    let r = e.begin_receive(s)?
+    let before = e.state.clone()
+    let own = own_thread(s)
+    let member = private_thread(s)
+    for chat in [own, member] {
+        let arg = if chat == own { "#42(_support)" } else { "#42(_support:17)" }
+        let expected = "/_share address $arg"
+        let request = e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?
+        assert request.command(e)? == expected
+        let raw = e.local_commands(r)?.review_share_command(e, .MyAddress, chat, expected, FILE_LIMIT)?
+        assert (try e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT, .Some(.Group))) is .Err(.Unauthorized)
+        assert (try e.decode_chat_share(request, address_reply(ADDRESS_SIG))) is .Err(.InvalidItem)
+        let .Success(card) = e.decode_chat_share(raw, address_reply())? else { fail LocalError.InvalidItem }
+        assert card.content(e, chat)?.contains("sample-short")
+        for other in [own, member, roster_room(s)] {
+            if other == chat { continue }
+            assert (try card.content(e, other)) is .Err(.Unauthorized)
+            let line = "/_share address ${other.target.command_arg()}"
+            assert (try e.local_commands(r)?.review_share_command(e, .MyAddress, chat, line, FILE_LIMIT)) is .Err(.InvalidRequest)
+        }
+        assert e.history(read_page(chat, .Last(1)))?.items.is_empty() && e.state == before
+    }
+    let old = e.prepare_chat_share(r, .MyAddress, member, FILE_LIMIT)?
+    let _ = refresh_support(mut e, s, info, mod)?
+    assert (try old.command(e)) is .Err(.Unauthorized)
+    assert (try e.prepare_chat_share(r, .MyAddress, member, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try refresh_support(mut e, s, info, roster_row(17))) is .Err(_)
+    let _ = refresh_support(mut e, s, info, "")?
+    assert (try e.prepare_chat_share(r, .MyAddress, own, FILE_LIMIT)) is .Err(.Unavailable)
+}
+
+test "public group shares require explicit sender selection and keep both owner reports unverified" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    assert (try e.prepare_chat_share(r, .MyAddress, room, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.prepare_chat_share(r, .MyAddress, text_chat(room.session), FILE_LIMIT, .Some(.Member))) is .Err(.Unauthorized)
+    for source in [ChatShareSource.MyAddress, .PublicGroup(room)] {
+        let base = if source == .MyAddress { "/_share address #42" } else { "/_share chat content #42 #42" }
+        let signed = if source == .MyAddress { address_reply(ADDRESS_SIG) } else { channel_share_reply(info, PUBLIC_SIG)? }
+        let plain = if source == .MyAddress { address_reply() } else { channel_share_reply(info)? }
+        let as_group = "$base(as_group=on)"
+        for choice in [PublicSender.Member, .Group] {
+            let pending = e.prepare_chat_share(r, source, room, FILE_LIMIT, .Some(choice))?
+            let line = pending.command(e)?
+            if choice == .Member { assert line == base } else { assert line == as_group }
+            let reviewed = raw.review_share_command(e, source, room, line, FILE_LIMIT, .Some(choice))?
+            let other: PublicSender = if choice == .Member { .Group } else { .Member }
+            assert (try raw.review_share_command(e, source, room, line, FILE_LIMIT, .Some(other))) is .Err(.InvalidRequest)
+            for bad in ["$base(as_group=off)", "$line sign=on", "$line(_support)"] {
+                assert (try raw.review_share_command(e, source, room, bad, FILE_LIMIT, .Some(choice))) is .Err(.InvalidRequest)
+            }
+            let .Success(body) = e.decode_chat_share(reviewed, signed)? else { fail LocalError.InvalidItem }
+            assert body.link(e)?.unverified_owner is .Some(_)
+            assert body.content(e, room)?.contains("demo-binding")
+            assert (try body.content(e, text_chat(room.session))) is .Err(.Unauthorized)
+            assert (try e.prepare_share_send(room, body)) is .Err(.Unsupported)
+            let post = PublicSend { sender: choice }
+            assert (try e.prepare_public_messages(file_access(room), post, [mixed_share(body)], FILE_LIMIT)) is .Err(.Unsupported)
+            let .Success(plain_body) = e.decode_chat_share(pending, plain)? else { fail LocalError.InvalidItem }
+            assert plain_body.link(e)?.unverified_owner is .None
+        }
+    }
+    assert before == e.state && e.history(read_page(room, .Last(1)))?.items.is_empty()
+    let old = e.prepare_chat_share(r, .MyAddress, room, FILE_LIMIT, .Some(.Group))?
+    let _ = refresh_support(mut e, room.session, channel_info("author")?, channel_rows())?
+    assert (try old.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_chat_share(r, .MyAddress, room, FILE_LIMIT, .Some(.Group))) is .Err(.Unauthorized)
+    let _ = e.prepare_chat_share(r, .MyAddress, room, FILE_LIMIT, .Some(.Member))?
+    let _ = refresh_support(mut e, room.session, channel_info("observer")?, channel_rows())?
+    assert (try e.prepare_chat_share(r, .MyAddress, room, FILE_LIMIT, .Some(.Member))) is .Err(.Unauthorized)
+}
+
+test "a public source and ordinary destination have independent roster and link reviews" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let source = share_setup(mut e, info)?
+    let chat = via_room(source.session)
+    e.register(chat, .None)?
+    let target = support_actor("member", GROUP_SIMPLE)?.replace("groupId\":42", "groupId\":43")
+    let _ = e.record_roster(e.prepare_roster(chat)?, peer_list(target, ""))?
+    let r = e.begin_receive(source.session)?
+    let request = e.prepare_chat_share(r, .PublicGroup(source), chat, FILE_LIMIT)?
+    assert request.command(e)? == "/_share chat content #42 #43"
+    assert (try e.decode_chat_share(request, channel_share_reply(info, PUBLIC_SIG)?)) is .Err(.InvalidItem)
+    let frame = channel_share_reply(info)?
+    assert (try e.decode_chat_share(request, frame.replace("sample-proof", "different"))) is .Err(.InvalidItem)
+    let .Success(card) = e.decode_chat_share(request, frame)? else { fail LocalError.InvalidItem }
+    assert card.content(e, chat)?.contains("sample-proof")
+    assert (try card.content(e, source)) is .Err(.Unauthorized)
+    let changed = e.clone()
+    let _ = changed.record_roster(changed.prepare_roster(chat)?, peer_list(target, via_row()))?
+    assert (try card.content(changed, chat)) is .Err(.StaleSession)
+    let inspect = e.prepare_group_link(source, .Inspect)?
+    let _ = e.apply_group_link(inspect, link_frame(info, owner_link(), false))?
+    assert (try card.content(e, chat)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    assert (try request.command(e)) is .Err(.InvalidReceiver)
+}

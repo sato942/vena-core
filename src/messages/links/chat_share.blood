@@ -11,6 +11,8 @@ pub enum ChatShareSource {
 /// establish that a supplied response came from a particular destination.
 pub struct PendingChatShare {
     priv owner: Receiver
+    priv chat: LocalChat
+    priv public_sender: Option<PublicSender>
     priv destination: MetadataRead
     priv group: Option<MetadataRead>
     priv link_revision: u64
@@ -31,15 +33,43 @@ priv fn share_address(profile: ProfileSnapshot) -> UserAddress fails { LocalErro
     address.clone()
 }
 
+// A support destination has its own route, but the roster and link
+// permission belong to the parent group. Never replace the send reference.
+priv fn share_destination(engine: LocalEngine, chat: LocalChat, sender: Option<PublicSender>)
+    -> MetadataRead fails { LocalError } {
+    if sender is .Some(_) && !(chat.target is .Group(_)) { fail .Unauthorized }
+    if chat.target is .Direct(_) {
+        let contact = engine.saved_contact(chat)?
+        if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+        return engine.prepare_metadata(chat)?
+    }
+    let read = if is_support(chat.target) {
+        let _ = locate_chat(engine, chat)?
+        let .Some(parent) = support_send_review(engine, chat, .Message)? else { fail .Unavailable }
+        parent
+    } else {
+        if !(chat.target is .Group(_)) { fail .Unsupported }
+        if sender is .Some(choice) { let _ = public_writer(engine, chat, choice)? }
+        else { let _ = ordinary_actor(engine, chat, .Author)? }
+        engine.prepare_metadata(chat)?
+    }
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    let prefs = direct_document(group_send_preferences(data)?)?
+    if !group_feature_allowed(prefs.root(), "simplexLinks", actor.role)? { fail .Unauthorized }
+    read
+}
+
+/// Choose a public sender explicitly for a relayed group or channel.
+/// This reviews a card body only, independently of posting it.
 pub fn LocalEngine.prepare_chat_share(engine: LocalEngine, owner: Receiver, source: ChatShareSource,
-    destination: LocalChat, limits: AttachmentLimits) -> PendingChatShare fails { LocalError } {
+    destination: LocalChat, limits: AttachmentLimits, public_sender: Option<PublicSender> = .None)
+    -> PendingChatShare fails { LocalError } {
     local_scope(engine, owner)?
     if owner.session != destination.session { fail .StaleSession }
-    if !(destination.target is .Direct(_)) { fail .Unsupported }
     check_size(0, limits)?
     let .Some(profile) = engine.profile_snapshot(owner.session)? else { fail .InvalidProfile }
-    let contact = engine.saved_contact(destination)?
-    if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
+    let review = share_destination(engine, destination, public_sender)?
     let group: Option<MetadataRead> = .None
     let link_revision: u64 = 0
     match source {
@@ -52,12 +82,15 @@ pub fn LocalEngine.prepare_chat_share(engine: LocalEngine, owner: Receiver, sour
             group = .Some(engine.prepare_metadata(room)?)
         }
     }
-    PendingChatShare { owner, destination: engine.prepare_metadata(destination)?, group, link_revision, limits }
+    PendingChatShare { owner, chat: destination, public_sender, destination: move review, group, link_revision, limits }
 }
 
 priv fn check_share_scope(engine: LocalEngine, pending: PendingChatShare) fails { LocalError } {
     local_scope(engine, pending.owner)?
-    let _ = pending.destination.command(engine)?
+    if is_support(pending.chat.target) {
+        let _ = locate_chat(engine, pending.chat)?
+        check_support_send(engine, pending.chat, .Some(pending.destination.clone()))?
+    } else { let _ = pending.destination.command(engine)? }
     if pending.group is .Some(read) {
         let _ = read.command(engine)?
         public_read_authority(engine, read.chat)?
@@ -67,14 +100,17 @@ priv fn check_share_scope(engine: LocalEngine, pending: PendingChatShare) fails 
 
 pub fn PendingChatShare.command(pending: PendingChatShare, engine: LocalEngine) -> str fails { LocalError } {
     check_share_scope(engine, pending)?
-    let to = pending.destination.chat.target.command_arg()
+    let to = if pending.public_sender is .Some(sender) {
+        send_argument(pending.chat, .Some(PublicSend { sender }))?
+    } else { pending.chat.target.command_arg() }
     if pending.group is .Some(read) { return "/_share chat content ${read.chat.target.command_arg()} $to" }
     "/_share address $to"
 }
 
 pub fn LocalCommands.review_share_command(commands: LocalCommands, engine: LocalEngine, source: ChatShareSource,
-    destination: LocalChat, text: str, limits: AttachmentLimits) -> PendingChatShare fails { LocalError } {
-    let request = engine.prepare_chat_share(commands.owner, source, destination, limits)?
+    destination: LocalChat, text: str, limits: AttachmentLimits, public_sender: Option<PublicSender> = .None)
+    -> PendingChatShare fails { LocalError } {
+    let request = engine.prepare_chat_share(commands.owner, source, destination, limits, public_sender)?
     if text != request.command(engine)? { fail .InvalidRequest }
     request
 }
@@ -154,8 +190,10 @@ pub fn LocalEngine.decode_chat_share(engine: LocalEngine, pending: PendingChatSh
     let observed = read_chat_link(message, pending.limits, session.user_id)?
     let .Some(card) = message.get("chatLink") else { fail .InvalidItem }
     if contact_string(message, "text")? != public_token(card, "connLink")? { fail .InvalidItem }
-    if observed.unverified_owner is .Some(_) && engine.saved_contact(pending.destination.chat)?.connection_id is .None {
-        fail .InvalidItem
+    if observed.unverified_owner is .Some(_) {
+        if pending.chat.target is .Direct(_) {
+            if engine.saved_contact(pending.chat)?.connection_id is .None { fail .InvalidItem }
+        } else if pending.public_sender is .None { fail .InvalidItem }
     }
     if pending.group is .Some(read) { check_group_share(read, card, observed)? }
     else { check_address_share(snapshot, card, observed)? }
@@ -170,6 +208,6 @@ pub fn PreparedChatShare.link(share: PreparedChatShare, engine: LocalEngine) -> 
 pub fn PreparedChatShare.content(share: PreparedChatShare, engine: LocalEngine, destination: LocalChat)
     -> str fails { LocalError } {
     check_share_scope(engine, share.request)?
-    if destination != share.request.destination.chat { fail .Unauthorized }
+    if destination != share.request.chat { fail .Unauthorized }
     share.fields.clone()
 }

@@ -161,6 +161,8 @@ ChatApi · [`api_chat_item_reaction`](helpers.md#messages-and-files)
 
 `/_share address {ref:toSendRef}`
 
+Vena checks the current address, short link and [destination scope](../independent.md#preparing-cards-for-groups). The supplied response omits the destination.
+
 Returns [chatMsgContent](messages.md#response-chatmsgcontent)
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
@@ -170,6 +172,8 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 [L179](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L179) · Network usage no · `shareChatRef: ChatRef` → [ChatRef](records.md#chatref) · `toSendRef: ChatRef` → [ChatRef](records.md#chatref)
 
 `/_share chat content {ref:shareChatRef} {ref:toSendRef}`
+
+Vena checks the public source separately from the [group or support destination](../independent.md#preparing-cards-for-groups). The native command prepares content only.
 
 Returns [chatMsgContent](messages.md#response-chatmsgcontent)
 

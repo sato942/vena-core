@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[User domain changes](docs/independent.md#user-domain-changes) check the supplied name, short link and profile. Domain ownership remains unverified. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Share preparation](docs/independent.md#preparing-cards-for-groups) checks the exact group or support thread. A card response gives no evidence of delivery. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
 
-**Next up** · [Prepare address and public group cards for group destinations](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Validate complete profile, address and share results](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -1076,13 +1076,28 @@ Use [`prepare_chat_share(receiver, source, destination, limits)`](../src/message
 | Source | Canonical command | What the result must match |
 | --- | --- | --- |
 | Own address | `/_share address @42` | An observed address with a short link, the business flag and the [direct profile](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L809-L820). A creation receipt alone lacks the address settings. The [expanded preferences](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L539-L564) use the user's defaults and overrides, including a user timer when present. |
-| Public group or channel | `/_share chat content #42 @42` | A current public roster, matching group kind, public identity, short link, base profile and access fields. A separate owner link review, if present, must still be current. Ordinary groups and private threads are unavailable. |
+| Public group or channel | `/_share chat content #42 @42` | A current public roster, matching group kind, public identity, short link, base profile and access fields. A separate owner link review, if present, must still be current. Ordinary groups and private threads cannot serve as sources. |
 
 Call `request.command(engine)` for the command, then `engine.decode_chat_share(request, envelope)` for the supplied result. Keep command and API errors separate. On success, `share.link(engine)` returns the observed card and `share.content(engine, destination)` returns private message JSON. Both check the original receiver, user and chat observations again. Use `LocalStore.transaction` to work with a stored engine. The [response](sdk-7.1.3/messages.md#response-chatmsgcontent) contains the active user and message body. It omits the destination. The caller must pair the response with the request.
 
 The [core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1257-L1284) puts the short link in both the text and the card. A signature is optional. For a direct chat the [binding](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4829-L4841) requires an observed connection. An address signature has no owner ID. A group signature requires the reviewed owner role and matching member identity. All signatures remain unverified. The result lives in memory and creates no history row, timer, file transfer or network activity.
 
 [Command tests](../src/messages/links/chat_share_tests.blood) compare raw and typed requests, supplied bodies and refusals. [Scope tests](../src/messages/links/chat_share_scope_tests.blood) cover connection replacement, profile changes, demotion, uncertain link changes and preview limits. [Reopen tests](../src/messages/links/chat_share_store_tests.blood) check unchanged snapshot bytes and expired handles. Prepare again after restart and refresh a public roster first.
+
+### Preparing cards for groups
+
+Use the same address or public group source and supply the exact registered destination. The [native parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7262-L7266) accepts a group number with optional scope and sender flags. Vena checks the current roster and permission to share SimpleX links before exposing a card.
+
+| Destination | Example command | Review |
+| --- | --- | --- |
+| Ordinary group | `/_share chat content #42 #43` | Require at least author access to group 43 and a separate current public source in group 42. |
+| Own support thread | `/_share address #42(_support)` | Check the current moderator route. |
+| Member support thread | `/_share address #42(_support:17)` | Check access to member 17 and the private route. The parent and other threads cannot retrieve this body. |
+| Relayed public group or channel | `/_share address #42` or `/_share address #42(as_group=on)` | Choose `.Some(.Member)` or `.Some(.Group)` explicitly as the final argument. Only the owner may choose the group identity. |
+
+Omit the sender argument elsewhere. For raw commands, pass the same choice to `review_share_command` independently of the text. The [core binding](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4835-L4847) distinguishes the public group identity from a member of that group. Ordinary and support destinations reject an owner signature. A supplied signature for a public destination remains unverified.
+
+[Group tests](../src/messages/links/group_chat_share_tests.blood) cover both card sources, stale membership and private route changes. [Restart tests](../src/messages/links/chat_share_store_tests.blood) require a new receiver and roster. These reviews create no history or transfer. Sending a prepared card to a group remains unavailable.
 
 ### Sending a prepared share
 

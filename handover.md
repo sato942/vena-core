@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[User domain changes](docs/independent.md#user-domain-changes) use supplied results and [schema 38](docs/local-engine.md#conversion-to-schema-38).** The next task covers [sharing to groups](#next-independent-task). Stage 4 live integration remains on hold.
+**[Group card preparation](docs/independent.md#preparing-cards-for-groups) keeps the exact destination and sender in memory.** The next task covers [complete results](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 235 implementation files and 393 sibling test files. User domain support follows connection profile recovery in `3d75268`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 235 implementation files and 394 sibling test files. Group card preparation follows user domain support in `52ff6b9`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,351 | 1,351 |
-| Isolated SDK without relay code and sender or recipient state | 1,313 | 1,313 |
+| Full offline SDK including relay files | 1,355 | 1,355 |
+| Isolated SDK without relay code and sender or recipient state | 1,317 | 1,317 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Group card tests](src/messages/links/group_chat_share_tests.blood) check ordinary and public groups, both support scopes, explicit sender choice and roster changes. [Reopen checks](src/messages/links/chat_share_store_tests.blood) require a fresh receiver and public roster. Group card posting remains unavailable.
 - [User domain tests](src/profiles/user_domain_tests.blood) cover typed and raw preparation, profile updates, address cards, reopen and ten cuts. A saved domain is an unverified observation. Earlier readers can reject profiles carrying the new field.
 - [Profile binding](src/contacts/decision_profile_tests.blood) survived restart and interrupted writes. Both platforms explicitly migrated separate copies written by `4240860`. The first fresh list replaced the unknown legacy profile and made the old review stale.
 - [Contact decision tests](src/contacts/complete_decision_tests.blood) checked preview scope, pre-dispatch rejection, registration and recovery. Schema 37 saves the connection ID but omits its custom profile ID.
@@ -80,13 +81,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Prepare address and public group cards for group destinations.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Validate complete profile, address and share results.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [card preparation](src/messages/links/chat_share.blood), [source tests](src/messages/links/chat_share_tests.blood) and [group destinations](src/messages/groups/group_send.blood).
+Start with [profile results](src/profiles/profile_results.blood), [chat cards](src/messages/links/chat_share.blood) and [complete records](src/engine/history_complete.blood).
 
-1. Compare the pinned share commands and destination grammar. Bind ordinary and public group destinations to the current profile and membership, and keep private support scopes distinct.
-2. Match the entire source card and handle owner reports only where the destination supports them. Keep a prepared body separate from send authority and delivery.
-3. Exercise typed and raw forms, changed sources, replaced destinations, current roles, stale receivers and restart. Confirm preparation alone leaves history unchanged.
+1. Compare the pinned user, contact, address and profile update records with the supplied result paths. Keep partial observations available separately.
+2. Require complete user and changed contact records on explicit full reads. Check command errors, address absence, auto-accept acknowledgements and card replies before returning content or saving changes.
+3. Demonstrate typed and raw parity, partial notification results, substitutions, repeated replies, stale reviews and restart. Check that invalid results leave the store unchanged.
 
 ## Keep Stage 4 separate
 

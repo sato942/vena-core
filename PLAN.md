@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [User domain changes](docs/independent.md#user-domain-changes) use supplied profile results. The next task covers [sharing to groups](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Group card preparation](docs/independent.md#preparing-cards-for-groups) now checks the sender and exact destination. Next comes [complete result validation](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,351 | 1,351 |
-| Isolated SDK without relay code or sender/recipient state | 1,313 | 1,313 |
+| Offline SDK including relay files | 1,355 | 1,355 |
+| Isolated SDK without relay code or sender/recipient state | 1,317 | 1,317 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Prepare address and public group cards for group destinations.** Compare [card preparation](src/messages/links/chat_share.blood) with the pinned [address](docs/sdk-7.1.3/commands.md#apisharemyaddress) and [group](docs/sdk-7.1.3/commands.md#apisharechatmsgcontent) commands.
+**Validate complete profile, address and share results.** Compare [profile updates](src/profiles/profile_results.blood) and [card preparation](src/messages/links/chat_share.blood) with the [pinned responses](docs/sdk-7.1.3/messages.md#response-userprofileupdated).
 
-1. Compare the pinned share commands and destination grammar. Bind ordinary and public group destinations to the current profile and membership, and keep private support scopes distinct.
-2. Match the entire source card and handle owner reports only where the destination supports them. Keep a prepared body separate from send authority and delivery.
-3. Exercise typed and raw forms, changed sources, replaced destinations, current roles, stale receivers and restart. Confirm preparation alone leaves history unchanged.
+1. Compare the pinned user, contact, address and profile update records with the supplied result paths. Keep partial observations available separately.
+2. Require complete user and changed contact records on explicit full reads. Check command errors, address absence, auto-accept acknowledgements and card replies before returning content or saving changes.
+3. Demonstrate typed and raw parity, partial notification results, substitutions, repeated replies, stale reviews and restart. Check that invalid results leave the store unchanged.
 
 ### Later local work
 
@@ -150,7 +150,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The client dispatches supplied events synchronously or in caller-owned tasks.** [Dispatch](docs/independent.md#client-and-bot-behavior) covers the 54 SDK event tags, selected payload fields, [message filters](docs/independent.md#message-pattern-search), middleware, bounded subscriptions and FIFO waiter candidates. [Error events](src/client/event_errors.blood) check the diagnostic family before dispatch. The [receive loop and iterator](docs/independent.md#polling-a-supplied-source) distinguish timeouts, source failures and handler errors.
 
-[User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Share preparation](docs/independent.md#preparing-direct-chat-shares), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
+[User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Direct](docs/independent.md#preparing-direct-chat-shares) and [group share preparation](docs/independent.md#preparing-cards-for-groups), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
 
 [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt, remaining nested fields, filter differences, helper returns and callback order still need work.
 

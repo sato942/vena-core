@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**History and events now check supplied users and note folders.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [contact records](#next-independent-task). Stage 4 live integration remains on hold.
+**The decoder checks supplied contacts and connection owners.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [group and member records](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 227 implementation files and 364 sibling test files. User and folder checks follow notice validation in `a68115c`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 229 implementation files and 365 sibling test files. Contact checks follow user and folder validation in `42692ea`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,231 | 1,231 |
-| Isolated SDK without relay code and sender or recipient state | 1,193 | 1,193 |
+| Full offline SDK including relay files | 1,235 | 1,235 |
+| Isolated SDK without relay code and sender or recipient state | 1,197 | 1,197 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Contact tests](src/engine/history_contact_tests.blood) cover preferences, invitations, request references, connections and a substituted profile ID on a direct reaction.
 - [User and folder tests](src/engine/history_owner_tests.blood) cover signed activation order, private fields, bound identity, scoped errors and malformed note folders in mixed batches.
 - [Non-message content](src/engine/item_notice_tests.blood) covers all 30 top-level variants and nested notices. [Transient offer tests](src/files/incoming_file_tests.blood) reject deleted items and changes to a notice while keeping the original offer usable.
 - [Message body tests](src/engine/item_message_tests.blood) exercise inline content and detached quotes in both directions. A preview shape error rejects the record. Image and URL policy still apply at intake.
@@ -56,13 +57,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check contact records in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check group and member records in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare [contacts](docs/sdk-7.1.3/records.md#contact) and [connections](docs/sdk-7.1.3/records.md#connection) with [contact reads](src/contacts/contact_reads.blood) and [event scope](src/client/event_groups.blood).
+Compare [group information](docs/sdk-7.1.3/records.md#groupinfo) and [members](docs/sdk-7.1.3/records.md#groupmember) with [event scope](src/client/event_groups.blood) and the [group reader](src/groups/group_members.blood).
 
-1. Check supplied fields in direct history and events, including settings, connection identity and invitations.
-2. Exercise partial records and a malformed second entry in a batch.
-3. Preserve saved identities and separate reported permissions from local authority.
+1. Check group settings, profiles, membership and connection records.
+2. Share the member checks across items, quotes, deletions, support threads and events.
+3. Reject changed local membership identities while preserving partial observations and the existing authorization checks.
 
 ## Keep Stage 4 separate
 

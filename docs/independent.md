@@ -1241,6 +1241,13 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Message bodies](#message-bodies-in-history-and-events) | All nine declared variants in messages and quotes |
 | [Non-message content](#non-message-content-in-history-and-events) | Calls, deletions, invitations, feature changes, errors and system notices |
 | [Users and note folders](#users-and-note-folders-in-history-and-events) | Session, supplied user fields, folder ownership and typed settings |
+| [Contacts and connections](#contacts-and-connections-in-history-and-events) | Profile, settings, reported permissions, connection owner and invitation details |
+
+### Contacts and connections in history and events
+
+The [contact reader](../src/engine/history_contact.blood) accepts a contact ID alone. It checks supplied profile fields, dates, tags, settings, custom data, preferences, request references and invitation details. When both request IDs are present they must match. A supplied [connection](../src/engine/history_connection.blood) must agree with the contact on entity ID and connection type. Its status, version range, counters, flags and verification record are observations.
+
+The [receiver](../src/client/event_observations.blood) compares a supplied profile ID with the saved contact on incoming items, updates and reactions. [Contact tests](../src/engine/history_contact_tests.blood) replace a profile on a reaction and put an invalid contact after a valid item in the same batch. Neither input changes the engine. Decoding a reported permission checks the field types. The separate [settings review](../src/chats/merged_preferences.blood) checks local overrides and recomputes both directions before use.
 
 ### Users and note folders in history and events
 

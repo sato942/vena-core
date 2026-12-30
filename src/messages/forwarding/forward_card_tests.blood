@@ -1,0 +1,197 @@
+namespace vena_core
+
+priv fn received_card_pair(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let pair = forward_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    let entry = quoted_file_entry(shared_entry(10, shared_address(), SHARED_OWNER), SOURCE_QUOTE)
+    let event = e.decode_event(r, item_batch(entry)) catch { _ => fail .InvalidItem }
+    let _ = e.record_direct_messages(pair.source, event, FILE_LIMIT)?
+    e.end_receive(r)?
+    pair
+}
+
+priv fn copied_card(id: i64, original: i64, direction: str, display: str, body: str) -> str {
+    let plain = "{\"type\":\"text\",\"text\":\"$display\"}"
+    forwarded_entry(id, display, original, direction).replace(plain, body)
+        .replace("\"editable\":false", "\"editable\":false,\"itemSharedMsgId\":\"copy-$id\"")
+}
+
+priv fn copied_address(id: i64, profile: str, owner: str = "") -> str {
+    let body = "{\"type\":\"chat\",\"text\":\"display\",\"chatLink\":$profile$owner}"
+    copied_card(id, 10, "rcv", "display", body)
+}
+
+priv fn mixed_card_sources(mut e: LocalEngine) -> ForwardAccess fails { LocalError } {
+    let pair = forward_media_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    record_quoted_source(mut e, pair.source, r, shared_address(), SHARED_OWNER)?
+    e.end_receive(r)?
+    pair
+}
+
+priv fn mixed_card_frame(partial: bool) -> str {
+    let file = forwarded_media(11, .File)
+    let card = copied_address(25, shared_address())
+    if partial { return item_batch("$file,$card") }
+    item_batch("$file,${first_forward()},$card")
+}
+
+test "direct card forwards identify cards in a file plan without granting attachment approval" {
+    let e = LocalEngine.new()
+    let pair = mixed_card_sources(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    let raw = e.local_commands(r)?
+    let line = "/_forward @43 @42 11,8,10"
+    assert (try raw.prepare_forward(e, pair, line, 0)) is .Err(.Unsupported)
+    let a = media_pair(e, pair, [11], true)?
+    let pending = raw.prepare_forward_plan(e, a, "/_forward plan @42 11,8,10", 0)?
+    let plan = forward_plan(3, "11,8,10")
+    let answer = e.decode_forward_plan(a, pending, 0, plan)?
+    let .Files { items, confirmation, .. } = answer else { fail LocalError.InvalidItem }
+    assert confirmation is .None && items[0].disposition == .Attachment && items[1].disposition == .Text
+    assert items[2].disposition == .Card && items[2].file_id is .None && items[2].problem is .None
+    let short = mixed_card_frame(true)
+    assert (try e.reconcile_forward(r, a, pending, 0, short, [STORE_EVENT])) is .Err(.Unauthorized)
+    let p = raw.approve_file_forward(e, a, pending, 0, plan, answer, line)?
+    let saved = e.state.clone()
+    for bad in [short.replace("Dana Lee", "Other"), short.replace("folder/", "else/"),
+        short.replace(copied_address(25, shared_address()), forwarded_entry(25, "display", 10, "rcv"))] {
+        assert (try e.reconcile_forward(r, a, p, 0, bad, [STORE_EVENT])) is .Err(_)
+    }
+    assert e.state == saved
+    assert e.reconcile_forward(r, a, p, 0, short, [STORE_EVENT])? ==
+        .Applied { item_ids: [31, 25], missing_indexes: [1], errors: [.Store] }
+    check_saved_card_copy(e, pair, true)?
+    assert (try e.apply_forward(a, p, 0, mixed_card_frame(false))) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}
+
+test "direct card forwards of a live received invitation within a chat drop both owner and live phase" {
+    let e = LocalEngine.new()
+    let pair = forward_fixture(mut e)?
+    let r = e.begin_receive(pair.source.session)?
+    let source = live_entry(shared_entry(10, SHARED_INVITE, SHARED_OWNER), true)
+    let event = e.decode_event(r, item_batch(source))?
+    assert e.record_direct_messages(pair.source, event, FILE_LIMIT)?.inserted == [10]
+    let a = e.forward_access(forward_contact(e, pair.source, "alias")?, pair.source, 5, true)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let copy = copied_address(20, SHARED_INVITE).replace("contactId\":43", "contactId\":42")
+    let signed = copied_address(20, SHARED_INVITE, SHARED_OWNER).replace("contactId\":43", "contactId\":42")
+    for bad in [signed, live_entry(copy, true), copy.replace("private-invite", "other")] {
+        assert (try e.apply_forward(a, p, 0, item_batch(bad))) is .Err(_)
+    }
+    assert e.apply_forward(a, p, 0, item_batch(copy))? == .Accepted([20])
+    assert e.apply_forward(a, p, 0, item_batch(live_entry(copy, false)))? == .Replay([20])
+    assert e.item(a.source, 10)?.live_text is .Some(_) && e.item(a.source, 20)?.live_text is .None
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "direct card forwards compare the entire received profile and strip owner claims, quotes and draft state" {
+    let e = LocalEngine.new()
+    let a = received_card_pair(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_forward(a, [10, 8], .Some(30), LIVE_NOW)?
+    assert p.plan_command(e, a, LIVE_NOW)? == "/_forward plan @42 10,8"
+    let query = raw.prepare_forward_plan(e, a, p.plan_command(e, a, LIVE_NOW)?, LIVE_NOW)?
+    assert e.decode_forward_plan(a, query, LIVE_NOW, forward_plan(2, "10,8"))? == .Eligible([10, 8])
+    let line = p.command(e, a, LIVE_NOW)?
+    assert line == "/_forward @43 @42 10,8 ttl=30"
+    let parsed = raw.prepare_forward(e, a, line, LIVE_NOW)?
+    let first = copied_address(20, shared_address())
+    let text = first_forward()
+    let result = timed_entry(item_batch("$first,$text"))
+    let prior = e.state.clone()
+    for bad in [copied_address(20, shared_address(), SHARED_OWNER), copied_address(20, SHARED_CONTACT),
+        first.replace("Dana Lee", "Dana R"), first.replace("private-address", "other"), first.replace("dana.invalid", "else.invalid"),
+        first.replace("chatItemId\":10", "chatItemId\":9"), first.replace("msgDir\":\"rcv", "msgDir\":\"snd"),
+        first.replace("itemSharedMsgId", "other"), first.replace("contactId\":43", "contactId\":41"),
+        first.replace("alias", "different"), first.replace("editable\":false", "editable\":true"),
+        live_entry(first, true), quoted_file_entry(first, SOURCE_QUOTE), forwarded_entry(20, "display", 10, "rcv")] {
+        assert bad != first && (try e.apply_forward(a, parsed, LIVE_NOW, timed_entry(item_batch("$bad,$text")))) is .Err(_)
+    }
+    assert (try e.apply_forward(a, p, LIVE_NOW, item_batch("$first,$text"))) is .Err(_)
+    assert e.state == prior
+    assert e.apply_forward(a, parsed, LIVE_NOW, result)? == .Accepted([20, 21])
+    assert e.apply_forward(a, p, LIVE_NOW, result)? == .Replay([20, 21])
+    let copy = e.item(a.destination, 20)?
+    let .Some(source) = e.item(a.source, 10)?.chat_link else { fail LocalError.InvalidItem }
+    let .Some(card) = copy.chat_link else { fail LocalError.InvalidItem }
+    assert card.same_profile(source) && card.matches_link("private-address") && card.unverified_owner is .None
+    assert source.unverified_owner is .Some(_) && e.item(a.source, 10)?.unread
+    assert copy.quote is .None && copy.received_quote is .None && !copy.editable && copy.edit_revision == 0
+    assert copy.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 10 })
+    assert copy.forward_anchor is .Some(_) && copy.forward_media is .None && e.file_jobs(a.destination)?.is_empty()
+    assert (try e.prepare_edit_at(a.destination, 20, "wrong", LIVE_NOW)) is .Err(.Unsupported)
+    e.end_receive(r)?
+    assert (try e.apply_forward(a, parsed, LIVE_NOW, result)) is .Err(.InvalidReceiver)
+    assert e.expire_direct(a.destination, LIVE_NOW + 30000000)? == [20, 21]
+    assert e.item(a.source, 10)?.chat_link == .Some(source.clone())
+    validate_state(e.state)?
+}
+
+test "direct card forwards keep an owner claim only for a sent share copied within its own contact" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    default_address(mut e, chat.session)?
+    let other = LocalChat { session: chat.session, target: .Direct(43) }
+    e.register(other, .None)?
+    let r = e.begin_receive(chat.session)?
+    let share = original_share(mut e, chat, r)?
+    let contact = e.saved_contact(chat)?
+    let body = share.content(e, chat)?
+    let .Success(unsigned) = e.decode_chat_share(e.prepare_chat_share(r, .MyAddress, chat, FILE_LIMIT)?, address_reply())?
+        else { fail LocalError.InvalidItem }
+    let plain = unsigned.content(e, chat)?
+    for same in [true, false] {
+        let dest = if same { chat } else { other }
+        let a = e.forward_access(contact, dest, 1, true)?
+        let p = e.prepare_forward(a, [8], .None, LIVE_NOW)?
+        let signed = copied_card(20, 8, "snd", "sample-short", body)
+        let stripped = copied_card(20, 8, "snd", "sample-short", plain)
+        let good = if same { timed_entry(signed.replace("contactId\":43", "contactId\":42")) } else { stripped.clone() }
+        let bad = if same { timed_entry(stripped.replace("contactId\":43", "contactId\":42")) } else { signed.clone() }
+        assert (try e.apply_forward(a, p, LIVE_NOW, missing_card(item_batch(bad)))) is .Err(_)
+        let frame = missing_card(item_batch(good))
+        assert (try e.apply_forward(a, p, LIVE_NOW + 30000000, frame)) is .Err(.Unauthorized)
+        assert e.apply_forward(a, p, LIVE_NOW, frame)? == .Accepted([20])
+        let .Some(link) = e.item(dest, 20)?.chat_link else { fail LocalError.InvalidItem }
+        assert (link.unverified_owner is .Some(_)) == same && link.same_profile(share.link(e)?)
+    }
+    validate_state(e.state)?
+}
+
+test "direct card forwards retain the first attribution and reject ambiguous matches after another copy" {
+    let e = LocalEngine.new()
+    let a = received_card_pair(mut e)?
+    let r = e.begin_receive(a.source.session)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    for id in [20i64, 21] {
+        assert e.apply_forward(a, p, 0, item_batch(copied_address(id, shared_address())))? == .Accepted([id])
+    }
+    let review = e.review_received_card_edit(r, a.source, 10, FILE_LIMIT, 0)?
+    let next = shared_address().replace("Dana Lee", "Dana A")
+    let changed = edited_note(quoted_file_entry(shared_entry(10, next, SHARED_OWNER), SOURCE_QUOTE))
+    assert e.apply_received_edit(review, 0, live_response(changed))? is .Updated(_)
+    assert (try p.command(e, a, 0)) is .Err(.InvalidItem)
+    let fresh = e.prepare_forward(a, [10], .None, 0)?
+    assert e.apply_forward(a, fresh, 0, item_batch(copied_address(22, next)))? == .Accepted([22])
+    let third = LocalChat { session: a.source.session, target: .Direct(44) }
+    e.register(third, .None)?
+    let b = e.forward_access(forward_contact(e, a.destination, "next")?, third, 1, true)?
+    let frame = item_batch(copied_address(31, shared_address()).replace("contactId\":43", "contactId\":44"))
+    let repeated = e.prepare_forward(b, [20, 21], .None, 0)?
+    assert e.reconcile_forward(r, b, repeated, 0, frame, [STORE_EVENT])? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert (try e.item(third, 31)) is .Err(.UnknownItem)
+    let mixed = e.prepare_forward(b, [20, 22], .None, 0)?
+    assert e.apply_forward(b, mixed, 0, frame)? == .Incomplete { requested: 2, returned: 1 }
+    assert e.reconcile_forward(r, b, mixed, 0, frame, [STORE_EVENT])? ==
+        .Applied { item_ids: [31], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, b, mixed, 0, frame, [STORE_EVENT])? ==
+        .Replay { item_ids: [31], missing_indexes: [1], errors: [.Store] }
+    let copy = e.item(third, 31)?
+    assert copy.forward_anchor == e.item(a.destination, 20)?.forward_anchor
+    assert copy.forwarded == e.item(a.destination, 20)?.forwarded
+    validate_state(e.state)?
+}

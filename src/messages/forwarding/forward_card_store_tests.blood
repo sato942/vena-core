@@ -1,0 +1,80 @@
+namespace vena_core
+
+priv fn check_saved_card_copy(e: LocalEngine, pair: ForwardAccess, partial: bool) fails { LocalError } {
+    let row = e.item(pair.destination, 25)?
+    let .Some(card) = row.chat_link else { fail LocalError.InvalidItem }
+    let .Some(original) = e.item(pair.source, 10)?.chat_link else { fail LocalError.InvalidItem }
+    assert card.matches_link("private-address") && card.same_profile(original) && card.unverified_owner is .None
+    assert row.forwarded == .Some(.Contact { chat_name: "alias", sent: false, contact_id: 42, item_id: 10 })
+    assert row.forward_anchor is .Some(_) && row.forward_media is .None && !row.editable
+    assert e.file_jobs(pair.destination)?.len() == 1 && e.file_transfer(pair.destination, 31)?.file_id == 201
+    if partial { assert (try e.item(pair.destination, 21)) is .Err(.UnknownItem) }
+    else { assert e.item(pair.destination, 21)?.text == "before" }
+}
+
+test "direct card forwards reopen with frozen attribution, reject stale work and detect damaged copies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-card-forward-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let frame = item_batch(copied_address(20, shared_address()))
+        let first = LocalStore.open(dir, 732, key, .Create)?
+        let (old, request, original) = {
+            errdefer LocalStore.release(move first)
+            let a = first.transaction { mut e => try received_card_pair(mut e) }?
+            let p = first.engine.prepare_forward(a, [10], .None, 0)?
+            assert first.apply_forward(a, p, 0, frame)? == .Accepted([20])
+            (a, p, first.engine.item(a.destination, 20)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 732, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let session = second.transaction { mut e => try startup(mut e) }?
+            let pair = fresh_forward_access(second.engine, session)?
+            let fresh = second.engine.prepare_forward(pair, [10], .None, 0)?
+            let before = std.sys.Fs.read(path)?
+            assert (try second.apply_forward(old, request, 0, frame)) is .Err(.StaleSession)
+            assert second.apply_forward(pair, fresh, 0, frame)? == .Replay([20])
+            assert before == std.sys.Fs.read(path)?
+            let data = std.json.encode(second.engine.state)
+            assert !data.contains("private-address") && !data.contains("opaque-owner") && !data.contains(PREVIEW)
+            let _ = second.transaction { mut e => try e.delete_item(pair.source, 10) }?
+            assert (try fresh.command(second.engine, pair, 0)) is .Err(_)
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 732, key, .Existing)?
+        let (saved, index) = {
+            errdefer LocalStore.release(move third)
+            let session = third.transaction { mut e => try startup(mut e) }?
+            let pair = fresh_forward_access(third.engine, session)?
+            assert third.engine.item(pair.destination, 20)? == original
+            assert (try third.engine.item(pair.source, 10)) is .Err(.UnknownItem)
+            (third.engine.state.clone(), locate_chat(third.engine, pair.destination)?)
+        }
+        close_clean(move third)?
+        assert (try validate_state(saved, 35)) is .Err(.InvalidStore)
+        for mode in 0..6 {
+            let damaged = saved.clone()
+            let row = original.clone()
+            let .Some(card) = row.chat_link else { fail LocalError.InvalidStore }
+            match mode {
+                0 => { row.editable = true }
+                1 => { row.forward_anchor = .Some(file_digest("another")) }
+                2 => { row.forwarded = .Some(.Contact { chat_name: "alias", sent: true, contact_id: 42, item_id: 10 }) }
+                3 => { card.full_name = "Dana R" }
+                4 => { card.profile_digest = file_digest("wrong profile") }
+                _ => { card.link_digest = file_digest("wrong address") }
+            }
+            row.chat_link = .Some(move card)
+            damaged.chats[index].rows[0] = move row
+            publish_snapshot(path, 732, key.expose_bytes(), std.json.encode(damaged))?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 732, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

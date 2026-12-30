@@ -726,6 +726,14 @@ The [plan and send constructors](https://github.com/simplex-chat/simplex-chat/bl
 
 For a short result, `reconcile_forward(receiver, access, pending, now_us, envelope, events)` accepts one or two explicitly paired [lookup or send errors](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5108-L5128). The [matcher](../src/messages/forwarding/forward_results.blood) compares the earliest and latest possible ordered matches using both text and attribution. [Ambiguous repetitions](../src/messages/forwarding/forward_results_tests.blood) leave history unchanged. A unique match reports zero-based omissions and error families. A result with no successes reports `NoItems`.
 
+### Forwarding direct chat cards
+
+Use the [direct forward commands](#direct-text-forwarding) for a saved sent or received card. Both chats must be direct. The [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1182-L1189) keeps an owner signature only for a sent item copied within the same chat. The claim remains unverified. Copying a received item back into its own chat still removes the signature.
+
+[Typed and raw reviews](../src/messages/forwarding/forward_card_tests.blood) check the complete profile, link, display, original direction and attribution. A source change invalidates the review. Copies lose the quote and live state, use destination timing and keep the first local attribution on subsequent forwards. The source can remain unread. The copy cannot be edited.
+
+In a file plan, `ForwardDisposition.Card` carries no file ID or warning. Files still need [separate approval](#direct-attachment-forwarding). Partial reconciliation compares the full cards in both directions. If two possible matches remain, the batch stays unapplied. [Reopen checks](../src/messages/forwarding/forward_card_store_tests.blood) preserve the copy after source removal and reject changed profile, link and attribution data. [Interruption tests](../src/messages/forwarding/forward_media_store_tests.blood) cover the file journal and copied rows together.
+
 ### Forwarding direct links
 
 Use the [direct pair and commands](#direct-text-forwarding) for a sent or received rich link. The destination can be a direct chat or [an ordinary group](#forwarding-direct-links-into-ordinary-groups). The same chat can serve as both targets if the copy has a fresh identity. The [native forward path](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1182-L1226) keeps the link even when the display text is empty. A reply loses its quote. The destination has its own timing policy. A copy keeps any known first attribution. An unknown origin becomes a reference to the immediate contact.

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Delayed reactions can now match earlier live cards.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [direct card forwarding](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct chat cards can now be forwarded between direct chats.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [checking the original](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 375 sibling test files. Delayed live card reactions follow missing live card recovery in `f81bddc`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 377 sibling test files. Card forwarding follows delayed live card reactions in `f433150`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,263 | 1,263 |
-| Isolated SDK without relay code and sender or recipient state | 1,225 | 1,225 |
+| Full offline SDK including relay files | 1,269 | 1,269 |
+| Isolated SDK without relay code and sender or recipient state | 1,231 | 1,231 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Direct card forwarding](docs/independent.md#forwarding-direct-chat-cards) compares complete profiles, preserves the first attribution and drops owner claims except for sent messages copied in their own chat. [Mixed file batches](src/messages/forwarding/forward_media_store_tests.blood) have separate complete and partial interruption checks.
 - [Delayed reactions on live cards](docs/independent.md#reactions-on-earlier-chat-cards) use `.SavedLive` and compare the complete earlier observation. The independent read must still match the latest item and its history. [Reopen checks](src/messages/links/live_card_reaction_store_tests.blood) cover an identical display converted to plain text.
 - [Live card recovery](docs/independent.md#recovering-live-chat-cards) uses `prepare_missing_live_card` for a supplied active edit. Reaction recovery distinguishes an original from a recreated message. A stamped observation begins at revision one when the original is unknown.
 - [Initial live cards](docs/independent.md#initial-live-chat-cards) use `prepare_live_share_send` and `review_live_share_send` for one reviewed direct share. A received card needs explicit limits. [Reopen checks](src/messages/links/live_share_store_tests.blood) distinguish a pending send deadline from a running read timer.
@@ -63,13 +64,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Forward chat cards between direct chats.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check the original behind a forwarded direct card.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [forward review](src/messages/forwarding/direct_forward.blood), [copy comparison](src/messages/forwarding/forward_copies.blood) and the [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1182-L1189).
+Start with [original reads](src/messages/forwarding/forward_info.blood), [version checks](src/messages/edits/direct_versions.blood) and the [existing link tests](src/messages/forwarding/forward_link_tests.blood).
 
-1. Check a saved card against both direct chats and the current source. Match the complete copied profile, display and link.
-2. Keep the owner claim only for a sent item copied within its own chat. Reject substituted claims and preserve the original attribution.
-3. Exercise typed and raw review, partial batches, stale approvals, replay, destination expiry, interrupted writes and reopen.
+1. Review both chats and compare the full card on the copy with the current or an observed earlier source body.
+2. Check the supplied original independently, including its current quote, owner evidence and any edit. Reject a display-only match.
+3. Exercise typed and raw lookups, source replacement, expiry, changed approval, deletion and reopen.
 
 ## Keep Stage 4 separate
 

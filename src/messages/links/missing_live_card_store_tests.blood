@@ -1,0 +1,60 @@
+namespace vena_core
+
+test "missing live cards preserve a real first stamp, final phase and read deadline across restart and retirement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-missing-live-card-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = live_timer(missing_live_card())
+        let frame = missing_link_event(entry)
+        let detail = missing_link_detail(entry, display_version(20, "display"))
+        let store = LocalStore.open(dir, 936, key, .Create)?
+        let (pending, initial) = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try missing_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let read = store.engine.prepare_missing_live_card(r, chat, LIVE_NOW, frame, FILE_LIMIT)?
+            assert store.record_missing_direct_edit(read, LIVE_NOW, detail)? is .Success(.Inserted(_))
+            assert store.transaction { mut e => try e.mark_read_at(chat, [10], LIVE_NOW) }? == 1
+            store.end_receive(r)?
+            (read, store.engine.text_versions(chat, 10)?[0].clone())
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 936, key, .Existing)?
+        let versions = {
+            errdefer LocalStore.release(move second)
+            let chat = text_chat(second.transaction { mut e => try startup(mut e) }?)
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try second.record_missing_direct_edit(pending, LIVE_NOW, detail)) is .Err(.InvalidReceiver)
+            let read = second.engine.prepare_missing_live_card(r, chat, LIVE_NOW, frame, FILE_LIMIT)?
+            let before = std.sys.Fs.read(path)?
+            assert second.record_missing_direct_edit(read, LIVE_NOW, detail)? is .Success(.Replay(row)) && row.viewed && row.is_live()
+            assert std.sys.Fs.read(path)? == before
+            let finish = second.engine.review_received_card_edit(r, chat, 10, FILE_LIMIT, LIVE_NOW)?
+            let done = timed_entry(missing_live_card()).replace("rcvNew", "rcvRead")
+                .replace("itemLive\":true", "itemLive\":false").replace("Dana Lee", "Dana A")
+            assert second.apply_received_edit(finish, LIVE_NOW + 1, missing_link_event(done))? is .Updated(_)
+            second.end_receive(r)?
+            second.engine.text_versions(chat, 10)?
+        }
+        close_clean(move second)?
+        assert versions.len() == 2 && versions[1] == initial && initial.stamp is .Some(s) && s.version_id == 20
+        let last = LocalStore.open(dir, 936, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let chat = text_chat(last.transaction { mut e => try startup(mut e) }?)
+            let r = last.transaction { mut e => try e.begin_receive(chat.session) }?
+            let current = last.engine.item(chat, 10)?
+            assert current.viewed && current.item_edited() && current.live_text == .Some(.Finalized(2))
+            assert last.engine.text_versions(chat, 10)? == versions && last.engine.next_direct_expiry(chat)? == .Some(LIVE_NOW + 30000000)
+            assert last.expire_direct(chat, LIVE_NOW + 30000000)? == [10]
+            let other = frame.replace("itemId\":10", "itemId\":11")
+            assert (try last.engine.prepare_missing_live_card(r, chat, LIVE_NOW + 30000001, other, FILE_LIMIT)) is .Err(.AlreadyExists)
+            last.end_receive(r)?
+        }
+        close_clean(move last)?
+    }
+}

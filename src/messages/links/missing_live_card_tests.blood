@@ -1,0 +1,114 @@
+namespace vena_core
+
+priv fn missing_live_card() -> str {
+    live_entry(edited_note(shared_entry(10, shared_address(), SHARED_OWNER)), true)
+}
+
+test "missing live cards require the original shared identity, live and edited flags, limits and a real stamp" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let entry = missing_live_card()
+    let event = missing_link_event(entry)
+    let first = display_version(20, "display")
+    let reply = missing_link_detail(entry, first)
+    let old = e.state.clone()
+    let tiny = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_missing_live_card(r, chat, 0, event, tiny)) is .Err(.LimitExceeded)
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, event, .Some(FILE_LIMIT))) is .Err(.Unsupported)
+    let closed = event.replace("itemLive\":true", "itemLive\":false")
+    assert (try e.prepare_missing_direct_edit(r, chat, 0, closed, .Some(FILE_LIMIT))) is .Err(.Unsupported)
+    for bad in [closed, event.replace("itemEdited\":true", "itemEdited\":false"), event.replace("itemLive", "phase"),
+        event.replace("itemSharedMsgId", "unknown"), event.replace("opaque-binding", ""), missing_live("first"),
+        event.replace("connId\":11", "connId\":12"), missing_link_event(quoted_file_entry(entry, SOURCE_QUOTE))] {
+        assert bad != event && (try e.prepare_missing_live_card(r, chat, 0, bad, FILE_LIMIT)) is .Err(_)
+    }
+    let pending = e.prepare_missing_live_card(r, chat, 0, event, FILE_LIMIT)?
+    let line = pending.command_at(e, 0)?
+    assert line == "/_get item info @42 10"
+    assert (try raw.prepare_missing_live_card(e, chat, 0, event, "/_get item info @42 11", FILE_LIMIT)) is .Err(.Unauthorized)
+    let parsed = raw.prepare_missing_live_card(e, chat, 0, event, line, FILE_LIMIT)?
+    for bad in [reply.replace("itemLive\":true", "itemLive\":false"), reply.replace("itemEdited\":true", "itemEdited\":false"),
+        reply.replace("Dana Lee", "changed"), reply.replace("opaque-owner", "other"), reply.replace("private-address", "else"),
+        reply.replace("fake-10", "fake-11"), reply.replace("connId\":11", "connId\":12"), reply.replace(first, ""),
+        reply.replace(first, observed_card_version(shared_address(), SHARED_OWNER)),
+        reply.replace(first, first.replace("00:00:00Z", "00:00:01Z"))] {
+        assert bad != reply && (try e.record_missing_direct_edit(parsed, 1, bad)) is .Err(_)
+    }
+    assert e.state == old
+    let .Success(.Inserted(row)) = e.record_missing_direct_edit(parsed, 1, reply)? else { fail LocalError.InvalidItem }
+    assert row.original_unseen && row.is_live() && row.item_edited() && row.unread && row.chat_link is .Some(_)
+    assert e.record_missing_direct_edit(pending, 2, reply)? is .Success(.Replay(_))
+    assert (try e.record_missing_direct_edit(pending, 2, reply.replace("VersionId\":20", "VersionId\":21"))) is .Err(.InvalidItem)
+    let versions = e.text_versions(chat, 10)?
+    assert versions.len() == 1 && versions[0].revision == 1 && versions[0].stamp is .Some(s) && s.version_id == 20
+    let again = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 2)?
+    let next = entry.replace("Dana Lee", "Dana A")
+    assert e.apply_received_edit(again, 2, missing_link_event(next))? is .Updated(changed) &&
+        changed.chat_link != row.chat_link && changed.edit_revision == 2 && changed.item_edited()
+    let finish = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 3)?
+    let done = missing_link_event(next.replace("itemLive\":true", "itemLive\":false"))
+    assert e.apply_received_edit(finish, 3, done)? is .Updated(last) && last.live_text == .Some(.Finalized(2)) && last.item_edited()
+    let history = e.text_versions(chat, 10)?
+    assert history.len() == 2 && history[1] == versions[0]
+    assert (try e.record_missing_direct_edit(pending, 4, reply)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+}
+
+test "missing live cards with projected earlier displays require a paired read for a later same-display update" {
+    let e = LocalEngine.new()
+    let chat = missing_setup(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let entry = missing_live_card()
+    let review = e.prepare_missing_live_card(r, chat, 0, missing_link_event(entry), FILE_LIMIT)?
+    let old = card_displays()
+    let reply = missing_link_detail(entry, old)
+    assert (try e.record_missing_direct_edit(review, 0, reply.replace("VersionId\":20", "VersionId\":21"))) is .Err(.InvalidItem)
+    assert e.record_missing_direct_edit(review, 0, reply)? is .Success(.Inserted(_))
+    let previous = e.text_versions(chat, 10)?
+    assert previous.len() == 2 && previous[1].display_only && previous[1].chat_link is .None
+    let update = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 1)?
+    let next = entry.replace("opaque-signature", "another")
+    let frame = missing_link_event(next)
+    assert (try e.apply_received_edit(update, 1, frame)) is .Err(.PendingWork)
+    let read = e.prepare_received_edit_check(update, 1, frame)?
+    let latest = display_version(22, "display")
+    let detail = missing_link_detail(next, "$latest,$old")
+    assert (try e.record_received_edit_check(read, 1, detail.replace("VersionId\":20", "VersionId\":19"))) is .Err(_)
+    assert e.record_received_edit_check(read, 1, detail)? is .Success(.Updated(_))
+    let log = e.text_versions(chat, 10)?
+    assert log.len() == 3 && log[1] == previous[0] && log[2] == previous[1]
+    assert log[0].chat_link != log[1].chat_link && e.item(chat, 10)?.is_live()
+    validate_state(e.state)?
+}
+
+test "missing live cards distinguish a first peer reaction on the original from one on a recreated item" {
+    for edited in [true, false] {
+        let e = LocalEngine.new()
+        let chat = missing_setup(mut e)?
+        let r = e.begin_receive(chat.session)?
+        let entry = if edited { missing_live_card() } else { live_entry(shared_entry(10, shared_address(), SHARED_OWNER), true) }
+        let scope: MissingReactionHistory = if edited { .Edited } else { .Unedited }
+        let wrong: MissingReactionHistory = if edited { .Unedited } else { .Edited }
+        let event = missed_heart(entry)
+        let version = if edited { display_version(20, "display") } else { observed_card_version(shared_address(), SHARED_OWNER) }
+        let detail = missed_detail(entry, version)
+        let prior = e.state.clone()
+        assert (try e.prepare_missing_direct_reaction(r, chat, 0, event, .None, scope)) is .Err(.Unsupported)
+        assert (try e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT), wrong)) is .Err(.Unsupported)
+        let p = e.prepare_missing_direct_reaction(r, chat, 0, event, .Some(FILE_LIMIT), scope)?
+        for bad in [detail.replace("opaque-binding", "different"), detail.replace("itemLive\":true", "itemLive\":false"),
+            detail.replace("fake-10", "elsewhere"), detail.replace(version, "")] {
+            assert bad != detail && (try e.record_missing_direct_reaction(p, 1, bad, .Recover)) is .Err(_)
+        }
+        let .Success(.Verified(row)) = e.record_missing_direct_reaction(p, 1, detail, .VerifyOnly)? else { fail LocalError.InvalidItem }
+        assert e.state == prior && row.is_live() && row.original_unseen == edited && row.item_edited() == edited
+        assert e.record_missing_direct_reaction(p, 2, detail, .Recover)? is .Success(.Inserted(saved)) && saved == row
+        assert e.record_missing_direct_reaction(p, 3, detail, .Recover)? is .Success(.Replay(_))
+        let versions = e.text_versions(chat, 10)?
+        assert versions.len() == 1 && (versions[0].stamp is .Some(_)) == edited
+        assert row.reaction_revision == 1 && row.reactions.len() == 1
+        validate_state(e.state)?
+    }
+}

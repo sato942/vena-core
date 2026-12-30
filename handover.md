@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Direct drafts can start with a chat card.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [missing live card recovery](#next-independent-task). Stage 4 live integration remains on hold.
+**A paired read can now recover a missing live card.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [delayed reactions on earlier live cards](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 371 sibling test files. Initial live cards follow live edits in `dfa37d5`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 231 implementation files and 373 sibling test files. Live recovery follows initial live cards in `eb0d457`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **50/83 (60%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,255 | 1,255 |
-| Isolated SDK without relay code and sender or recipient state | 1,217 | 1,217 |
+| Full offline SDK including relay files | 1,259 | 1,259 |
+| Isolated SDK without relay code and sender or recipient state | 1,221 | 1,221 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Live card recovery](docs/independent.md#recovering-live-chat-cards) uses `prepare_missing_live_card` for a supplied active edit. Reaction recovery distinguishes an original from a recreated message. A stamped observation begins at revision one when the original is unknown.
 - [Initial live cards](docs/independent.md#initial-live-chat-cards) use `prepare_live_share_send` and `review_live_share_send` for one reviewed direct share. A received card needs explicit limits. [Reopen checks](src/messages/links/live_share_store_tests.blood) distinguish a pending send deadline from a running read timer.
 - [Live card edits](docs/independent.md#live-direct-card-edits) require an explicitly reviewed share or received card. `apply_edit_at` rechecks the clock for an outgoing share on a live item. [Reopen tests](src/messages/links/live_card_edit_store_tests.blood) preserve the quote and version when a suspended timer starts.
 - [Complete page tests](src/engine/history_complete_tests.blood) check the required SDK fields in every target and pagination pair, including the actor, scope member, sender, quoted author and moderator. Partial observations still use `decode`.
@@ -61,13 +62,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Recover missing live chat cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Match delayed reactions to earlier live cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [missing updates](src/messages/edits/missing_direct_edit.blood), [reaction intake](src/messages/direct/missing_reaction_body.blood) and the [pinned subscriber](docs/independent.md#recovering-direct-card-edits).
+Start with [reaction history](src/messages/direct/reaction_history.blood), [earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) and [live phase checks](src/messages/direct/live_text.blood).
 
-1. Require explicit card limits, a current receiver and an independent item read for a live update with no local original.
-2. Compare the full profile, owner evidence, contact, phase and version order. Check first observations from reactions separately.
-3. Keep the first observed stamp through later changes, finalization, interrupted writes and reopen. Reject stale attempts and retired IDs.
+1. Match one complete card in a stamped live history. Check the profile, owner claim, original phase and deadline for that revision.
+2. Require a separate current item and preserve the latest body. Reject repeated bodies, projected gaps, changed stamps and unknown originals.
+3. Exercise both directions, unchanged finalization, expiry, replay, interrupted writes and restart.
 
 ## Keep Stage 4 separate
 

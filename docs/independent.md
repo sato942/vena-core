@@ -1125,7 +1125,15 @@ A [card update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c
 
 The event and separate item-info read must agree on the current contact, message identity, quote, timer and complete card, including the observed profile and unverified owner claims. [The core uses the card’s display text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L769-L784) in saved versions. Vena preserves the supplied link flag. A single recreated version cannot carry a quote. Its first real stamp belongs to revision one. No observation establishes revision zero.
 
-[Recovery cases](../src/messages/links/missing_card_edit_tests.blood) cover contact, invitation, group and channel cards. A later edit matching an earlier display needs a [paired read](#checking-delayed-direct-edits). An earlier display alone cannot establish which card was shown. [Reopen checks](../src/messages/links/missing_card_edit_store_tests.blood) preserve the running deadline, reject a stale receiver and prevent replay under a new item number after expiry. Recovery of a missing live card remains unsupported.
+[Recovery cases](../src/messages/links/missing_card_edit_tests.blood) cover contact, invitation, group and channel cards. A later edit matching an earlier display needs a [paired read](#checking-delayed-direct-edits). An earlier display alone cannot establish which card was shown. [Reopen checks](../src/messages/links/missing_card_edit_store_tests.blood) preserve the running deadline, reject a stale receiver and prevent replay under a new item number after expiry.
+
+### Recovering live chat cards
+
+For a supplied active `chatItemUpdated` without a local original, call [`prepare_missing_live_card(receiver, chat, now_us, event, limits)`](../src/messages/edits/missing_direct_edit.blood). The raw method takes the engine in place of the receiver and the exact item-info command before the limits. Apply the independent response with `record_missing_direct_edit`. Both observations must carry the same active, edited item and the same full card. The [subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2070-L2088) records the first observed update as a version. Preserve its stamp and leave the original unknown. An edited item first observed after finalization has no reliable finish revision.
+
+If a [reaction](#recovering-messages-from-peer-reactions) is the first observation, supply explicit limits. Use `.Unedited` for the full synthetic initial version or `.Edited` for a recreated live card with stamped history. Verification leaves history unchanged. Only `.Recover` can insert a confirmed row.
+
+[Recovery tests](../src/messages/links/missing_live_card_tests.blood) check both histories, including same-display changes and projected gaps. [Reopen checks](../src/messages/links/missing_live_card_store_tests.blood) preserve the first real version and the running deadline through finalization. [Interrupted writes](../src/messages/direct/live_interruption_tests.blood) cover both intake paths.
 
 ### Recovering direct captions
 

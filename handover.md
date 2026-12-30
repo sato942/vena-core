@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Received group timers](docs/independent.md#received-group-timers) now survive replay and restart.** Next is [timed forwarding into ordinary groups](#next-independent-task). Stage 4 live integration remains on hold.
+**[Timed group forwards](docs/independent.md#timed-group-forwards) use the destination’s settings.** Next is [timed group text and mentions](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 255 implementation files and 432 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 255 implementation files and 433 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,534 | 1,534 |
-| Isolated SDK without relay code and sender or recipient state | 1,496 | 1,496 |
+| Full offline SDK including relay files | 1,540 | 1,540 |
+| Isolated SDK without relay code and sender or recipient state | 1,502 | 1,502 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Forwarding tests](src/messages/forwarding/timed_group_forward_tests.blood) cover timers, explicit file approval, partial replies, preview reads, transfer completion and expiry. [Interrupted writes](src/messages/groups/group_send_store_tests.blood) include 20 new cases across full and partial copies.
 - [Incoming timers](src/messages/groups/received_timer_tests.blood) match sender lifetimes and first reads. [Recovery tests](src/messages/groups/received_timer_store_tests.blood) include 30 interrupted writes. Both platforms [migrated the previous writer](docs/local-engine.md#conversion-to-schema-44) and reopened a newly expired item’s retirement record.
 - [Group timer tests](src/messages/groups/group_timer_tests.blood) cover default and explicit timing, raw messages, caption edits and moderation. [Recovery](src/messages/groups/group_timer_store_tests.blood) includes 20 interrupted writes and staged replay. Earlier schema 43 readers can reject a timed group row or retired group ID.
 - [File status tests](src/files/file_status_tests.blood) check positional results, destination identity, progress markers and a cancellation reset. [Reopen and interruption tests](src/files/file_status_store_tests.blood) exercise two restarts and 20 interrupted writes. Status alone cannot attribute an incoming cancellation.
@@ -107,13 +108,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Support timed forwarding into ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support timed plain text and mentions in ordinary group helpers.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [destination review](src/messages/forwarding/direct_forward.blood), [planning](src/messages/forwarding/forward_plan.blood), [results](src/messages/forwarding/forward_results.blood) and [group policy](src/messages/groups/group_send.blood).
+Start with [group send policy](src/messages/groups/group_send.blood), [text preparation and replies](src/messages/direct/text_batch.blood) and [raw group inputs](src/groups/support/support_access.blood).
 
-1. Check the pinned forward command and the destination’s permissions. Resolve its default or requested lifetime independently of the source.
-2. Require the same returned deadline for each forwarded row, including partial file batches. Recheck actor, settings and both chats before applying the result.
-3. Exercise restart, interrupted saves and expiry while a forwarded file is still active.
+1. Let the caller explicitly choose a timed batch, using a group default or a positive override. Preserve the existing untimed helpers and their safeguards.
+2. Check typed and raw commands, mentions, source permissions and complete or partial replies against the mixed send path.
+3. Verify that first deadlines survive edits and restart and that expiry cannot resurrect a sent item.
 
 ## Keep Stage 4 separate
 

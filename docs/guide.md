@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,534 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,496 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,540 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,502 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -175,9 +175,9 @@ Use `prepare_forward` with a saved [chat card](independent.md#forwarding-direct-
 
 For an [incoming forwarded card](independent.md#incoming-forwarded-cards), inspect `forwarded` separately from `chat_link`. A remote group report permits a single-item read with `prepare_item_info`. A locally attributed copy needs `prepare_forward_info` with the original chat.
 
-To [forward a direct link into an ordinary group](independent.md#forwarding-direct-links-into-ordinary-groups), refresh the roster first. Use `forward_access` with the group as destination and pass `.None` for the TTL to `prepare_forward`. A web preview needs no file permission. The group’s SimpleX link restriction applies to the visible message and supplied formatting. A literal `@` stays plain text. Use `prepare_forward_info` with the first contact for a known original.
+To [forward a direct link into an ordinary group](independent.md#forwarding-direct-links-into-ordinary-groups), refresh the roster first. Use `forward_access` with the group as destination and pass `.None` for the destination default or `.Some(seconds)` for an enabled [timed forward](independent.md#timed-group-forwards) to `prepare_forward`. A web preview needs no file permission. The group’s SimpleX link restriction applies to the visible message and supplied formatting. A literal `@` stays plain text. Use `prepare_forward_info` with the first contact for a known original.
 
-To [forward a link from an ordinary group to a direct chat or ordinary group](independent.md#forwarding-rich-links-from-ordinary-groups), use `group_forward_access` with the selected item IDs and a matching group page or batch. Call `prepare_forward` with an optional TTL only for a direct destination. Refresh both rosters for a group destination. The copy shows current member names. Only a same-group copy retains live references. A later lookup needs the first known source, even after another forward.
+To [forward a link from an ordinary group to a direct chat or ordinary group](independent.md#forwarding-rich-links-from-ordinary-groups), use `group_forward_access` with the selected item IDs and a matching group page or batch. Call `prepare_forward` with an optional TTL for a direct or timing-enabled ordinary group destination. Refresh both rosters for a group destination. The copy shows current member names. Only a same-group copy retains live references. A later lookup needs the first known source, even after another forward.
 
 ## Dispatch a supplied event
 
@@ -367,6 +367,8 @@ For a new ordinary group, prepare [group creation](../src/groups/group_creation.
 For [ordinary group sends](independent.md#ordinary-group-sends), record a full member list for the active user. Call `prepare_group_text(chat, texts)` for plain text with group timing disabled, `prepare_messages` for mixed content or `prepare_attachments` for files alone. An active author or higher can prepare text and [links with supplied previews](independent.md#outgoing-group-link-previews). Voice and other files have separate role checks. A direct chat, note folder, ordinary group, public group or channel can also [forward into the group](../src/messages/forwarding/group_forward_tests.blood). Refresh the roster after reopening. Private support uses its own scope and permissions.
 
 For [timed ordinary group sends](independent.md#timed-ordinary-group-sends), use `prepare_messages` even for text alone. The group preference supplies the default. A positive override requires enabled timing. For files alone, use `prepare_attachments` or `prepare_timed_attachments`. Schedule `expire_group(chat, now_us)` from `next_group_expiry(chat)`. Resolve any unfinished transfer before retrying an expiry blocked by `PendingWork`.
+
+For [timed forwards](independent.md#timed-group-forwards), supply any override to `prepare_forward` or as the optional last argument to raw `prepare_forward_plan` before approving files. Only the final command includes `ttl=`. The source and destination keep independent deadlines.
 
 For [timed group intake](independent.md#received-group-timers), supply a fresh roster before decoding. Use `record_group_messages` or `record_file_offer`, then `mark_read_at` with a clock for unread messages. `receive_into_at` checks the deadline and the current membership. Schedule `next_group_expiry` and call `expire_group` when due.
 

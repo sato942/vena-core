@@ -170,6 +170,16 @@ Use [`review_contacts` or `review_groups`](../src/commands/raw_lists.blood) with
 
 [Permission checks](../src/chats/merged_preferences.blood) distinguish [two-way timing from directional permissions](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L1147-L1154). A saved denial blocks a reaction even if the caller permits it. On the metadata path a contact may inherit the user's timing permission, but [its TTL requires a contact override](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L1054-L1075). Changed metadata invalidates reviewed contact text, forwards and reactions. Refresh inherited settings if the active profile changes. These checks do not establish remote permissions.
 
+### Raw metadata commands
+
+[These reviews](../src/commands/raw_metadata.blood) bind the receiver and the independently selected registered chat. They return a read or a pending change. The local executor never forwards the text.
+
+- `review_contact_info` accepts `/_info @42`, `/info @local` and `/i local`. A name must uniquely match the saved contact. Use `read.decode(engine, envelope, true)` for full statistics checks. A changed connection may be observed. A different contact profile or a redirected name fails. Decoding does not save the contact.
+- `review_contact_preferences` compares `/_set prefs @42` and the exact settings with the approved contact preferences. Use `apply_metadata_change` to check both supplied records.
+- `review_custom_data` and `review_custom_merge` compare the entire `/_set custom` command for `@42` or `#42`. A bare command clears the field. An explicit `{}` saves an empty object. Use `confirmation_command` after the acknowledgement, then pass both observations to `confirm_custom_data`.
+
+[Tests](../src/commands/raw_metadata_tests.blood) compare typed requests, reject stale receivers and mismatched account details on command errors, check exact digits and distinguish replay from a new write. After reopening, a direct chat retained an empty object and a group with the same numeric ID retained the integer 9007199254740993.
+
 ### Contact preference refresh
 
 The [Python event](sdk-7.1.3/messages.md#event-contactupdated) carries the user and two contact records. The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2770-L2805) can mirror the peer's disappearing-message duration into a contact override. The [store update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L565-L611) can return a new profile and preferences with the previous contact timestamp. The timestamp alone cannot order these events.

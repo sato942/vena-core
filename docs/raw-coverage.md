@@ -48,9 +48,9 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6798–6806 | Gap | Call signaling and call lists. |
 | 6807–6808 | Review | [Profile fields and user domain](../src/commands/raw_profile.blood) require a matching action. [Domain reports](../src/profiles/user_domain_tests.blood) cannot prove verification. |
 | 6809–6811 | Gap | Contact, group and connection aliases. |
-| 6812 | Typed | [Contact preferences](../src/chats/metadata_changes_tests.blood) require a current contact. |
+| 6812 | Review | [Contact preferences](../src/commands/raw_metadata_tests.blood) check the direct target, approved settings and before and after contacts. |
 | 6813–6814 | Outside | User and chat themes. |
-| 6815–6816 | Typed | [Group and contact custom data](../src/chats/metadata_changes.blood) require a registered chat. |
+| 6815–6816 | Review | [Group and contact custom data](independent.md#raw-metadata-commands) require a registered chat, exact replacement or merge, acknowledgement and readback. |
 | 6817–6823 | Held | Notification tokens and notification connection operations. |
 
 ## Groups, service settings and identity
@@ -76,8 +76,9 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6872–6873 | Gap | Chat and member settings. |
 | 6874 | Review | [Group member details](../src/groups/member_info_tests.blood) require both group and member ID. |
 | 6875–6876 | Gap | Single group info and group link data. A group list is a different request. |
-| 6877 | Review | [Preference refresh](../src/chats/preference_refresh_tests.blood) or [member contact inspection](../src/commands/raw_member_chat_tests.blood) with a matching direct target. |
-| 6878–6880 | Gap | Interactive info by group, member or contact name. |
+| 6877 | Review | [Preference refresh](../src/chats/preference_refresh_tests.blood) or [member contact inspection](../src/commands/raw_member_chat_tests.blood) with a matching direct target. [Direct info](independent.md#raw-metadata-commands) checks a supplied observation without saving it. |
+| 6878–6879 | Gap | Interactive group and member info. |
+| 6880 | Review | [Contact details](independent.md#raw-metadata-commands) by local name with `/info` or `/i` and optional `@`. |
 | 6881–6908 | Held | Queue details, switching, synchronization, security codes and connection enablement. |
 | 6909–6918 | Outside | Interactive help topics and shortcuts. |
 | 6919 | Gap | Named group creation. |
@@ -150,6 +151,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Check named and numeric contact information, the requested preferences and custom data for the independently selected chat.
-2. Compare connection and link commands, including optional first messages and choices made before reading the input.
+1. Compare connection and link commands, including optional first messages and choices made before reading the input.
+2. Check supported group and member lookups and the remaining named command arguments.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

@@ -1,0 +1,240 @@
+namespace vena_core
+
+test "contact info aliases require an unambiguous registered name through decode" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chat = text_chat(s)
+    let row = invite_person()
+    let frame = direct_info_frame(row)
+    let initial = raw.review_contact_info(e, chat, "/_info @42")?
+    assert initial.decode(e, frame)? is .Success(_)
+    assert (try raw.review_contact_info(e, chat, "/i @local")) is .Err(.Unavailable)
+    record_initial(mut e, chat, frame)?
+    assert (try initial.command(e)) is .Err(.StaleSession)
+    let before = e.state.clone()
+    let .Success(expected) = e.decode_contact_info(chat, frame)? else { fail LocalError.InvalidItem }
+    for text in ["/_info @42", "/info @local", "/i local", "/info 'local'", "/i @'local'"] {
+        let query = raw.review_contact_info(e, chat, text)?
+        assert query.command(e)? == "/_info @42"
+        let .Success(info) = query.decode(e, frame)? else { fail LocalError.InvalidItem }
+        assert info.contact == expected.contact && info.custom_profile is .None
+        assert query.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert query.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+        assert (try query.decode(e, frame.replace("profileId\":5", "profileId\":6"))) is .Err(.Unauthorized)
+        assert (try query.decode(e, frame, true)) is .Err(_)
+        if text != "/_info @42" {
+            assert (try query.decode(e, frame.replace("\"local\"", "\"changed\""))) is .Err(.StaleSession)
+        }
+    }
+    for bad in ["/info @alias", "/i @test", "/_info @43", "/_info @042", "/info #local", "/info local extra"] {
+        assert (try raw.review_contact_info(e, chat, bad)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_contact_info(e, roster_room(s), "/info #demo")) is .Err(.Unauthorized)
+    assert before == e.state
+    let named = raw.review_contact_info(e, chat, "/info local")?
+    let direct = raw.review_contact_info(e, chat, "/_info @42")?
+    let other = LocalChat { session: s, target: .Direct(44) }
+    e.register(other, .None)?
+    assert (try named.decode(e, frame)) is .Err(.Unavailable)
+    record_initial(mut e, other, direct_info_frame(duplicate_named_contact()))?
+    assert (try named.decode(e, frame)) is .Err(.AlreadyExists)
+    assert direct.decode(e, frame)? is .Success(_)
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert (try direct.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    assert (try named.decode(e, frame)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "complete contact details pair the selected identity with the supplied statistics" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let read = e.local_commands(r)?.review_contact_info(e, chat, "/_info @42")?
+    let row = read_contact_example()?
+    let answer = detail_example(row, read_stats_example())
+    let .Success(observed) = read.decode(e, answer, true)? else { fail LocalError.InvalidItem }
+    let .Success(expected) = e.decode_complete_contact_info(chat, answer)? else { fail LocalError.InvalidItem }
+    assert observed.contact == expected.contact && observed.connection_stats == expected.connection_stats
+    assert (try read.decode(e, answer.replace("profileId\":37", "profileId\":99"), true)) is .Err(.InvalidProfile)
+    assert (try read.decode(e, answer.replace("connAgentVersion\":12", "connAgentVersion\":-1"), true)) is .Err(_)
+    e.end_receive(r)?
+}
+
+test "raw contact preferences bind exact options and reject receiver changes on replay" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let a = metadata_direct(30, "")
+    let b = metadata_direct(60, "")
+    record_initial(mut e, chat, direct_info_frame(a))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let fields = TIMING_30.replace("30", "60")
+    let typed = e.prepare_contact_preferences(chat, fields)?
+    let command = typed.command(e)?
+    let p = raw.review_contact_preferences(e, chat, fields, command)?
+    assert p.command(e)? == command
+    let frame = changed_prefs(a, b)
+    let before = e.state.clone()
+    for bad in [command.replace("60", "30"), command.replace("@42", "#42"), command.replace("prefs", "custom"),
+        command.replace(": ", ":"), "$command\n/u", command.replace("@42", "@042")] {
+        assert bad != command
+        assert (try raw.review_contact_preferences(e, chat, fields, bad)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_contact_preferences(e, chat, TIMING_30, command)) is .Err(.InvalidRequest)
+    assert (try raw.execute(mut e, command)) is .Err(.Unsupported)
+    assert e.apply_metadata_change(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert (try e.apply_metadata_change(p, changed_prefs(a, a))) is .Err(.InvalidItem)
+    assert e.state == before
+    let copy = e.clone()
+    assert copy.apply_metadata_change(typed, frame)? == .Applied
+    assert e.apply_metadata_change(p, frame)? == .Applied
+    assert e.state == copy.state && e.apply_metadata_change(p, frame)? == .Replay
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert (try e.apply_metadata_change(p, frame)) is .Err(.InvalidReceiver)
+    assert (try e.apply_metadata_change(p, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+priv fn raw_custom_frame(direct: bool, extra: str) -> str {
+    if direct { direct_info_frame(metadata_direct(30, extra)) } else { group_list(metadata_group(extra)) }
+}
+
+test "raw custom data preserves target, exact values, merge direction, acknowledgement and readback" {
+    for direct in [true, false] {
+        let e = LocalEngine.new()
+        let s = client_fixture(mut e)?
+        let chat = if direct { text_chat(s) } else { roster_room(s) }
+        let start = raw_custom_frame(direct, r#","customData":{"a":1,"b":false}"#)
+        record_initial(mut e, chat, start)?
+        let r = e.begin_receive(s)?
+        let raw = e.local_commands(r)?
+        let value = r#"{"count":9007199254740993,"name":"é"}"#
+        let typed = e.prepare_custom_merge(chat, "a", .Some(value.clone()))?
+        let command = typed.command(e)?
+        let full = "{\"a\":$value,\"b\":false}"
+        let p = raw.review_custom_merge(e, chat, "a", .Some(value.clone()), command)?
+        let replace = raw.review_custom_data(e, chat, .Some(full.clone()), command)?
+        let target = if direct { "@42" } else { "#42" }
+        let other = if direct { "#42" } else { "@42" }
+        for bad in [command.replace(target, other), command.replace("9007199254740993", "9007199254740992"),
+            command.replace("false", "true"), command.replace(": ", ":"), "$command "] {
+            assert bad != command
+            assert (try raw.review_custom_merge(e, chat, "a", .Some(value.clone()), bad)) is .Err(.InvalidRequest)
+            assert (try raw.review_custom_data(e, chat, .Some(full.clone()), bad)) is .Err(.InvalidRequest)
+        }
+        assert (try raw.review_custom_merge(e, chat, "b", .Some(value.clone()), command)) is .Err(.InvalidRequest)
+        assert (try raw.review_custom_data(e, private_thread(s), .Some(full), command)) is .Err(.Unsupported)
+        assert p.command(e)? == command && replace.command(e)? == command
+        let ack = USER_REMOVED_OK
+        let result = raw_custom_frame(direct, ",\"customData\":{\"b\":false,\"a\":$value}")
+        let before = e.state.clone()
+        assert e.apply_metadata_change(p, ack)? == .VerifyCustomData
+        assert p.confirmation_command(e, ack)? == typed.confirmation_command(e, ack)?
+        assert (try e.confirm_custom_data(p, ack, start)) is .Err(.InvalidItem)
+        assert (try e.confirm_custom_data(p, ack, result.replace("9007199254740993", "9007199254740992"))) is .Err(.InvalidItem)
+        assert e.state == before
+        let stale = e.clone()
+        stale.end_receive(r)?
+        let fresh = stale.begin_receive(s)?
+        assert (try p.command(stale)) is .Err(.InvalidReceiver)
+        assert (try p.confirmation_command(stale, ack)) is .Err(.InvalidReceiver)
+        assert (try stale.apply_metadata_change(p, ack)) is .Err(.InvalidReceiver)
+        assert (try stale.confirm_custom_data(p, ack, result)) is .Err(.InvalidReceiver)
+        stale.end_receive(fresh)?
+        let copy = e.clone()
+        assert copy.confirm_custom_data(typed, ack, result)? == .Applied
+        assert e.confirm_custom_data(p, ack, result)? == .Applied
+        assert e.state == copy.state && e.confirm_custom_data(replace, ack, result)? == .Replay
+        let base = "/_set custom $target"
+        assert (try raw.review_custom_data(e, chat, .None, "$base {}")) is .Err(.InvalidRequest)
+        assert (try raw.review_custom_data(e, chat, .Some("{}"), base)) is .Err(.InvalidRequest)
+        let empty = raw.review_custom_data(e, chat, .Some("{}"), "$base {}")?
+        let none = raw_custom_frame(direct, "")
+        assert (try e.confirm_custom_data(empty, ack, none)) is .Err(.InvalidItem)
+        assert e.confirm_custom_data(empty, ack, raw_custom_frame(direct, r#","customData":{}"#))? == .Applied
+        let clear = raw.review_custom_data(e, chat, .None, base)?
+        assert e.confirm_custom_data(clear, ack, none)? == .Applied
+        e.end_receive(r)?
+        assert (try e.confirm_custom_data(clear, ack, none)) is .Err(.InvalidReceiver)
+    }
+}
+
+test "metadata changes reject a command error with a different known profile" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let row = metadata_direct(30, "")
+    record_initial(mut e, chat, connection_answer("contactInfo", "\"contact\":$row"))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let prefs = TIMING_30.replace("30", "60")
+    let cmd = e.prepare_contact_preferences(chat, prefs)?.command(e)?
+    let a = raw.review_contact_preferences(e, chat, prefs, cmd)?
+    let b = raw.review_custom_data(e, chat, .None, "/_set custom @42")?
+    let bound = profile_user(SIMPLE_PROFILE)
+    let frame = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$bound,\"chatError\":")
+    let stale = frame.replace("profileId\":37", "profileId\":39")
+    let saved = e.state.clone()
+    for pending in [a, b] {
+        assert e.apply_metadata_change(pending, frame)? == .CommandError(.Store)
+        assert e.apply_metadata_change(pending, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert (try e.apply_metadata_change(pending, stale)) is .Err(.InvalidProfile)
+        assert (try e.apply_metadata_change(pending, frame.replace("\"chatError\":", "\"groups\":[],\"chatError\":"))) is .Err(.InvalidItem)
+    }
+    assert e.state == saved
+    e.end_receive(r)?
+}
+
+test "raw custom confirmation saves separate contact and group columns and expires on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-metadata-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 947, key, .Create)?
+        let frame = raw_custom_frame(false, r#","customData":{"count":9007199254740993}"#)
+        let ack = USER_REMOVED_OK
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let direct = text_chat(s)
+            let room = roster_room(s)
+            let _ = store.record_metadata(store.engine.prepare_metadata(direct)?, raw_custom_frame(true, ""))?
+            let _ = store.record_metadata(store.engine.prepare_metadata(room)?, raw_custom_frame(false, ""))?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let raw = store.engine.local_commands(r)?
+            let contact = raw.review_custom_data(store.engine, direct, .Some("{}"), "/_set custom @42 {}")?
+            assert store.confirm_custom_data(contact, ack, raw_custom_frame(true, r#","customData":{}"#))? == .Applied
+            let line = r#"/_set custom #42 {"count": 9007199254740993}"#
+            let pending = raw.review_custom_merge(store.engine, room, "count", .Some("9007199254740993"), line)?
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_metadata_change(pending, ack)? == .VerifyCustomData
+            assert (try store.confirm_custom_data(pending, ack, frame.replace("993", "992"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            assert store.confirm_custom_data(pending, ack, frame)? == .Applied
+            let saved = std.sys.Fs.read(path)?
+            assert store.confirm_custom_data(pending, ack, frame)? == .Replay
+            assert std.sys.Fs.read(path)? == saved
+            store.end_receive(r)?
+            pending
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 947, key, .Existing)?
+        defer LocalStore.release(move next)
+        let s = next.transaction { mut e => try startup(mut e) }?
+        let r = next.transaction { mut e => try e.begin_receive(s) }?
+        let saved = std.sys.Fs.read(path)?
+        assert (try next.confirm_custom_data(old, ack, frame)) is .Err(.StaleSession)
+        assert std.sys.Fs.read(path)? == saved
+        let .Some(person) = next.engine.chat_metadata(text_chat(s))? else { fail LocalError.InvalidStore }
+        let .Some(group) = next.engine.chat_metadata(roster_room(s))? else { fail LocalError.InvalidStore }
+        assert person.custom_data == .Some("{}") && group.custom_data == .Some(r#"{"count": 9007199254740993}"#)
+        next.end_receive(r)?
+    }
+}

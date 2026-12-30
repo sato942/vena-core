@@ -1,0 +1,164 @@
+namespace vena_core
+
+priv fn original_share(mut e: LocalEngine, chat: LocalChat, r: Receiver) -> PreparedChatShare fails { LocalError } {
+    let share = reviewed_share(e, r, .MyAddress, address_reply(ADDRESS_SIG))?
+    let pending = e.prepare_share_send(chat, share)?
+    let reply = share_receipt(8, "sample-short", share.content(e, chat)?)
+    assert e.apply_share_send(pending, reply)? == .Accepted([8])
+    share
+}
+
+priv fn share_edit_result(token: str, body: str) -> str {
+    missing_card(edit_envelope("chatItemUpdated", edited_note(timed_entry(sent_share_entry(8, token, body)))))
+}
+
+priv fn card_displays() -> str {
+    let first = version_entry(20, "display", "2026-01-01T00:00:00Z")
+    let last = version_entry(21, "display", "2026-01-01T00:00:01Z")
+    "$last,$first"
+}
+
+test "direct card edits require reviewed outgoing shares and preserve the previous owner and deadline" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let room = share_setup(mut e, info)?
+    let chat = text_chat(room.session)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let address = original_share(mut e, chat, r)?
+    let row = e.item(chat, 8)?
+    let at = row.item_ts
+    let same = e.prepare_share_edit(chat, 8, address, at)?
+    let entry = timed_entry(sent_share_entry(8, "sample-short", address.content(e, chat)?))
+    let unchanged = missing_card(edit_envelope("chatItemNotChanged", entry))
+    assert e.apply_edit(same, unchanged)? == .Unchanged(row.clone())
+    let public = reviewed_share(e, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+    let body = public.content(e, chat)?
+    let edit = e.prepare_share_edit(chat, 8, public, at)?
+    let line = edit.command_at(e, at)?
+    assert line == "/_update item @42 8 json {\"msgContent\": $body, \"mentions\": {}}"
+    assert (try edit.command(e)) is .Err(.InvalidRequest)
+    assert (try edit.command_at(e, 1767225630000000)) is .Err(.Unauthorized)
+    assert (try raw.prepare_edit(e, chat, line, at)) is .Err(_)
+    let parsed = raw.review_share_edit(e, chat, 8, public, line, at)?
+    for bad in [line.replace("demo-creator", "other"), line.replace("@42", "@43"), line.replace("8 json", "8 live=on json"),
+        line.replace("{}", "{\"name\":1}"), line.replace("demo-binding", "substitute")] {
+        assert (try raw.review_share_edit(e, chat, 8, public, bad, at)) is .Err(.InvalidRequest)
+    }
+    let reply = share_edit_result("demo-channel-link", body)
+    let before = e.state.clone()
+    for bad in [reply.replace("demo-creator", "other"), reply.replace("demo-signature", "unknown"),
+        reply.replace("share-8", "share-9"), reply.replace("hasLink\":false", "hasLink\":true"),
+        reply.replace("chatItemUpdated", "chatItemNotChanged"), reply.replace("00:00:30Z", "00:00:31Z")] {
+        assert bad != reply && (try e.apply_edit(edit, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let .Updated(next) = e.apply_edit(parsed, reply)? else { fail LocalError.InvalidItem }
+    assert next.edit_revision == 1 && next.timer == row.timer && next.has_link == row.has_link
+    assert next.chat_link is .Some(card) && card.same_profile(public.link(e)?)
+    assert e.apply_edit(edit, reply)? == .Replay(next.clone())
+    let text = e.prepare_edit_at(chat, 8, "demo-channel-link", at)?
+    let plain = r#"{"type":"text","text":"demo-channel-link"}"#
+    let response = share_edit_result("demo-channel-link", plain)
+    assert e.apply_edit(text, response)? is .Updated(_)
+    let versions = e.text_versions(chat, 8)?
+    assert versions.len() == 3 && versions[0].chat_link is .None && versions[1].chat_link == next.chat_link
+    assert versions[2].chat_link == row.chat_link && versions[0].text == versions[1].text
+    assert (try e.prepare_edit(chat, 8, "no clock")) is .Err(.InvalidRequest)
+    let back = e.prepare_share_edit(chat, 8, address, at)?
+    let back_frame = share_edit_result("sample-short", address.content(e, chat)?)
+    e.end_receive(r)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try back.command_at(e, at)) is .Err(.InvalidReceiver)
+    assert (try e.apply_edit(back, back_frame)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct card edits compare same-display received profiles and retain observed cards through a display-only read" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    record_quoted_source(mut e, chat, r, SHARED_CONTACT, SHARED_OWNER)?
+    let original = e.item(chat, 10)?
+    let review = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    let current = edited_note(shared_entry(10, SHARED_CONTACT.replace("Dana Lee", "Dana A"), SHARED_OWNER))
+    let update = edit_envelope("chatItemUpdated", current)
+    let before = e.state.clone()
+    for bad in [update.replace("fake-10", "fake-11"), update.replace("Dana A", "Dana Lee"),
+        update.replace("opaque-binding", ""), update.replace("ownerId", "other"), update.replace("chatItemUpdated", "chatItemNotChanged")] {
+        assert bad != update && (try e.apply_received_edit(review, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let .Updated(row) = e.apply_received_edit(review, 0, update)? else { fail LocalError.InvalidItem }
+    assert row.text == original.text && row.chat_link != original.chat_link && row.unread
+    assert e.apply_received_edit(review, 0, update)? == .Replay(row.clone())
+    let response = info_response(current, card_displays())
+    let read = e.prepare_item_info(chat, 10)?
+    let .Versions(versions) = e.record_item_info(read, response)? else { fail LocalError.InvalidItem }
+    assert versions.len() == 2 && versions[0].chat_link is .None && versions[1].chat_link is .None
+    let history = e.text_versions(chat, 10)?
+    assert history[0].chat_link == row.chat_link && history[1].chat_link == original.chat_link
+    assert history[1].stamp is .Some(s) && s.version_id == 20
+    let again = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    let earlier = update.replace("Dana A", "Dana Lee")
+    assert (try e.apply_received_edit(again, 0, earlier)) is .Err(.PendingWork)
+    let check = e.prepare_received_edit_check(again, 0, earlier)?
+    assert e.record_received_edit_check(check, 0, response)? is .Success(.Superseded(_))
+    e.end_receive(r)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try e.apply_received_edit(again, 0, update)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "direct card edits bind a quoted update to a second read and reject a substituted owner" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let source = quoted_file_entry(shared_entry(10, SHARED_CONTACT, SHARED_OWNER), SOURCE_QUOTE)
+    let event = e.decode_event(r, item_batch(source))?
+    assert e.record_direct_messages(chat, event, FILE_LIMIT)?.inserted == [10]
+    let original = e.item(chat, 10)?
+    let review = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    let entry = edited_note(source.replace("opaque-signature", "changed-claim"))
+    let frame = edit_envelope("chatItemUpdated", entry)
+    let pending = e.prepare_received_edit_check(review, 0, frame)?
+    let raw = e.local_commands(r)?
+    let parsed = raw.prepare_received_edit_check(e, review, 0, frame, pending.command_at(e, 0)?)?
+    let reply = info_response(entry, card_displays())
+    let before = e.state.clone()
+    for bad in [reply.replace("changed-claim", "another"), reply.replace("Dana Lee", "Other"), reply.replace("private-address", "other")] {
+        assert (try e.record_received_edit_check(pending, 0, bad)) is .Err(_)
+    }
+    assert e.state == before
+    assert e.record_received_edit_check(parsed, 0, reply)? is .Success(.Updated(_))
+    let changed = e.item(chat, 10)?
+    assert changed.received_quote == original.received_quote && changed.received_quote is .Some(_)
+    assert changed.chat_link != original.chat_link && e.text_versions(chat, 10)?[1].chat_link == original.chat_link
+    validate_state(e.state)?
+}
+
+test "direct card edits across plain text and previews require explicit card review and keep the link flag" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let original = received_text(10, "display")
+    let event = e.decode_event(r, item_batch(original))?
+    let _ = e.record_direct_messages(chat, event, FILE_LIMIT)?
+    let review = e.review_received_text(r, chat, 10, 0)?
+    let body = edit_envelope("chatItemUpdated", edited_note(shared_entry(10, SHARED_INVITE)))
+    assert (try e.apply_received_edit(review, 0, body)) is .Err(.Unsupported)
+    let consent = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    assert e.apply_received_edit(consent, 0, body)? is .Updated(_)
+    let card = e.item(chat, 10)?
+    let link = edited_note(link_entry(10, SAMPLE_VIDEO, PREVIEW)).replace("hasLink\":true", "hasLink\":false")
+    let again = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    assert e.apply_received_edit(again, 0, edit_envelope("chatItemUpdated", link))? is .Updated(_)
+    let next = e.review_received_card_edit(r, chat, 10, FILE_LIMIT, 0)?
+    let change = edit_envelope("chatItemUpdated", edited_note(shared_entry(10, shared_channel())))
+    assert e.apply_received_edit(next, 0, change)? is .Updated(_)
+    let versions = e.text_versions(chat, 10)?
+    assert !e.item(chat, 10)?.has_link && versions.len() == 4
+    assert versions[0].chat_link != card.chat_link && versions[1].link_preview is .Some(_)
+    assert versions[2].chat_link == card.chat_link && versions[3].chat_link is .None
+    validate_state(e.state)?
+}

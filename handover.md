@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Outgoing group invitation recovery is implemented.** The store now writes [schema 35](docs/local-engine.md#conversion-to-schema-35). The next task is [direct chat card edits](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct chat card edits are implemented for known originals.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [recovery when the original is missing](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 217 implementation files and 347 sibling test files. The invitation work follows the verified 0.0.27 baseline in `3edfe9f`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 218 implementation files and 349 sibling test files. The card edits follow outgoing invitation recovery in `d069d0c`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,29 +26,30 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,185 | 1,185 |
-| Isolated SDK without relay code and sender or recipient state | 1,147 | 1,147 |
+| Full offline SDK including relay files | 1,191 | 1,191 |
+| Isolated SDK without relay code and sender or recipient state | 1,153 | 1,153 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Direct chat card edits](docs/independent.md#direct-chat-card-edits) keep approved outgoing shares and observed incoming cards separate. The core stores older versions as text. Preserve known profile and owner evidence in `text_versions`. [Storage tests](src/messages/links/direct_card_edit_store_tests.blood) cover conversion from schema 35 and ten interrupted writes.
 - [Outgoing invitation recovery](docs/independent.md#recovering-outgoing-group-invitations) stages typed and raw requests before submission. Use `invitation_submissions` on reopen. A direct association or a changed role on a known invitation can be recovered from a matching fresh list. A same-role reissue or first via-group invitation needs the paired response. Abandonment keeps the source blocked.
 
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 35](docs/local-engine.md#conversion-to-schema-35) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–34 explicitly. Old stores cannot recover a submission that was never saved.
+- [Schema 36](docs/local-engine.md#conversion-to-schema-36) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–35 explicitly. An old display cannot establish a card identity.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Check direct chat card edits against the pinned core.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Recover direct chat card edits without a local original.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with the [edit command](docs/sdk-7.1.3/commands.md#apiupdatechatitem), [received chat links](docs/independent.md#received-direct-chat-links), [sent shares](docs/independent.md#sending-a-prepared-share) and [card details](docs/independent.md#direct-chat-card-details).
+Start with [direct card edits](src/messages/links/direct_card_edit.blood), [missing direct originals](src/messages/edits/missing_direct_edit.blood) and the [received handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2070-L2088).
 
-1. Establish supported content changes and explicit errors in the pinned handlers.
-2. Compare typed and raw reviews. Keep original quotes, profile, version and ownership evidence separate.
-3. Verify stale inputs, replay and reopen with synthetic results.
+1. Require a fresh shared identity and the active contact at review and application.
+2. Compare the complete current card with a separate item-info result. Preserve display-only gaps and the earliest real stamp.
+3. Cover raw and typed input, retirement, expiry, stale leases, replay and reopen.
 
 ## Keep Stage 4 separate
 
@@ -59,7 +60,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed se
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-35) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-36) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

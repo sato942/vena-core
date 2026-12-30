@@ -9,6 +9,7 @@ pub struct ReceivedChange {
     priv file: Option<FileTransfer> = .None
     priv users: UserRead
     priv contact_revision: u64
+    priv card_limits: Option<AttachmentLimits> = .None
     priv live_history: Option<u64> = .None
     priv delete_only: bool = false
     priv link_deletion: Option<LinkDeletionBatch> = .None
@@ -52,7 +53,8 @@ pub fn LocalEngine.review_received_text(engine: LocalEngine, receiver: Receiver,
 }
 
 priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: LocalItem, file: Option<FileTransfer>,
-    result: std.json.DocNode, entry: std.json.DocNode, checked: bool) -> LocalItem fails { LocalError } {
+    result: std.json.DocNode, entry: std.json.DocNode, checked: bool, card_limits: Option<AttachmentLimits> = .None)
+    -> LocalItem fails { LocalError } {
     let decoded = client_item(engine, chat.session, entry, .None) catch { _ => fail .InvalidItem }
     if decoded.chat != chat { fail .Unauthorized }
     if original.live_text is .Some(_) && direct_caption_item(original) {
@@ -72,16 +74,25 @@ priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: Loca
     }
     let expected = original.clone()
     let link = decoded.message_type == .Some("link")
-    let reviewed = link || original.live_text is .Some(_) || has_link_versions(engine, chat, original)?
+    let card = decoded.message_type == .Some("chat")
+    let reviewed = card || link || original.live_text is .Some(_) || has_link_versions(engine, chat, original)?
     if reviewed {
         let index = locate_chat(engine, chat)?
         check_link_edit_scope(engine, chat, original, .Some(metadata_revision(engine.state.chats[index])))?
-        expected.content = if link { .Some(.Link) } else { .Some(.Text) }
+        expected.text = decoded.item.text.clone()
+        expected.chat_link = if card {
+            let .Some(limits) = card_limits else { fail .Unsupported }
+            check_card_edit_source(original)?
+            let observed = item_chat_link(entry, decoded.item, limits, chat.session.user_id)?
+            .Some(edited_card(chat.target, expected, observed))
+        } else { .None }
+        expected.content = if card { .Some(.Chat) } else if link { .Some(.Link) } else { .Some(.Text) }
         expected.link_preview = if link {
             .Some(item_preview(entry, decoded.item, AttachmentLimits { max_bytes: 0 })?)
         } else { .None }
     }
-    let changed = decoded.item.text != original.text || expected.link_preview != original.link_preview
+    let changed = decoded.item.text != original.text || expected.link_preview != original.link_preview ||
+        expected.chat_link != original.chat_link
     if changed || (checked && original.edit_revision == 0) {
         if expected.edit_revision == std.u64.MAX { fail .LimitExceeded }
         expected.edit_revision += 1
@@ -89,7 +100,7 @@ priv fn received_direct_row(engine: LocalEngine, chat: LocalChat, original: Loca
     }
     if reviewed {
         let _ = version_count(expected)?
-        if !link && expected.text.is_empty() { fail .InvalidItem }
+        if !link && !card && expected.text.is_empty() { fail .InvalidItem }
         check_link_edit_record(engine, chat, expected, result, entry, decoded, checked || !changed)?
         expected
     } else if direct_caption_item(original) {
@@ -131,8 +142,8 @@ pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: Received
     let result = client_result(doc.root(), chat.session) catch { _ => fail .InvalidItem }
     if result.len() != 3 { fail .InvalidItem }
     let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
-    let row = received_direct_row(engine, chat, original, change.file, result, entry, false)?
-    let changed = row.text != original.text || row.link_preview != original.link_preview
+    let row = received_direct_row(engine, chat, original, change.file, result, entry, false, change.card_limits)?
+    let changed = row.text != original.text || row.link_preview != original.link_preview || row.chat_link != original.chat_link
     let tag = if changed || original.is_live() { "chatItemUpdated" } else { "chatItemNotChanged" }
     if file_text(result, "type")? != tag { fail .InvalidItem }
     let current = engine.state.chats[i].rows[j]
@@ -141,8 +152,8 @@ pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: Received
         fail .InvalidItem
     }
     if !changed && !original.is_live() { return .Unchanged(row) }
-    if original.live_text is .Some(_) && changed &&
-        earlier_edit_body(engine.state.chats[i], original.item_id, row.text, row.link_preview, true) { fail .PendingWork }
+    if (original.live_text is .Some(_) || change.card_limits is .Some(_)) && changed &&
+        earlier_edit_body(engine.state.chats[i], original.item_id, row.text, row.link_preview, true, row.chat_link) { fail .PendingWork }
     validate_local_item(chat.target, row)?
     if changed { remember_edit(mut engine.state.chats[i], original)? }
     engine.state.chats[i].rows[j] = row.clone()
@@ -154,6 +165,7 @@ pub fn LocalEngine.apply_received_edit(mut engine: LocalEngine, change: Received
 pub fn LocalEngine.apply_received_delete(mut engine: LocalEngine, change: ReceivedChange, now_us: i64, envelope: str)
     -> DirectDeleteResult fails { LocalError } {
     received_available(engine, change, now_us)?
+    if change.card_limits is .Some(_) { fail .Unsupported }
     if (direct_caption_item(change.original) || deletion_has_link(change.original)) && !change.delete_only { fail .Unsupported }
     let links = change.link_deletion.clone().unwrap_or(LinkDeletionBatch { present: false, detached: Map.new() })
     let pending = PendingDelete { chat: change.chat, mode: .Broadcast, reviewed: [change.original.clone()]

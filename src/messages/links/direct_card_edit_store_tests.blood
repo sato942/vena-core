@@ -1,0 +1,121 @@
+namespace vena_core
+
+test "direct card edits migrate schema 35 without inventing cards and reopen prior observations and stamps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-card-edits-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(926)
+        let chat = edit_fixture(mut e)?
+        let p = e.prepare_edit(chat, 8, "after")?
+        let _ = e.apply_edit(p, edit_response("after"))?
+        let r = e.begin_receive(chat.session)?
+        record_quoted_source(mut e, chat, r, shared_address(), SHARED_OWNER)?
+        e.end_receive(r)?
+        let old = e.state.clone()
+        old.version = 35
+        let mixed = std.json.encode(old)
+        let legacy = before_card_edits(mixed)
+        assert mixed != legacy
+        publish_snapshot(path, 926, key.expose_bytes(), mixed)?
+        assert cannot_open(dir, 926, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 926, key.expose_bytes(), legacy)?
+        assert cannot_open(dir, 926, key, .Existing)? == LocalError.MigrationRequired
+        let store = LocalStore.open(dir, 926, key, .Migrate)?
+        let entry = edited_note(shared_entry(10, SHARED_INVITE))
+        let result = edit_envelope("chatItemUpdated", entry)
+        let (change, versions, state) = {
+            errdefer LocalStore.release(move store)
+            let target = text_chat(store.transaction { mut engine => try startup(mut engine) }?)
+            assert store.engine.text_versions(target, 8)? == e.text_versions(chat, 8)?
+            let receiver = store.transaction { mut engine => try engine.begin_receive(target.session) }?
+            let review = store.engine.review_received_card_edit(receiver, target, 10, FILE_LIMIT, 0)?
+            assert store.apply_received_edit(review, 0, result)? is .Updated(_)
+            let read = store.engine.prepare_item_info(target, 10)?
+            assert store.record_item_info(read, info_response(entry, card_displays()))? is .Versions(_)
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_received_edit(review, 0, result)? is .Replay(_)
+            assert std.sys.Fs.read(path)? == before
+            store.end_receive(receiver)?
+            (review, store.engine.text_versions(target, 10)?, store.engine.state.clone())
+        }
+        close_clean(move store)?
+        let current = LocalStore.open(dir, 926, key, .Existing)?
+        {
+            errdefer LocalStore.release(move current)
+            let target = text_chat(current.transaction { mut engine => try startup(mut engine) }?)
+            assert current.engine.text_versions(target, 10)? == versions
+            assert versions[1].stamp is .Some(_) && versions[1].chat_link == e.item(chat, 10)?.chat_link
+            assert (try current.apply_received_edit(change, 0, result)) is .Err(.InvalidReceiver)
+        }
+        close_clean(move current)?
+        let encoded = std.json.encode(state)
+        for value in ["private-address", "private-invite", "opaque-signature", "opaque-binding", PREVIEW] {
+            assert !encoded.contains(value)
+        }
+        let absent = state.clone()
+        absent.chats[0].edits = []
+        for bad in [std.json.encode(absent), before_card_edits(encoded), encoded.replace("Dana Lee", "another"),
+            encoded.replace("\"prior_card\":{", "\"prior_card\":{\"extra\":1,"),
+            encoded.replace("\"version\":$LOCAL_SCHEMA", "\"version\":35")] {
+            assert bad != encoded
+            publish_snapshot(path, 926, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 926, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "direct card edits recover only complete original or replacement histories after interrupted writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 927, key, .Create)?
+                let (original, replacement) = {
+                    errdefer LocalStore.release(move store)
+                    let room = store.transaction { mut e => try share_setup(mut e, info) }?
+                    let chat = text_chat(room.session)
+                    let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let _ = store.transaction { mut e => try original_share(mut e, chat, r) }?
+                    let share = reviewed_share(store.engine, r, .PublicGroup(room), channel_share_reply(info, PUBLIC_SIG)?)?
+                    let response = share_edit_result("demo-channel-link", share.content(store.engine, chat)?)
+                    let edit = store.engine.prepare_share_edit(chat, 8, share, 0)?
+                    let prior = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    assert next.apply_edit(edit, response)? is .Updated(_)
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_edit(edit, response)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.apply_edit(edit, response)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    store.end_receive(r)?
+                    (prior.chats.clone(), next.state.chats.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 927, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                if reopened.engine.state.chats == replacement { committed += 1 }
+                else { assert reopened.engine.state.chats == original }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

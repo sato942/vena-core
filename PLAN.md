@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [schema 35 writer](docs/local-engine.md#conversion-to-schema-35) now saves [outgoing invitation reservations](docs/independent.md#recovering-outgoing-group-invitations). The next task is [direct chat card edits](#next-change).
+**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [schema 36 writer](docs/local-engine.md#conversion-to-schema-36) preserves observed [direct chat card edits](docs/independent.md#direct-chat-card-edits). The next task is [recovery when the original card is missing](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,185 | 1,185 |
-| Isolated SDK without relay code or sender/recipient state | 1,147 | 1,147 |
+| Offline SDK including relay files | 1,191 | 1,191 |
+| Isolated SDK without relay code or sender/recipient state | 1,153 | 1,153 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 35 checks](src/groups/invitations/invitation_recovery_store_tests.blood) cover migration, late replies and restart. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Check direct chat card edits against the pinned core.** This is the next rich-content case in [Stage 5](#5-direct-conversations). [Received cards](docs/independent.md#received-direct-chat-links), [prepared shares](docs/independent.md#sending-a-prepared-share) and [detail reads](docs/independent.md#direct-chat-card-details) already have local coverage. Editing remains open.
+**Recover direct chat card edits without a local original.** [Known originals](docs/independent.md#direct-chat-card-edits) now support ordered edits and paired detail reads. An update can also be the first observation of a card.
 
-1. Check the [pinned edit command](docs/sdk-7.1.3/commands.md#apiupdatechatitem) and native edit handlers for allowed changes to a shared chat card. Establish the expected error for each unsupported conversion.
-2. Compare those rules with [direct edits](src/messages/edits/text_edit.blood) and [received changes](src/messages/edits/received_change.blood). Preserve the reviewed profile, quote, owner evidence and prior versions. A displayed link cannot establish ownership.
-3. Exercise typed and raw decisions, malformed substitutions, stale receivers, replay and reopen with synthetic cards. Keep the supported subset and any reference differences explicit.
+1. Extend [missing direct edit recovery](src/messages/edits/missing_direct_edit.blood) to a supplied card update. Require the same active contact and receiver, a fresh shared ID, explicit preview limits and a separate item-info response.
+2. Compare the entire current card including the profile and unverified owner fields. Retain only observed evidence. Keep earlier displays distinct from known cards.
+3. Cover typed and raw reads, conflicting versions, expiry, replay, retirement and reopen. Keep live cards and peer observations separate.
 
 ### Later local work
 
@@ -113,7 +113,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 35](docs/local-engine.md#conversion-to-schema-35) adds outgoing invitation reservations to each stored roster. Schemas 1–34 require explicit migration. Existing invitation routes and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Earlier submissions without a saved reply cannot be reconstructed.
+[Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–35 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -141,7 +141,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Live direct text](docs/independent.md#live-direct-text) separates body revisions from the live and edited flags. [Live direct links](docs/independent.md#live-direct-links) support preview changes and transitions between text and links. [Live direct captions](docs/independent.md#live-direct-attachment-captions) preserve the original transfer and keep receipt consent separate.
 
-[Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check both copies of the card.
+[Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display.
 
 [Delayed reactions](docs/independent.md#checking-delayed-direct-reactions) require a separate current item, including [multiple peer choices](docs/independent.md#checking-several-delayed-reactions) and [live drafts](docs/independent.md#reactions-while-composing). [Early peer counts](docs/independent.md#reactions-on-arrival) can arrive with a new message. [Earlier rich bodies](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts) need complete stamped history. [Forwarded copies](docs/independent.md#reactions-on-forwarded-copies) require the current original. [Recovery of a missing received item](docs/independent.md#recovering-messages-from-peer-reactions) requires a separate current read and an explicit decision. A reaction on an earlier body still needs a matching saved version.
 
@@ -245,7 +245,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-35) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-36) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

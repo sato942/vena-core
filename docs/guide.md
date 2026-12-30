@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,486 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,448 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,491 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,453 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -395,6 +395,8 @@ For a channel or relayed public group, [prepare a full profile or access-only re
 For a registered public group, [prepare_roster](../src/groups/roster_reads.blood) builds a reviewed request. Pass the matching `groupMembers` envelope to `record_roster`. Use `saved_roster` to prepare an action and `saved_member` to inspect a member. [Member results](../src/groups/member_results.blood) distinguish reported and omitted targets. A `RosterRefresh` event or a successful member-change result requires a new list before another action.
 
 For [moderation](independent.md#group-moderation), call `roster.prepare(engine, .Moderate, ids)` and then `action.command(engine, current_roster)`. Use the public group chat and local item IDs. Each item must also carry a shared message ID. A raw command prepared through `prepare_group_action` depends on its receiver through result review.
+
+To inspect a listed member or your own membership, call `engine.prepare_group_member_info(chat, member_id)`, then `engine.decode_group_member_info(pending, envelope)`. Check [`withheld`](independent.md#group-member-details) before interpreting an absent connection.
 
 Use `engine.decode_moderation(action, envelope)` with a saved roster for a [supplied result](independent.md#group-moderation-results). On success, inspect `reported`, `omitted`, `effect` and `deleted_at`. With no reported items, both optional fields are absent. Decoding leaves local history and transfers unchanged.
 

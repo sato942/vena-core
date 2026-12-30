@@ -1,0 +1,171 @@
+namespace vena_core
+
+priv fn detailed_peer() -> str {
+    let conn = r#""agentConnId":"agent","viaGroupLink":false,"contactConnInitiated":true,"localAlias":"","pqSupport":true,"pqEncryption":false,"authErrCounter":0,"quotaErrCounter":0,"createdAt":"1970-01-01T00:00:00Z""#
+    let extra = r#""indexInGroup":2,"memberSettings":{"showMessages":false},"invitedBy":{"type":"unknown"}"#
+    chat_peer(true).replace("\"groupId\":42", "\"groupId\":42,$extra,\"memberChatVRange\":$COMPLETE_RANGE")
+        .replace("\"profileId\":19", "\"profileId\":19,\"fullName\":\"\"")
+        .replace("\"connId\":18", "\"connId\":18,$conn")
+}
+
+priv fn member_detail_frame(info: str, peer: str, queues: bool) -> str {
+    let extra = if queues { ",\"connectionStats_\":${read_stats_example()}" } else { "" }
+    connection_answer("groupMemberInfo", "\"groupInfo\":$info,\"member\":$peer$extra")
+}
+
+priv fn detailed_channel(role: str) -> str fails { LocalError } {
+    let local = r#""indexInGroup":1,"memberSettings":{"showMessages":true},"localDisplayName":"alias""#
+    channel_info(role)?.replace("\"membership\":{", "\"membership\":{$local,$COMPLETE_TIMES,\"memberChatVRange\":$COMPLETE_RANGE,")
+        .replace("\"profileId\":37", r#""profileId":37,"displayName":"alias","fullName":"","localAlias":"""#)
+}
+
+test "group member info binds the listed peer, optional queues and the separate actor" {
+    let info = full_page_group()?
+    let peer = full_page_peer()
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, peer)?
+    let before = e.state.clone()
+    let read = e.prepare_group_member_info(group, 17)?
+    assert read.command(e)? == "/_info #42 17"
+    let frame = member_detail_frame(info, peer, false)
+    let .Success(found) = e.decode_group_member_info(read, frame)? else { fail LocalError.InvalidItem }
+    assert found.member == e.saved_member(group, 17)? && !found.withheld && found.connection_stats is .None
+    assert found.show_messages && found.local_name == "peer" && found.display_name == "peer"
+    let .Success(again) = e.decode_group_member_info(read, frame)? else { fail LocalError.InvalidItem }
+    assert again == found
+    assert (try e.decode_group_member_info(read, member_detail_frame(info, peer, true))) is .Err(.InvalidItem)
+    let actor = support_actor_row(info)?
+    let own = e.prepare_group_member_info(group, 3)?
+    assert own.command(e)? == "/_info #42 3"
+    let .Success(me) = e.decode_group_member_info(own, member_detail_frame(info, actor, false))? else { fail LocalError.InvalidItem }
+    assert me.member.profile_id == 98 && me.member.category == "user"
+    assert (try e.decode_group_member_info(own, frame)) is .Err(.Unauthorized)
+    let wrong = member_detail_frame(info, actor.replace("alias", "other"), false)
+    assert (try e.decode_group_member_info(own, wrong)) is .Err(.StaleSession)
+    assert (try e.prepare_group_member_info(group, 18)) is .Err(.UnknownItem)
+    assert e.state == before
+}
+
+test "group member info checks association, full records and both directions of every queue" {
+    let info = full_page_group()?
+    let peer = detailed_peer()
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, peer)?
+    let read = e.prepare_group_member_info(group, 17)?
+    let frame = member_detail_frame(info, peer, true)
+    let .Success(found) = e.decode_group_member_info(read, frame)? else { fail LocalError.InvalidItem }
+    assert found.member.connection_id == .Some(18) && found.member.contact_id == .Some(42)
+    assert !found.show_messages && found.local_name == "local" && found.display_name == "test"
+    let .Some(stats) = found.connection_stats else { fail LocalError.InvalidItem }
+    assert stats.encode().contains("send.invalid") && stats.encode().contains("receive.invalid")
+    for bad in [member_detail_frame(info, peer, false), frame.replace("groupMemberInfo", "contactInfo"),
+        frame.replace("groupId\":42", "groupId\":41"), frame.replace("userId\":7", "userId\":8"),
+        frame.replace("demo-token-17", "other"), frame.replace("demo-creator", "other"),
+        frame.replace("memberRole\":\"member", "memberRole\":\"observer"),
+        frame.replace("memberContactId\":42", "memberContactId\":27"), frame.replace("profileId\":19", "profileId\":88"),
+        frame.replace("entityId\":17", "entityId\":18"), frame.replace("connId\":18", "connId\":19"),
+        frame.replace("maxVersion\":9", "maxVersion\":10"), frame.replace("showMessages\":false", "showMessages\":2"),
+        frame.replace("indexInGroup\":2,", ""), frame.replace("agentConnId\":\"agent\",", ""),
+        frame.replace("switch_started", "sending_qkey"), frame.replace("sending_qkey", "switch_started"),
+        frame.replace(READ_RECEIVE, "$READ_RECEIVE,{}"), frame.replace(READ_SEND, "$READ_SEND,{}")] {
+        assert bad != frame && (try e.decode_group_member_info(read, bad)) is .Err(_)
+    }
+    assert e.decode_group_member_info(read, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_group_member_info(read, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    let denied = connection_answer("chatCmdError", r#""chatError":{"type":"errorStore","storeError":{"type":"other"}}"#)
+    assert e.decode_group_member_info(read, denied)? is .CommandError(.Store)
+    assert (try e.decode_group_member_info(read, denied.replace("userId\":7", "userId\":8"))) is .Err(_)
+}
+
+test "channel member details conceal subscribers and connection fields below moderator" {
+    let peer = detailed_peer()
+    let hidden = channel_peer(16, "observer")
+    let rows = "$peer,$hidden"
+    for role in ["observer", "member", "moderator", "owner"] {
+        let info = detailed_channel(role)?
+        let e = LocalEngine.new()
+        let group = peer_setup(mut e, info, rows)?
+        let read = e.prepare_group_member_info(group, 17)?
+        let frame = member_detail_frame(info, peer, true)
+        let .Success(found) = e.decode_group_member_info(read, frame)? else { fail LocalError.InvalidItem }
+        assert found.member == e.saved_member(group, 17)?
+        if role == "observer" || role == "member" {
+            assert (try e.prepare_group_member_info(group, 16)) is .Err(.UnknownItem)
+            assert found.withheld && found.connection_stats is .None
+            assert found.member.contact_id is .None && found.member.connection_id is .None && found.member.connection_status is .None
+        } else {
+            assert e.prepare_group_member_info(group, 16)?.command(e)? == "/_info #42 16"
+            assert !found.withheld && found.connection_stats is .Some(_) && found.member.connection_id == .Some(18)
+        }
+        assert (try e.decode_group_member_info(read, frame.replace("connId\":18", "connId\":19"))) is .Err(_)
+        assert (try e.decode_group_member_info(read, frame.replace("switch_started", "invalid"))) is .Err(_)
+    }
+}
+
+test "member details recheck raw receiver, target and roster before exposing results or failures" {
+    let info = full_page_group()?
+    let peer = full_page_peer()
+    let e = LocalEngine.new()
+    let group = peer_setup(mut e, info, peer)?
+    let read = e.prepare_group_member_info(group, 17)?
+    let frame = member_detail_frame(info, peer, false)
+    let client = e.start_dispatch(group.session)?
+    let raw = e.local_commands(client.receiver())?
+    let p = raw.prepare_group_member_info(e, group, "/_info #42 17")?
+    let .Success(typed) = e.decode_group_member_info(read, frame)? else { fail LocalError.InvalidItem }
+    let .Success(parsed) = e.decode_group_member_info(p, frame)? else { fail LocalError.InvalidItem }
+    assert parsed == typed
+    for line in ["/_info #42 017", "/_info @42 17", "/_info #41 17", "/_info #42 17\n/_quit", "/_info #42"] {
+        assert (try raw.prepare_group_member_info(e, group, line)) is .Err(_)
+    }
+    let _ = client.finish(mut e)?
+    assert (try e.decode_group_member_info(p, frame)) is .Err(.InvalidReceiver)
+    assert e.decode_group_member_info(read, frame)? is .Success(_)
+    let changed = peer.replace("memberRole\":\"member", "memberRole\":\"observer")
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, changed))?
+    assert (try read.command(e)) is .Err(.StaleSession)
+    assert (try e.decode_group_member_info(read, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    let latest = e.prepare_group_member_info(group, 17)?
+    assert (try e.decode_group_member_info(latest, frame)) is .Err(.StaleSession)
+    assert e.decode_group_member_info(latest, member_detail_frame(info, changed, false))? is .Success(_)
+}
+
+test "member details need a new read after restart and never publish queue data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-member-info-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = detailed_channel("moderator")?
+        let row = detailed_peer()
+        let frame = member_detail_frame(info, row, true)
+        let first = LocalStore.open(dir, 1060, key, .Create)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, row) }?
+            let p = first.engine.prepare_group_member_info(room, 17)?
+            let before = std.sys.Fs.read(path)?
+            assert first.engine.decode_group_member_info(p, frame)? is .Success(_)
+            assert before == std.sys.Fs.read(path)?
+            p
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 1060, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let room = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            assert (try next.engine.decode_group_member_info(pending, frame)) is .Err(.StaleSession)
+            assert (try next.engine.prepare_group_member_info(room, 17)) is .Err(.StaleSession)
+            let list = next.engine.prepare_roster(room)?
+            let _ = next.transaction { mut e => try e.record_roster(list, peer_list(info, row)) }?
+            let fresh = next.engine.prepare_group_member_info(room, 17)?
+            let before = std.sys.Fs.read(path)?
+            let .Success(found) = next.engine.decode_group_member_info(fresh, frame)? else { fail LocalError.InvalidItem }
+            assert found.connection_stats is .Some(_) && !found.withheld
+            assert !std.json.encode(next.engine.state).contains("receive.invalid") && before == std.sys.Fs.read(path)?
+        }
+        close_clean(move next)?
+    }
+}

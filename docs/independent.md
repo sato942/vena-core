@@ -1761,6 +1761,14 @@ The [role parser](sdk-7.1.3/syntax.md#role-and-scope-limits) accepts five of sev
 
 [Member contacts](#member-contacts) use the public group's actor and member list. Formation of a direct connection requires a separate decision.
 
+### Group member details
+
+Use [`prepare_group_member_info(chat, member_id)`](../src/groups/member_info.blood) with a reviewed group. The matching raw form takes the same chat and [`/_info #42 17`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6874). Raw reads retain the receiver lease. This numeric lookup is a native command outside the generated Python helpers.
+
+Supply a [`groupMemberInfo` reply](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1999-L2002) to `engine.decode_group_member_info(pending, envelope)`. The account, group, actor and listed member must agree with the saved review. The [list excludes the local actor](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L1261-L1266), so a self lookup compares the returned member with the entire membership in the same reply.
+
+The result includes the scoped member, local and display names and the show-messages setting. The [active connection](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L1274-L1275) determines whether the response must contain queue statistics. Vena checks every queue. When a channel viewer below moderator looks up another visible member, `withheld` is true and the contact ID, connection fields and queues stay private. Hidden members remain unavailable. A read never updates membership, grants access or saves the queues. [Tests](../src/groups/member_info_tests.blood) include stale rosters, replacement receivers and restart.
+
 ### Group moderation
 
 Use [`GroupRoster.prepare(engine, .Moderate, ids)`](../src/groups/group_roles.blood) for up to 128 distinct local item IDs in one public conversation. Check `action.command(engine, current)` before submission. [Raw review](../src/commands/raw_groups.blood) accepts the same ordered IDs with the exact target and requires the same live receiver. Neither path can select a private support item.

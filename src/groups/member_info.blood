@@ -1,0 +1,110 @@
+namespace vena_core
+
+/// One read-only observation. No member token, relay link, proof, support
+/// preview or private profile is exported. Queue reports confer no authority.
+@derive(Eq)
+pub struct GroupMemberDetails {
+    pub member: MemberRecord
+    pub local_name: str
+    pub display_name: str
+    pub show_messages: bool
+    pub withheld: bool
+    pub connection_stats: Option<std.json.Value>
+}
+
+pub struct PendingGroupMemberInfo {
+    priv read: MetadataRead
+    priv member_id: i64
+    priv raw_owner: Option<Receiver> = .None
+}
+
+pub fn LocalEngine.prepare_group_member_info(engine: LocalEngine, chat: LocalChat, member_id: i64)
+    -> PendingGroupMemberInfo fails { LocalError } {
+    if member_id < 0 { fail .InvalidRequest }
+    let pending = PendingGroupMemberInfo { read: engine.prepare_metadata(chat)?, member_id }
+    let _ = pending.command(engine)?
+    pending
+}
+
+pub fn LocalCommands.prepare_group_member_info(commands: LocalCommands, engine: LocalEngine,
+    chat: LocalChat, text: str) -> PendingGroupMemberInfo fails { LocalError } {
+    let body = raw_chat_body(commands, engine, chat, text, "/_info ", 128)?
+    let pending = engine.prepare_group_member_info(chat, decimal_id(body)?)?
+    pending.raw_owner = .Some(commands.owner)
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+pub fn PendingGroupMemberInfo.command(pending: PendingGroupMemberInfo, engine: LocalEngine)
+    -> str fails { LocalError } {
+    if pending.raw_owner is .Some(owner) { local_scope(engine, owner)? }
+    let chat = pending.read.chat
+    check_metadata_read(engine, pending.read)?
+    let _ = require_roster(engine, chat)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if pending.member_id != actor.member_id {
+        let _ = listed_member(engine, chat, pending.member_id)?
+    }
+    "/_info ${chat.target.command_arg()} ${pending.member_id}"
+}
+
+priv fn member_info_scope(engine: LocalEngine, pending: PendingGroupMemberInfo, info: std.json.DocNode,
+    user: std.json.DocNode, node: std.json.DocNode, member: MemberRecord) -> bool fails { LocalError } {
+    if member.member_id != pending.member_id { fail .Unauthorized }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    if contact_id_field(actor, "groupMemberId")? == pending.member_id {
+        // The actor is excluded from the list. Both full records are
+        // supplied together here, so compare even the unprojected fields.
+        if !equal_custom_node(actor, node) { fail .StaleSession }
+        return false
+    }
+    let chat = pending.read.chat
+    let (prior, withheld) = listed_member(engine, chat, pending.member_id)?
+    if member != prior { fail .StaleSession }
+    if member.contact_id == .Some(contact_id_field(user, "userContactId")?) { fail .Unauthorized }
+    check_listed_version(engine, chat, node, member)?
+    withheld
+}
+
+pub fn LocalEngine.decode_group_member_info(engine: LocalEngine, pending: PendingGroupMemberInfo, envelope: str)
+    -> ConnectionResult<GroupMemberDetails> fails { LocalError } {
+    let _ = pending.command(engine)?
+    let chat = pending.read.chat
+    let .Group(id) = chat.target else { fail .Unauthorized }
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), chat.session, "groupMemberInfo") catch {
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, chat.session, doc.root(), true)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    only_fields(result, ["type", "user", "groupInfo", "member", "connectionStats_"])?
+    connection_user(engine, chat.session, result, true)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
+    let .Some(node) = result.get("member") else { fail .InvalidItem }
+    let _ = observed_group_info(info) catch { _ => fail .InvalidItem }
+    complete_group_fields(user, info) catch { _ => fail .InvalidItem }
+    match_group_info(pending.read, info)?
+    let _ = observed_member(node, id) catch { _ => fail .InvalidItem }
+    complete_history_member(node) catch { _ => fail .InvalidItem }
+    let member = member_record(id, node)?
+    let withheld = member_info_scope(engine, pending, info, user, node, member)?
+    if member.connection_id is .Some(_) {
+        let .Some(stats) = result.get("connectionStats_") else { fail .InvalidItem }
+        check_connection_stats(stats)?
+    } else if result.get("connectionStats_") is .Some(_) { fail .InvalidItem }
+    let .Some(profile) = node.get("memberProfile") else { fail .InvalidItem }
+    let .Some(settings) = node.get("memberSettings") else { fail .InvalidItem }
+    scope_member(mut member, withheld)
+    .Success(GroupMemberDetails {
+        member: move member, withheld
+        local_name: contact_string(node, "localDisplayName")?
+        display_name: contact_string(profile, "displayName")?
+        show_messages: contact_flag(settings, "showMessages")?
+        connection_stats: if withheld { .None } else { optional_record(result, "connectionStats_")? }
+    })
+}

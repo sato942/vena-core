@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 41](docs/local-engine.md#conversion-to-schema-41) saves confirmed group moderation. Older stores require explicit migration.
 
-**Next up** · [Check group member details against the current roster and visibility rules](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Reconcile later member invitations on established direct contacts](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

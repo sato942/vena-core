@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Saved group moderation](docs/independent.md#saving-group-moderation) now survives restart.** Next is [checking group member details](#next-independent-task). Stage 4 live integration remains on hold.
+**[Group member details](docs/independent.md#group-member-details) now check the saved identity and channel visibility.** Next is [later invitations on established contacts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 248 implementation files and 420 sibling test files. Moderation saves build on the result decoder in `df3d118`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 249 implementation files and 421 sibling test files. The current schema first shipped locally in `b31c03d`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **54/83 (65%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **8/11** after creation recovery, relay request checks, account-specific links and business profile changes. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,486 | 1,486 |
-| Isolated SDK without relay code and sender or recipient state | 1,448 | 1,448 |
+| Full offline SDK including relay files | 1,491 | 1,491 |
+| Isolated SDK without relay code and sender or recipient state | 1,453 | 1,453 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Member detail tests](src/groups/member_info_tests.blood) cover typed and raw reads, self and other members, queues, channel visibility, receiver changes, stale roles and reopening. No queue report enters the snapshot.
 - [Moderation saves](src/groups/moderation_store_tests.blood) cover marking and redaction, twenty interrupted writes and [schema 40 migration](docs/local-engine.md#conversion-to-schema-41). Both platforms reopened the migrated store with the omitted message intact.
 - [Moderation results](src/groups/moderation_results_tests.blood) check the actor, original and replacement for each successful item in request order. Decoding leaves both history and file state unchanged, including across restart.
 - [Moderation preparation](src/groups/moderation_tests.blood) covers typed and raw commands, equal roles, own sends, authorless channel posts and stale reviews. Reopening requires a new review. Preparing the command leaves stored history unchanged.
@@ -101,13 +102,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check group member details against the current roster and visibility rules.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Reconcile later member invitations on established direct contacts.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [roster checks](src/groups/group_roles.blood), [channel visibility](docs/independent.md#channel-metadata) and [native commands](docs/sdk-7.1.3/core-index.md).
+Start with [incoming invitations](src/groups/member_contacts/member_invitation.blood), [connection replacements](src/groups/member_contacts/crossed_invitation.blood) and [the saved binding](src/groups/member_contacts/member_chat_state.blood).
 
-1. Bind the numeric member query to the current account, group, roster and member. Check the pinned response fields and optional connection queues.
-2. Keep withheld details private in relayed groups. Reject changed identities, roles and stale observations.
-3. Demonstrate errors, replay and fresh review after restart. Leave invitations and permission changes separate.
+1. Review a later invitation against the same contact, group member and previous connection. Keep it separate from a simultaneous outgoing invitation.
+2. Check changed identities, competing observations, failures and abandoned attempts. Require a matching fresh read before replacing the connection.
+3. Exercise missing confirmations, restart and interrupted writes. Preserve the original direct chat until replacement is confirmed.
 
 ## Keep Stage 4 separate
 

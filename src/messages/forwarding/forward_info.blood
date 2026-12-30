@@ -24,7 +24,7 @@ priv fn forward_anchor(engine: LocalEngine, chat: LocalChat, row: LocalItem, fil
     let prefix = "$scope/${chat.session.user_id}/${chat.target.command_arg()}/${row.item_id}/${row.created_at}/${row.item_ts}/$sent/"
     // Local maintenance can release an item ID. Transfer IDs remain
     // retired for this profile, even when a copy is only a caption.
-    // Text and link edits keep the same message identity. Check the
+    // Text, link and card edits keep the same message identity. Check the
     // observed body separately.
     if row.content != .Some(.Text) && row.link_preview is .None && row.chat_link is .None {
         let .Some(id) = file_id else { return .None }
@@ -102,6 +102,21 @@ priv struct ForwardRead {
     group: Option<MetadataRead> = .None
 }
 
+// A copy can leave the chat and return later. A lost signature stays
+// absent. A retained one must match the exact original body that bore it.
+priv fn check_forward_card_body(stored: StoredChat, row: LocalItem, saved: LocalItem, copy: ReceivedChatLink)
+    fails { LocalError } {
+    let signed = copy.unverified_owner is .Some(_)
+    if row.text == saved.text && row.chat_link is .Some(card) && same_forward_card(card, copy, signed) { return }
+    if edit_index(stored, row.item_id) is .Some(index) {
+        for prior in stored.edits[index].prior {
+            if !prior.display_only && prior.text == saved.text && prior.prior_card is .Some(card) &&
+                same_forward_card(card, copy, signed) { return }
+        }
+    }
+    fail .Unauthorized
+}
+
 pub struct PendingForwardInfo {
     priv copy: ForwardRead
     priv original: ForwardRead
@@ -126,7 +141,8 @@ priv fn review_forward_read(engine: LocalEngine, chat: LocalChat, id: i64, now_u
     let row = engine.item(chat, id)?
     if group is .Some(_) { let _ = group_author(engine, chat, row)? }
     let job: Option<FileTransfer> = .None
-    let link = row.link_preview is .Some(_)
+    let link = row.link_preview is .Some(_) || row.chat_link is .Some(_)
+    if row.chat_link is .Some(_) { validate_chat_link(chat.target, row)? }
     if group is .Some(_) && row.group_preview_origin is .Some(_) {
         check_group_forward_preview(engine, chat, row)?
     } else if row.content == .Some(.Text) || link {
@@ -142,8 +158,11 @@ priv fn review_forward_read(engine: LocalEngine, chat: LocalChat, id: i64, now_u
             job = .Some(move file)
         }
     }
+    let detached = row.chat_link is .Some(_) && row.received_quote is .Some(_) &&
+        retired_link_quotes(engine.state.chats[i], [row.clone()]).contains(id)
     ForwardRead {
-        item: PendingItemInfo { chat, reviewed: move row, link_versions: link }, job, group, revision: metadata_revision(engine.state.chats[i])
+        item: PendingItemInfo { chat, reviewed: move row, link_versions: link, detached_quote: detached }
+        job, group, revision: metadata_revision(engine.state.chats[i])
     }
 }
 
@@ -185,7 +204,9 @@ pub fn LocalEngine.prepare_forward_info(engine: LocalEngine, destination: LocalC
         if !(destination.target is .Direct(_) | .Group(_)) { fail .Unsupported }
         if group_link {
             check_group_link_anchor(stored, row, saved, identity)?
-        } else if (saved.text != row.text || saved.link_preview != row.link_preview) &&
+        } else if saved.chat_link is .Some(card) {
+            check_forward_card_body(stored, row, saved, card)?
+        } else if (saved.text != row.text || saved.link_preview != row.link_preview || row.chat_link is .Some(_)) &&
             !earlier_edit_body(stored, row.item_id, saved.text, saved.link_preview) { fail .Unauthorized }
         history = .Some(forward_history(engine, source, destination))
         check_forward_link_read(engine, copy.item)?
@@ -205,6 +226,12 @@ priv fn check_forward_link_read(engine: LocalEngine, item: PendingItemInfo) fail
         if contact.status != .Active || contact.chat_deleted { fail .Unavailable }
     }
     if item.reviewed.shared_msg_id is .Some(_) { check_direct_shared(stored, item.reviewed)? }
+    // A confirmed deletion retires the quoted identity without changing
+    // either row or the local history generation.
+    if item.reviewed.chat_link is .Some(_) && item.reviewed.received_quote is .Some(_) &&
+        retired_link_quotes(stored, [item.reviewed.clone()]).contains(item.reviewed.item_id) != item.detached_quote {
+        fail .StaleSession
+    }
     if find_transfer(stored, item.reviewed.item_id) is .Some(_) { fail .InvalidItem }
 }
 

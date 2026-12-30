@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Forwarding a chat card](docs/independent.md#forwarding-direct-chat-cards) between direct chats checks the whole profile and keeps the first attribution. Only a sent message copied in its own chat keeps the owner signature.
+[Forwarded card details](docs/independent.md#originals-of-forwarded-cards) check the copy and current original separately. A later edit can change the original while the copy retains the earlier profile.
 
-**Next up** · [Check the original behind a forwarded direct card](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Handle forwarded cards received in direct chats](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

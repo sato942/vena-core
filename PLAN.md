@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Direct card forwards](docs/independent.md#forwarding-direct-chat-cards) preserve the first attribution. The next task is [checking the original](#next-change).
+**30 December 2026 · [50 of 83 milestones verified (60%)](PROGRESS.md) · Stage 4 live integration on hold.** [Card lookups](docs/independent.md#originals-of-forwarded-cards) now check the current source and the saved copy. The next task is [receiving forwarded cards](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,269 | 1,269 |
-| Isolated SDK without relay code or sender/recipient state | 1,231 | 1,231 |
+| Offline SDK including relay files | 1,276 | 1,276 |
+| Isolated SDK without relay code or sender/recipient state | 1,238 | 1,238 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check the original behind a forwarded direct card.** Extend [original reads](src/messages/forwarding/forward_info.blood) to [direct card copies](docs/independent.md#forwarding-direct-chat-cards).
+**Handle forwarded cards received in direct chats.** Apply [received attribution](docs/independent.md#received-group-attribution) to cards in [direct batches](docs/independent.md#received-direct-chat-links).
 
-1. Review both chats and compare the full card on the copy with the current or an observed earlier source body.
-2. Check the supplied original independently, including its current quote, owner evidence and any edit. Reject a display-only match.
-3. Exercise typed and raw lookups, source replacement, expiry, changed approval, deletion and reopen.
+1. Check the received card and any supplied group report separately. Reject a substituted owner claim, active draft or local lookup ID.
+2. On another forward, preserve a remote report or use the immediate contact when the first origin is unknown. Never infer permission from the reported name.
+3. Exercise mixed intake, replay, changed reports, queries, deletion, restart and interrupted writes.
 
 ### Later local work
 
@@ -131,7 +131,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Native note creation](src/messages/notes/local_notes.blood) accepts untimed text and media. [Note changes](src/messages/notes/note_changes.blood) reuse the edit and history APIs. [Folder removal](src/messages/notes/note_removal_tests.blood) supports all four modes with explicit removal semantics.
 
-[Forwarding](src/messages/forwarding/direct_forward.blood) between direct chats, note folders and [ordinary groups](docs/independent.md#forwarding-from-ordinary-groups) validates the reviewed pair and [results](src/messages/forwarding/forward_results.blood) before publishing text, attachment, caption or preview copies. [Card forwards](docs/independent.md#forwarding-direct-chat-cards) require two direct scopes and strip the owner signature unless copying a sent message within its own chat. [Direct link forwards](docs/independent.md#forwarding-direct-links) check the full preview on both partial comparisons for direct chats and [ordinary group destinations](docs/independent.md#forwarding-direct-links-into-ordinary-groups). [Rich links from ordinary groups](docs/independent.md#forwarding-rich-links-from-ordinary-groups) can be copied to direct chats and ordinary groups with updated visible names. A [public post](docs/independent.md#forwarding-from-public-groups-and-channels) can also be a source for supported text and media. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require an explicit sender. [Group mentions](docs/independent.md#forwarding-group-mentions) bind visible names to member identities through successive copies. [Original reads](src/messages/forwarding/forward_info.blood) require both scopes and an identity match, including the source transfer for media.
+[Forwarding](src/messages/forwarding/direct_forward.blood) between direct chats, note folders and [ordinary groups](docs/independent.md#forwarding-from-ordinary-groups) validates the reviewed pair and [results](src/messages/forwarding/forward_results.blood) before publishing text, attachment, caption or preview copies. [Card forwards](docs/independent.md#forwarding-direct-chat-cards) require two direct scopes and strip the owner signature unless copying a sent message within its own chat. [Direct link forwards](docs/independent.md#forwarding-direct-links) check the full preview on both partial comparisons for direct chats and [ordinary group destinations](docs/independent.md#forwarding-direct-links-into-ordinary-groups). [Rich links from ordinary groups](docs/independent.md#forwarding-rich-links-from-ordinary-groups) can be copied to direct chats and ordinary groups with updated visible names. A [public post](docs/independent.md#forwarding-from-public-groups-and-channels) can also be a source for supported text and media. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require an explicit sender. [Group mentions](docs/independent.md#forwarding-group-mentions) bind visible names to member identities through successive copies. [Original reads](src/messages/forwarding/forward_info.blood) require both scopes and an identity match, including the source transfer for media. [Forwarded card details](docs/independent.md#originals-of-forwarded-cards) compare the complete copy with an observed source body, even after an edit.
 
 [Received text, links and invitations](src/messages/direct/incoming_messages.blood) preserve first-read deadlines on replay. [Received changes](src/messages/edits/received_change.blood) require an active lease and an exact review. The application supplies current contact settings and owns [expiry scheduling](docs/independent.md#running-direct-expiry).
 

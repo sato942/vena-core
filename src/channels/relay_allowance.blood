@@ -39,8 +39,38 @@ pub fn LocalCommands.prepare_relay_allowance(commands: LocalCommands, engine: Lo
     pending
 }
 
-/// The core clears rejected records sharing the private request link for
-/// this user. Only the returned group's transition is observable here.
+// The private request link is absent from GroupInfo. Expire every possible
+// match under this user, including reads in flight on an already stale list.
+// Check every increment before changing the first row.
+priv fn rejected_relay_reviews(engine: LocalEngine, user_id: i64, except: Option<u64>)
+    -> Vec<u64> fails { LocalError } {
+    let indices: Vec<u64> = []
+    for i in 0..engine.state.chats.len() {
+        let stored = engine.state.chats[i]
+        if stored.user_id != user_id || except == .Some(i) || !(stored.target is .Group(_)) { continue }
+        let .Some(data) = stored.metadata else { continue }
+        let .Some(public) = data.public_group else { continue }
+        if public.own_relay_status != .Some(.Rejected) { continue }
+        let _ = next_epoch(roster_revision(stored))?
+        indices.push(i)
+    }
+    indices
+}
+
+priv fn expire_relay_reviews(mut engine: LocalEngine, indices: Vec<u64>) fails { LocalError } {
+    for i in indices { invalidate_roster(mut engine.state.chats[i])? }
+}
+
+/// A missing or unusable response leaves the status of every candidate unknown.
+pub fn LocalEngine.mark_relay_allowance_uncertain(mut engine: LocalEngine, pending: PendingRelayAllowance)
+    fails { LocalError } {
+    let _ = pending.command(engine)?
+    let indices = rejected_relay_reviews(engine, pending.read.chat.session.user_id, .None)?
+    expire_relay_reviews(mut engine, indices)?
+}
+
+/// Only the returned group's transition is observable. A repeat must
+/// leave any other groups reviewed since the first application alone.
 pub fn LocalEngine.apply_relay_allowance(mut engine: LocalEngine, pending: PendingRelayAllowance, envelope: str)
     -> MetadataResult fails { LocalError } {
     let read = pending.read
@@ -50,16 +80,16 @@ pub fn LocalEngine.apply_relay_allowance(mut engine: LocalEngine, pending: Pendi
     if current { let _ = pending.command(engine)? }
     else if roster_revision(engine.state.chats[i]) != next_epoch(read.roster_epoch)? { fail .StaleSession }
     let doc = direct_document(envelope)?
-    if doc.root().len() != 1 { fail .InvalidItem }
+    check_group_envelope(engine, chat.session, doc.root())?
     let result = direct_result(doc.root(), chat.session, "relayGroupAllowed") catch {
         DirectFailure.Command(kind) => {
             if !current { fail .StaleSession }
-            invalidate_roster(mut engine.state.chats[i])?
+            engine.mark_relay_allowance_uncertain(pending)?
             return .CommandError(kind)
         }
         DirectFailure.Api(kind) => {
             if !current { fail .StaleSession }
-            invalidate_roster(mut engine.state.chats[i])?
+            engine.mark_relay_allowance_uncertain(pending)?
             return .ApiError(kind)
         }
         _ => fail .InvalidItem
@@ -78,7 +108,15 @@ pub fn LocalEngine.apply_relay_allowance(mut engine: LocalEngine, pending: Pendi
     expected.public_group = .Some(move inactive)
     expected.updated_at = after.updated_at
     if after != expected { fail .InvalidItem }
-    commit_metadata(mut engine.state.chats[i], read, move after)?
+    let others = if current { rejected_relay_reviews(engine, chat.session.user_id, .Some(i))? } else { [] }
+    let change = commit_metadata(mut engine.state.chats[i], read, move after)?
+    if change == .Applied { expire_relay_reviews(mut engine, others)? }
+    change
+}
+
+pub fn LocalStore.mark_relay_allowance_uncertain(mut store: LocalStore, pending: PendingRelayAllowance)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.mark_relay_allowance_uncertain(pending) }?
 }
 
 pub fn LocalStore.apply_relay_allowance(mut store: LocalStore, pending: PendingRelayAllowance, envelope: str)

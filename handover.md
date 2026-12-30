@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Schema 39](docs/local-engine.md#conversion-to-schema-39) adds [stored group creation](docs/independent.md#recovering-group-creation).** Next are [related relay requests](#next-independent-task). Stage 4 live integration remains on hold.
+**[Relay allowance](docs/independent.md#channel-relay-management) now expires potentially related reviews under the same user.** Next are [relay account links](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 241 implementation files and 409 sibling test files. Group creation recovery follows service identity checks in `e52c8ac`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 241 implementation files and 410 sibling test files. Related relay checks follow group creation recovery in `ea513f5`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **53/83 (64%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,429 | 1,429 |
-| Isolated SDK without relay code and sender or recipient state | 1,391 | 1,391 |
+| Full offline SDK including relay files | 1,433 | 1,433 |
+| Isolated SDK without relay code and sender or recipient state | 1,395 | 1,395 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Related relay requests](src/channels/related_relay_tests.blood) retain their reported status but require fresh lists after an allowance, error or missing result. Restart and [ten interrupted publications](src/channels/relay_management_store_tests.blood) cover the two-group change.
 - [Group creation](src/groups/creation_recovery_tests.blood) reserves the exact command and scope before submission. Both group types and both incognito settings survived restart. [Seventy interruptions](src/groups/creation_interruption_tests.blood) and [migration from the schema 38 writer](docs/local-engine.md#conversion-to-schema-39) preserved complete outcomes. A generic error leaves the reservation open.
 - [Service identity tests](src/client/service_identity_tests.blood) reject a different body or signer from a dispatcher copy and an identity change during a transient request. Complete results can record a paired acceptance after reopen. The replacement receiver still cannot claim a sent notice or establish requester receipt.
 - [Client lifecycle tests](src/client/client_lifecycle_tests.blood) cover setup rollback within a transaction, cancellation before polling, a busy close, outstanding waits and reopening after a confirmed change. [Explicit sync](src/client/client_profile_tests.blood) rechecks the active user and the bot’s saved address state. It bypasses the startup opt-out.
@@ -93,13 +94,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Refresh other rejected relay requests after a group allowance.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Review channel links owned by an active relay account.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [operator allowance](src/channels/relay_allowance.blood), [roster checks](src/groups/roster_reads.blood) and the [pinned store behavior](docs/independent.md#channel-relay-management).
+Start with [link permissions](src/groups/links/group_links.blood), [stored identities](src/groups/links/group_link_state.blood) and [the pinned channel behavior](docs/independent.md#group-links).
 
-1. Check which rejected relay records the pinned core can update together and which identities are actually visible in SDK results.
-2. Invalidate potentially affected reviews under the same user. Require independent evidence before changing any other group's status. Keep unrelated ownership and membership intact.
-3. Verify repeated, malformed, uncertain and interrupted results with two groups, other profiles and reopened stores. Preserve the distinction between allowance and rejoining.
+1. Compare the active relay’s own short link with the owner’s advertised link. Keep the account, group and actor bound to each review.
+2. Check typed and raw lookups, updates, deletion and missing results against the pinned handlers. Keep owner permissions separate and preserve only digests.
+3. Verify changes of role and relay status, conflicting replies, repeated results, interruptions and fresh inspections after restart.
 
 ## Keep Stage 4 separate
 

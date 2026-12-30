@@ -956,6 +956,14 @@ Use the [same three steps](#reactions-on-earlier-text) with the scope that match
 
 [Finalizing](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2578-L2593) can keep the same body. After that, Vena declines an active claim on the finish revision. An earlier active outgoing draft can show a TTL without a deadline. The current deadline still applies to the command and result. An incoming event must preserve the current read state.
 
+### Reactions on earlier chat cards
+
+Use `.SavedCard` as the final argument of [`prepare_received_reaction_batch`](../src/messages/direct/reaction_batch.blood) for a complete stamped direct history containing a card. The raw review takes the same argument after the item-info command. For an event about the current message alone, the default stays `.Current`.
+
+[Version matching](../src/messages/direct/reaction_history.blood) compares the display, message kind and complete card, including the profile, link and unverified owner fields. A plain text or web preview revision in the same history must match its own content. No timestamp can select one of two identical bodies. A missing original, missing stamp or projected display leaves this review unavailable.
+
+[Behavior tests](../src/messages/links/reaction_card_history_tests.blood) compare repeated events, mixed revisions and a separate current item with the entire history. Only confirmed counts change. The latest body, original quote, local choices and stamps stay intact. [A restart test](../src/messages/links/reaction_card_history_store_tests.blood) checks an outgoing card replaced by plain text with the same display, including an expired command and a stale receiver.
+
 ### Reactions on forwarded copies
 
 The [item-info handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L755-L773) can include `forwardedFromChatItem` from another conversation. The destination command does not identify the source. Vena requires the caller to select it separately, even for a copy in the same chat.

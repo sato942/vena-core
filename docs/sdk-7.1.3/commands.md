@@ -143,7 +143,7 @@ ChatApi · [`api_delete_member_chat_item`](helpers.md#messages-and-files)
 
 ## APIChatItemReaction
 
-**Vena** prepares [direct reactions](../independent.md#direct-reactions) on text, web links, [shared chat cards](../../src/messages/links/chat_reaction_tests.blood) and attachments with caller-supplied permission. It validates the returned actor, message, quote, any card, link preview or file metadata, emoji and counts. An [incoming reaction](../../src/messages/direct/received_reaction.blood) uses a separate receiver review. [A delayed event](../independent.md#checking-delayed-direct-reactions) can be checked against an independent current item.
+**Vena** prepares [direct reactions](../independent.md#direct-reactions) on text, web links, [shared chat cards](../../src/messages/links/chat_reaction_tests.blood) and attachments with caller-supplied permission. It validates the returned actor, message, quote, any card, link preview or file metadata, emoji and counts. An [incoming reaction](../../src/messages/direct/received_reaction.blood) uses a separate receiver review. [A delayed event](../independent.md#checking-delayed-direct-reactions) can be checked against an independent current item. [Reactions on earlier cards](../independent.md#reactions-on-earlier-chat-cards) require a unique full match in stamped history.
 
 [L152](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L152) · Network usage background · `chatRef: ChatRef` → [ChatRef](records.md#chatref) · `chatItemId: int` (int64) · `add: bool` · `reaction: MsgReaction` → [MsgReaction](variants.md#msgreaction)
 

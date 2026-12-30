@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Edited chat cards](docs/independent.md#recovering-direct-card-edits) can now be recovered from a matching update or reaction and a separate item read. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+[Delayed reactions on earlier chat cards](docs/independent.md#reactions-on-earlier-chat-cards) now require one matching saved version and a separate current read. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
 
-**Next up** · [Check delayed reactions on earlier direct chat cards](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Validate shared cards in history pages and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

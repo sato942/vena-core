@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [schema 36 writer](docs/local-engine.md#conversion-to-schema-36) preserves observed [direct chat card edits](docs/independent.md#direct-chat-card-edits), including [recovered cards](docs/independent.md#recovering-direct-card-edits). The next task is [reactions on earlier cards](#next-change).
+**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** [Delayed reactions on earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) now use a matching saved version and a separate current read. The next task is [card validation in history pages and events](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,195 | 1,195 |
-| Isolated SDK without relay code or sender/recipient state | 1,157 | 1,157 |
+| Offline SDK including relay files | 1,199 | 1,199 |
+| Isolated SDK without relay code or sender/recipient state | 1,161 | 1,161 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check delayed reactions on earlier direct chat cards.** A reaction may describe a version that has since changed. The existing [reaction history check](src/messages/direct/reaction_history.blood) excludes chat cards.
+**Validate shared cards in history pages and events.** The shared [item decoder](src/engine/history.blood) checks the message tag and text. The [card reader](src/messages/links/received_chat_link.blood) applies nested checks during local intake. Move the structural checks earlier so callers can rely on decoded items.
 
-1. Require explicit review of a complete stamped history. Match the entire event card against a unique saved version, including owner claims and the original quote.
-2. Compare the independent current item and all known stamps before changing counts. Preserve the current body and local choices. Reject ambiguous repeated cards, missing observations and stale receivers.
-3. Check typed and raw requests, several supplied reactions, unchanged and superseded reactions, replay and reopen.
+1. Compare the pinned card, profile and owner records with the inline and quoted forms in supplied chat items. Keep optional fields and opaque claims distinct from verification.
+2. Reject malformed known card variants before returning a history page or dispatching an event. Preserve the existing attachment limits and scoped checks at local intake.
+3. Cover valid cards, quoted cards, malformed nested fields and mixed batches. Check error behavior for history and client callers.
 
 ### Later local work
 
@@ -143,7 +143,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Received chat links](docs/independent.md#received-direct-chat-links) preserve supplied profiles and unverified owner evidence. [Prepared sends](docs/independent.md#sending-a-prepared-share) check a single supplied result. [Full card quotes](docs/independent.md#full-chat-link-quotes) and [card reactions](src/messages/links/chat_reaction_tests.blood) preserve shared profiles and owner evidence. [Deletion](docs/independent.md#deleting-direct-chat-cards) retains independent quotes. [Card detail reads](docs/independent.md#direct-chat-card-details) check the current and synthetic copies of an unedited card. [Direct card edits](docs/independent.md#direct-chat-card-edits) compare complete cards across text and preview changes. Stored versions preserve the original observation separately from the core’s rendered display. [Missing originals](docs/independent.md#recovering-direct-card-edits) start with a stamped observation at revision one. Recovery accepts a paired update or an explicitly reviewed reaction.
 
-[Delayed reactions](docs/independent.md#checking-delayed-direct-reactions) require a separate current item, including [multiple peer choices](docs/independent.md#checking-several-delayed-reactions) and [live drafts](docs/independent.md#reactions-while-composing). [Early peer counts](docs/independent.md#reactions-on-arrival) can arrive with a new message. [Earlier rich bodies](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts) need complete stamped history. [Forwarded copies](docs/independent.md#reactions-on-forwarded-copies) require the current original. [Recovery of a missing received item](docs/independent.md#recovering-messages-from-peer-reactions) requires a separate current read and an explicit decision. A reaction on an earlier body still needs a matching saved version.
+[Delayed reactions](docs/independent.md#checking-delayed-direct-reactions) require a separate current item, including [multiple peer choices](docs/independent.md#checking-several-delayed-reactions) and [live drafts](docs/independent.md#reactions-while-composing). [Early peer counts](docs/independent.md#reactions-on-arrival) can arrive with a new message. [Earlier rich bodies](docs/independent.md#reactions-on-earlier-previews-captions-and-drafts) need complete stamped history. [Forwarded copies](docs/independent.md#reactions-on-forwarded-copies) require the current original. [Recovery of a missing received item](docs/independent.md#recovering-messages-from-peer-reactions) requires a separate current read and an explicit decision. [Earlier cards](docs/independent.md#reactions-on-earlier-chat-cards) need an exact, unique match across a fully stamped history. A rendered gap or missing original cannot establish that match.
 
 Remaining cases include richer content, live edits and out-of-order changes. Invitation exchange, recipient history and reconnect in both roles await the [peer demonstration](#first-peer-demonstration).
 

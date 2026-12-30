@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,195 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,157 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,199 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,161 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -248,7 +248,7 @@ For [several events](independent.md#checking-several-delayed-reactions), call `p
 
 If a delayed reaction describes [earlier plain text](independent.md#reactions-on-earlier-text), first record a complete matching version list with `record_item_info`. Pass `.SavedText` as the last argument to `prepare_received_reaction_batch`, even for a single event. Supply a fresh item-info result to check the reaction. The default `.Current` scope still requires the reviewed body.
 
-For [earlier previews, captions and drafts](independent.md#reactions-on-earlier-previews-captions-and-drafts), use `.SavedLink`, `.SavedCaption` or `.SavedLive` in the same position. Choose `.SavedLive` for a live preview or caption, including after finalization. Each event must identify one known version. A repeated body or a gap with only rendered text leaves the reaction unresolved.
+For [earlier previews, captions and drafts](independent.md#reactions-on-earlier-previews-captions-and-drafts), use `.SavedLink`, `.SavedCaption` or `.SavedLive` in the same position. Choose `.SavedLive` for a live preview or caption, including after finalization. Each event must identify one known version. A repeated body or a gap with only rendered text leaves the reaction unresolved. Use [`.SavedCard`](independent.md#reactions-on-earlier-chat-cards) for a fully observed stamped history containing a card, including changes to or from a web preview or plain text.
 
 For [a forwarded copy](independent.md#reactions-on-forwarded-copies), review the direct destination item and use `prepare_forward_reaction_batch(change, source, now_us, envelopes)`. Supply the original chat explicitly. The item-info response must include the current original and the full version of the copy. Only the copy’s reactions can change.
 

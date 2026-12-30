@@ -1525,7 +1525,13 @@ Use `text_pattern` instead of `text` for [expression search](../src/client/clien
 
 **Bot setup.** [`LocalEngine.bot_action`](../src/client/bot_profile.blood) returns one next action from supplied address and profile state. Re-read after creation. Reconcile address settings before calculating an update with `BotOptions.profile`. Omitted and empty command parameters stay distinct. The [tests](../src/client/bot_profile_tests.blood) cover these decisions without publishing an address or updating a real profile. [Resumable setup](#profiles-and-addresses) uses saved results to choose that action.
 
-**Utilities.** [ClientItem helpers](../src/client/client_utilities.blood) retain exact reply scope, reject note replies and format chat and sender names. Other functions project public profile fields, merge one custom field, prefer a short address, check image prefixes and extract status or reaction text. [Utility tests](../src/client/client_utilities_tests.blood) and [command parsing](../src/client/client_dispatch.blood) use synthetic values.
+### Client utilities
+
+The [eleven pinned utilities](sdk-7.1.3/client.md#utilities) have [local comparisons](../src/client/utility_results_tests.blood). Pass original ChatInfo JSON to `chat_info_ref`. It returns an unbound direct or group reference, including either support scope. A note, contact request, pending connection or unknown kind has no reply reference. Vena rejects an unexpected scope or wrong group member. Dropping that scope as the pinned helper does could send a private reply to the group. For an existing [ClientItem](../src/client/client_utilities.blood), use `reply_chat()` to keep the session and target together. The engine checks access before use.
+
+`chat_info_name` labels requests, aliases, notes and unfamiliar kinds. `sender_name` takes a second JSON argument for the direction. In a support thread the member in the label identifies the thread, while a received group message adds its author's name. Display names never grant access.
+
+`ci_content_text` and `ci_bot_command` read the nested message from ChatItem JSON, ignoring the item preview. The [command parser](../src/client/client_dispatch.blood) keeps internal line breaks. `check_profile_image` returns the input unchanged for the two supported prefixes and fails with `InvalidProfile` otherwise. This checks the prefix alone. [Other tests](../src/client/client_utilities_tests.blood) cover public profile projection, short addresses, connection status, reaction text and shallow custom data updates. Use [merged_custom_json](../src/chats/custom_fields.blood) to keep large integers exact.
 
 ### Recovering service replies
 

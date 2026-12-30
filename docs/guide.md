@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,400 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,362 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,406 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,368 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -182,6 +182,8 @@ To [forward a link from an ordinary group to a direct chat or ordinary group](in
 ## Dispatch a supplied event
 
 [`ClientDispatch.receive`](../src/client/client_receive.blood) checks the receiver and supplied result before invoking a handler. A connection can satisfy the oldest pending wait without proving which request caused it. A subscriber can still read the same event. This example uses a reduced contact record. Pass `true` as the second argument to `start_dispatch` to [require full users, chats, items, transfers and embedded error records](independent.md#complete-event-records).
+
+For a decoded item, use `sender_name()` for display and `reply_chat()` for a session-bound reply. For original ChatInfo JSON, [chat_info_ref](independent.md#client-utilities) returns an optional target without a session. It refuses unsupported group scopes. `ci_content_text` and `ci_bot_command` read ChatItem JSON independently of its preview.
 
 ```blood
 namespace vena_core

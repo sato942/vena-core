@@ -104,7 +104,7 @@ In Python, a nonpositive timeout raises `ValueError` before the operation. Missi
 
 ## Utilities
 
-All eleven [utility signatures](signatures.md#util) are synchronous.
+All eleven [utility signatures](signatures.md#util) are synchronous. [Vena's comparison](../independent.md#client-utilities) uses [synthetic records](../../src/client/utility_results_tests.blood). The Blood functions accept original JSON for chat info, direction and item extraction. They reject duplicate keys and inconsistent private scopes.
 
 | Name | Source behavior |
 | --- | --- |

@@ -7,6 +7,7 @@ priv struct GroupEditObservation {
     item_id: i64
     origin: Option<str> = .None
     revision: u64 = 0
+    live: bool = false
     fingerprint: str = ""
     metadata: u64
     roster: u64
@@ -40,7 +41,7 @@ priv fn observe_group_edit(engine: LocalEngine, chat: LocalChat, id: i64) -> Gro
         file = .Some(move job)
     }
     GroupEditObservation {
-        chat, item_id: id, origin: .Some(origin.clone()), revision: row.edit_revision, file
+        chat, item_id: id, origin: .Some(origin.clone()), revision: row.edit_revision, live: row.is_live(), file
         history: history_change(engine, chat)
         fingerprint: file_digest(std.json.encode(row)), metadata: metadata_revision(stored), roster: roster_revision(stored)
     }
@@ -86,9 +87,12 @@ priv fn inspect_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, event:
     let j = find_row(stored, id)?
     let current = stored.rows[j].clone()
     if current.group_edit_origin != review.origin { fail .StaleSession }
-    if current.edit_revision == review.revision {
-        if file_digest(std.json.encode(current)) != review.fingerprint { fail .StaleSession }
-    } else if current.edit_revision != review.revision + 1 { fail .StaleSession }
+    let advanced = current.edit_revision != review.revision
+    if advanced && current.edit_revision != review.revision + 1 { fail .StaleSession }
+    // A live mention change or finalization can leave the revision intact.
+    // In that case only the exact resulting row can be replayed.
+    let moved = !advanced && file_digest(std.json.encode(current)) != review.fingerprint
+    if moved && !review.live { fail .StaleSession }
     if check_group_edit_origin(engine, chat, current)? != review.file { fail .StaleSession }
     let doc = direct_document(event.envelope)?
     let result = direct_result(doc.root(), chat.session, "chatItemUpdated") catch { _ => fail .InvalidItem }
@@ -96,7 +100,7 @@ priv fn inspect_group_edit(engine: LocalEngine, chat: LocalChat, id: i64, event:
     let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
     if result.len() != 3 { fail .InvalidItem }
     let next = received_edit_row(engine, chat, current, review.file, entry)?
-    if current.edit_revision != review.revision {
+    if advanced || moved {
         if current.text != next.text || current.link_preview != next.link_preview { fail .StaleSession }
         if current != next { fail .InvalidItem }
     }
@@ -136,13 +140,17 @@ priv fn received_edit_row(engine: LocalEngine, chat: LocalChat, current: LocalIt
         if !allowed && possible_connection_link(item.text)? { fail .Unauthorized }
     } else if !allowed { check_web_change(record)? }
     check_formatted_connections(allowed, record)?
-    if item.text != current.text || next.link_preview != current.link_preview || current.edit_revision == 0 {
+    if item.text != current.text || next.link_preview != current.link_preview ||
+        (current.edit_revision == 0 && current.live_text is .None) {
         if version_count(current)? >= MAX_HISTORY_COUNT { fail .LimitExceeded }
         next.edit_revision += 1
         next.text = item.text.clone()
     }
+    if current.is_live() && !contact_flag(meta, "itemLive")? {
+        next.live_text = .Some(.Finalized(next.edit_revision))
+    }
     check_stored_item(record, item, next, file)?
-    bind_group_mentions(engine, chat, mut next, record, rich)?
+    bind_group_mentions(engine, chat, mut next, record, rich || current.live_text is .Some(_))?
     if rich && next.edit_revision != current.edit_revision {
         let stored = engine.state.chats[locate_chat(engine, chat)?]
         bind_group_revision(stored, current, mut next, false)?
@@ -160,7 +168,11 @@ pub fn LocalEngine.record_group_edit(mut engine: LocalEngine, chat: LocalChat, i
     let j = find_row(engine.state.chats[i], id)?
     let current = engine.state.chats[i].rows[j].clone()
     if current.text == next.text && current.link_preview == next.link_preview {
-        if current.edit_revision == 0 { fail .PendingWork }
+        if current.is_live() && next != current {
+            engine.state.chats[i].rows[j] = next.clone()
+            return .Updated(next)
+        }
+        if current.edit_revision == 0 && current.live_text is .None { fail .PendingWork }
         if next != current { fail .InvalidItem }
         return .Replay(next)
     }

@@ -1,0 +1,281 @@
+namespace vena_core
+
+priv fn public_preview_copy(id: i64, original: i64, sent: bool, named: bool,
+    body: str = "look", kind: str = SAMPLE_VIDEO) -> str {
+    public_origin(text_entry(id, "look"), original, sent, named)
+        .replace("file-$original", "fake-$original")
+        .replace(r#"{"type":"text","text":"look"}"#, quoted_link_body(kind))
+        .replace("\"hasLink\":false", "\"hasLink\":true,\"itemSharedMsgId\":\"copy-$id\"")
+        .replace("\"look\"", std.json.encode(body))
+}
+
+test "public preview source binds the channel and opaque preview to the direct copy and original read" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let source = public_setup(mut e, info)?
+    let chat = text_chat(source.session)
+    let r = e.begin_receive(source.session)?
+    let raw = e.local_commands(r)?
+    let entry = channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW)
+    let frame = support_batch(entry)
+    let _ = e.record_public_posts(r, source, [10], frame, FILE_LIMIT)?
+    let a = e.group_forward_access(source, chat, 1, true, [10], frame)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let q = raw.prepare_forward(e, a, "/_forward @42 #42 10", 0)?
+    assert p.command(e, a, 0)? == q.command(e, a, 0)?
+    let copy = public_preview_copy(22, 10, false, false, "look", GROUP_UNKNOWN_PREVIEW)
+    let prior = e.state.clone()
+    for bad in [frame.replace("1.2500", "1.25"), frame.replace("verified", "signedNoKey"),
+        frame.replace("forwardedByMember\":19", "forwardedByMember\":18"), frame.replace("editable\":false", "editable\":true"),
+        frame.replace(PUBLIC_ID_A, PUBLIC_ID_B)] {
+        assert bad != frame && (try e.group_forward_access(source, chat, 1, true, [10], bad)) is .Err(_)
+    }
+    for bad in [copy.replace("9007199254740993", "9007199254740992"), copy.replace("channel", "group"),
+        copy.replace("fake-10", "fake-11"), copy.replace("Title", "other"), copy.replace(PREVIEW, ""),
+        public_preview_copy(22, 10, false, true, "look", GROUP_UNKNOWN_PREVIEW)] {
+        assert bad != copy && (try e.apply_forward(a, p, 0, support_batch(bad))) is .Err(_)
+        assert prior == e.state
+    }
+    let reply = support_batch(copy)
+    assert e.apply_forward(a, q, 0, reply)? == .Accepted([22])
+    assert e.apply_forward(a, p, 0, reply)? == .Replay([22])
+    let saved = e.item(chat, 22)?
+    assert saved.link_preview == e.item(source, 10)?.link_preview && saved.forward_anchor is .Some(_)
+    assert saved.forwarded is .Some(.PublicGroup { member_fingerprint: .None, kind: .Some(.Channel), .. })
+    assert e.file_jobs(chat)?.is_empty() && e.item(source, 10)?.unread
+    let read = raw.prepare_forward_info(e, chat, source, "/_get item info @42 22", 0)?
+    let version = link_version(22, "Title", GROUP_UNKNOWN_PREVIEW)
+    let detail = profile_observation(link_forward_detail(copy, version, entry))
+    let .Details { original, newest_first } = e.decode_forward_info(read, 0, detail)? else { fail LocalError.InvalidItem }
+    assert original == e.item(source, 10)? && newest_first[0].link_preview == saved.link_preview
+    for bad in [detail.replace("1.2500", "1.25"), detail.replace("verified", "signedNoKey"),
+        detail.replace("forwardedByMember\":19", "forwardedByMember\":18")] {
+        assert bad != detail && (try e.decode_forward_info(read, 0, bad)) is .Err(_)
+    }
+    e.end_receive(r)?
+    assert (try q.command(e, a, 0)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "public preview source distinguishes group, own and named posts when reconciling partial results" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?.replace("channel\"", "group\"")
+    let group = public_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(group.session)?
+    let member = room_preview(info, 11, "look").replace(roster_row(17), chat_peer(true))
+    let local = sent_room_link(info, 12, "look")
+    let anonymous = posted(sent_room_link(info, 13, "look"), .Group, true)
+    let frame = support_batch("$member,$local,$anonymous")
+    let ids: Vec<i64> = [13, 12, 11]
+    let _ = e.record_public_posts(r, group, ids, frame, FILE_LIMIT)?
+    let a = e.group_forward_access(group, chat, 1, true, ids, frame)?
+    let p = e.prepare_forward(a, ids, .None, 0)?
+    let first = public_preview_copy(23, 13, true, false)
+    let last = public_preview_copy(21, 11, false, true)
+    let reply = support_batch("$first,$last").replace("channel\"", "group\"")
+    let before = e.state.clone()
+    assert e.apply_forward(a, p, 0, reply)? == .Incomplete { requested: 3, returned: 2 }
+    for bad in [reply.replace("demo-token-17", "demo-creator"), reply.replace("fake-11", "fake-12"),
+        reply.replace("copy-23", "copy-21"), reply.replace("\"groupType\":\"group\",", ""),
+        reply.replace("msgDir\":\"rcv", "msgDir\":\"snd")] {
+        assert bad != reply && (try e.reconcile_forward(r, a, p, 0, bad, [STORE_EVENT])) is .Err(_)
+        assert before == e.state
+    }
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? ==
+        .Applied { item_ids: [23, 21], missing_indexes: [1], errors: [.Store] }
+    assert e.reconcile_forward(r, a, p, 0, reply, [STORE_EVENT])? is .Replay { .. }
+    let mine = e.group_forward_access(group, chat, 2, true, [12], origin_page(info, local)?)?
+    let second = public_preview_copy(22, 12, true, true).replace("channel\"", "group\"")
+    assert e.apply_forward(mine, e.prepare_forward(mine, [12], .None, 0)?, 0, support_batch(second))? == .Accepted([22])
+    assert e.item(chat, 23)?.forwarded is .Some(.PublicGroup { sent: true, kind: .Some(.Group), member_fingerprint: .None, .. })
+    assert e.item(chat, 22)?.forwarded is .Some(.PublicGroup { sent: true, member_fingerprint: .Some(_), .. })
+    assert e.item(chat, 21)?.forwarded is .Some(.PublicGroup { sent: false, member_fingerprint: .Some(_), .. })
+    for id in [21i64, 22, 23] { let _ = e.prepare_forward_info(chat, id, group, 0)? }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public preview source strips mentions on exit and keeps its original through another group" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let source = public_setup(mut e, info)?
+    let chat = text_chat(source.session)
+    let r = e.begin_receive(source.session)?
+    let entry = mentioned_channel_preview(info)
+    let batch = support_batch(entry)
+    let _ = e.record_public_posts(r, source, [10], batch, FILE_LIMIT)?
+    let (dest, room) = archive_room(mut e, source, support_actor("author", GROUP_SIMPLE)?)?
+    let a = e.group_forward_access(source, dest, 1, true, [10], batch)?
+    let p = e.prepare_forward(a, [10], .None, 0)?
+    let copy = ordinary_reply(room, public_preview_copy(22, 10, false, false, "@test"))
+    let reply = support_batch(copy)
+    let injected = with_mentions(copy, mention_key("Old", 17, "test"), mention_part("Old", "@Old"))
+    for bad in [injected, copy.replace("@test", "@Old"), copy.replace("groupType\":\"channel", "groupType\":\"group")] {
+        assert bad != copy && (try e.apply_forward(a, p, 0, support_batch(bad))) is .Err(_)
+    }
+    assert e.apply_forward(a, p, 0, reply)? == .Accepted([22])
+    let row = e.item(dest, 22)?
+    assert row.forward_mentions is .Some(ForwardMentions { retained: .None, .. }) && row.public_post is .None
+    assert row.group_preview_origin is .Some(_) && row.forward_anchor is .Some(_)
+    let read = e.prepare_forward_info(dest, 22, source, 0)?
+    let version = link_version(22, "Title").replace("look", "@test")
+    let detail = profile_observation(link_forward_detail(copy, version, entry))
+    assert e.decode_forward_info(read, 0, detail)? is .Group { .. }
+    let next = e.group_forward_access(dest, chat, 2, true, [22], reply)?
+    let pending = e.prepare_forward(next, [22], .None, 0)?
+    let direct = public_preview_copy(23, 10, false, false, "@test")
+    assert (try e.apply_forward(next, pending, 0, support_batch(from_room_link(23, 22, true, "@test")))) is .Err(_)
+    assert e.apply_forward(next, pending, 0, support_batch(direct))? == .Accepted([23])
+    assert e.item(chat, 23)?.forward_anchor == row.forward_anchor
+    assert (try e.prepare_forward_info(chat, 23, dest, 0)) is .Err(.Unauthorized)
+    let original = e.prepare_forward_info(chat, 23, source, 0)?
+    let body = link_version(23, "Title").replace("look", "@test")
+    assert e.decode_forward_info(original, 0, profile_observation(link_forward_detail(direct, body, entry)))? is .Details { .. }
+    let _ = refresh_support(mut e, source.session, info, channel_rows().replace("\"test\"", "\"later\""))?
+    assert (try original.command(e, 0)) is .Err(.StaleSession)
+    assert (try e.group_forward_access(source, chat, 3, true, [10], batch)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public preview source checks destination permissions and never fabricates an original lookup" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let chat = text_chat(group.session)
+    let source = channel_preview(info, 10)
+    let no_id = channel_preview(info, 11).replace(",\"itemSharedMsgId\":\"fake-11\"", "")
+    let remote = channel_preview(info, 12).replace("\"editable\":false", "\"editable\":false,\"itemForwarded\":$REPORTED_LINK")
+    let batch = support_batch("$source,$no_id,$remote")
+    let _ = e.record_public_posts(r, group, [10, 11, 12], batch, FILE_LIMIT)?
+    let prefs = send_profile(r#""simplexLinks":{"enable":"off"}"#)
+    let (room, _) = archive_room(mut e, group, support_actor("author", prefs)?)?
+    let denied = e.group_forward_access(group, room, 1, true, [10, 12], batch)?
+    for id in [10i64, 12] { assert (try e.prepare_forward(denied, [id], .None, 0)) is .Err(.Unauthorized) }
+    assert (try e.group_forward_access(group, note_folder(group.session), 1, true, [10], batch)) is .Err(.Unsupported)
+    let a = e.group_forward_access(group, chat, 1, true, [11, 12], batch)?
+    let p = e.prepare_forward(a, [11, 12], .None, 0)?
+    let invented = public_preview_copy(21, 11, false, false)
+    let plain = invented.replace(",\"sharedMsgId_\":\"fake-11\"", "").replace("\"groupType\":\"channel\",", "")
+    let copy = sent_link_entry(22).replace("\"editable\":true", "\"editable\":false,\"itemForwarded\":$REPORTED_LINK")
+    let before = e.state.clone()
+    assert (try e.apply_forward(a, p, 0, support_batch("$invented,$copy"))) is .Err(_)
+    let changed = public_preview_copy(22, 12, false, false)
+    assert (try e.apply_forward(a, p, 0, support_batch("$plain,$changed"))) is .Err(_)
+    assert before == e.state
+    assert e.apply_forward(a, p, 0, support_batch("$plain,$copy"))? == .Accepted([21, 22])
+    assert e.item(chat, 22)?.forwarded == e.item(group, 12)?.forwarded
+    for id in [21i64, 22] {
+        assert e.item(chat, id)?.forward_anchor is .None
+        assert (try e.prepare_forward_info(chat, id, group, 0)) is .Err(_)
+    }
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn public_preview_original(mut e: LocalEngine, info: str, frame: str) -> LocalChat fails { LocalError } {
+    let source = public_setup(mut e, info)?
+    let r = e.begin_receive(source.session)?
+    let _ = e.record_public_posts(r, source, [10, 11], frame, FILE_LIMIT)?
+    e.end_receive(r)?
+    source
+}
+
+priv fn public_preview_pair(info: str) -> (str, str) {
+    let first = mentioned_channel_preview(info)
+    let last = room_preview(info, 11, "look", GROUP_UNKNOWN_PREVIEW).replace(roster_row(17), chat_peer(true))
+    let a = public_preview_copy(21, 10, false, false, "@test")
+    let b = public_preview_copy(22, 11, false, true, "look", GROUP_UNKNOWN_PREVIEW)
+    (support_batch("$first,$last"), support_batch("$a,$b"))
+}
+
+test "public preview source requires new reads after restart and replays without rewriting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-preview-copy-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("admin")?
+        let (batch, reply) = public_preview_pair(info)
+        let first = LocalStore.open(dir, 914, key, .Create)?
+        let (prior, pending, read) = {
+            errdefer LocalStore.release(move first)
+            let source = first.transaction { mut e => try public_preview_original(mut e, info, batch) }?
+            let chat = text_chat(source.session)
+            let a = first.engine.group_forward_access(source, chat, 1, true, [10, 11], batch)?
+            let p = first.engine.prepare_forward(a, [10, 11], .None, 0)?
+            assert first.apply_forward(a, p, 0, reply)? == .Accepted([21, 22])
+            (a, p, first.engine.prepare_forward_info(chat, 21, source, 0)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 914, key, .Existing)?
+        defer LocalStore.release(move next)
+        let source = roster_room(next.transaction { mut e => try startup(mut e) }?)
+        let chat = text_chat(source.session)
+        assert (try next.apply_forward(prior, pending, 0, reply)) is .Err(.StaleSession)
+        assert (try read.command(next.engine, 0)) is .Err(.StaleSession)
+        assert (try next.engine.prepare_forward_info(chat, 22, source, 0)) is .Err(.StaleSession)
+        let _ = next.transaction { mut e => try refresh_support(mut e, source.session, info, channel_rows()) }?
+        let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+        let a = next.engine.group_forward_access(source, chat, 2, true, [10, 11], batch)?
+        let p = next.engine.prepare_forward(a, [10, 11], .None, 0)?
+        assert next.apply_forward(a, p, 0, reply)? == .Replay([21, 22])
+        assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+        for id in [21i64, 22] { let _ = next.engine.prepare_forward_info(chat, id, source, 0)? }
+        let encoded = std.json.encode(next.engine.state)
+        assert !encoded.contains(PREVIEW) && !encoded.contains("private-extension") && !encoded.contains("demo-token")
+    }
+}
+
+test "public preview source interruptions keep both copies and leave the source unread" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("admin")?
+        let (batch, reply) = public_preview_pair(info)
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 915, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let source = store.transaction { mut e => try public_preview_original(mut e, info, batch) }?
+                    let chat = text_chat(source.session)
+                    let a = store.engine.group_forward_access(source, chat, 1, true, [10, 11], batch)?
+                    let p = store.engine.prepare_forward(a, [10, 11], .None, 0)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(err) = try store.apply_forward(a, p, 0, reply) else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    if err == .CommitUncertain {
+                        uncertain += 1
+                        assert (try store.apply_forward(a, p, 0, reply)) is .Err(.CommitUncertain)
+                    } else { assert err == .StoreFailure }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 915, key, .Existing)?
+                defer LocalStore.release(move next)
+                let source = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let chat = text_chat(source.session)
+                let rows = next.engine.state.chats[locate_chat(next.engine, chat)?].rows
+                assert next.engine.item(source, 10)?.unread && next.engine.item(source, 11)?.unread
+                assert next.engine.file_jobs(chat)?.is_empty()
+                if !rows.is_empty() {
+                    advanced += 1
+                    assert rows.len() == 2 && next.engine.item(chat, 21)?.text == "@test"
+                    assert next.engine.item(chat, 22)?.link_preview == next.engine.item(source, 11)?.link_preview
+                    let _ = next.transaction { mut e => try refresh_support(mut e, source.session, info, channel_rows()) }?
+                    for id in [21i64, 22] { let _ = next.engine.prepare_forward_info(chat, id, source, 0)? }
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

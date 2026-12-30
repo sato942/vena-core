@@ -555,6 +555,14 @@ Use [`prepare_public_messages`](../src/channels/public_send.blood) with a `Publi
 
 The [result check](../src/messages/message_results.blood) matches the preview, mentions and message order. Each item must report the selected identity, its own shared ID and the expected signing state. An observed report cannot establish that a signature is valid. Reconcile partial replies only when the successful positions are unambiguous. [Tests](../src/channels/public_preview_send_tests.blood) cover changed replies, replay through public intake, restarted sessions and ten interrupted writes of a mixed batch.
 
+### Forwarding public link previews
+
+For a direct chat or ordinary group, use [`group_forward_access`](../src/messages/forwarding/group_source.blood) with a current public roster, the selected IDs and a matching `apiChat` or `newChatItems` observation. The [destination policy](../src/messages/forwarding/direct_forward.blood) checks the original and rendered text. A public origin can add a connection link even when the preview has an ordinary web address. A restricted destination can therefore refuse the copy.
+
+The [result](../src/messages/forwarding/forward_results.blood) must preserve the complete preview and the first known attribution. A named member, the channel and the forwarding relay are separate identities. Member references become display text outside the source group. The copy creates no transfer. Use [`prepare_forward_info`](../src/messages/forwarding/forward_info.blood) for a separately authorized read of the original. A missing source shared ID or an external report alone cannot support that lookup.
+
+[Tests](../src/channels/public_preview_forward_tests.blood) cover raw commands, partial replies, a second hop, a refreshed roster, replay without rewriting and ten interruptions. The supplied source and result establish local consistency only.
+
 ### Web links in forwards and public posts
 
 The [native link flag](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L3109-L3113) includes [ordinary web links](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Markdown.hs#L315-L329). The [connection restriction](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L428-L438) is separate. For a restricted public post or a copy from a group or note folder, Vena checks any reported web link against the returned message body or caption. An [ordinary group preview](#received-group-link-previews) or [public preview](#recording-public-link-previews) has separate checks.

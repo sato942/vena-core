@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,740 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,702 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,746 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,708 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -301,6 +301,8 @@ For [outgoing cancellation](independent.md#recipients-in-an-outgoing-cancellatio
 An [individual inline start](independent.md#individual-inline-starts) arrives as `sndFileStart` with a `Transfer` effect and `changed: false`. Pass the receiver, chat, item ID and original envelope to `review_inline_start` for the specific recipient.
 
 For [cancellation recovery](independent.md#receive-cancellation-recovery), leave `.Unresolved` pending. Pass a matching `rcvFileCancelled` as `.CancelResult` or the actual sender event as `.Event` to `observe_file`. A fresh receiver can apply a delayed observation after reopening.
+
+To [publish received bytes](independent.md#publishing-received-bytes) in an application-controlled private directory, call `prepare_file_publication(receiver, chat, item_id, destination, expected_sha256)` after completion. Pass the review and verified bytes to `publish_file` on the engine or store. Supply `now_us` to both for timed items. Existing entries are preserved. A completion event alone never writes a file.
 
 ## Local notes
 

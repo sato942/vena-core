@@ -1,0 +1,261 @@
+namespace vena_core
+
+priv fn publication_receipt(mut e: LocalEngine, destination: FileDestination) -> (LocalChat, Receiver)
+    needs { std.sys.Fs } fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let offer = sample_offer(e, r)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let _ = e.receive_into(r, chat, 8, .Approve, destination, .None)?
+    let accepted = inbound_media("rcvAccepted")
+    let done = inbound_media("rcvComplete")
+    let _ = e.observe_file(r, chat, 8, .ReceiveResult, transfer_frame("rcvFileAccepted", "\"chatItem\":$accepted"))?
+    let _ = e.observe_file(r, chat, 8, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$done"))?
+    (chat, r)
+}
+
+test "only explicitly reviewed completed bytes publish once without changing the receive job" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-bytes-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let dest = FileDestination { directory: dir.clone(), leaf: "selected.bin" }
+        let path = destination_path(dest)?
+        let e = LocalEngine.new()
+        let (chat, r) = publication_receipt(mut e, dest)?
+        let job = e.file_transfer(chat, 8)?
+        let data = std.sys.Random.bytes(33)?
+        let digest = std.crypto.sha256(data)
+        let changed = FileDestination { directory: dir.clone(), leaf: job.name.clone() }
+        assert (try e.prepare_file_publication(r, chat, 8, changed, digest)) is .Err(.Unauthorized)
+        let review = e.prepare_file_publication(r, chat, 8, dest, digest)?
+        assert (try e.publish_file(review, "short")) is .Err(.InvalidItem)
+        let wrong = data.clone()
+        wrong[0] ^= 1
+        assert (try e.publish_file(review, wrong)) is .Err(.InvalidItem)
+        assert std.sys.Fs.list(dir)?.is_empty()
+        e.publish_file(review, data)?
+        assert std.sys.Fs.read(path)? == data && std.sys.Fs.lstat(path)?.nlink == 1
+        assert (try e.publish_file(review, data)) is .Err(.AlreadyExists)
+        assert (try e.prepare_file_publication(r, chat, 8, dest, digest)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.list(dir)?.len() == 1 && e.file_transfer(chat, 8)? == job
+        e.end_receive(r)?
+    }
+}
+
+test "a replaced directory, a conflicting entry and a new receiver invalidate a publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-replaced-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join_in(std.path.host_flavor(), temp.path(), "out")
+        let prior = std.path.join_in(std.path.host_flavor(), temp.path(), "prior")
+        std.sys.Fs.create_dir(dir)?
+        let dest = FileDestination { directory: dir.clone(), leaf: "selected.bin" }
+        let path = destination_path(dest)?
+        let e = LocalEngine.new()
+        let (chat, r) = publication_receipt(mut e, dest)?
+        let data = std.sys.Random.bytes(33)?
+        let review = e.prepare_file_publication(r, chat, 8, dest, std.crypto.sha256(data))?
+        std.sys.Fs.rename(dir, prior)?
+        std.sys.Fs.create_dir(dir)?
+        assert (try e.publish_file(review, data)) is .Err(.StaleSession)
+        assert std.sys.Fs.list(dir)?.is_empty() && std.sys.Fs.list(prior)?.is_empty()
+        let fresh = e.prepare_file_publication(r, chat, 8, dest, std.crypto.sha256(data))?
+        let other = std.sys.Random.bytes(11)?
+        std.sys.Fs.write(path, other)?
+        assert (try e.publish_file(fresh, data)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.read(path)? == other
+        std.sys.Fs.remove(path)?
+        e.end_receive(r)?
+        let next = e.begin_receive(chat.session)?
+        assert (try e.publish_file(fresh, data)) is .Err(.InvalidReceiver)
+        assert std.sys.Fs.list(dir)?.is_empty()
+        e.end_receive(next)?
+    }
+}
+
+test "timed publication rechecks expiry, read state and the current lease after completion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-byte-ttl-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dest = FileDestination { directory: temp.path(), leaf: "timed.bin" }
+        let e = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut e)?)
+        let r = e.begin_receive(chat.session)?
+        let data = std.sys.Random.bytes(33)?
+        let digest = std.crypto.sha256(data)
+        let event = timed_file_event(e, r)?
+        let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+        let _ = e.receive_into_at(r, chat, 8, .Approve, dest, .None, 10)?
+        assert (try e.prepare_file_publication(r, chat, 8, dest, digest, .Some(10))) is .Err(.Unavailable)
+        let item = timed_invitation("rcvComplete")
+        assert e.observe_file(r, chat, 8, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$item"))?
+        assert (try e.prepare_file_publication(r, chat, 8, dest, digest)) is .Err(.InvalidRequest)
+        let first = e.prepare_file_publication(r, chat, 8, dest, digest, .Some(11))?
+        assert e.mark_read_at(chat, [8], 50)? == 1
+        assert (try e.publish_file(first, data, .Some(51))) is .Err(.StaleSession)
+        let last = e.prepare_file_publication(r, chat, 8, dest, digest, .Some(51))?
+        let due: i64 = 30000050
+        assert (try e.publish_file(last, data)) is .Err(.InvalidRequest)
+        assert (try e.publish_file(last, data, .Some(due))) is .Err(.Unauthorized)
+        assert (try e.prepare_file_publication(r, chat, 8, dest, digest, .Some(due))) is .Err(.Unauthorized)
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+        e.publish_file(last, data, .Some(due - 1))?
+        assert e.expire_direct(chat, due)? == [8]
+        assert std.sys.Fs.read(destination_path(dest)?)? == data
+        e.end_receive(r)?
+    }
+}
+
+test "receipt refuses noncanonical directories and publication preserves existing hard links and dangling links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-byte-alias-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let flavor = std.path.host_flavor()
+        let dir = std.path.join_in(flavor, root, "out")
+        std.sys.Fs.create_dir(dir)?
+        let dest = FileDestination { directory: dir.clone(), leaf: "selected.bin" }
+        let e = LocalEngine.new()
+        let (chat, r) = publication_receipt(mut e, dest)?
+        let data = std.sys.Random.bytes(33)?
+        let review = e.prepare_file_publication(r, chat, 8, dest, std.crypto.sha256(data))?
+        let path = destination_path(dest)?
+        let original = std.path.join_in(flavor, root, "caller.bin")
+        let prior = std.sys.Random.bytes(9)?
+        std.sys.Fs.write(original, prior)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str(path))?
+        assert (try e.publish_file(review, data)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.read(path)? == prior && std.sys.Fs.lstat(original)?.nlink == 2
+        std.sys.Fs.remove(path)?
+        let alias = if flavor == .Windows { "$dir\\..\\out" } else { "$dir/../out" }
+        assert (try check_destination(FileDestination { directory: alias, leaf: "x" })) is .Err(.InvalidRequest)
+        if flavor == .Windows {
+            for bad in ["$dir.", "$dir:stream", "\\\\?\\$dir", "$dir\\.", "$dir\\..\\out"] {
+                assert (try check_destination(FileDestination { directory: bad.clone(), leaf: "x" })) is .Err(_)
+            }
+            let upper = std.path.join_in(flavor, dir, "SELECTED.BIN")
+            std.sys.Fs.write(upper, prior)?
+            assert (try e.publish_file(review, data)) is .Err(.AlreadyExists)
+            assert std.sys.Fs.read(upper)? == prior
+        } else {
+            let indirect = std.path.join_in(flavor, root, "alias")
+            std.sys.Fs.symlink(dir, indirect)?
+            assert (try check_destination(FileDestination { directory: indirect.clone(), leaf: "x" })) is .Err(.InvalidRequest)
+            std.sys.Fs.create_dir("$dir/child")?
+            assert (try check_destination(FileDestination { directory: "$indirect/child", leaf: "x" })) is .Err(.InvalidRequest)
+            std.sys.Fs.symlink("$dir/missing", path)?
+            assert (try e.publish_file(review, data)) is .Err(.AlreadyExists)
+            assert std.sys.Fs.lstat(path)?.kind == .Symlink && !std.sys.Fs.exists("$dir/missing")?
+        }
+        assert std.sys.Fs.read(original)? == prior && std.sys.Fs.lstat(original)?.nlink == 1
+        e.end_receive(r)?
+    }
+}
+
+test "a stopped publication removes only its own sibling before or after the exclusive link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        for step in 0..5 {
+            let temp = std.r#test.TempDir.with_prefix("vena-byte-stop-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let dest = FileDestination { directory: dir.clone(), leaf: "chosen.bin" }
+            let path = destination_path(dest)?
+            let target = std.path.OsPath.from_str(path)
+            let e = LocalEngine.new()
+            let (chat, r) = publication_receipt(mut e, dest)?
+            let data = std.sys.Random.bytes(33)?
+            let other = std.sys.Random.bytes(7)?
+            let caller = std.path.join_in(std.path.host_flavor(), dir, "caller.bin")
+            std.sys.Fs.write(caller, other)?
+            let review = e.prepare_file_publication(r, chat, 8, dest, std.crypto.sha256(data))?
+            let stage = std.sys.AtomicFile.create_os(target, 384u32)?
+            let (tmp, fd) = stage.into_parts()
+            let id = {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                let .Some(id) = std.sys.Fs.stat_fd(fd)?.file_id() else { fail LocalError.Unsupported }
+                if step == 0 {
+                    std.sys.Fs.write_all(fd, other)?
+                } else {
+                    std.sys.Fs.write_all(fd, data)?
+                    std.sys.Fs.sync(fd, .Stable)?
+                }
+                id
+            }
+            std.sys.Fs.close(move fd)?
+            assert !std.sys.Fs.exists(path)?
+            if step == 0 {
+                assert (try link_publication(review, tmp, id, target)) is .Err(.InvalidItem)
+            } else if step == 2 {
+                std.sys.Fs.write(path, other)?
+                assert (try link_publication(review, tmp, id, target)) is .Err(.AlreadyExists)
+            } else if step == 3 {
+                link_publication(review, tmp, id, target)?
+                assert std.sys.Fs.lstat(path)?.nlink == 2
+            } else if step == 4 {
+                let saved = std.path.join_in(std.path.host_flavor(), dir, "moved.bin")
+                let name = tmp.to_str()?
+                std.sys.Fs.rename(name, saved)?
+                std.sys.Fs.write(name, other)?
+                assert (try link_publication(review, tmp, id, target)) is .Err(.StaleSession)
+                assert (try discard_publication(review, tmp, id)) is .Err(.StaleSession)
+                assert std.sys.Fs.read(name)? == other && std.sys.Fs.read(saved)? == data
+            }
+            if step != 4 {
+                discard_publication(review, tmp, id)?
+                assert (try std.sys.Fs.stat_os(tmp)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+            }
+            if step == 2 { assert std.sys.Fs.read(path)? == other }
+            else if step == 3 { assert std.sys.Fs.read(path)? == data && std.sys.Fs.lstat(path)?.nlink == 1 }
+            else { assert !std.sys.Fs.exists(path)? }
+            assert std.sys.Fs.read(caller)? == other
+            e.end_receive(r)?
+        }
+    }
+}
+
+test "after inline completion and reopen a new review publishes bytes without changing the protected snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-byte-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let out = std.path.join_in(std.path.host_flavor(), dir, "private")
+        std.sys.Fs.create_dir(out)?
+        let dest = FileDestination { directory: out, leaf: "approved.bin" }
+        let path = destination_path(dest)?
+        let data = std.sys.Random.bytes(33)?
+        let digest = std.crypto.sha256(data)
+        let store = LocalStore.open(dir, 935, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let event = inline_event(store.engine, r)?
+            let _ = store.transaction { mut e => try e.record_file_offer(event, 0, FILE_LIMIT) }?
+            let _ = store.receive_into(r, chat, 8, .Approve, dest, .Some(true))?
+            let accepted = inline_status("rcvFileAccepted", "rcvAccepted", path)
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .ReceiveResult, accepted) }?
+            assert (try store.prepare_file_publication(r, chat, 8, dest, digest)) is .Err(.Unavailable)
+            let done = inline_status("rcvFileComplete", "rcvComplete", path)
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, done) }?
+            let review = store.prepare_file_publication(r, chat, 8, dest, digest)?
+            store.end_receive(r)?
+            review
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 935, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let chat = text_chat(reopened.transaction { mut e => try startup(mut e) }?)
+        let r = reopened.transaction { mut e => try e.begin_receive(chat.session) }?
+        let before = std.sys.Fs.read("$dir/vena.snapshot")?
+        assert (try reopened.publish_file(prior, data)) is .Err(.InvalidReceiver)
+        let review = reopened.prepare_file_publication(r, chat, 8, dest, digest)?
+        assert !std.sys.Fs.exists(path)?
+        reopened.publish_file(review, data)?
+        assert std.sys.Fs.read(path)? == data
+        assert std.sys.Fs.read("$dir/vena.snapshot")? == before
+        reopened.end_receive(r)?
+    }
+}

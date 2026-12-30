@@ -2224,7 +2224,17 @@ The native [progress events](https://github.com/simplex-chat/simplex-chat/blob/9
 
 For transient use, [`ClientEvent.file_offer`](../src/files/incoming_file.blood) returns an independent tracker tied to the original lease for an untimed offer in `newChatItems`. Notices and marked items are rejected. An active or retired journal ID blocks this path, including on an existing tracker. `receive_command` formats optional encryption and inline flags and `cancel_command` records intent. `observe` accepts results or events. Warnings set `warned` without reporting a phase change. This path has no destination check or persistent deduplication. Choose a single owner for an offer.
 
-[Offer](../src/files/incoming_file_tests.blood), [event](../src/files/file_events_tests.blood), [reopen](../src/files/file_store_tests.blood) and [interruption](../src/files/file_interruption_tests.blood) tests use synthetic inputs. Destination checks do not reserve a filename or prevent later substitution. Exclusive publication, path alias handling, byte verification, actual cancellation, file protection, transfer resumption and disk cleanup remain open.
+[Offer](../src/files/incoming_file_tests.blood), [event](../src/files/file_events_tests.blood), [reopen](../src/files/file_store_tests.blood) and [interruption](../src/files/file_interruption_tests.blood) tests use synthetic inputs. A receipt request reserves no filename. File protection, actual network cancellation and transfer resumption remain open.
+
+### Publishing received bytes
+
+Use a private directory on a local volume that supports hard links and file identities. Keep control of it and its ancestors from receipt through publication. Choose the leaf independently of the sender. [Destination checks](../src/files/file_actions.blood) require a normalized absolute path with existing directory components. They reject aliases such as parent traversal and symbolic links. On Windows use an ordinary local drive path. Keep this directory separate from the store.
+
+After a completed receive job, call [`prepare_file_publication`](../src/files/file_publication.blood) with the current receiver, chat, item, original destination and an independently trusted SHA-256 digest. Supply UTC microseconds for timed items at both steps. Call `publish_file` with the returned review and complete bytes. Publication rechecks the user, receiver, item, transfer, metadata, expiry, destination directory identity, byte length and digest. Reopen requires a new review. A caller-supplied digest checks the local copy. It cannot authenticate the sender.
+
+The writer flushes an exclusively created sibling, compares its open file identity with its directory entry and creates the final name by hard link. A competing name fails without replacement. Cleanup removes only a matching staging entry and requests directory sync. Inspect the directory on `.CommitUncertain` before doing anything else. A stopped process can leave a staging name. Never infer ownership from its name alone.
+
+[Disposable directory tests](../src/files/file_publication_tests.blood) cover XFTP and inline SMP reports, replay, expiry, reopening, conflicting names, substituted directories, partial bytes and cleanup on both sides of the link. The tests stop at the individual filesystem operations. They do not establish power-loss recovery or protection against a hostile process changing the directory during a system call.
 
 ### Receive cancellation recovery
 

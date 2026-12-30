@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Receive cancellation recovery](docs/independent.md#receive-cancellation-recovery) distinguishes the supplied command reply from a sender event after restart. An invitation reset alone remains unresolved.** Next is [safe byte publication](#next-independent-task). Stage 4 live integration remains on hold.
+**[Received bytes](docs/independent.md#publishing-received-bytes) require a completed job, a reviewed digest and exclusive creation in a private directory.** Next is [raw file receipt and cancellation](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 265 implementation files and 466 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 266 implementation files and 467 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **57/83 (69%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **6/9** after local file submission, timing, redirect, inline and cancellation recovery checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,740 | 1,740 |
-| Isolated SDK without relay code and sender or recipient state | 1,702 | 1,702 |
+| Full offline SDK including relay files | 1,746 | 1,746 |
+| Isolated SDK without relay code and sender or recipient state | 1,708 | 1,708 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Private destination tests](src/files/file_publication_tests.blood) publish reviewed bytes through an exclusive link. Preserve existing names and require fresh approval after restart. The caller must control the directory and supply the expected digest.
 - [Receive cancellation recovery](src/files/receive_cancellation_store_tests.blood) preserves ambiguous status until a paired observation. Fixed descriptor substitution reproduced at `7630fad`, checked the prior item carried by a group sender event and handled `rcvFileAcceptedSndCancelled` on both native paths.
 - [Individual inline starts](src/files/inline_start_tests.blood) route the native `sndFileStart` for images and voice. The 0/1 marker and each connected recipient leave the XFTP job unchanged. Recheck queued events against the current connection.
 - [Recipient checks](src/files/file_recipients_tests.blood) reject the unrelated group member reproduced on `a65725c` and preserve eligible moderators on support replies. Only the overall cancellation persists. The individual reports cannot confirm a download.
@@ -141,13 +142,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Publish reviewed file bytes exclusively in a private destination.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Match raw file receipt and cancellation aliases to reviewed jobs.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [destination checks](src/files/file_actions.blood), [transfer state](src/files/file_journal.blood) and [timed receipt](src/files/file_timing.blood).
+Start with the [native file parser](docs/sdk-7.1.3/core-index.md), [typed actions](src/files/file_actions.blood) and [raw status reads](src/files/file_status.blood).
 
-1. Bind the supplied bytes, size and reviewed destination to one completed receive job. Keep peer verification separate.
-2. Use Blood filesystem operations that refuse to replace an existing entry. Check aliases and substitutions on Windows and Debian.
-3. Demonstrate cleanup after failure or interruption in disposable directories. Preserve other files, caller data and any destination whose ownership is uncertain.
+1. Compare `/freceive` and `/fr` with a separately chosen destination, consent, inline mode and clock.
+2. Match `/fcancel` and `/fc` to the selected job. Preserve terminal state and pending cancellations.
+3. Compare typed and raw outcomes through errors, changed receivers and reopen. Leave transfer and host administration outside the allowlist.
 
 ## Keep Stage 4 separate
 

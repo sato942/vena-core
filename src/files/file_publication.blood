@@ -1,0 +1,157 @@
+namespace vena_core
+
+/// One completed receipt and the application's independently reviewed bytes.
+/// Keep the containing directory private and stable for the whole operation.
+pub struct FilePublication {
+    priv owner: Receiver
+    priv chat: LocalChat
+    priv users: UserRead
+    priv scope: Option<MetadataRead>
+    priv row: LocalItem
+    priv job: FileTransfer
+    priv destination: FileDestination
+    priv directory_id: std.sys.FileId
+    priv expected: [u8; 32]
+}
+
+priv fn publication_directory(dir: str) -> std.sys.FileId needs { std.sys.Fs } fails { LocalError } {
+    let flavor = std.path.host_flavor()
+    if std.path.is_root_in(flavor, dir) || std.path.normalize_in(flavor, dir) != dir { fail .InvalidRequest }
+    if flavor == .Windows {
+        if dir.starts_with("\\") || dir.starts_with("/") { fail .InvalidRequest }
+        let i: u64 = 0
+        for c in dir.chars() {
+            if c == ':' && i != 1 { fail .InvalidRequest }
+            i += 1
+        }
+    }
+    let current = dir.clone()
+    let id: Option<std.sys.FileId> = .None
+    while !std.path.is_root_in(flavor, current) {
+        if current.ends_with(".") || current.ends_with(" ") { fail .InvalidRequest }
+        let entry = std.sys.Fs.lstat(current) catch { _ => fail .StoreFailure }
+        if entry.kind != .Dir { fail .InvalidRequest }
+        if current == dir { id = entry.file_id() }
+        current = std.path.parent_in(flavor, current) catch { _ => fail .InvalidRequest }
+    }
+    let .Some(identity) = id else { fail .Unsupported }
+    if (std.sys.Fs.resolve(dir) catch { _ => fail .StoreFailure }) != dir { fail .InvalidRequest }
+    identity
+}
+
+priv fn publication_job(engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64, now_us: Option<i64>)
+    -> (LocalItem, FileTransfer) fails { LocalError } {
+    let (i, j) = transfer_slot(engine, owner, chat, item_id)?
+    let stored = engine.state.chats[i]
+    let job = stored.files[j]
+    let row = stored.rows[find_row(stored, item_id)?]
+    if !receiving(row.direction) || job.phase != .Completed || job.cancel_pending { fail .Unavailable }
+    if row.timer is .Some(timer) {
+        let .Some(now) = now_us else { fail .InvalidRequest }
+        if timer.delete_at is .Some(due) && now >= due { fail .Unauthorized }
+    }
+    for other in engine.state.chats {
+        for active in other.files {
+            if !terminal_file(active.phase) && active.path_hash == job.path_hash { fail .AlreadyExists }
+        }
+    }
+    (row.clone(), job.clone())
+}
+
+/// Supply a trusted expected digest separately from the reported transfer.
+/// No sender-controlled name or completion event can authorize a write alone.
+pub fn LocalEngine.prepare_file_publication(engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64,
+    destination: FileDestination, expected_sha256: [u8; 32], now_us: Option<i64> = .None)
+    -> FilePublication needs { std.sys.Fs } fails { LocalError } {
+    let (row, job) = publication_job(engine, owner, chat, item_id, now_us)?
+    let path = destination_path(destination)?
+    if job.path_hash != .Some(file_digest(path)) { fail .Unauthorized }
+    let directory_id = publication_directory(destination.directory)?
+    require_free_destination(path)?
+    FilePublication {
+        owner, chat, users: engine.prepare_user_read()?, scope: file_status_scope(engine, chat)?
+        row, job, destination: destination.clone(), directory_id, expected: expected_sha256
+    }
+}
+
+pub fn LocalStore.prepare_file_publication(store: LocalStore, owner: Receiver, chat: LocalChat, item_id: i64,
+    destination: FileDestination, expected_sha256: [u8; 32], now_us: Option<i64> = .None)
+    -> FilePublication needs { std.sys.Fs } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    store.engine.prepare_file_publication(owner, chat, item_id, destination, expected_sha256, now_us)?
+}
+
+priv fn publication_parent(review: FilePublication) needs { std.sys.Fs } fails { LocalError } {
+    if publication_directory(review.destination.directory)? != review.directory_id { fail .StaleSession }
+}
+
+priv fn publication_entry(path: std.path.OsPath, id: std.sys.FileId) -> std.sys.Stat needs { std.sys.Fs } fails { LocalError } {
+    let entry = std.sys.Fs.stat_os(path) catch { _ => fail .StoreFailure }
+    if entry.kind != .File || entry.file_id() != .Some(id) { fail .StaleSession }
+    entry
+}
+
+// Only remove a staging name that still identifies our file. Never remove a
+// target, including when directory sync fails after a successful link.
+priv fn discard_publication(review: FilePublication, tmp: std.path.OsPath, id: std.sys.FileId)
+    needs { std.sys.Fs } fails { LocalError } {
+    publication_parent(review)?
+    let _ = publication_entry(tmp, id)?
+    std.sys.Fs.remove_os(tmp) catch { _ => fail .StoreFailure }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(review.destination.directory)) catch { _ => fail .StoreFailure }
+}
+
+priv fn link_publication(review: FilePublication, tmp: std.path.OsPath, id: std.sys.FileId, target: std.path.OsPath)
+    needs { std.sys.Fs } fails { LocalError } {
+    publication_parent(review)?
+    let entry = publication_entry(tmp, id)?
+    if entry.nlink != 1 || entry.len.to_i64() != review.job.size { fail .InvalidItem }
+    std.sys.Fs.link_os(tmp, target) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .AlreadyExists
+        _ => fail .StoreFailure
+    }
+    let linked = publication_entry(target, id) catch { _ => fail .CommitUncertain }
+    if linked.nlink != 2 || linked.len != entry.len { fail .CommitUncertain }
+}
+
+priv fn write_publication(review: FilePublication, fd: std.os.Fd, data: [u8], tmp: std.path.OsPath,
+    id: std.sys.FileId, target: std.path.OsPath) needs { std.sys.Fs } fails { LocalError } {
+    std.sys.Fs.write_all(fd, data) catch { _ => fail .StoreFailure }
+    std.sys.Fs.sync(fd, .Stable) catch { _ => fail .StoreFailure }
+    link_publication(review, tmp, id, target)?
+}
+
+/// Stage and flush the complete contents before an exclusive hard link.
+/// On an uncertain result inspect the directory before any further action.
+pub fn LocalEngine.publish_file(engine: LocalEngine, review: FilePublication, data: [u8], now_us: Option<i64> = .None)
+    needs { std.sys.Fs } fails { LocalError } {
+    let (row, job) = publication_job(engine, review.owner, review.chat, review.row.item_id, now_us)?
+    check_user_read(engine, review.users)?
+    if row != review.row || job != review.job || file_status_scope(engine, review.chat)? != review.scope { fail .StaleSession }
+    if data.len.to_i64() != job.size || std.crypto.sha256(data) != review.expected { fail .InvalidItem }
+    publication_parent(review)?
+    let path = destination_path(review.destination)?
+    require_free_destination(path)?
+    let target = std.path.OsPath.from_str(path)
+    let stage = std.sys.AtomicFile.create_os(target, 384u32) catch { _ => fail .StoreFailure }
+    let (tmp, fd) = stage.into_parts()
+    let id = {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .CommitUncertain }
+        let .Some(identity) = stat.file_id() else { fail .CommitUncertain }
+        identity
+    }
+    let result = try write_publication(review, fd, data, tmp, id, target)
+    let closed = try std.sys.Fs.close(move fd)
+    discard_publication(review, tmp, id) catch { _ => fail .CommitUncertain }
+    if closed is .Err(_) { fail .CommitUncertain }
+    if result is .Err(reason) { fail reason }
+    let final_entry = publication_entry(target, id) catch { _ => fail .CommitUncertain }
+    if final_entry.nlink != 1 || final_entry.len != data.len { fail .CommitUncertain }
+}
+
+pub fn LocalStore.publish_file(store: LocalStore, review: FilePublication, data: [u8], now_us: Option<i64> = .None)
+    needs { std.sys.Fs } fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    store.engine.publish_file(review, data, now_us)?
+}

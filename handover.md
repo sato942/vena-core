@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Direct chat card edits are implemented for known originals.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [recovery when the original is missing](#next-independent-task). Stage 4 live integration remains on hold.
+**Direct chat card edits now cover missing originals.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [delayed reactions on earlier cards](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 218 implementation files and 349 sibling test files. The card edits follow outgoing invitation recovery in `d069d0c`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 218 implementation files and 351 sibling test files. Recovery extends the direct card edits in `cba6373`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,191 | 1,191 |
-| Isolated SDK without relay code and sender or recipient state | 1,153 | 1,153 |
+| Full offline SDK including relay files | 1,195 | 1,195 |
+| Isolated SDK without relay code and sender or recipient state | 1,157 | 1,157 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Missing card edits](docs/independent.md#recovering-direct-card-edits) require an active ready contact, explicit limits and an independent item-info result. The [restart check](src/messages/links/missing_card_edit_store_tests.blood) follows replay, expiry and a renumbered attempt after removal.
 - [Direct chat card edits](docs/independent.md#direct-chat-card-edits) keep approved outgoing shares and observed incoming cards separate. The core stores older versions as text. Preserve known profile and owner evidence in `text_versions`. [Storage tests](src/messages/links/direct_card_edit_store_tests.blood) cover conversion from schema 35 and ten interrupted writes.
 - [Outgoing invitation recovery](docs/independent.md#recovering-outgoing-group-invitations) stages typed and raw requests before submission. Use `invitation_submissions` on reopen. A direct association or a changed role on a known invitation can be recovered from a matching fresh list. A same-role reissue or first via-group invitation needs the paired response. Abandonment keeps the source blocked.
 
@@ -43,13 +44,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Recover direct chat card edits without a local original.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check delayed reactions on earlier direct chat cards.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [direct card edits](src/messages/links/direct_card_edit.blood), [missing direct originals](src/messages/edits/missing_direct_edit.blood) and the [received handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2070-L2088).
+Start with the [reaction history checks](src/messages/direct/reaction_history.blood), [paired read](src/messages/direct/reaction_check.blood) and [direct card history](src/messages/edits/direct_history.blood).
 
-1. Require a fresh shared identity and the active contact at review and application.
-2. Compare the complete current card with a separate item-info result. Preserve display-only gaps and the earliest real stamp.
-3. Cover raw and typed input, retirement, expiry, stale leases, replay and reopen.
+1. Require a complete stamped history and an explicit review of prior cards.
+2. Reject ambiguous matches even if the current display is identical. Preserve local choices and compare the full current item.
+3. Cover typed and raw input, several actions, changed stamps, stale leases, replay and reopen.
 
 ## Keep Stage 4 separate
 

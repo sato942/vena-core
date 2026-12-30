@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Client utilities](docs/independent.md#client-utilities) preserve support reply targets and label pending connections. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Callback order](docs/independent.md#callback-order) agrees across direct dispatch, stored delivery and both iterators. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
 
-**Next up** · [Compare callback order, waiter claims and middleware failures with the pinned client](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Compare client startup, profile synchronization, cancellation and close with the pinned lifecycle](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

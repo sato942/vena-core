@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [comparing callback order, waiter claims and middleware failures with the pinned client](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [comparing client startup, profile synchronization, cancellation and close with the pinned lifecycle](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -89,7 +89,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Validate remaining [nested event payloads](docs/independent.md#system-events-and-error-details) and compare [complex filter behavior](docs/independent.md#message-pattern-search) with the reference. [Complete event checks](src/client/event_complete_tests.blood) cover users, chats and items. [Transfer checks](src/files/transfer_records_tests.blood) cover nested descriptions, progress and errors. [Filter comparisons](src/client/message_pattern_tests.blood) cover mixed assertions, character classes and command fallback. [Error tests](src/client/complete_error_tests.blood) cover embedded identities. [Group event tests](src/client/group_event_identity_tests.blood) check roles, relay lists and invalidation across restart. Regex differences remain documented.
 - [x] Demonstrate a [cancellable asynchronous receive loop and iterator](src/client/client_stream_task_tests.blood) under [backpressure, timeouts and source failures](src/client/client_stream_tests.blood).
 - [ ] [Reconcile uncertain service submissions after restart](docs/independent.md#recovering-service-replies) and confirm actual receipt independently.
-- [ ] Compare remaining helper results, callback ordering and client lifecycle behavior against the reference. [Utility tests](src/client/utility_results_tests.blood) cover the [eleven helper results](docs/sdk-7.1.3/client.md#utilities). Callback and lifecycle comparisons remain open.
+- [ ] Compare remaining helper results, callback ordering and client lifecycle behavior against the reference. [Utility tests](src/client/utility_results_tests.blood) cover the [eleven helper results](docs/sdk-7.1.3/client.md#utilities). [Callback tests](src/client/callback_order_tests.blood) compare four paths. The lifecycle comparison remains open.
 
 ## 7. Groups and channels
 

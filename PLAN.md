@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [52 of 83 milestones verified (63%)](PROGRESS.md) · Stage 4 live integration on hold.** [Client utilities](docs/independent.md#client-utilities) preserve reply scope and distinguish labels from targets. Next is [callback order](#next-change).
+**30 December 2026 · [52 of 83 milestones verified (63%)](PROGRESS.md) · Stage 4 live integration on hold.** [Callback order](docs/independent.md#callback-order) agrees across four local receive paths. Next is the [client lifecycle](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,406 | 1,406 |
-| Isolated SDK without relay code or sender/recipient state | 1,368 | 1,368 |
+| Offline SDK including relay files | 1,410 | 1,410 |
+| Isolated SDK without relay code or sender/recipient state | 1,372 | 1,372 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Compare callback order, waiter claims and middleware failures with the pinned client.** Start with [dispatch](src/client/client_dispatch.blood), [middleware](src/client/client_middleware.blood) and the [reference sequence](docs/sdk-7.1.3/client.md#event-dispatch).
+**Compare client startup, profile synchronization, cancellation and close with the pinned lifecycle.** Start with the [reference lifecycle](docs/sdk-7.1.3/client.md#lifecycle), [stored profile reviews](src/profiles/profile_commands.blood) and [dispatch shutdown](src/client/client_shutdown.blood).
 
-1. Trace connection and reply candidates, exact event callbacks, predicates, command selection and fallback in registration order.
-2. Exercise multiple waits, cancellation, expiry, middleware suppression, callback failures and the next item in the same batch. Keep the subscriber view unchanged.
-3. Check the same ordering on the iterator and stored receive paths. Separate observable ordering from asynchronous scheduling and peer receipt.
+1. Compare initial profile creation and post-start setup with explicit synchronization after an active-user read. Check all seven fields, local-only metadata and the cached bot link.
+2. Separate the startup opt-out, a comparison that requests an update and an acknowledgement reporting no change. Bind pending work to the saved profile and session.
+3. Exercise failed setup, cancellation before polling, outstanding waits, a busy close and retry after releasing the receiver. Check reopening and document the differences from the reference.
 
 ### Later local work
 
@@ -41,7 +41,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | Order | Remaining local work | Demonstration |
 | --- | --- | --- |
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
-| 2 · Stage 6 | Compare callback order and lifecycle behavior with the pinned client. | Check handlers and waiters across the iterator and store. Reconcile uncertain service submissions after restart. |
+| 2 · Stage 6 | Compare lifecycle behavior with the pinned client. | Check startup, profile replacement, cancellation and close. Reconcile uncertain service submissions after restart. |
 | 3 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
@@ -152,7 +152,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. [Complete results](src/profiles/complete_profile_tests.blood) check changed contacts, acknowledgements, confirmation rosters and diagnostics before saving changes. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Direct](docs/independent.md#preparing-direct-chat-shares) and [group share preparation](docs/independent.md#preparing-cards-for-groups), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [Complete prepared chat tests](src/connections/complete_preparation_tests.blood) cover sender identity, initial timers and restart. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
 
-[Utility results](src/client/utility_results_tests.blood) cover the [eleven pinned helpers](docs/sdk-7.1.3/client.md#utilities). [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt, callback order and lifecycle comparisons still need work.
+[Utility results](src/client/utility_results_tests.blood) cover the [eleven pinned helpers](docs/sdk-7.1.3/client.md#utilities). [Callback comparisons](src/client/callback_order_tests.blood) follow a batch through four delivery paths. [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions, independent requester receipt and lifecycle comparisons still need work.
 
 ### 7. Groups and channels
 

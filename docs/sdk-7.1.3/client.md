@@ -72,6 +72,8 @@ Synchronization adds the cached contact link if present. It compares display nam
 
 A failed predicate or malformed item can escape to the per-event dispatch catch and skip later items in that batch. Exceptions in a selected handler or middleware are caught at invocation. Cancellation propagates. Long-running callbacks block subsequent dispatch. Waiting inside a callback for a later event from the same loop can stall until timeout.
 
+[Vena’s four-path comparison](../independent.md#callback-order) checks the observable order in the [pinned dispatcher](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/client.py#L674-L819). The candidate visit marks selection. Resumption of a waiting Python task depends on scheduling. Vena validates the whole supplied batch before any callback.
+
 ### Receive failures and diagnostics
 
 The serving loop catches `ChatAPIError` during receive. It logs `errorAgent` with agent subtype `CRITICAL` at error level, including the restart suggestion. Other API errors log at debug level. Both continue without a delay. Other ordinary receive failures log and sleep 0.5 seconds. The iterator propagates receive errors. Both paths log ordinary dispatch failures, then continue or yield as appropriate.

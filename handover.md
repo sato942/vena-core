@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Client utilities](docs/independent.md#client-utilities) compare all eleven pinned functions on synthetic records.** Next is [callback order](#next-independent-task). Stage 4 live integration remains on hold.
+**[Callback order](docs/independent.md#callback-order) matches across direct dispatch, stored receive and both iterators.** Next is the [client lifecycle](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 238 implementation files and 402 sibling test files. Utility comparisons follow group event checks in `a8e8d4a`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 238 implementation files and 403 sibling test files. Callback comparisons follow client utilities in `e18c9d4`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **52/83 (63%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **6/9** after the nested event and filter comparisons. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,406 | 1,406 |
-| Isolated SDK without relay code and sender or recipient state | 1,368 | 1,368 |
+| Full offline SDK including relay files | 1,410 | 1,410 |
+| Isolated SDK without relay code and sender or recipient state | 1,372 | 1,372 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Callback order](src/client/callback_order_tests.blood) matches for a seven-item batch including cancellation, expiry, two claims and five callback failures. A predicate failure ends the batch. The complete original remains available to subscribers and the iterator proceeds on its next poll.
 - [Client utilities](src/client/utility_results_tests.blood) keep the support recipient separate from the author, preserve large IDs and reject unknown scopes. Pending connections and requests have display labels only. The command parser reads nested text, even when a preview says something else.
 - [Group event tests](src/client/group_event_identity_tests.blood) cover member and contact identity, role and block changes, repeated relay IDs and stale receivers. A bad last relay preserved the reviewed roster and pending operation. A valid signal required a fresh list even after reopening.
 - [Error records](src/client/complete_error_tests.blood) cover unregistered contacts and groups, disabled connections and three connection entity types. A partial controller failure decoded elsewhere cannot stop the current attempt. A bad final error leaves waits, handlers, subscribers and store bytes unchanged.
@@ -89,13 +90,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Compare callback order, waiter claims and middleware failures with the pinned client.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Compare client startup, profile synchronization, cancellation and close with the pinned lifecycle.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [dispatch](src/client/client_dispatch.blood), [middleware](src/client/client_middleware.blood) and the [reference sequence](docs/sdk-7.1.3/client.md#event-dispatch).
+Start with the [reference lifecycle](docs/sdk-7.1.3/client.md#lifecycle), [stored profile reviews](src/profiles/profile_commands.blood) and [dispatch shutdown](src/client/client_shutdown.blood).
 
-1. Trace connection and reply candidates, exact event callbacks, predicates, command selection and fallback in registration order.
-2. Exercise multiple waits, cancellation, expiry, middleware suppression, callback failures and the next item in the same batch. Keep the subscriber view unchanged.
-3. Check the same ordering on the iterator and stored receive paths. Separate observable ordering from asynchronous scheduling and peer receipt.
+1. Compare initial profile creation and post-start setup with explicit synchronization after an active-user read. Check all seven fields, local-only metadata and the cached bot link.
+2. Separate the startup opt-out, a comparison that requests an update and an acknowledgement reporting no change. Bind pending work to the saved profile and session.
+3. Exercise failed setup, cancellation before polling, outstanding waits, a busy close and retry after releasing the receiver. Check reopening and document the differences from the reference.
 
 ## Keep Stage 4 separate
 

@@ -1,0 +1,202 @@
+namespace vena_core
+
+// Expected sequence from Client._dispatch_event and _dispatch_message.
+// Failure of a candidate callback cannot return the reply to other handlers.
+priv struct CallbackBatch {
+    input: EventInput
+    subscription: Subscription
+    expired: WaitTicket
+    first: WaitTicket
+    second: WaitTicket
+    trace: Vec<str> = []
+}
+
+priv fn callback_batch(mut client: ClientDispatch, engine: LocalEngine) -> CallbackBatch fails { LocalError } {
+    let subscription = client.subscribe(engine, .Some("newChatItems"), 1)?
+    let cancelled = client.wait_for(engine, .Reply(42), 8)?
+    let expired = client.wait_for(engine, .Reply(42), 5)?
+    let first = client.wait_for(engine, .Reply(42), 8)?
+    let second = client.wait_for(engine, .Reply(42), 8)?
+    for ticket in [cancelled, expired, first] { client.accepted(engine, ticket, 1)? }
+    assert client.cancel(cancelled)?.accepted
+    for id in [1u64, 2] { client.register(Handler { id, route: .Event("newChatItems") })? }
+    let filter = MessageFilter { predicate: true }
+    client.register(Handler { id: 3, route: .Message, filter: filter.clone() })?
+    client.register(Handler { id: 4, route: .Message })?
+    client.register(Handler { id: 5, route: .Command(["go"]), filter })?
+    client.register(Handler { id: 6, route: .Command(["go"]) })?
+    client.use_middleware(7)?
+    client.use_middleware(8)?
+    let a = received_entry("/go claimed")
+    let b = received_entry("/go run")
+    let c = received_entry("/unknown")
+    let input = delivery_input(client.receiver(), item_batch("$a,$a,$b,$b,$c,$c,$c"), 6)
+    CallbackBatch { input, subscription, expired, first, second }
+}
+
+priv fn CallbackBatch.visit(mut batch: CallbackBatch, call: DispatchCall) -> HandlerResult {
+    match call {
+        .Event(id) => {
+            batch.trace.push("event $id")
+            if id == 1 { return .Failed }
+        }
+        .Candidate { wait, index } => {
+            let .Some(i) = index else { return .Failed }
+            batch.trace.push("reply $i")
+            if i == 0 {
+                assert wait.ticket == batch.first && wait.eligible == 2 && wait.accepted
+                return .Failed
+            }
+            assert wait.ticket == batch.second && wait.eligible == 1 && !wait.accepted
+        }
+        .Predicate { id, index } => {
+            batch.trace.push("test $id.$index")
+            if index == 5 { return .Failed }
+            return .Skip
+        }
+        .Enter { id, index } => {
+            batch.trace.push("enter $id.$index")
+            if id == 8 && index == 3 { return .Skip }
+        }
+        .Invoke { id, index, command } => {
+            batch.trace.push("call $id.$index")
+            if index == 2 {
+                assert command == .Some(ParsedCommand { keyword: "go", arguments: "run" })
+                return .Failed
+            }
+            assert command is .None
+        }
+        .Leave { id, index } => {
+            batch.trace.push("leave $id.$index")
+            if id == 8 && index == 4 { return .Failed }
+        }
+    }
+    .Continue
+}
+
+priv fn CallbackBatch.verify(batch: CallbackBatch, mut client: ClientDispatch, engine: LocalEngine,
+    report: DispatchReport) fails { LocalError } {
+    assert batch.trace == ["event 1", "event 2", "reply 0", "reply 1",
+        "test 5.2", "enter 7.2", "enter 8.2", "call 6.2", "leave 8.2", "leave 7.2",
+        "test 5.3", "enter 7.3", "enter 8.3", "leave 7.3",
+        "test 3.4", "enter 7.4", "enter 8.4", "call 4.4", "leave 8.4", "leave 7.4",
+        "test 3.5"]
+    assert report.expired == [EndedWait { ticket: batch.expired, accepted: true }]
+    assert report.claimed == 2 && report.invoked == 2 && report.suppressed == 1 && report.failures == 5
+    let .Some(copy) = client.next_delivery(engine, batch.subscription)? else { fail .InvalidItem }
+    assert copy.envelope() == batch.input.envelope && copy.items().len() == 7
+    assert client.next_delivery(engine, batch.subscription)? is .None
+}
+
+test "manual dispatch resolves only live reply waits after exact callbacks and stops on a predicate failure" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let batch = callback_batch(mut client, e)?
+    let event = e.decode_event(client.receiver(), batch.input.envelope)?
+    let report = client.dispatch(e, event, batch.input.now_ms) { _, call => batch.visit(call) }?
+    batch.verify(mut client, e, report)?
+    assert client.finish(mut e)?.is_empty()
+}
+
+test "event iteration yields the original batch after callback failures and continues on the next poll" {
+    provide { std.tasks.PoolTasks } {
+        let e = LocalEngine.new()
+        let client = routed_fixture(mut e)?
+        let batch = callback_batch(mut client, e)?
+        let cursor = client.events(e)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let frame = batch.input.clone()
+        let step = cursor.next(mut client, mut e, stop.token(), { _, _, _ => .Input(frame.clone()) },
+            no_notice) { _, call => batch.visit(call) }?
+        let .Delivered(done) = step else { fail LocalError.InvalidItem }
+        assert done.event.envelope() == frame.envelope
+        batch.verify(mut client, e, done.report)?
+        let later = item_batch(received_entry("next"))
+        let next = cursor.next(mut client, mut e, stop.token(), { r, _, _ => .Input(delivery_input(r, later, 7)) },
+            no_notice, normal_visit)?
+        let .Delivered(after) = next else { fail LocalError.InvalidItem }
+        assert after.report.failures == 0 && after.report.invoked == 1 && after.report.claimed == 0
+        client.close_events(cursor)?
+        assert client.finish(mut e)?.is_empty()
+    }
+}
+
+test "stored receive and stored iterator match the same waiter command fallback and unwinding sequence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("vena-callback-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let store = LocalStore.open(temp.path(), 772, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let client = store.transaction { mut e => try routed_fixture(mut e) }?
+            let batch = callback_batch(mut client, store.engine)?
+            let frame = batch.input.clone()
+            let result = store.receive_event(mut client, frame) { _, call => batch.visit(call) }?
+            batch.verify(mut client, store.engine, result.report)?
+            assert store.finish_dispatch(mut client)?.waits.is_empty()
+            let s = frame.source.session
+            let again = store.transaction { mut e => try e.start_dispatch(s) }?
+            let fresh = callback_batch(mut again, store.engine)?
+            let input = fresh.input.clone()
+            let cursor = store.events(mut again)?
+            let step = cursor.next_store(mut again, mut store, stop.token(), { _, _, _ => .Input(input.clone()) },
+                no_notice) { _, call => fresh.visit(call) }?
+            let .Delivered(done) = step else { fail LocalError.InvalidItem }
+            fresh.verify(mut again, store.engine, done.report)?
+            assert store.finish_dispatch(mut again)?.waits.is_empty()
+        }
+        close_clean(move store)?
+    }
+}
+
+test "only connected and new item notices claim candidates on opposite sides of event callbacks" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    let old = client.wait_for(e, .Connection, 2)?
+    client.accepted(e, old, 1)?
+    let connection = client.wait_for(e, .Connection, 12)?
+    let reply = client.wait_for(e, .Reply(42), 12)?
+    let id: u64 = 0
+    for tag in ["contactSndReady", "chatItemUpdated", "chatItemsStatusesUpdated", "contactConnected", "newChatItems"] {
+        id += 1
+        client.register(Handler { id, route: .Event(tag.clone()) })?
+    }
+    client.register(Handler { id: 6, route: .Message })?
+    let entry = received_entry("/go")
+    let trace: Vec<u64> = []
+    let inputs = [CONNECTED_EVENT.replace("contactConnected", "contactSndReady"),
+        transfer_frame("chatItemUpdated", "\"chatItem\":$entry"),
+        transfer_frame("chatItemsStatusesUpdated", "\"chatItems\":[$entry]"),
+        CONNECTED_EVENT, item_batch(entry)]
+    for i in 0..inputs.len() {
+        let delivery = client.receive(mut e, delivery_input(r, inputs[i], i + 1)) { _, call =>
+            match call {
+                .Candidate { wait, index } => {
+                    assert wait.eligible == 1
+                    if index is .None {
+                        assert wait.ticket == connection
+                        trace.push(10)
+                    } else {
+                        assert wait.ticket == reply && index == .Some(0)
+                        trace.push(11)
+                    }
+                    return HandlerResult.Failed
+                }
+                .Event(handler) => trace.push(handler)
+                _ => trace.push(99)
+            }
+            .Continue
+        }?
+        assert delivery.report.invoked == 0
+        assert delivery.report.claimed == delivery.report.failures
+        if i == 2 { assert delivery.report.expired == [EndedWait { ticket: old, accepted: true }] }
+    }
+    assert trace == [1, 2, 3, 10, 4, 5, 11]
+    assert client.finish(mut e)?.is_empty()
+}

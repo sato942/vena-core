@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Group mentions](docs/independent.md#mentions-in-history-and-events) can arrive before a member record exists. Vena checks any supplied member details before returning history or events. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+[History pages](docs/independent.md#item-directions-and-page-structure) now reject repeated item IDs and preserve the controller’s order. Events can still be replayed. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
 
-**Next up** · [Check item directions and page structure in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check file records in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -1229,6 +1229,7 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 
 | Record | What the reader checks |
 | --- | --- |
+| [Page structure](#item-directions-and-page-structure) | Item identity, direction, statistics and navigation fields |
 | [Status and formatting](#item-status-and-formatting) | Direction, status details, formatted segments and block ranges |
 | [Metadata](#item-metadata-in-history-and-events) | Dates, flags, IDs, timers and signature reports |
 | [Deletions and forwarding](#deletion-and-forwarding-records) | Chat type, moderator scope and fields on each origin variant |
@@ -1236,6 +1237,12 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Shared cards](#chat-cards-in-history-and-events) | Inline and quoted card records |
 | [Reactions](#reaction-counts-in-history-and-events) | Declared variants, distinct emoji, flags and positive totals |
 | [Mentions](#mentions-in-history-and-events) | Group scope, token and optional member reference |
+
+### Item directions and page structure
+
+The [shared direction check](../src/engine/history.blood) accepts the seven [declared directions](sdk-7.1.3/variants.md#cidirection). Only `groupRcv` includes a member. Reactions and quotes use the same field checks, with the existing [quote scope exception](#quote-identity-in-history-and-events). Extra fields on an item, chat, statistics, navigation or `apiChat` result fail decoding. The unread count after a page cannot exceed the total after that page.
+
+Vena preserves the returned order. The [pinned range query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1586-L1596) separates rows before and after a cursor by timestamp and ID. Direct chats and notes use creation time. Groups use item time. A repeated ID within one chat page fails even when the text differs. This restriction does not extend to separate pages or replayed events. [Page tests](../src/engine/item_structure_tests.blood) exercise wide integer IDs, private scopes and mixed records.
 
 ### Mentions in history and events
 

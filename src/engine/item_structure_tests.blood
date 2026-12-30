@@ -1,0 +1,74 @@
+namespace vena_core
+
+test "direction fields are exclusive across history events support threads and reactions" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let before = e.state.clone()
+    let group = r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#
+    let cases: Vec<(ChatRef, str, str, str)> = [
+        (.Direct(42), DIRECT, RECEIVED, r#"{"type":"directRcv"}"#),
+        (.Direct(42), DIRECT, SENDING, r#"{"type":"directSnd"}"#),
+        (.Local(42), LOCAL, RECEIVED, r#"{"type":"localRcv"}"#),
+        (.Local(42), LOCAL, SENDING, r#"{"type":"localSnd"}"#),
+        (.Group(42), GROUP, SENDING, r#"{"type":"groupSnd"}"#),
+        (.Group(42), GROUP, RECEIVED, r#"{"type":"channelRcv"}"#),
+        (.Group(42), GROUP, RECEIVED, group.clone()),
+        (.GroupSupport(42), SUPPORT, RECEIVED, group.clone()),
+        (.MemberSupport { group_id: 42, member_id: 17 }, MEMBER, RECEIVED, group)
+    ]
+    for row in cases {
+        let (target, info, base, dir) = row
+        let raw = base.replace("DIRECTION", dir)
+        let req = request(target)
+        assert req.decode(test_session(), api_chat(info, "[$raw]", STATS, ""))? is .Page(_)
+        let extra = if dir.contains("groupMember") { "memberId" } else { "groupMember" }
+        let mixed = dir.replace("\"type\":", "\"$extra\":{},\"type\":")
+        let bad = base.replace("DIRECTION", mixed).replace("itemId\":71", "itemId\":72")
+        let frame = api_chat(info, "[$raw,$bad]", STATS, "")
+        assert (try req.decode(test_session(), frame)) is .Err(.Malformed)
+    }
+    let first = received_entry("first")
+    let next = received_entry("second").replace("directRcv\"", "directRcv\",\"groupMember\":{}")
+    assert (try e.decode_event(r, item_batch("$first,$next"))) is .Err(.Malformed)
+    let reaction = reaction_response(first, "❤", true, reaction_count("❤", true, 1))
+    assert e.decode_event(r, reaction)?.tag() == "chatItemReaction"
+    let mixed = reaction.replace("directSnd\"", "directSnd\",\"groupMember\":{}")
+    assert (try e.decode_event(r, mixed)) is .Err(.Malformed)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "history page rejects repeated item IDs while preserving order across wide integer and timestamp differences" {
+    let first = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#).replace("itemId\":71", "itemId\":9007199254740993")
+    let second = first.replace("9007199254740993", "9007199254740992").replace("2026-01-01", "2025-01-01")
+    let req = request(.Direct(42))
+    let frame = api_chat(DIRECT, "[$first,$second]", STATS, "")
+    let .Page(page) = req.decode(test_session(), frame)? else { fail HistoryError.UnexpectedResult }
+    assert page.items[0].item_id == 9007199254740993 && page.items[1].item_id == 9007199254740992
+    for last in [first.clone(), first.replace("test", "unrelated")] {
+        let bad = api_chat(DIRECT, "[$first,$second,$last]", STATS, "")
+        assert (try req.decode(test_session(), bad)) is .Err(.Malformed)
+    }
+}
+
+test "history page validates statistics navigation and item keys without constraining event replay" {
+    let raw = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let nav = r#","navInfo":{"afterUnread":3,"afterTotal":3}"#
+    let good = api_chat(DIRECT, "[$raw]", STATS, nav)
+    let req = request(.Direct(42))
+    assert req.decode(test_session(), good)? is .Page(_)
+    for field in ["chat", "chatItems", "unreadCount", "afterTotal", "meta"] {
+        let extra = good.replace("\"$field\":", "\"extra\":false,\"$field\":")
+        assert extra != good && (try req.decode(test_session(), extra)) is .Err(.Malformed)
+    }
+    assert (try req.decode(test_session(), good.replace("afterUnread\":3", "afterUnread\":4"))) is .Err(.Malformed)
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let entry = item_entry(DIRECT, raw)
+    assert e.decode_event(r, item_batch("$entry,$entry"))?.items.len() == 2
+    let bad = entry.replace("\"meta\":", "\"unexpected\":true,\"meta\":")
+    assert (try e.decode_event(r, item_batch("$entry,$bad"))) is .Err(.Malformed)
+    e.end_receive(r)?
+}

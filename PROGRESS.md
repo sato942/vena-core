@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking item directions and page structure in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking file records in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -22,7 +22,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Format all [25 target and pagination combinations](src/engine/history_tests.blood), including filter and search placement.
 - [x] Decode [empty and populated pages](docs/compatibility.md#offline-history) with exact IDs, statistics and optional navigation.
 - [x] Reject [stale sessions, wrong scope, conflicting records and malformed replies](src/engine/history_tests.blood).
-- [ ] Validate the remaining nested history records against the [pinned types](docs/sdk-7.1.3/records.md). The [offline checks](docs/independent.md#history-and-event-records) cover metadata, formatting, quotes, cards, reactions and mentions.
+- [ ] Validate the remaining nested history records against the [pinned types](docs/sdk-7.1.3/records.md). The [offline checks](docs/independent.md#history-and-event-records) cover page structure, directions, metadata, formatting, quotes, cards, reactions and mentions.
 - [ ] Compare pages, errors and helper results with an isolated official controller.
 
 ## 2. Blood dependencies

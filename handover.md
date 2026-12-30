@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**The shared decoder checks item timestamps, flags, IDs, timer fields and signature reports.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [reaction counts](#next-independent-task). Stage 4 live integration remains on hold.
+**History and events validate individual reaction counts.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [deletion and forwarding records](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 219 implementation files and 356 sibling test files. Metadata checks follow quote validation in `2e8a1ae`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 220 implementation files and 357 sibling test files. Reaction count checks follow metadata validation in `31a408e`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,207 | 1,207 |
-| Isolated SDK without relay code and sender or recipient state | 1,169 | 1,169 |
+| Full offline SDK including relay files | 1,210 | 1,210 |
+| Isolated SDK without relay code and sender or recipient state | 1,172 | 1,172 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Reaction counts](docs/independent.md#reaction-counts-in-history-and-events) require positive totals, boolean flags and distinct emoji. The [tests](src/engine/item_reactions_tests.blood) distinguish group totals, unknown observations and direct intake.
 - [Metadata tests](src/engine/item_metadata_tests.blood) cover five scopes, exact timestamp spelling, signed integer limits and rejection of a bad second item. Missing fields stay absent in partial observations. Recording a message separately checks permissions and expiry.
 - [Quote checks](docs/independent.md#quote-identity-in-history-and-events) bind any supplied direction to the conversation and require a send time. A missing group sender can appear as `channelRcv` on a quote, including inside support. The [tests](src/engine/item_quote_tests.blood) preserve absent optional fields and distinguish local source lookup.
 - [History and event reads](docs/independent.md#chat-cards-in-history-and-events) now reject malformed cards before returning a batch. [Decoder tests](src/engine/item_card_tests.blood) cover direct, group and local history and supplied client events. Local intake still applies caller limits.
@@ -48,13 +49,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check reaction counts in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check deletion and forwarding records in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare [reaction counts](docs/sdk-7.1.3/records.md#cireactioncount) with the [event reader](src/client/event_observations.blood) and [direct reaction rules](src/messages/direct/direct_reaction.blood).
+Compare the [metadata checks](src/engine/item_metadata.blood) with [deletion markers](docs/sdk-7.1.3/variants.md#cideleted) and [forward origins](docs/sdk-7.1.3/variants.md#ciforwardedfrom).
 
-1. Validate nested reactions, flags and totals on supplied items.
-2. Distinguish the SDK’s declared variants from opaque reactions emitted by the core.
-3. Cover mixed pages and batches. Keep direct limits out of group records.
+1. Check deletion timestamps, chat type and moderator identity in the right scope.
+2. Validate optional and required fields on each forward variant.
+3. Exercise mixed pages and batches without granting authority from an observed record.
 
 ## Keep Stage 4 separate
 

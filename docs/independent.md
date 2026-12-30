@@ -1231,6 +1231,14 @@ The [format reader](../src/engine/item_format.blood) checks the SDK's [inline fo
 
 These checks validate the supplied structure. They do not rerender Markdown, open links, check host ownership or grant membership from a formatted mention. Unknown formatting tags are rejected for this pinned version.
 
+### Reaction counts in history and events
+
+The [count reader](../src/engine/item_reactions.blood) requires all three [CIReactionCount fields](sdk-7.1.3/records.md#cireactioncount). A count must be a positive signed 64-bit integer and `userReacted` must be a boolean. The [core queries](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3393-L3418) group rows by reaction. Vena rejects repeated emoji after decoding JSON escapes. It preserves distinct opaque records without comparing their contents.
+
+Item counts and [reaction events](../src/client/event_observations.blood) accept the [SDK variants](sdk-7.1.3/variants.md#msgreaction) with a nonempty emoji string or an explicit `unknown` record containing a tag and object. The [core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L552-L580) can emit the original JSON for an unknown reaction. An unrecognized outer tag remains unsupported. The [direct rules](../src/messages/direct/direct_reaction.blood) still restrict actions to the eight supported scalars and enforce participant limits.
+
+[Count tests](../src/engine/item_reactions_tests.blood) cover large group totals in ordinary and support history, withheld local actions, malformed later entries and agreement between nested and outer reaction records.
+
 ### Item metadata in history and events
 
 The [shared reader](../src/engine/item_metadata.blood) requires an RFC 3339 `itemTs` and keeps its original offset and fractional digits. Vena also reads partial controller projections. The [full SDK record](sdk-7.1.3/records.md#cimeta) requires creation and update times and several flags that projections may omit. Supplied times must parse and all eight flag fields must be booleans. Shared IDs must be nonempty and bounded. A forwarding member ID must fit the nonnegative signed 64-bit range.

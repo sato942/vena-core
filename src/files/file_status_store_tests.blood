@@ -1,0 +1,124 @@
+namespace vena_core
+
+test "XFTP status after reopen needs a new read and checks the original destination without publishing bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-xftp-status-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let destination = FileDestination { directory: dir.clone(), leaf: "chosen.bin" }
+        let path = destination_path(destination)?
+        let store = LocalStore.open(dir, 78, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let offer = sample_offer(store.engine, r)?
+            let _ = store.transaction { mut e => try e.record_file_offer(offer, 0, FILE_LIMIT) }?
+            let _ = store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, descriptor_event()) }?
+            let _ = store.receive_into(r, chat, 8, .Approve, destination, .None)?
+            let p = store.engine.prepare_file_status(r, chat, 8)?
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 78, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let reply = incoming_snapshot("rcvAccepted", path)
+            let p = next.engine.prepare_file_status(r, chat, 8)?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try next.apply_file_status(old, reply)) is .Err(.InvalidReceiver)
+            assert (try next.apply_file_status(p, reply.replace("chosen.bin", "another.bin"))) is .Err(.Unauthorized)
+            assert next.apply_file_status(p, xftp_snapshot(inbound_media("rcvInvitation")))? == .Unresolved
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert next.apply_file_status(p, reply)? == .Applied
+            assert next.engine.file_transfer(chat, 8)?.phase == .Accepted
+            let _ = next.transaction { mut e => try e.cancel_file(r, chat, 8) }?
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+        let final_store = LocalStore.open(dir, 78, key, .Existing)?
+        {
+            errdefer LocalStore.release(move final_store)
+            let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+            let r = final_store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let job = final_store.engine.file_transfer(chat, 8)?
+            assert job.phase == .Accepted && job.cancel_pending && job.descriptor is .Some(_)
+            let p = final_store.engine.prepare_file_status(r, chat, 8)?
+            assert final_store.apply_file_status(p, incoming_snapshot("rcvComplete", path))? == .Applied
+            let done = final_store.engine.file_transfer(chat, 8)?
+            assert done.phase == .Completed && !done.cancel_pending && done.descriptor == job.descriptor
+            assert !std.json.encode(final_store.engine.state).contains("chosen.bin")
+            assert !std.sys.Fs.exists(path)?
+            final_store.end_receive(r)?
+        }
+        close_clean(move final_store)?
+    }
+}
+
+test "XFTP status interruption publishes the accepted receipt or outgoing cancellation as a single journal change" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for receiving_file in [true, false] {
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            let reply = if receiving_file { incoming_snapshot("rcvAccepted", "chosen.bin") }
+                else { xftp_snapshot(media_entry(8, 91, "sndCancelled")) }
+            for edge in 1..=5 {
+                for before in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 79, key, .Create)?
+                    let prior = {
+                        errdefer LocalStore.release(move store)
+                        let chat = text_chat(store.transaction { mut e => try client_fixture(mut e) }?)
+                        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+                        if receiving_file { store.transaction { mut e => try status_download(mut e, r) }? }
+                        else {
+                            let _ = store.transaction { mut e => try sample_send(mut e, chat) }?
+                            let _ = store.transaction { mut e => try e.cancel_file(r, chat, 8) }?
+                        }
+                        let p = store.engine.prepare_file_status(r, chat, 8)?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try store.apply_file_status(p, reply)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.file_transfer(chat, 8)? == p.job
+                        match outcome {
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.apply_file_status(p, reply)) is .Err(.CommitUncertain)
+                            }
+                            .Err(.StoreFailure) => {}
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                        p.job
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 79, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                    let current = next.engine.file_transfer(chat, 8)?
+                    let expected = prior.clone()
+                    expected.phase = if receiving_file { .Accepted } else { .Cancelled }
+                    expected.cancel_pending = false
+                    assert current == prior || current == expected
+                    if current == expected { advanced += 1 }
+                    else {
+                        let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+                        let p = next.engine.prepare_file_status(r, chat, 8)?
+                        assert next.apply_file_status(p, reply)? == .Applied
+                        assert next.engine.file_transfer(chat, 8)? == expected
+                        next.end_receive(r)?
+                    }
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

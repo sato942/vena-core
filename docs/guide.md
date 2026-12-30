@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,506 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,468 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,516 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,478 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -287,6 +287,8 @@ For [shared chat links](independent.md#received-direct-chat-links), call `review
 Set `quoted_item_id` on a direct image, video or web link to [quote a stored chat card](independent.md#rendered-chat-link-quotes). The reply keeps the display text, which may include a private link. Use `resolve_direct_quote` to find a matching local row. For a text reply use `prepare_reply`, or set `quoted_item_id` for a file or voice reply. These paths check the [full card](independent.md#full-chat-link-quotes) and keep its identity in `quote.chat_link` or `received_quote.chat_link`. A [reaction](independent.md#direct-reactions) to the original card requires a unique shared ID and an unchanged profile.
 
 For [incoming files](independent.md#incoming-files), use [`record_direct_messages`](../src/messages/direct/incoming_messages.blood) to save direct text, [links with previews](independent.md#received-direct-links), shared chat links and invitations together or `record_file_offer` to record one invitation. Only new offers appear in the batch result. Recording leaves the transfer unapproved. The caller supplies consent and a private destination. For a [timed direct offer](../src/files/file_timing.blood), use `receive_into_at` with the current time in UTC microseconds. The first read starts the timer. A nonterminal job blocks expiry. Use `file_jobs` after reopen and a fresh receiver for `observe_file`. The [store tests](../src/files/file_store_tests.blood) demonstrate recovery and cleanup.
+
+To [check an outstanding XFTP request](independent.md#checking-xftp-file-status), prepare `engine.prepare_file_status(receiver, chat, item_id)` and read `pending.command(engine)`. Use `store.transaction` for these steps when working with a store. Pass the separately obtained reply to `apply_file_status(pending, envelope)`. An invitation or unattributed incoming cancellation leaves the request unresolved. A reported completion gives no evidence of local bytes or peer delivery.
 
 ## Local notes
 

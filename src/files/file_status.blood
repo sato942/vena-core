@@ -1,0 +1,162 @@
+namespace vena_core
+
+/// The numeric command alone identifies neither the chat nor the request.
+pub struct PendingFileStatus {
+    priv owner: Receiver
+    priv chat: LocalChat
+    priv users: UserRead
+    priv scope: Option<MetadataRead>
+    priv row: LocalItem
+    priv job: FileTransfer
+    priv short: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum FileStatusResult {
+    Applied
+    Unchanged
+    Unresolved
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn file_status_scope(engine: LocalEngine, chat: LocalChat) -> Option<MetadataRead> fails { LocalError } {
+    if !is_support(chat.target) { return .Some(engine.prepare_metadata(chat)?) }
+    let .Some(i) = support_index(engine, chat)? else { return .None }
+    .Some(engine.prepare_metadata(engine.support[i].group)?)
+}
+
+pub fn LocalEngine.prepare_file_status(engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64)
+    -> PendingFileStatus fails { LocalError } {
+    let (i, j) = transfer_slot(engine, owner, chat, item_id)?
+    let stored = engine.state.chats[i]
+    let job = stored.files[j]
+    if job.protocol != .Xftp { fail .Unsupported }
+    if terminal_file(job.phase) { fail .Unavailable }
+    PendingFileStatus {
+        owner, chat, users: engine.prepare_user_read()?, scope: file_status_scope(engine, chat)?
+        row: stored.rows[find_row(stored, item_id)?].clone(), job: job.clone()
+    }
+}
+
+pub fn LocalCommands.prepare_file_status(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, text: str) -> PendingFileStatus fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    let pending = engine.prepare_file_status(commands.owner, chat, item_id)?
+    pending.short = text.starts_with("/fs ")
+    if pending.command(engine)? != text { fail .InvalidRequest }
+    pending
+}
+
+priv fn file_status_slot(engine: LocalEngine, pending: PendingFileStatus) -> (u64, u64) fails { LocalError } {
+    let id = pending.row.item_id
+    let (i, j) = transfer_slot(engine, pending.owner, pending.chat, id)?
+    check_user_read(engine, pending.users)?
+    let stored = engine.state.chats[i]
+    if stored.files[j] != pending.job || stored.rows[find_row(stored, id)?] != pending.row ||
+        file_status_scope(engine, pending.chat)? != pending.scope { fail .StaleSession }
+    (i, j)
+}
+
+pub fn PendingFileStatus.command(pending: PendingFileStatus, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = file_status_slot(engine, pending)?
+    let verb = if pending.short { "/fs" } else { "/fstatus" }
+    "$verb ${pending.job.file_id}"
+}
+
+// Native XFTP status is a positional response carrying [User, AChatItem].
+// Neither the legacy transfer summary nor a missing item can settle a job.
+pub fn LocalEngine.apply_file_status(mut engine: LocalEngine, pending: PendingFileStatus, envelope: str)
+    -> FileStatusResult fails { LocalError } {
+    let (i, j) = file_status_slot(engine, pending)?
+    let chat = pending.chat
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let tag = "fileTransferStatusXFTP"
+    let result = client_envelope(root) catch {
+        HistoryError.ApiError(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let actual = file_text(result, "type")?
+    if actual == "chatCmdError" {
+        check_command_refusal(engine, chat.session, root)?
+        if result.get("user") is .Some(_) { check_client_user(result, chat.session) catch { _ => fail .InvalidProfile } }
+        let .Some(error) = result.get("chatError") else { fail .InvalidItem }
+        let kind = error_kind(error) catch { _ => fail .InvalidItem }
+        return .CommandError(kind)
+    }
+    if actual != tag { fail .InvalidItem }
+    let .Some(data) = result.get("data") else { fail .InvalidItem }
+    if result.len() != 2 || !data.is_array() || data.len() != 2 { fail .InvalidItem }
+    let pair = data.elems()
+    let .Some(user) = pair.next(data) else { fail .InvalidItem }
+    let .Some(entry) = pair.next(data) else { fail .InvalidItem }
+    check_history_user(user, chat.session) catch { _ => fail .InvalidProfile }
+    if roster_identity(engine.state, chat.session.user_id) is .Some(identity) &&
+        user_record(user)?.identity != identity { fail .InvalidProfile }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    if entry.len() != 2 { fail .InvalidItem }
+    if engine.complete_events {
+        complete_history_chat(user, info, chat.target) catch { _ => fail .InvalidItem }
+        complete_history_item(record) catch { _ => fail .InvalidItem }
+    }
+    check_transfer_entry(engine, chat, entry, pending.row, pending.job, tag)?
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    check_live_flag(meta.to_value(), pending.row.live_text)?
+    if meta.get("itemEdited") is .Some(flag) && flag.as_bool() != .Some(pending.row.item_edited()) { fail .InvalidItem }
+    if meta.get("hasLink") is .Some(flag) && flag.as_bool() != .Some(pending.row.has_link) { fail .InvalidItem }
+    if meta.get("userMention") is .Some(flag) && flag.as_bool() != .Some(pending.row.user_mention) { fail .InvalidItem }
+    if chat.target is .Direct(_) { let _ = supplied_direct_contact(engine, chat, entry)? }
+    let .Some(file) = record.get("file") else { fail .InvalidItem }
+    let job = pending.job.clone()
+    if !advance_file_status(mut job, file, receiving(pending.row.direction))? { return .Unresolved }
+    validate_transfer(job, pending.row)?
+    if job == pending.job { return .Unchanged }
+    engine.state.chats[i].files[j] = move job
+    .Applied
+}
+
+pub fn LocalStore.apply_file_status(mut store: LocalStore, pending: PendingFileStatus, envelope: str)
+    -> FileStatusResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_file_status(pending, envelope) }?
+}
+
+// A status snapshot can show an invitation both before and after a
+// cancellation. A cancelled item alone also omits the cancelling actor.
+priv fn advance_file_status(mut job: FileTransfer, file: std.json.DocNode, incoming: bool) -> bool fails { LocalError } {
+    let .Some(status) = file.get("fileStatus") else { fail .InvalidItem }
+    let state = file_text(status, "type")?
+    if state == "rcvInvitation" || state == "rcvCancelled" { return false }
+    if incoming && (job.phase == .Offered || file.get("fileSource") is .None) { fail .Unauthorized }
+    match state {
+        "rcvAccepted" => {
+            if job.phase == .Started { fail .InvalidItem }
+            job.phase = .Accepted
+        }
+        "sndStored" => { if job.phase != .Stored { fail .InvalidItem } }
+        "rcvTransfer" | "sndTransfer" => {
+            let value = if incoming { progress_pair(status, "rcvProgress", "rcvTotal")? }
+                else { progress_pair(status, "sndProgress", "sndTotal")? }
+            // The core initially sets 0/1 before a receive has byte counts.
+            if incoming && value.total == 1 && value.transferred == 0 {
+                if job.progress is .Some(_) { fail .InvalidItem }
+            } else {
+                let marker = !incoming && value.total == 1 && value.transferred == 1
+                job.progress = .Some(checked_progress(value, job.progress, marker)?)
+            }
+            job.phase = .Started
+        }
+        "rcvWarning" | "sndWarning" => job.warning = true
+        "rcvError" | "sndError" | "rcvAborted" => job.phase = .Failed
+        "rcvComplete" | "sndComplete" => job.phase = .Completed
+        "sndCancelled" => {
+            if !job.cancel_pending { return false }
+            job.phase = .Cancelled
+        }
+        _ => fail .InvalidItem
+    }
+    if terminal_file(job.phase) { job.cancel_pending = false }
+    true
+}

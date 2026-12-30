@@ -1,0 +1,224 @@
+namespace vena_core
+
+priv const STATUS_USER: str = r#"{"userId":7,"activeUser":true}"#
+
+priv fn xftp_snapshot(entry: str, user: str = STATUS_USER) -> str {
+    "{\"result\":{\"type\":\"fileTransferStatusXFTP\",\"data\":[$user,$entry]}}"
+}
+
+priv fn incoming_snapshot(state: str, path: str) -> str {
+    let field = "\"fileSource\":{\"filePath\":${std.json.encode(path)}},\"fileStatus\":"
+    xftp_snapshot(inbound_media(state).replace("\"fileStatus\":", field))
+}
+
+priv fn status_download(mut e: LocalEngine, r: Receiver) fails { LocalError } {
+    let offer = sample_offer(e, r)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let slot = check_receipt(e, r, text_chat(r.session), 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "chosen.bin", .None)?
+}
+
+test "XFTP status binds the numeric request to the session, lease, job and item before cancellation" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = sample_send(mut e, chat)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    assert p.command(e)? == "/fstatus 91"
+    for cmd in ["/fs 91", "/fstatus 91"] {
+        assert raw.prepare_file_status(e, chat, 8, cmd)?.command(e)? == cmd
+    }
+    for cmd in ["/fs 091", "/fs +91", "/fstatus 91 ", "/fs 92", "/fs 8", "/fstatus 91\n/fs 91", "/fcancel 91"] {
+        assert (try raw.prepare_file_status(e, chat, 8, cmd)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.prepare_file_status(e, chat, 91, "/fs 91")) is .Err(.UnknownItem)
+    let reply = xftp_snapshot(media_entry(8, 91, "sndCancelled"))
+    assert e.apply_file_status(p, reply)? == .Unresolved
+    let _ = e.cancel_file(r, chat, 8)?
+    assert (try e.apply_file_status(p, reply)) is .Err(.StaleSession)
+    let q = raw.prepare_file_status(e, chat, 8, "/fs 91")?
+    e.end_receive(r)?
+    let current = e.begin_receive(chat.session)?
+    assert (try q.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_file_status(q, reply)) is .Err(.InvalidReceiver)
+    let live = e.prepare_file_status(current, chat, 8)?
+    assert e.apply_file_status(live, reply)? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled && !e.file_transfer(chat, 8)?.cancel_pending
+    assert (try e.apply_file_status(live, reply)) is .Err(.StaleSession)
+    assert (try e.prepare_file_status(current, chat, 8)) is .Err(.Unavailable)
+    e.end_receive(current)?
+}
+
+test "XFTP status requires a positional user and matching media with no foreign transfer or envelope" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = sample_send(mut e, chat)?
+    let _ = e.cancel_file(r, chat, 8)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let entry = media_entry(8, 91, "sndComplete")
+    let reply = xftp_snapshot(entry)
+    for bad in [reply.replace("XFTP\",\"data", "\",\"data"), reply.replace("true", "false"),
+        reply.replace("userId\":7", "userId\":8"), reply.replace("data", "chatItems"),
+        reply.replace(entry, "$entry,$entry"), reply.replace(entry, STATUS_USER), reply.replace(STATUS_USER, entry),
+        reply.replace("result", "remoteHostId\":1,\"result"), reply.replace("data", "user\":$STATUS_USER,\"data"),
+        reply.replace("91", "92"), reply.replace("42", "41"), reply.replace("33", "34"),
+        reply.replace("itemEdited\":false", "itemEdited\":true"), reply.replace("hasLink", "itemLive\":true,\"hasLink"),
+        reply.replace("folder/", "different/"), reply.replace("caption", "other"), reply.replace("sndComplete", "rcvComplete"),
+        reply.replace("fileStatus", "fileProhibited\":{},\"fileStatus"), xftp_snapshot(media_entry(7, 91, "sndComplete")),
+        xftp_snapshot(inbound_media("rcvComplete")), send_complete()] {
+        assert bad != reply && (try e.apply_file_status(p, bad)) is .Err(_)
+    }
+    let api = r#"{"error":{"type":"errorAgent","agentError":{"type":"other"}}}"#
+    let command = r#"{"result":{"type":"chatCmdError","chatError":{"type":"errorStore","storeError":{"type":"other"}}}}"#
+    assert e.apply_file_status(p, api)? == .ApiError(.Agent)
+    assert e.apply_file_status(p, command)? == .CommandError(.Store)
+    assert e.file_transfer(chat, 8)?.cancel_pending
+    assert e.apply_file_status(p, reply)? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Completed && !e.file_transfer(chat, 8)?.cancel_pending
+    e.end_receive(r)?
+}
+
+test "XFTP status preserves consent and distinguishes an invitation reset from a paired cancellation" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let offer = sample_offer(e, r)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let offered = e.prepare_file_status(r, chat, 8)?
+    assert (try e.apply_file_status(offered, xftp_snapshot(inbound_media("rcvComplete")))) is .Err(.Unauthorized)
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "chosen.bin", .None)?
+    let _ = e.cancel_file(r, chat, 8)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let invite = inbound_media("rcvInvitation")
+    assert e.apply_file_status(p, xftp_snapshot(invite))? == .Unresolved
+    assert e.apply_file_status(p, incoming_snapshot("rcvCancelled", "chosen.bin"))? == .Unresolved
+    assert e.file_transfer(chat, 8)?.phase == .Requested && e.file_transfer(chat, 8)?.cancel_pending
+    let reset = transfer_frame("rcvFileCancelled", "$RECEIVE_META,\"chatItem_\":$invite")
+    assert (try e.observe_file(r, chat, 8, .CancelResult, reset.replace("rcvInvitation", "rcvAccepted"))) is .Err(.InvalidItem)
+    assert (try e.observe_file(r, chat, 8, .Event, reset.replace("rcvFileCancelled", "rcvFileSndCancelled"))) is .Err(_)
+    assert e.observe_file(r, chat, 8, .CancelResult, reset)?
+    assert !e.observe_file(r, chat, 8, .CancelResult, reset)?
+    assert e.file_transfer(chat, 8)?.phase == .Cancelled
+    e.end_receive(r)?
+}
+
+test "XFTP status compares receiver path and start marker before accepting exact progress totals" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    status_download(mut e, r)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let reply = incoming_snapshot("rcvAccepted", "chosen.bin")
+    for bad in [reply.replace("chosen", "other"), xftp_snapshot(inbound_media("rcvAccepted")),
+        reply.replace("filePath", "cryptoArgs\":{},\"filePath"), reply.replace("XFTP\"}", "SMP\"}")] {
+        assert bad != reply && (try e.apply_file_status(p, bad)) is .Err(_)
+    }
+    assert e.apply_file_status(p, reply)? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Accepted
+    let q = e.prepare_file_status(r, chat, 8)?
+    assert e.apply_file_status(q, reply)? == .Unchanged
+    let start = reply.replace("rcvAccepted\"", "rcvTransfer\",\"rcvProgress\":0,\"rcvTotal\":1")
+    assert e.apply_file_status(q, start)? == .Applied
+    let a = e.prepare_file_status(r, chat, 8)?
+    assert e.file_transfer(chat, 8)?.phase == .Started && e.file_transfer(chat, 8)?.progress is .None
+    let progress = start.replace("Progress\":0,\"rcvTotal\":1", "Progress\":3,\"rcvTotal\":50")
+    assert e.apply_file_status(a, progress)? == .Applied
+    let b = e.prepare_file_status(r, chat, 8)?
+    for bad in [start, reply, progress.replace(":50", ":51"), progress.replace(":3,", ":2,"), progress.replace(":3,", ":51,")] {
+        assert bad != progress && (try e.apply_file_status(b, bad)) is .Err(.InvalidItem)
+    }
+    assert e.file_transfer(chat, 8)?.progress == .Some(FileProgress { transferred: 3, total: 50 })
+    assert e.apply_file_status(b, incoming_snapshot("rcvComplete", "chosen.bin"))? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Completed && e.item(chat, 8)?.unread
+    assert !std.json.encode(e.state).contains("chosen.bin")
+    e.end_receive(r)?
+}
+
+test "XFTP status keeps descriptor progress separate from completion and never clears a pending cancel on warning" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = sample_send(mut e, chat)?
+    let a = e.prepare_file_status(r, chat, 8)?
+    assert e.observe_file(r, chat, 8, .Event, send_progress(3, 50))?
+    let marker = xftp_snapshot(media_entry(8, 91, "sndTransfer").replace("sndTransfer\"", "sndTransfer\",\"sndProgress\":1,\"sndTotal\":1"))
+    assert (try e.apply_file_status(a, marker)) is .Err(.StaleSession)
+    let _ = e.cancel_file(r, chat, 8)?
+    let b = e.prepare_file_status(r, chat, 8)?
+    assert (try e.apply_file_status(b, xftp_snapshot(media_entry(8, 91, "sndStored")))) is .Err(.InvalidItem)
+    assert e.apply_file_status(b, marker)? == .Applied
+    let job = e.file_transfer(chat, 8)?
+    assert job.phase == .Started && job.progress == .Some(FileProgress { transferred: 50, total: 50 })
+    let warn = xftp_snapshot(media_entry(8, 91, "sndWarning").replace("sndWarning\"", "sndWarning\",\"sndFileError\":{\"type\":\"auth\"}"))
+    let c = e.prepare_file_status(r, chat, 8)?
+    assert (try e.apply_file_status(c, warn.replace("auth", "other"))) is .Err(.InvalidItem)
+    assert e.apply_file_status(c, warn)? == .Applied
+    assert e.file_transfer(chat, 8)?.warning && e.file_transfer(chat, 8)?.cancel_pending
+    assert e.apply_file_status(e.prepare_file_status(r, chat, 8)?, warn.replace("sndWarning", "sndError"))? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Failed && !e.file_transfer(chat, 8)?.cancel_pending
+    e.end_receive(r)?
+}
+
+test "XFTP status requires the complete user and chat records on a complete receiver" {
+    let e = LocalEngine.new()
+    let chat = submission_chat(mut e)?
+    let a = file_access(chat)
+    let entry = media_entry(8, 91, "sndStored")
+    let _ = e.apply_attachments(a, single_upload(e, a)?, submission_result(entry))?
+    let r = e.begin_receive(chat.session, true)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let full = complete_media(entry)
+    let user = complete_connection_user()
+    let reply = xftp_snapshot(full, user)
+    for bad in [xftp_snapshot(full), xftp_snapshot(entry, user), reply.replace("agentUserId\":17", "agentUserId\":77"),
+        reply.replace("userContactId\":27", "userContactId\":28"), reply.replace("profileId\":37", "profileId\":38"),
+        reply.replace("\"itemEdited\":false,", ""), reply.replace(full_page_contact(), DIRECT)] {
+        assert bad != reply && (try e.apply_file_status(p, bad)) is .Err(_)
+    }
+    assert e.apply_file_status(p, reply)? == .Unchanged
+    assert e.apply_file_status(p, reply.replace("sndStored", "sndComplete"))? == .Applied
+    e.end_receive(r)?
+}
+
+test "XFTP status isolates a support file from its parent group and a different member" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let row = with_summary(roster_row(17))
+    let s = support_setup(mut e, info, row)?
+    let chat = private_thread(s)
+    let a = file_access(chat)
+    let scope = support_info(info, .Some(row.clone()))
+    let entry = media_entry(8, 91, "sndStored").replace(DIRECT, scope).replace("directSnd", "groupSnd")
+    let _ = e.apply_attachments(a, single_upload(e, a)?, support_batch(entry))?
+    let r = e.begin_receive(s)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let reply = xftp_snapshot(entry.replace("sndStored", "sndComplete"), profile_user(SIMPLE_PROFILE))
+    for wrong in [GROUP, support_info(info, .None), support_info(info, .Some(with_summary(roster_row(18)))), DIRECT] {
+        assert (try e.apply_file_status(p, reply.replace(scope, wrong))) is .Err(_)
+    }
+    assert e.apply_file_status(p, reply)? == .Applied
+    e.end_receive(r)?
+}
+
+test "XFTP status retains the timed offer across a read and reports a rejected receive as failed" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let offer = timed_file_event(e, r)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let slot = check_receipt_time(e, r, chat, 8, .Approve, .Some(0))?
+    let _ = request_receipt(mut e, slot, "chosen.bin", .None)?
+    let p = e.prepare_file_status(r, chat, 8)?
+    let aborted = timed_invitation("rcvAborted").replace("\"fileStatus\":", "\"fileSource\":{\"filePath\":\"chosen.bin\"},\"fileStatus\":")
+    let reply = xftp_snapshot(aborted)
+    assert e.mark_read_at(chat, [8], 10)? == 1
+    assert (try e.apply_file_status(p, reply)) is .Err(.StaleSession)
+    let q = e.prepare_file_status(r, chat, 8)?
+    assert (try e.apply_file_status(q, reply.replace("ttl\":30", "ttl\":31"))) is .Err(.InvalidItem)
+    assert e.apply_file_status(q, reply)? == .Applied
+    assert e.file_transfer(chat, 8)?.phase == .Failed && e.next_direct_expiry(chat)? == .Some(30000010)
+    e.end_receive(r)?
+}

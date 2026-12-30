@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Outgoing attachment submissions](docs/independent.md#recovering-attachment-submissions) now have restart coverage.** Next is [checking file status](#next-independent-task). Stage 4 live integration remains on hold.
+**[XFTP status reads](docs/independent.md#checking-xftp-file-status) can reconcile file requests after restart.** Next is [timed ordinary group sends](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 252 implementation files and 426 sibling test files. The previous storage schema is at `e32b325`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 253 implementation files and 428 sibling test files. The previous storage schema is at `e32b325`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,506 | 1,506 |
-| Isolated SDK without relay code and sender or recipient state | 1,468 | 1,468 |
+| Full offline SDK including relay files | 1,516 | 1,516 |
+| Isolated SDK without relay code and sender or recipient state | 1,478 | 1,478 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [File status tests](src/files/file_status_tests.blood) check positional results, destination identity, progress markers and a cancellation reset. [Reopen and interruption tests](src/files/file_status_store_tests.blood) exercise two restarts and 20 interrupted writes. Status alone cannot attribute an incoming cancellation.
 - [Attachment reservations](src/files/submission_tests.blood) protect source sizes, paths, media limits, quotes and roster scope. [Recovery checks](docs/local-engine.md#conversion-to-schema-43) cover a previous upload job and the next batch. Forty interruptions exercised staging, complete and partial acceptance and abandonment.
 - [Later invitation tests](src/groups/member_contacts/later_invitation_tests.blood) cover established connections and repeated replacements. [Recovery](docs/local-engine.md#conversion-to-schema-42) preserved the original contact and refused reuse of its displaced ID. Forty interrupted writes covered prepared and started replacements.
 - [Member detail tests](src/groups/member_info_tests.blood) cover typed and raw reads, self and other members, queues, channel visibility, receiver changes, stale roles and reopening. No queue report enters the snapshot.
@@ -104,13 +105,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check unresolved receive and cancellation requests against XFTP file status.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support timed ordinary group sends with files.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [file actions](src/files/file_actions.blood), [transfer results](src/files/file_events.blood), [the journal](src/files/file_journal.blood) and the [native response declarations](docs/sdk-7.1.3/core-index.md).
+Start with [group send policy](src/messages/groups/group_send.blood), [mixed batches](src/messages/message_batch.blood), [timers](src/messages/direct/direct_timer.blood) and [the transfer journal](src/files/file_journal.blood).
 
-1. Bind the numeric file status request to the registered chat, receiver, item and current transfer. Check the pinned XFTP response shape.
-2. Compare direction, destination, content, counters and cancellation state. Preserve uncertainty when an observation cannot settle an outstanding request.
-3. Test stale results, restart and interrupted writes. Treat byte publication and independent recipient confirmation separately.
+1. Match the pinned group preference and optional per-send TTL. Require a current roster and retain file and voice permission checks.
+2. Match the deadline across the returned batch. Keep stale results, later preference changes and active transfers from changing the saved expiry.
+3. Check typed and raw commands, partial results, reopen and interrupted publication. Review received timers and expiry separately.
 
 ## Keep Stage 4 separate
 

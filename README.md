@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 43](docs/local-engine.md#conversion-to-schema-43) preserves unresolved attachment submissions. Older stores require explicit migration.
+[Schema 43](docs/local-engine.md#conversion-to-schema-43) preserves unresolved attachment submissions. Older stores require explicit migration. [XFTP status reads](docs/independent.md#checking-xftp-file-status) can reconcile a saved transfer after restart.
 
-**Next up** · [Check unresolved receive and cancellation requests against XFTP file status](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support timed ordinary group sends with files](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

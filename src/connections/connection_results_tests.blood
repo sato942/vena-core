@@ -1,5 +1,170 @@
 namespace vena_core
 
+priv const RESULT_LINK: str = r#"{"connFullLink":"simplex:/example","connShortLink":"short"}"#
+
+priv fn complete_connection_user() -> str {
+    profile_user(SIMPLE_PROFILE).replace("\"activeOrder\":", "\"fullPreferences\":$SHARE_PREFS,\"activeOrder\":")
+}
+
+priv fn connection_answer(tag: str, fields: str) -> str {
+    let user = complete_connection_user()
+    "{\"result\":{\"type\":\"$tag\",\"user\":$user,$fields}}"
+}
+
+priv fn complete_pending_reply(tag: str, private_profile: bool = false) -> str {
+    let address = tag == "sentInvitation"
+    let via = if address { ",\"groupLinkId\":\"group\",\"viaUserContactLink\":4" } else { ",\"connLinkInv\":$RESULT_LINK" }
+    let extra = if private_profile { ",\"customUserProfileId\":9" } else { "" }
+    let fields = r#""pccConnId":81,"pccAgentConnId":"agent","pccConnStatus":{"type":"new"},"localAlias":"""#
+    let record = "{$fields,\"viaContactUri\":$address,$COMPLETE_TIMES$via$extra}"
+    let outer = if tag == "invitation" { ",\"connLinkInvitation\":$RESULT_LINK" }
+        else if private_profile { ",\"customUserProfile\":$LINK_PROFILE" } else { "" }
+    connection_answer(tag, "\"connection\":$record$outer")
+}
+
+test "complete connection replies bind all three pending routes and their incognito fields to the active profile" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let before = e.state.clone()
+    for incognito in [false, true] {
+        for tag in ["invitation", "sentConfirmation", "sentInvitation"] {
+            let input = complete_pending_reply(tag, incognito)
+            let intent = if tag == "invitation" { ConnectionIntent.CreateInvitation(incognito) }
+                else { ConnectionIntent.OpenPrepared { full: "simplex:/example", short: .Some("short"), incognito } }
+            let .Success(value) = e.decode_complete_connection(s, intent, input)? else { fail LocalError.InvalidItem }
+            if tag == "invitation" { assert value is .Created { connection_id: 81, .. } }
+            else if tag == "sentConfirmation" { assert value == .Sent { kind: .Invitation, connection_id: 81 } }
+            else { assert value == .Sent { kind: .Contact, connection_id: 81 } }
+            assert e.decode_connection(s, intent, input)? is .Success(_)
+            for bad in [input.replace("agentUserId\":17", "agentUserId\":18"), input.replace("userContactId\":27", "userContactId\":28"),
+                input.replace("profileId\":37", "profileId\":38"), input.replace("\"connection\":", "\"extra\":{},\"connection\":"),
+                input.replace("\"result\":", "\"extra\":1,\"result\":"), input.replace("activeUser\":true", "activeUser\":false")] {
+                assert bad != input && (try e.decode_connection(s, intent, bad)) is .Err(_)
+                assert (try e.decode_complete_connection(s, intent, bad)) is .Err(_)
+            }
+        }
+    }
+    assert e.state == before
+}
+
+test "projected connection replies check every supplied pending field and complete reads reject omissions" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let open = ConnectionIntent.OpenTarget { target: "short", incognito: false }
+    let reply = complete_pending_reply("sentInvitation")
+    for fragment in [r#""pccAgentConnId":"agent","#, r#""localAlias":"","#, r#""viaContactUri":true,"#,
+        r#""createdAt":"1970-01-01T00:00:01Z","#, r#""updatedAt":"1970-01-01T00:00:02Z","#, r#""activeOrder":1,"#] {
+        let short = reply.replace(fragment, "")
+        assert short != reply && e.decode_connection(s, open, short)? is .Success(_)
+        assert (try e.decode_complete_connection(s, open, short)) is .Err(.InvalidItem)
+    }
+    for bad in [reply.replace("pccConnId\":81", "pccConnId\":-1"), reply.replace("pccAgentConnId\":\"agent", "pccAgentConnId\":\"two words"),
+        reply.replace("type\":\"new\"", "type\":\"new\",\"connError\":\"failed\""), reply.replace("new", "deleted"),
+        reply.replace("pccConnStatus", "other"), reply.replace("viaContactUri\":true", "viaContactUri\":false"),
+        reply.replace("viaUserContactLink\":4", "viaUserContactLink\":-1"), reply.replace("groupLinkId\":\"group\"", "groupLinkId\":false"),
+        reply.replace("localAlias\":\"\"", "localAlias\":null"), reply.replace("1970-01-01", "1970-02-31"),
+        reply.replace("00:00:02Z", "00:00:02"), reply.replace("\"connection\":", "\"contact\":{},\"connection\":")] {
+        assert bad != reply && (try e.decode_connection(s, open, bad)) is .Err(_)
+    }
+    let confirmation = complete_pending_reply("sentConfirmation")
+    for bad in [confirmation.replace("short", "other"), confirmation.replace("viaContactUri\":false", "viaContactUri\":true"),
+        confirmation.replace("connFullLink\":", "unknown\":1,\"connFullLink\":")] {
+        assert (try e.decode_complete_connection(s, open, bad)) is .Err(_)
+    }
+}
+
+test "connection profile echoes and scoped refusals cannot substitute another profile or a different response" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let incognito = ConnectionIntent.OpenPrepared { full: "simplex:/example", short: .Some("short"), incognito: true }
+    let public = ConnectionIntent.OpenTarget { target: "short", incognito: false }
+    let input = complete_pending_reply("sentConfirmation", true)
+    let short = input.replace(",\"customUserProfile\":$LINK_PROFILE", "")
+    assert e.decode_connection(s, incognito, short)? is .Success(_)
+    assert (try e.decode_complete_connection(s, incognito, short)) is .Err(.InvalidItem)
+    assert (try e.decode_connection(s, incognito, input.replace("\"fullName\":", "\"unexpected\":true,\"fullName\":"))) is .Err(_)
+    assert (try e.decode_connection(s, public, input.replace(",\"customUserProfileId\":9", ""))) is .Err(.InvalidItem)
+    let user = complete_connection_user()
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$user,\"chatError\":")
+    assert e.decode_complete_connection(s, incognito, refusal)? is .CommandError(.Store)
+    assert e.decode_complete_connection(s, incognito, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_complete_connection(s, public, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try e.decode_connection(s, incognito, refusal.replace("profileId\":37", "profileId\":38"))) is .Err(_)
+    assert (try e.decode_connection(s, incognito, refusal.replace("\"chatError\":", "\"contact\":{},\"chatError\":"))) is .Err(_)
+}
+
+test "existing and addressed contacts validate nested connections and distinct complete and reduced observations" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let address = ConnectionIntent.ViaAddress { contact_id: 42, incognito: false }
+    let open = ConnectionIntent.OpenTarget { target: "short", incognito: false }
+    let info = full_page_contact()
+    let fragment = info.strip_prefix(r#"{"type":"direct","#) catch { _ => fail LocalError.InvalidItem }
+    let fields = fragment.strip_suffix("}") catch { _ => fail LocalError.InvalidItem }
+    let frame = connection_answer("sentInvitationToContact", fields)
+    assert e.decode_complete_connection(s, address, frame)? is .Success(.SentToContact(_))
+    let exists = connection_answer("contactAlreadyExists", fields)
+    assert e.decode_complete_connection(s, open, exists)? is .Success(.AlreadyExists(_))
+    let private_frame = connection_answer("sentInvitationToContact", "$fields,\"customUserProfile\":$LINK_PROFILE")
+        .replace("\"connId\":11", "\"connId\":11,\"customUserProfileId\":9")
+    let private_address = ConnectionIntent.ViaAddress { contact_id: 42, incognito: true }
+    assert e.decode_complete_connection(s, private_address, private_frame)? is .Success(.SentToContact(_))
+    assert (try e.decode_complete_connection(s, address, private_frame)) is .Err(.InvalidItem)
+    let partial = frame.replace("\"agentConnId\":\"example\",", "")
+    assert e.decode_connection(s, address, partial)? is .Success(_)
+    assert (try e.decode_complete_connection(s, address, partial)) is .Err(.InvalidItem)
+    for bad in [frame.replace("entityId\":42", "entityId\":41"), frame.replace("chatDeleted\":false", "chatDeleted\":true"),
+        frame.replace("minVersion\":1", "minVersion\":66"), frame.replace("connType\":\"contact", "connType\":\"member")] {
+        assert bad != frame && (try e.decode_connection(s, address, bad)) is .Err(_)
+    }
+    let contact = metadata_direct(30, "")
+    record_initial(mut e, chat, profile_frame("contactInfo", SIMPLE_PROFILE, ",\"contact\":$contact"))?
+    let bound = profile_frame("sentInvitationToContact", SIMPLE_PROFILE, ",\"contact\":$contact")
+    assert e.decode_connection(s, address, bound)? is .Success(_)
+    for bad in [bound.replace("profileId\":5", "profileId\":6"), bound.replace("connId\":11", "connId\":12"),
+        bound.replace("00:00:00Z", "00:00:02Z"), bound.replace("00:00:01Z", "00:00:00Z")] {
+        assert bad != bound && (try e.decode_connection(s, address, bad)) is .Err(.StaleSession)
+    }
+    e.set_available(chat, false)?
+    assert (try e.decode_complete_connection(s, open, exists)) is .Err(.Unavailable)
+}
+
+test "a complete connection response is read only across restart and cannot register a chat" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-connection-response-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let open = ConnectionIntent.OpenTarget { target: "short", incognito: false }
+        let frame = complete_pending_reply("sentConfirmation")
+        let first = LocalStore.open(dir, 723, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try profile_setup(mut e) }?
+            let prior = std.sys.Fs.read(path)?
+            assert first.engine.decode_complete_connection(s, open, frame)? is .Success(_)
+            assert prior == std.sys.Fs.read(path)? && first.engine.state.chats.is_empty()
+            s
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 723, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let prior = std.sys.Fs.read(path)?
+            assert (try second.engine.decode_complete_connection(old, open, frame)) is .Err(.StaleSession)
+            assert second.engine.decode_complete_connection(s, open, frame)? is .Success(_)
+            assert second.engine.decode_complete_connection(s, open, frame)? is .Success(_)
+            assert prior == std.sys.Fs.read(path)? && second.engine.state.chats.is_empty()
+        }
+        close_clean(move second)?
+    }
+}
+
 test "invitation creation and connection results stay distinct and bind any echoed links" {
     let engine = LocalEngine.new()
     let session = client_fixture(mut engine)?

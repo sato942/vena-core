@@ -98,7 +98,7 @@ Preferred link means a nonempty short link, otherwise the full link. A successfu
 
 ## Connections
 
-Vena implements [preferred link and connection results](../../src/connections/connection_results.blood), [literal link planning](../../src/connections/connection_plan.blood) and [contact decisions](../../src/contacts/contact_requests.blood) for supplied inputs. A pending invitation or acceptance alone never enables a chat.
+Vena implements [preferred link and connection results](../../src/connections/connection_results.blood), [literal link planning](../../src/connections/connection_plan.blood) and [contact decisions](../../src/contacts/contact_requests.blood) for supplied inputs. A pending invitation or acceptance alone never enables a chat. Use `decode_complete_connection` to require all mandatory fields on the [supported replies](../independent.md#prepared-connections).
 
 | Helper | Command | Accepted result and transformation |
 | --- | --- | --- |

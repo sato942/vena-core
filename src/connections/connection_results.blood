@@ -19,21 +19,100 @@ pub fn ConnectionLink.preferred(link: ConnectionLink) -> str {
     link.full.clone()
 }
 
-priv fn pending_connection(result: std.json.DocNode, incognito: bool) -> (i64, Option<ConnectionLink>) fails { LocalError } {
+priv fn connection_user(engine: LocalEngine, session: HistorySession, result: std.json.DocNode, complete: bool)
+    fails { LocalError } {
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    check_history_user(user, session) catch { _ => fail .InvalidItem }
+    metadata_user(engine, session, result)?
+    if complete { complete_user_fields(user) catch { _ => fail .InvalidItem } }
+}
+
+priv fn connection_refusal(engine: LocalEngine, session: HistorySession, root: std.json.DocNode, complete: bool)
+    fails { LocalError } {
+    let .Some(result) = root.get("result") else { fail .InvalidItem }
+    if result.get("user") is .Some(_) {
+        if result.len() != 3 { fail .InvalidItem }
+        connection_user(engine, session, result, complete)?
+    } else if result.len() != 2 { fail .InvalidItem }
+}
+
+priv fn connection_profile(result: std.json.DocNode, incognito: bool, complete: bool) fails { LocalError } {
+    if result.get("customUserProfile") is .Some(profile) {
+        if !incognito { fail .InvalidItem }
+        shared_contact_profile(profile)?
+    } else if incognito && complete { fail .InvalidItem }
+}
+
+priv fn pending_connection(result: std.json.DocNode, incognito: bool, via_address: bool, complete: bool)
+    -> (i64, Option<ConnectionLink>) fails { LocalError } {
     let .Some(connection) = result.get("connection") else { fail .InvalidItem }
-    if result.get("contact") is .Some(_) { fail .InvalidItem }
+    only_fields(connection, ["pccConnId", "pccAgentConnId", "pccConnStatus", "viaContactUri", "viaUserContactLink",
+        "groupLinkId", "customUserProfileId", "connLinkInv", "localAlias", "createdAt", "updatedAt"])?
+    if complete {
+        require_history_fields(connection, ["pccAgentConnId", "viaContactUri", "localAlias", "createdAt", "updatedAt"]) catch {
+            _ => fail .InvalidItem
+        }
+    }
     let id = contact_id_field(connection, "pccConnId")?
     let custom = optional_contact_id(connection, "customUserProfileId")?
     if (custom is .Some(_)) != incognito { fail .InvalidItem }
+    let _ = optional_contact_id(connection, "viaUserContactLink")?
+    if connection.get("viaContactUri") is .Some(_) && contact_flag(connection, "viaContactUri")? != via_address {
+        fail .InvalidItem
+    }
+    for key in ["pccAgentConnId", "groupLinkId"] {
+        if connection.get(key) is .Some(_) { check_link_token(contact_string(connection, key)?) catch { _ => fail .InvalidItem } }
+    }
+    if connection.get("localAlias") is .Some(_) { let _ = contact_string(connection, "localAlias")? }
+    observed_dates(connection, ["createdAt", "updatedAt"]) catch { _ => fail .InvalidItem }
+    let .Some(status) = connection.get("pccConnStatus") else { fail .InvalidItem }
+    if status.len() != 1 { fail .InvalidItem }
     if decode_contact_status(connection, "pccConnStatus")? is .Deleted | .Failed { fail .InvalidItem }
     let link: Option<ConnectionLink> = .None
-    if connection.get("connLinkInv") is .Some(node) { link = .Some(plan_link(node)?) }
+    if connection.get("connLinkInv") is .Some(node) {
+        only_fields(node, ["connFullLink", "connShortLink"])?
+        link = .Some(plan_link(node)?)
+    }
     (id, link)
+}
+
+priv fn connection_contact(engine: LocalEngine, session: HistorySession, result: std.json.DocNode, complete: bool)
+    -> ContactRecord fails { LocalError } {
+    let .Some(value) = result.get("contact") else { fail .InvalidItem }
+    let _ = observed_contact(value) catch { _ => fail .InvalidItem }
+    if complete { complete_contact_fields(value) catch { _ => fail .InvalidItem } }
+    let record = contact_record(session, value)?
+    // A link can report an existing contact that has never been registered
+    // here. A disabled local chat must still respect the availability check.
+    let i = locate_chat(engine, record.chat) catch {
+        LocalError.Unauthorized => return record
+        other => fail other
+    }
+    if engine.state.chats[i].metadata is .Some(saved) {
+        let .Direct(old) = saved.subject else { fail .InvalidItem }
+        if old.profile_id != record.profile_id || record.updated_at < saved.updated_at ||
+            (old.connection_id is .Some(_) && old.connection_id != record.connection_id) { fail .StaleSession }
+        if value.get("createdAt") is .Some(_) && text_micros(contact_string(value, "createdAt")?)? != saved.created_at {
+            fail .StaleSession
+        }
+    }
+    record
 }
 
 /// Interpret a caller-paired synchronous response. The result cannot create
 /// a registered chat. A sent address invitation has no echoed target link.
 pub fn LocalEngine.decode_connection(engine: LocalEngine, session: HistorySession, intent: ConnectionIntent, envelope: str) -> ConnectionResult<ConnectionObservation> fails { LocalError } {
+    connection_reply(engine, session, intent, envelope, false)?
+}
+
+/// Require complete pinned user, pending connection and contact records.
+pub fn LocalEngine.decode_complete_connection(engine: LocalEngine, session: HistorySession, intent: ConnectionIntent,
+    envelope: str) -> ConnectionResult<ConnectionObservation> fails { LocalError } {
+    connection_reply(engine, session, intent, envelope, true)?
+}
+
+priv fn connection_reply(engine: LocalEngine, session: HistorySession, intent: ConnectionIntent, envelope: str,
+    complete: bool) -> ConnectionResult<ConnectionObservation> fails { LocalError } {
     let _ = engine.connection_command(session, intent)?
     let incognito = match intent {
         .CreateInvitation(value) => value
@@ -42,35 +121,48 @@ pub fn LocalEngine.decode_connection(engine: LocalEngine, session: HistorySessio
     }
     let doc = direct_document(envelope)?
     let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
     let tag = if root.get("result") is .Some(value) { contact_string(value, "type")? } else { "" }
     let result = direct_result(root, session, tag) catch {
-        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, session, root, complete)?
+            return .CommandError(kind)
+        }
         DirectFailure.Api(kind) => return .ApiError(kind)
         _ => fail .InvalidItem
     }
+    connection_user(engine, session, result, complete)?
     if intent is .CreateInvitation(_) {
-        if tag != "invitation" { fail .InvalidItem }
+        if tag != "invitation" || result.len() != 4 { fail .InvalidItem }
         let .Some(node) = result.get("connLinkInvitation") else { fail .InvalidItem }
+        only_fields(node, ["connFullLink", "connShortLink"])?
         let link = plan_link(node)?
-        let (connection_id, nested) = pending_connection(result, incognito)?
+        let (connection_id, nested) = pending_connection(result, incognito, false, complete)?
         if nested is .Some(value) { if value != link { fail .InvalidItem } }
         return .Success(.Created { link, connection_id })
     }
     if result.get("connLinkInvitation") is .Some(_) { fail .InvalidItem }
     if intent is .ViaAddress { contact_id, .. } {
-        if tag != "sentInvitationToContact" || result.get("connection") is .Some(_) { fail .InvalidItem }
+        if tag != "sentInvitationToContact" { fail .InvalidItem }
+        only_fields(result, ["type", "user", "contact", "customUserProfile"])?
+        connection_profile(result, incognito, complete)?
+        let contact = connection_contact(engine, session, result, complete)?
+        if contact.chat.target != .Direct(contact_id) || contact.status != .Active || contact.chat_deleted { fail .InvalidItem }
         let .Some(value) = result.get("contact") else { fail .InvalidItem }
-        let contact = contact_record(session, value)?
-        if contact.chat.target != .Direct(contact_id) { fail .InvalidItem }
+        if value.get("activeConn") is .Some(conn) {
+            if (optional_contact_id(conn, "customUserProfileId")? is .Some(_)) != incognito { fail .InvalidItem }
+            if contact.connection_status is .Some(.Deleted) | .Some(.Failed) { fail .InvalidItem }
+        } else if complete { fail .InvalidItem }
         return .Success(.SentToContact(contact))
     }
     if tag == "contactAlreadyExists" {
-        if result.get("connection") is .Some(_) { fail .InvalidItem }
-        let .Some(value) = result.get("contact") else { fail .InvalidItem }
-        return .Success(.AlreadyExists(contact_record(session, value)?))
+        if result.len() != 3 { fail .InvalidItem }
+        return .Success(.AlreadyExists(connection_contact(engine, session, result, complete)?))
     }
     if tag != "sentConfirmation" && tag != "sentInvitation" { fail .Unsupported }
-    let (connection_id, link) = pending_connection(result, incognito)?
+    only_fields(result, ["type", "user", "connection", "customUserProfile"])?
+    connection_profile(result, incognito, complete)?
+    let (connection_id, link) = pending_connection(result, incognito, tag == "sentInvitation", complete)?
     if tag == "sentConfirmation" {
         let .Some(observed) = link else { fail .InvalidItem }
         match intent {

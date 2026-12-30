@@ -1,0 +1,96 @@
+namespace vena_core
+
+// The contact timestamp need not change when a later invitation replaces
+// its connection. Keep the displaced IDs and any previously seen links
+// through list refreshes. The old connection remains visible while checking.
+@derive(Eq, std.Json)
+priv struct ReplacedMemberConnection {
+    member_id: i64
+    connection_id: i64
+    invitation: Option<str>
+}
+
+priv fn note_member_replacement(mut roster: StoredRoster, entry: MemberContactEntry,
+    previous: Option<str>) fails { LocalError } {
+    let .Checking { change, previous_connection, .. } = entry.phase else { fail .InvalidItem }
+    if change == .Retained { return }
+    if roster.replaced_connections.len() >= MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    roster.replaced_connections.push(ReplacedMemberConnection {
+        member_id: entry.member_id, connection_id: previous_connection, invitation: previous.clone()
+    })
+}
+
+priv fn validate_member_replacements(roster: StoredRoster) fails { LocalError } {
+    if roster.replaced_connections.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    if roster.replaced_connections.is_empty() {
+        for entry in roster.member_chats {
+            if entry.phase is .Checking { change, .. } && change != .Retained { fail .InvalidItem }
+        }
+        return
+    }
+    let connections: Map<i64, bool> = Map.new()
+    let links: Map<str, bool> = Map.new()
+    let latest: Map<i64, i64> = Map.new()
+    let tracked: Map<i64, bool> = Map.new()
+    for old in roster.replaced_connections {
+        if old.connection_id < 0 || connections.contains(old.connection_id) { fail .InvalidItem }
+        connections.insert(old.connection_id, true)
+        latest.insert(old.member_id, old.connection_id)
+        if old.invitation is .Some(digest) {
+            if !valid_digest(digest) || links.contains(digest) { fail .InvalidItem }
+            links.insert(digest.clone(), true)
+        }
+    }
+    for row in roster.members {
+        if row.connection_id is .Some(id) && connections.contains(id) { fail .InvalidItem }
+    }
+    for entry in roster.member_chats {
+        if connections.contains(entry.member_connection) { fail .InvalidItem }
+        let .Some(binding) = entry.direct else { continue }
+        tracked.insert(entry.member_id, true)
+        if binding.connection_id is .Some(id) && connections.contains(id) { fail .InvalidItem }
+        if binding.invitation is .Some(link) && links.contains(link) { fail .InvalidItem }
+        if entry.phase is .Checking { change, previous_connection, .. } && change != .Retained &&
+            latest.lookup(entry.member_id) != .Some(previous_connection) { fail .InvalidItem }
+    }
+    for old in roster.replaced_connections {
+        if !tracked.contains(old.member_id) { fail .InvalidItem }
+    }
+}
+
+// A generic contact read may refresh settings on the current connection.
+// Switching a tracked member contact requires the paired invitation read.
+priv fn check_member_metadata(engine: LocalEngine, read: MetadataRead, observed: ChatMetadata) fails { LocalError } {
+    let .Direct(id) = read.chat.target else { fail .Unauthorized }
+    let .Direct(current) = observed.subject else { fail .Unauthorized }
+    if read.reviewed is .Some(data) && data.subject is .Direct(old) &&
+        current.connection_id == old.connection_id { return }
+    for chat in engine.state.chats {
+        if chat.user_id != read.chat.session.user_id { continue }
+        let .Some(roster) = chat.roster else { continue }
+        for entry in roster.member_chats {
+            if entry.direct is .Some(binding) && binding.contact_id == id { fail .StaleSession }
+        }
+        if current.connection_id is .Some(candidate) {
+            for old in roster.replaced_connections {
+                if old.connection_id == candidate { fail .AlreadyExists }
+            }
+        }
+    }
+}
+
+// Schema 34–41 retained the old outgoing ID only during an unresolved
+// replacement. Earlier completed changes have no recoverable history.
+priv fn migrate_member_replacements(mut state: LocalState) fails { LocalError } {
+    for chat in mut state.chats {
+        let .Some(updated) = chat.roster.clone() else { continue }
+        let entries = updated.member_chats.clone()
+        for entry in entries {
+            if entry.phase is .Checking { .. } {
+                if entry.revision < 2 { fail .InvalidStore }
+                note_member_replacement(mut updated, entry, .None)?
+            }
+        }
+        chat.roster = .Some(move updated)
+    }
+}

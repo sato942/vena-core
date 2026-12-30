@@ -1,0 +1,125 @@
+namespace vena_core
+
+priv fn confirmed_peer() -> str {
+    peer_direct(false, false).replace("\"contactGroupMemberId\":17,", "").replace("\"new\"", "\"ready\"")
+}
+
+priv fn established_peer(mut e: LocalEngine, info: str, tracked: bool = true) -> LocalChat fails { LocalError } {
+    let group = if tracked { crossed_setup(mut e, info)? } else { peer_setup(mut e, info, chat_peer(true))? }
+    let direct = text_chat(group.session)
+    if tracked {
+        if peer_review(mut e, group, confirmed_peer())?.phase != .Connected { fail .InvalidItem }
+    } else {
+        e.register(direct, .None)?
+        record_initial(mut e, direct, peer_info(confirmed_peer()))?
+    }
+    let _ = e.append(direct, local_row(7, .DirectReceived, true))?
+    group
+}
+
+priv fn subsequent_peer(id: i64, started: bool) -> str {
+    crossed_direct(started).replace("synthetic-inv", "later-$id").replace("\"connId\":21", "\"connId\":$id")
+}
+
+test "later invitations on ready contacts require a fresh roster and an approved direct inspection" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    for tracked in [true, false] {
+        for auto in [true, false] {
+            let e = LocalEngine.new()
+            let group = established_peer(mut e, info, tracked)?
+            let direct = text_chat(group.session)
+            let saved = e.saved_contact(direct)?
+            let client = e.start_dispatch(group.session)?
+            let incoming = subsequent_peer(21, auto)
+            let prior = e.prepare_metadata(direct)?
+            let review = deliver_crossing(mut e, mut client, info, incoming)?
+            assert e.saved_contact(direct)? == saved && saved.connection_id == .Some(11)
+            assert (try e.record_metadata(prior, peer_info(incoming))) is .Err(.StaleSession)
+            assert (try e.inspect_member_invitation(review, direct)) is .Err(.StaleSession)
+            refresh_crossing(mut e, group, info)?
+            let check = e.inspect_member_invitation(review, direct)?
+            let before = e.state.clone()
+            assert e.apply_member_chat(check, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert e.apply_member_chat(check, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            for wrong in [confirmed_peer(), subsequent_peer(22, auto), incoming.replace("later-21", "other"),
+                incoming.replace("\"profileId\":19", "\"profileId\":21")] {
+                assert (try e.apply_member_chat(check, peer_info(wrong))) is .Err(_)
+            }
+            assert e.state == before
+            let .Success(result) = e.apply_member_chat(check, peer_info(incoming))? else { fail LocalError.InvalidItem }
+            assert !result.registered && result.contact.connection_id == .Some(21)
+            assert result.phase == (if auto { .Started } else { .Received })
+            assert e.item(direct, 7)? == local_row(7, .DirectReceived, true)
+            assert (try e.record_metadata(e.prepare_metadata(direct)?, peer_info(confirmed_peer()))) is .Err(.StaleSession)
+            assert (try e.apply_member_chat(check, peer_info(incoming))) is .Err(.StaleSession)
+            assert e.pending_member_invitation(client.receiver(), group, 17)? is .None
+            let _ = client.finish(mut e)?
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "later invitation replay cannot reuse a displaced connection or link even at the same timestamp" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let e = LocalEngine.new()
+    let group = established_peer(mut e, info)?
+    let direct = text_chat(group.session)
+    let client = e.start_dispatch(group.session)?
+    let sent = peer_direct(false, true)
+    assert (try deliver_crossing(mut e, mut client, info, sent)) is .Err(_)
+    for id in [21i64, 22, 23] {
+        let incoming = subsequent_peer(id, id != 22)
+        let review = deliver_crossing(mut e, mut client, info, incoming)?
+        refresh_crossing(mut e, group, info)?
+        let check = e.inspect_member_invitation(review, direct)?
+        let .Success(done) = e.apply_member_chat(check, peer_info(incoming))? else { fail LocalError.InvalidItem }
+        assert done.contact.connection_id == .Some(id)
+        let before = e.state.clone()
+        for wrong in [incoming, subsequent_peer(11, true), subsequent_peer(21, true),
+            subsequent_peer(24, false).replace("later-24", "later-21"),
+            subsequent_peer(24, true).replace("later-24", "later-$id")] {
+            assert (try deliver_crossing(mut e, mut client, info, wrong)) is .Err(_)
+            assert e.state == before
+        }
+        validate_state(e.state)?
+    }
+    let snapshot = std.json.encode(e.state)
+    assert snapshot.contains(file_digest("simplex:/later-21")) && !snapshot.contains("simplex:/later-")
+    let _ = client.finish(mut e)?
+}
+
+test "a failed or abandoned later acceptance keeps its own reservation until a matching started read" {
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    for failure in [true, false] {
+        let e = LocalEngine.new()
+        let group = established_peer(mut e, info)?
+        let direct = text_chat(group.session)
+        let client = e.start_dispatch(group.session)?
+        let incoming = subsequent_peer(21, false)
+        let review = deliver_crossing(mut e, mut client, info, incoming)?
+        refresh_crossing(mut e, group, info)?
+        let check = e.inspect_member_invitation(review, direct)?
+        assert e.apply_member_chat(check, peer_info(incoming))? is .Success(_)
+        let attempt = e.begin_member_acceptance(mut client, group, 17, direct)?
+        if failure {
+            let detail = observed_contact_info(incoming)
+            let frame = profile_frame("chatInfoUpdated", SIMPLE_PROFILE, ",\"chatInfo\":$detail")
+            for bad in [frame.replace("later-21", "retired"), frame.replace("connId\":21", "connId\":11"),
+                frame.replace("profileId\":19", "profileId\":20"), frame.replace("fromGroupMemberConnId_\":18", "fromGroupMemberConnId_\":20")] {
+                assert frame != bad && (try client.member_contact_update(e, attempt, bad)) is .Err(_)
+            }
+            let input = delivery_input(client.receiver(), frame, 4)
+            input.member_contact = .Some(attempt.clone())
+            assert deliver_sample(mut client, mut e, input)?.event.effect() is .MemberRefresh(_)
+        }
+        let ended = client.finish_report(mut e)?
+        assert ended.member_contacts[0].phase == (if failure { .NeedsRefresh } else { .Pending })
+        let fresh = e.start_dispatch(group.session)?
+        assert (try e.begin_member_acceptance(mut fresh, group, 17, direct)) is .Err(.PendingWork)
+        assert (try deliver_crossing(mut e, mut fresh, info, subsequent_peer(22, true))) is .Err(.PendingWork)
+        assert (try peer_review(mut e, group, confirmed_peer())) is .Err(_)
+        assert peer_review(mut e, group, incoming)?.phase == .Accepting
+        assert peer_review(mut e, group, subsequent_peer(21, true))?.phase == .Started
+        let _ = fresh.finish(mut e)?
+    }
+}

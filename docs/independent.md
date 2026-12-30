@@ -1825,7 +1825,7 @@ An unset sent flag cannot rule out submission because the core writes the flag a
 
 The [incoming handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L3910-L3959) compares encoded requests if both members sent invitations. The [event](sdk-7.1.3/messages.md#event-newmembercontactreceivedinv) omits the original request. Vena can check the reported result against saved identities. It cannot reconstruct the comparison or prove delivery.
 
-For a tracked outgoing contact in `Created`, `Sending` or `Sent`, inspect `MemberInvitationReview.connection_change()`. A first contact returns `None`. An existing contact without a tracked attempt still follows the separate roster refresh path.
+For a tracked outgoing contact in `Created`, `Sending` or `Sent`, inspect `MemberInvitationReview.connection_change()`. A first contact returns `None`. For other contacts see [later invitations](#later-member-invitations).
 
 | Reported change | Evidence required before updating the direct chat |
 | --- | --- |
@@ -1836,6 +1836,14 @@ For a tracked outgoing contact in `Created`, `Sending` or `Sent`, inspect `Membe
 1. On delivery, the [dispatcher](../src/client/client_receive.blood) saves `Checking` and invalidates the roster before calling handlers. The original direct contact stays in place. A stale send reply, a second event or a generic inspection cannot settle this review.
 2. Record a fresh member list. Check the current member, direct-message permission and proposed contact. Use [`inspect_member_invitation(review, approved)`](../src/groups/member_contacts/member_invitation.blood) for the exact direct chat. After a receiver change or restart, call [`pending_member_invitation(receiver, group, member_id)`](../src/groups/member_contacts/crossed_invitation.blood) to obtain a new review. A fresh list already saved after the event can be reused.
 3. Apply a separately supplied `contactInfo` with `apply_member_chat`. The contact profile, creation time, invitation direction and digest, connection and membership profile must match. The replacement initially inherits the member connection’s level, version and range. A started connection can report negotiated versions. The [commit](../src/groups/member_contacts/member_chat_commit.blood) saves the binding and direct metadata together. It adds no history row.
+
+### Later member invitations
+
+The [subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L3910-L3959) can receive a new invitation for an existing direct contact. The [store update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L3373-L3392) replaces its connection without advancing the contact timestamp. Vena compares the member, contact, creation time and connection identifiers. A tracked connected, prepared or started contact can receive a replacement. An untracked ready contact needs a matching member mapping and an incoming invitation. Reduced signals without that evidence still require a fresh list.
+
+Use the [same inspection flow](#crossed-member-invitations). A retained outgoing connection requires an actual send attempt. For an incoming replacement, the event reserves the new ID while the direct chat keeps its previous connection and history. Only a matching inspection after a roster refresh can apply the new connection. A generic metadata read cannot switch a tracked connection. [Schema 42](local-engine.md#conversion-to-schema-42) retains up to 4,096 displaced IDs per roster, together with the corresponding invitation digests when known. Reaching the limit prevents another replacement.
+
+A [failure event](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3448-L3460) can require a fresh read. Supplied profile, creation time, connection and invitation fields must match the attempt. An abandoned acceptance remains unresolved until the matching started connection is observed. [Tests](../src/groups/member_contacts/later_invitation_tests.blood) cover repeated replacements at the same timestamp, altered failure events and lost confirmations. [Interrupted writes](../src/groups/member_contacts/crossed_invitation_interruption_tests.blood) cover both prepared and started replacements.
 
 ### Older member invitations
 

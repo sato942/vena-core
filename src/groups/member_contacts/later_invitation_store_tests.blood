@@ -1,0 +1,62 @@
+namespace vena_core
+
+test "schema 41 checking records retain the previous outgoing connection during migration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-replaced-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = owned_group(MEMBER_DM, "Room", false)?
+        let e = LocalEngine.with_owner(1062)
+        let room = crossed_setup(mut e, info)?
+        let client = e.start_dispatch(room.session)?
+        let incoming = crossed_direct(false)
+        let _ = deliver_crossing(mut e, mut client, info, incoming)?
+        let _ = client.finish(mut e)?
+        let current = std.json.encode(e.state)
+        let replaced = r#"{"member_id":17,"connection_id":11,"invitation":null}"#
+        assert current.contains(replaced)
+        let earlier = before_replacements(current.replace(replaced, "")).replace("\"version\":$LOCAL_SCHEMA", "\"version\":41")
+        assert !earlier.contains("replaced_connections")
+        for bad in [current.replace(replaced, ""), current.replace(replaced, "$replaced,$replaced"),
+            current.replace(replaced, replaced.replace("17", "16")), current.replace(replaced, replaced.replace("11", "21")),
+            current.replace(replaced, replaced.replace("null", "\"bad\"")),
+            earlier.replace("\"version\":41", "\"version\":$LOCAL_SCHEMA")] {
+            publish_snapshot(path, 1062, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 1062, key, .Migrate)? == LocalError.InvalidStore
+        }
+        publish_snapshot(path, 1062, key.expose_bytes(), earlier)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1062, key, .Existing)? == LocalError.MigrationRequired
+        assert std.sys.Fs.read(path)? == bytes
+        let store = LocalStore.open(dir, 1062, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut engine => try startup(mut engine) }?
+            let group = roster_room(s)
+            let receiver = store.transaction { mut engine => try engine.start_dispatch(s) }?
+            store.transaction { mut engine => try refresh_crossing(mut engine, group, info) }?
+            let .Some(review) = store.engine.pending_member_invitation(receiver.receiver(), group, 17)? else { fail LocalError.InvalidItem }
+            let check = store.engine.inspect_member_invitation(review, text_chat(s))?
+            assert store.apply_member_chat(check, peer_info(incoming))? is .Success(_)
+            assert std.json.encode(store.engine.state).contains(replaced)
+            let _ = store.finish_dispatch(mut receiver)?
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 1062, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut engine => try startup(mut engine) }?
+            assert next.engine.saved_contact(text_chat(s))?.connection_id == .Some(21)
+            let receiver = next.transaction { mut engine => try engine.start_dispatch(s) }?
+            let input = delivery_input(receiver.receiver(), crossing_event(info, subsequent_peer(11, true)), 1)
+            let before = std.sys.Fs.read(path)?
+            assert (try next.receive_event(mut receiver, input, { _, _ => .Continue })) is .Err(.AlreadyExists)
+            assert std.sys.Fs.read(path)? == before
+            let _ = next.finish_dispatch(mut receiver)?
+        }
+        close_clean(move next)?
+    }
+}

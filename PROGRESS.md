@@ -1,10 +1,10 @@
 # Vena Core progress
 
-**65% overall · 54 of 83 milestones verified** · 30 December 2026
+**66% overall · 55 of 83 milestones verified** · 30 December 2026
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [reconciling later member invitations on established direct contacts](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [recovering unresolved outgoing attachment submissions after restart](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -43,7 +43,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-41) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-42) and reject damaged or incorrectly scoped stores.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
 - [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
 - [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).
@@ -93,7 +93,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 ## 7. Groups and channels
 
-**73% · 8/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
+**82% · 9/11** · [Scope](PLAN.md#7-groups-and-channels) · [Group operations](docs/independent.md#group-operations)
 
 - [x] Review [rosters and member authority](docs/independent.md#reviewed-group-members) and invalidate them after relevant events.
 - [x] Apply supplied [group creation and profile updates](docs/independent.md#group-creation-and-profile-updates) and check [group links](docs/independent.md#group-links).
@@ -103,7 +103,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
 - [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).
 - [x] Reconcile unresolved creation and relay requests, account-specific links and business profile variants. [Creation recovery](src/groups/creation_recovery_tests.blood) and [interrupted writes](src/groups/creation_interruption_tests.blood) cover ordinary and public groups. [Related relay requests](src/channels/related_relay_tests.blood) require new evidence. [Owner and relay links](src/channels/relay_account_link_tests.blood) use separate reviews. [Business profile reads](src/groups/business_profile_tests.blood) retain both identities. [Owner edits](src/groups/business_update_tests.blood) cover both member version branches and [recovery](src/groups/business_update_store_tests.blood). [Profile sizes](src/profiles/profile_size_tests.blood) include the configured range and UTF-8 escapes.
-- [ ] Resolve moderation and invitation cases, including concurrent and replaced member contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood). [Moderation commands](src/groups/moderation_tests.blood) now check authority and message identity. [Result checks](src/groups/moderation_results_tests.blood) distinguish reported and omitted messages. [Restart checks](src/groups/moderation_store_tests.blood) cover both moderation policies and interrupted saves. [Member details](src/groups/member_info_tests.blood) recheck the roster and withhold private connection data. Later invitations remain open.
+- [x] Resolve moderation and invitation cases, including concurrent and replaced member contacts. [Missing outgoing group replies](docs/independent.md#recovering-outgoing-group-invitations) now have [local](src/groups/invitations/invitation_recovery_tests.blood) and [restart coverage](src/groups/invitations/invitation_recovery_store_tests.blood). [Moderation commands](src/groups/moderation_tests.blood) now check authority and message identity. [Result checks](src/groups/moderation_results_tests.blood) distinguish reported and omitted messages. [Restart checks](src/groups/moderation_store_tests.blood) cover both moderation policies and interrupted saves. [Member details](src/groups/member_info_tests.blood) recheck the roster and withhold private connection data. [Crossed](src/groups/member_contacts/crossed_invitation_tests.blood) and [later invitations](src/groups/member_contacts/later_invitation_tests.blood) cover competing attempts, identity changes, failure, abandonment and [replacement after restart](src/groups/member_contacts/later_invitation_store_tests.blood).
 - [ ] Verify domains, sender identity and post signing with independent evidence.
 - [ ] Confirm delivery, withheld content and privacy separately for each peer role.
 

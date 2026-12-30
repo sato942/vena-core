@@ -24,7 +24,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**65% overall · 54 of 83 milestones verified** · 30 December 2026
+**66% overall · 55 of 83 milestones verified** · 30 December 2026
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
@@ -34,15 +34,15 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 | [4. Relay and agent](PROGRESS.md#4-relay-and-agent) · **Live work on hold** | 2/7 | 29% |
 | [5. Direct conversations](PROGRESS.md#5-direct-conversations) | 9/11 | 82% |
 | [6. Client and bot behavior](PROGRESS.md#6-client-and-bot-behavior) | 7/9 | 78% |
-| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 8/11 | 73% |
+| [7. Groups and channels](PROGRESS.md#7-groups-and-channels) | 9/11 | 82% |
 | [8. Files and media](PROGRESS.md#8-files-and-media) | 4/9 | 44% |
 | [9. Raw operations, remote control and platforms](PROGRESS.md#9-raw-operations-remote-control-and-platforms) | 5/8 | 63% |
 | [10. Release assessment](PROGRESS.md#10-release-assessment) | 3/8 | 38% |
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 41](docs/local-engine.md#conversion-to-schema-41) saves confirmed group moderation. Older stores require explicit migration.
+[Schema 42](docs/local-engine.md#conversion-to-schema-42) records replaced member connections. Older stores require explicit migration.
 
-**Next up** · [Reconcile later member invitations on established direct contacts](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Recover unresolved outgoing attachment submissions after restart](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

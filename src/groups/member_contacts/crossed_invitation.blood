@@ -1,7 +1,7 @@
 namespace vena_core
 
-// Preserve the ordinary refresh for untracked contacts. Neither a changed
-// member ID nor a substituted direct target may bypass an existing binding.
+// Reduced signals still refresh the roster. A complete incoming link for
+// an established direct chat must go through an explicit replacement review.
 priv fn tracked_member_invitation(engine: LocalEngine, contact: LocalChat, result: std.json.DocNode)
     -> bool fails { LocalError } {
     let .Some(info) = result.get("groupInfo") else { fail .InvalidItem }
@@ -15,6 +15,10 @@ priv fn tracked_member_invitation(engine: LocalEngine, contact: LocalChat, resul
             if (entry.group_id == group && entry.member_id == member) ||
                 (entry.direct is .Some(link) && contact.target == .Direct(link.contact_id)) { return true }
         }
+    }
+    if result.get("contact") is .Some(node) && node.get("groupDirectInv") is .Some(_) &&
+        engine.chat_metadata(contact)? is .Some(data) && data.subject is .Direct(person) {
+        return person.connection_status == .Some(.Ready)
     }
     false
 }
@@ -37,6 +41,9 @@ priv fn check_member_connection(engine: LocalEngine, contact: LocalChat, candida
         if chat.target != contact.target && chat.metadata is .Some(data) && data.subject is .Direct(person) &&
             person.connection_id == .Some(candidate) { fail .AlreadyExists }
         let .Some(roster) = chat.roster else { continue }
+        for old in roster.replaced_connections {
+            if old.connection_id == candidate { fail .AlreadyExists }
+        }
         for member in roster.members {
             if member.connection_id == .Some(candidate) { fail .AlreadyExists }
         }
@@ -85,15 +92,23 @@ priv fn crossed_parameters(conn: std.json.DocNode) -> MemberConnectionParameters
 priv fn crossed_member_invitation(engine: LocalEngine, owner: Receiver, group: LocalChat, member: MemberRecord,
     contact: LocalChat, node: std.json.DocNode, peer: std.json.DocNode) -> MemberInvitationReview fails { LocalError } {
     let request = member_plan(engine, group, member.member_id, .Inspect(contact), false)?
-    let .Some(old) = request.entry else { fail .Unauthorized }
-    if !(old.phase is .Created | .Sending | .Sent) { fail .PendingWork }
-    let .Some(previous) = old.direct else { fail .Unavailable }
     let .Some(before) = request.before else { fail .Unavailable }
     let .Direct(person) = before.subject else { fail .Unauthorized }
     let .Some(info) = request.group.reviewed else { fail .Unavailable }
-    let .Some(previous_connection) = previous.connection_id else { fail .Unavailable }
-    if before.revision != previous.metadata_revision || person.connection_id != previous.connection_id ||
-        before.created_at != previous.created_at || person.status != .Active || person.chat_deleted {
+    let .Some(previous_connection) = person.connection_id else { fail .Unavailable }
+    let retained_allowed = false
+    let revision: u64 = 1
+    if request.entry is .Some(old) {
+        if !(old.phase is .Created | .Sending | .Sent | .Connected | .Received | .Started) { fail .PendingWork }
+        let .Some(previous) = old.direct else { fail .Unavailable }
+        if before.revision != previous.metadata_revision || person.connection_id != previous.connection_id ||
+            before.created_at != previous.created_at { fail .StaleSession }
+        retained_allowed = old.phase is .Sending | .Sent
+        revision = next_epoch(old.revision)?
+    } else if person.connection_status != .Some(.Ready) || person.request_id is .Some(_) {
+        fail .Unauthorized
+    }
+    if person.status != .Active || person.chat_deleted || member.connection_id == .Some(previous_connection) {
         fail .StaleSession
     }
     check_member_dm(info, member)?
@@ -107,11 +122,11 @@ priv fn crossed_member_invitation(engine: LocalEngine, owner: Receiver, group: L
     let parameters = crossed_parameters(conn)?
     let change: MemberConnectionChange = match entry.phase {
         .Sent => {
-            if old.phase == .Created || binding.connection_id != previous.connection_id { fail .Unauthorized }
+            if !retained_allowed || binding.connection_id != .Some(previous_connection) { fail .Unauthorized }
             .Retained
         }
         .Received | .Started => {
-            if binding.connection_id == previous.connection_id { fail .Unauthorized }
+            if binding.connection_id == .Some(previous_connection) { fail .Unauthorized }
             let .Some(origin) = peer.get("activeConn") else { fail .InvalidItem }
             if member_connection_parameters(origin)? != parameters { fail .InvalidItem }
             check_member_maximum(engine, group, member.member_id, parameters.maximum)?
@@ -124,7 +139,7 @@ priv fn crossed_member_invitation(engine: LocalEngine, owner: Receiver, group: L
     let staged = binding.clone()
     staged.metadata_revision = before.revision
     entry.direct = .Some(staged.clone())
-    entry.revision = next_epoch(old.revision)?
+    entry.revision = revision
     entry.phase = .Checking { change, previous_connection, observed_at: data.updated_at, parameters }
     member_chat_scope(engine.state, entry)?
     MemberInvitationReview { owner, source: group, proposed: contact, member: member.clone(), binding: move staged,
@@ -135,9 +150,15 @@ priv fn crossed_member_invitation(engine: LocalEngine, owner: Receiver, group: L
 // This is the only publication on delivery. The contact itself is untouched.
 priv fn stage_member_invitation(mut stored: StoredChat, entry: MemberContactEntry) fails { LocalError } {
     let .Some(roster) = stored.roster else { fail .Unavailable }
-    let .Some(prior) = member_chat_entry(roster, entry.member_id) else { fail .StaleSession }
-    if entry.roster_epoch != roster.revision || entry.revision != next_epoch(prior.revision)? { fail .StaleSession }
+    let invitation: Option<str> = .None
+    if member_chat_entry(roster, entry.member_id) is .Some(prior) {
+        if entry.revision != next_epoch(prior.revision)? { fail .StaleSession }
+        let .Some(binding) = prior.direct else { fail .InvalidItem }
+        invitation = binding.invitation.clone()
+    } else if entry.revision != 1 { fail .StaleSession }
+    if entry.roster_epoch != roster.revision { fail .StaleSession }
     let changed = roster.clone()
+    note_member_replacement(mut changed, entry, invitation)?
     changed.revision = next_epoch(roster.revision)?
     changed.metadata_revision = 0
     set_member_chat(mut changed, entry)?

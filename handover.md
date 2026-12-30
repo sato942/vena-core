@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Public preview intake](docs/independent.md#recording-public-link-previews) preserves the channel or named sender, member references and exact preview when history is reopened.** Next is [sending public previews](#next-independent-task). Stage 4 live integration remains on hold.
+**[Public preview sends](docs/independent.md#sending-public-link-previews) now check the selected sender, signing report and complete preview in typed and raw mixed batches.** Next is [forwarding public previews](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 447 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 258 implementation files and 448 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **55/83 (66%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,621 | 1,621 |
-| Isolated SDK without relay code and sender or recipient state | 1,583 | 1,583 |
+| Full offline SDK including relay files | 1,627 | 1,627 |
+| Isolated SDK without relay code and sender or recipient state | 1,589 | 1,589 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Public preview sends](src/channels/public_preview_send_tests.blood) check both sender choices, independent file approval, ordered partial results, restart and ten interruptions. An observed signature report provides no verification.
 - [Public preview intake](src/channels/public_preview_tests.blood) uses `record_public_posts` with a page or batch and explicit limits. A preview has no transfer. Signature status is supplied evidence. Restart, altered snapshots and ten interruptions cover the public identity and preview together.
 - [Live captions without an original](src/messages/edits/missing_live_group_caption_tests.blood) keep the first observed revision, media and edited flag. Separate [interruption checks](src/messages/groups/missing_live_group_tests.blood) cover text, previews and captions. No file job was created.
 - [Received live group captions](src/messages/edits/received_live_group_caption_tests.blood) require a single journaled offer. Sender permissions, known media, transfer state and current references survive changes. A read deadline persists after restart. Ten cuts cover paired finalization with an empty earlier caption.
@@ -122,13 +123,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Send rich link previews to channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Forward rich previews from channels and public groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [public sends](src/channels/public_send.blood), [group permissions](src/messages/groups/group_send.blood), [preview observations](src/channels/public_preview.blood) and [message results](src/messages/message_results.blood).
+Start with [group sources](src/messages/forwarding/group_source.blood), [public posts](src/channels/public_post.blood), [copy results](src/messages/forwarding/forward_results.blood) and [preview bindings](src/channels/public_preview.blood).
 
-1. Require a deliberate choice of public sender. Check member references, connection links, preview size and reported signing state.
-2. Compare typed and raw mixed batches. Match the full returned preview to the approved input and keep file permissions separate.
-3. Exercise partial results, replay, restart and interrupted publication. Keep forwarding separate until the copy and source are both checked.
+1. Require a fresh public roster and source read. Distinguish the channel, a visible member, the relay and an earlier forward origin.
+2. Match the complete preview, rendered mentions and public attribution on copies into direct chats and ordinary groups. Keep destination permissions independent.
+3. Check changed sources, replay, reopen and interrupted writes. Review forwarding into public destinations separately.
 
 ## Keep Stage 4 separate
 

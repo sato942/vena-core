@@ -1,0 +1,244 @@
+namespace vena_core
+
+priv fn public_preview_inputs() -> Vec<MessageInput> {
+    [mixed_text("one"), .Link(sample_direct_link()), .Attachment(media_input(.File))]
+}
+
+priv fn public_preview_batch(info: str) -> str {
+    let text = posted_text(info, .Group, true, 1, "one")
+    let link = posted(sent_room_link(info, 10, "look"), .Group, true)
+    let file = posted(ordinary_reply(info, linked_media(media_entry(8, 91, "sndStored"), 8)), .Group, true)
+    support_batch("$text,$link,$file")
+}
+
+test "public preview send binds member and group choices across both public kinds" {
+    for kind in ["channel", "group"] {
+        for sender in [PublicSender.Group, .Member] {
+            let role = if sender == .Group { "owner" } else { "author" }
+            let info = channel_info(role)?.replace("\"groupType\":\"channel\"", "\"groupType\":\"$kind\"")
+            let e = LocalEngine.new()
+            let chat = public_setup(mut e, info)?
+            let r = e.begin_receive(chat.session)?
+            let raw = e.local_commands(r)?
+            let a = file_access(chat)
+            let post = PublicSend { sender, sign: sender == .Group }
+            let p = e.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)?
+            let command = p.command(e, a)?
+            let parsed = raw.prepare_public_messages(e, a, post, command, [], FILE_LIMIT)?
+            let alternate = PublicSend { sender: if sender == .Group { .Member } else { .Group }, sign: post.sign }
+            assert (try raw.prepare_public_messages(e, a, alternate, command, [], FILE_LIMIT)) is .Err(_)
+            assert (try raw.prepare_messages(e, a, command, [], FILE_LIMIT)) is .Err(_)
+            if sender == .Member {
+                assert (try e.prepare_public_messages(a, alternate, [.Link(sample_direct_link())], FILE_LIMIT)) is .Err(.Unauthorized)
+            }
+            let entry = sent_room_link(info, 10, "look")
+            let reply = support_batch(posted(entry, sender, post.sign))
+            let before = e.state.clone()
+            for bad in [posted(entry, alternate.sender, post.sign), posted(entry, sender, !post.sign)] {
+                assert (try e.apply_messages(a, p, support_batch(bad))) is .Err(.InvalidItem)
+                assert before == e.state
+            }
+            let expected = SentBatch { item_ids: [10], files: [] }
+            assert e.apply_messages(a, parsed, reply)? == .Accepted(expected.clone())
+            assert e.apply_messages(a, p, reply)? == .Replay(expected)
+            assert e.record_public_posts(r, chat, [10], reply, FILE_LIMIT)?.replayed == [10]
+            let row = e.item(chat, 10)?
+            let .Some(report) = row.public_post else { fail LocalError.InvalidItem }
+            assert report.as_group() == (sender == .Group) && (report.kind == .Channel) == (kind == "channel")
+            assert row.group_preview_origin is .Some(_) && row.has_link && !row.editable
+            assert row.link_preview is .Some(ReceivedLinkPreview { title: "Title", content: .Some(.Video(.Some(19))), .. })
+            assert e.file_jobs(chat)?.is_empty()
+            e.end_receive(r)?
+            assert (try parsed.command(e, a)) is .Err(.InvalidReceiver)
+            validate_state(e.state)?
+        }
+    }
+}
+
+test "public preview send checks every report before accepting a mixed reply" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let post = PublicSend { sender: .Group, sign: true }
+    let p = e.prepare_public_messages(a, post, public_preview_inputs(), FILE_LIMIT)?
+    let command = p.command(e, a)?
+    let raw = e.local_commands(r)?
+    assert (try raw.prepare_public_messages(e, a, post, command, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    let files: Vec<AttachmentInput> = [media_input(.File)]
+    let parsed = raw.prepare_public_messages(e, a, post, command, files, FILE_LIMIT)?
+    for bad in [command.replace(" sign=on", ""), command.replace("video", "future"), command.replace("folder/", "other/")] {
+        assert bad != command && (try raw.prepare_public_messages(e, a, post, bad, files, FILE_LIMIT)) is .Err(_)
+    }
+    let reply = public_preview_batch(info)
+    let link = posted(sent_room_link(info, 10, "look"), .Group, true)
+    let before = e.state.clone()
+    for bad in [link.replace("Title", "Other"), link.replace("duration\":19", "duration\":18"),
+        link.replace(PREVIEW, ""), link.replace(SAMPLE_URI, "https://other.invalid"),
+        link.replace("fake-10", "file-8"), link.replace("itemId\":10", "itemId\":1"),
+        link.replace("hasLink\":true", "hasLink\":false"), link.replace("verified", "signedNoKey"),
+        link.replace(PUBLIC_ID_A, PUBLIC_ID_B), link.replace("userMention\":false", "userMention\":true")] {
+        let frame = reply.replace(link, bad)
+        assert frame != reply && (try e.apply_messages(a, parsed, frame)) is .Err(_)
+        assert e.state == before
+    }
+    let batch = SentBatch { item_ids: [1, 10, 8], files: [AttachmentId { item_id: 8, file_id: 91 }] }
+    assert e.apply_messages(a, parsed, reply)? == .Accepted(batch.clone())
+    assert e.apply_messages(a, p, reply)? == .Replay(batch)
+    assert e.file_jobs(chat)?.len() == 1 && !requires_file_job(e.item(chat, 10)?)
+    let renamed = support_batch(link.replace("itemId\":10", "itemId\":12"))
+    let single = e.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)?
+    assert (try e.apply_messages(a, single, renamed)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public preview send enforces configured signing and connection restrictions independently of files" {
+    let e = LocalEngine.new()
+    let info = posting_info("author", r#""simplexLinks":{"enable":"off"},"files":{"enable":"off"},"signMessages":{"enable":"on"}"#)?
+    let chat = public_setup(mut e, info)?
+    let a = file_access(chat)
+    let post = PublicSend { sender: .Member }
+    let small = AttachmentLimits { max_bytes: 0, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.prepare_public_messages(a, post, [.Link(sample_direct_link())], small)) is .Err(.LimitExceeded)
+    assert (try e.prepare_public_messages(a, post, public_preview_inputs(), FILE_LIMIT)) is .Err(.Unauthorized)
+    let input = sample_direct_link()
+    input.text = "https://example.invalid/contact#demo"
+    assert (try e.prepare_public_messages(a, post, [.Link(input.clone())], FILE_LIMIT)) is .Err(.Unauthorized)
+    let p = e.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)?
+    let entry = sent_room_link(info, 10, "look")
+    let good = posted(entry, .Member, true)
+    let prior = e.state.clone()
+    assert (try e.apply_messages(a, p, support_batch(entry))) is .Err(.InvalidItem)
+    let hidden = supplied_target(good, input.text)
+    assert hidden != good && (try e.apply_messages(a, p, support_batch(hidden))) is .Err(.Unauthorized)
+    assert e.state == prior
+    assert e.apply_messages(a, p, support_batch(good))? is .Accepted(_)
+    assert e.file_jobs(chat)?.is_empty()
+    validate_state(e.state)?
+}
+
+test "public preview send pairs partial results by full preview and visible member identity" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let a = file_access(chat)
+    let post = PublicSend { sender: .Group }
+    let input = sample_direct_link()
+    input.text = "@Old"
+    input.mentions = [pick_mention("Old", 17)]
+    let entry = with_mentions(sent_room_link(info, 10, "@Old"), mention_key("Old", 17, "test"), mention_part("Old", "@Old"))
+    let result = support_batch(posted(entry, .Group, false))
+    let other = input.clone()
+    other.preview.title = "Other"
+    let duplicate = e.prepare_public_messages(a, post, [.Link(input.clone()), .Link(input.clone())], FILE_LIMIT)?
+    let p = e.prepare_public_messages(a, post, [mixed_text("@Old"), .Link(input), .Link(other)], FILE_LIMIT)?
+    let before = e.state.clone()
+    assert e.reconcile_messages(r, a, duplicate, result, STORE_EVENT)? == .Ambiguous { returned: 1, errors: [.Store] }
+    assert e.apply_messages(a, p, result)? == .Incomplete { requested: 3, returned: 1 }
+    for bad in [result.replace("Title", "unknown"), result.replace("demo-token-17", "other"),
+        result.replace("showGroupAsSender\":true", "showGroupAsSender\":false")] {
+        assert bad != result && (try e.reconcile_messages(r, a, p, bad, FILE_ERRORS)) is .Err(_)
+    }
+    assert e.state == before
+    let batch = SentBatch { item_ids: [10], files: [] }
+    assert e.reconcile_messages(r, a, p, result, FILE_ERRORS)? ==
+        .Applied { batch: batch.clone(), missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.reconcile_messages(r, a, p, result, FILE_ERRORS)? ==
+        .Replay { batch, missing_indexes: [0, 2], errors: [.Store, .Agent] }
+    assert e.item(chat, 10)?.forward_mentions is .Some(ForwardMentions { retained: .Some(_), .. })
+    e.end_receive(r)?
+    let _ = refresh_support(mut e, chat.session, channel_info("admin")?, channel_rows())?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.apply_messages(a, p, result)) is .Err(.StaleSession)
+    validate_state(e.state)?
+}
+
+test "public preview send requires fresh authority after restart and preserves the original report" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-preview-send-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let reply = support_batch(posted(sent_room_link(info, 10, "look"), .Group, true))
+        let first = LocalStore.open(dir, 912, key, .Create)?
+        let (old, row) = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try public_setup(mut e, info) }?
+            let a = file_access(chat)
+            let p = first.engine.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)?
+            assert first.apply_messages(a, p, reply)? is .Accepted(_)
+            (p, first.engine.item(chat, 10)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 912, key, .Existing)?
+        defer LocalStore.release(move next)
+        let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+        let a = file_access(chat)
+        assert next.engine.item(chat, 10)? == row
+        assert (try next.engine.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)) is .Err(_)
+        let _ = next.transaction { mut e => try refresh_support(mut e, chat.session, info, channel_rows()) }?
+        let before = std.sys.Fs.read("$dir/vena.snapshot")?
+        assert (try next.apply_messages(a, old, reply)) is .Err(_)
+        let fresh = next.engine.prepare_public_messages(a, post, [.Link(sample_direct_link())], FILE_LIMIT)?
+        assert (try next.apply_messages(a, fresh, reply.replace("Title", "other"))) is .Err(.InvalidItem)
+        assert next.apply_messages(a, fresh, reply)? is .Replay(_)
+        assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+        assert next.engine.file_jobs(chat)?.is_empty()
+    }
+}
+
+test "public preview send interruptions recover the whole mixed batch or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let reply = public_preview_batch(info)
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 913, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let chat = store.transaction { mut e => try public_setup(mut e, info) }?
+                    let a = file_access(chat)
+                    let p = store.engine.prepare_public_messages(a, post, public_preview_inputs(), FILE_LIMIT)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(err) = try store.apply_messages(a, p, reply) else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    if err == .CommitUncertain {
+                        uncertain += 1
+                        assert (try store.apply_messages(a, p, reply)) is .Err(.CommitUncertain)
+                    } else { assert err == .StoreFailure }
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 913, key, .Existing)?
+                defer LocalStore.release(move next)
+                let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let rows = next.engine.state.chats[locate_chat(next.engine, chat)?].rows
+                if rows.is_empty() {
+                    assert next.engine.file_jobs(chat)?.is_empty()
+                } else {
+                    advanced += 1
+                    assert rows.len() == 3 && next.engine.file_jobs(chat)?.len() == 1
+                    assert next.engine.item(chat, 1)?.text == "one" && next.engine.file_transfer(chat, 8)?.file_id == 91
+                    let item = next.engine.item(chat, 10)?
+                    assert item.public_post is .Some(PublicPost { member: .None, signature_report: .Some(.Verified), .. })
+                    assert item.link_preview is .Some(ReceivedLinkPreview { title: "Title", .. }) && !requires_file_job(item)
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

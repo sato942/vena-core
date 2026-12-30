@@ -549,6 +549,12 @@ Read `row.link_preview` for the display fields. The URI, inline image and unfami
 
 [Tests](../src/channels/public_preview_tests.blood) cover a channel post, a named peer, a local sender, mixed batches, replay after a local read and recovery. Changing the author, relay attribution, signature report, references or stored preview causes recovery to fail. Ten interrupted writes check that the selected posts persist together. Public preview capture grants no edit or forward authority.
 
+### Sending public link previews
+
+Use [`prepare_public_messages`](../src/channels/public_send.blood) with a `PublicSend` and a `MessageInput.Link`. Only an owner can select the group identity. A moderator or author can post as a member. The [raw command](../src/commands/raw_messages.blood) must reproduce that selection and the signing flag. Review any files separately. The preview needs only an inline image allowance. Public sends exclude quotes, live updates and unfamiliar preview extensions.
+
+The [result check](../src/messages/message_results.blood) matches the preview, mentions and message order. Each item must report the selected identity, its own shared ID and the expected signing state. An observed report cannot establish that a signature is valid. Reconcile partial replies only when the successful positions are unambiguous. [Tests](../src/channels/public_preview_send_tests.blood) cover changed replies, replay through public intake, restarted sessions and ten interrupted writes of a mixed batch.
+
 ### Web links in forwards and public posts
 
 The [native link flag](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L3109-L3113) includes [ordinary web links](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Markdown.hs#L315-L329). The [connection restriction](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L428-L438) is separate. For a restricted public post or a copy from a group or note folder, Vena checks any reported web link against the returned message body or caption. An [ordinary group preview](#received-group-link-previews) or [public preview](#recording-public-link-previews) has separate checks.

@@ -728,6 +728,12 @@ A [recreated live item](https://github.com/simplex-chat/simplex-chat/blob/976469
 
 The first supplied stamp stays at revision one. Later [live changes](#receiving-live-group-text) keep `itemEdited` true through finalization. [Recovery tests](../src/messages/groups/missing_live_group_tests.blood) check stale reads, later versions, current mentions, a running timer after reopen, replay under a different item number and ten simulated interruptions. A late copy of the missing original cannot replace the recovered item.
 
+### Recovering live group previews
+
+For a [recreated live item](#recovering-live-group-text) with a link, call [`prepare_missing_live_group_link(chat, id, event, limits)`](../src/messages/edits/missing_group_edit.blood). The raw form uses `engine, chat, event, text, limits` on the receiver's commands. The optional limits apply to the event, current item and supplied preview versions. Call `record_missing_group_edit` only after a separate item read.
+
+Both current observations must have `itemEdited` and `itemLive` set. They must match on sender, shared ID, current member references, read state, timer and full preview. The [link history rules](#recovering-group-link-edits) apply from the first real stamp. The edited flag stays set after finalization, including a switch to text. [Tests](../src/messages/links/missing_live_group_link_tests.blood) cover exact numeric tokens, competing originals, stale reads, expiry and attempts to reuse a retired message under a new number. [Ten interruptions](../src/messages/groups/missing_live_group_tests.blood) cover the current preview, earlier preview and rendered version together.
+
 ### Recovering group link edits
 
 The [subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2299-L2340) can save a group update and its first version when the shared ID has no matching message for that sender. The [event](sdk-7.1.3/messages.md#event-chatitemupdated) carries the current item. The [version writer](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2626-L2634) stores its displayed text. Neither reveals the missing original.

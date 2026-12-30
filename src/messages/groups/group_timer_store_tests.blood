@@ -1,0 +1,135 @@
+namespace vena_core
+
+priv fn finish_timed_upload(mut store: LocalStore, chat: LocalChat, info: str)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+    let status = store.engine.prepare_file_status(r, chat, 8)?
+    let entry = timed_group_batch(info, media_entry(8, 91, "sndComplete"))
+    let reply = xftp_snapshot(entry, profile_user(SIMPLE_PROFILE))
+    if store.apply_file_status(status, reply)? != .Applied { fail .InvalidItem }
+    store.end_receive(r)?
+}
+
+test "group timer recovery checks the staged TTL and expires a completed job after a second restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-timer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let peer = roster_row(17)
+        let reply = timed_group_batch(info, trio_reply(false))
+        let first = LocalStore.open(dir, 782, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try peer_setup(mut e, info, peer) }?
+            let a = file_access(group)
+            let batch = first.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+            let (_, command) = first.stage_file_messages(a, batch)?
+            assert !command.contains(" ttl=")
+        }
+        close_clean(move first)?
+        let store = LocalStore.open(dir, 782, key, .Existing)?
+        {
+            errdefer LocalStore.release(move store)
+            let group = roster_room(store.transaction { mut e => try startup(mut e) }?)
+            let a = file_access(group)
+            let .Some(review) = store.pending_attachment_submission(group)? else { fail LocalError.InvalidStore }
+            assert (try store.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)) is .Err(.Unavailable)
+            let list = store.engine.prepare_roster(group)?
+            let _ = store.transaction { mut e => try e.record_roster(list, peer_list(info, peer)) }?
+            let changed = store.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .Some(30))?
+            assert (try store.apply_messages(a, changed.for_recovery(review), reply)) is .Err(.InvalidRequest)
+            let p = store.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+            assert store.apply_messages(a, p.for_recovery(review), reply)? is .Accepted(_)
+            assert store.engine.next_group_expiry(group)? == .Some(GROUP_DUE)
+            assert (try store.expire_group(group, GROUP_DUE)) is .Err(.PendingWork)
+            finish_timed_upload(mut store, group, info)?
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 782, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            assert next.pending_attachment_submission(group)? is .None
+            assert next.engine.next_group_expiry(group)? == .Some(GROUP_DUE)
+            assert next.engine.file_transfer(group, 8)?.phase == .Completed
+            assert next.expire_group(group, GROUP_DUE - 1)?.is_empty()
+            assert next.expire_group(group, GROUP_DUE)? == [8, 10, 11]
+            assert next.expire_group(group, GROUP_DUE)?.is_empty()
+        }
+        close_clean(move next)?
+        let final_store = LocalStore.open(dir, 782, key, .Existing)?
+        defer LocalStore.release(move final_store)
+        let group = roster_room(final_store.transaction { mut e => try startup(mut e) }?)
+        assert final_store.engine.file_jobs(group)?.is_empty() && final_store.engine.next_group_expiry(group)? is .None
+        let list = final_store.engine.prepare_roster(group)?
+        let _ = final_store.transaction { mut e => try e.record_roster(list, peer_list(info, peer)) }?
+        let a = file_access(group)
+        let p = final_store.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+        assert (try final_store.apply_messages(a, p, reply)) is .Err(.AlreadyExists)
+    }
+}
+
+test "group timer interruptions keep a mixed batch, its deadlines and the transfer journal together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let reply = timed_group_batch(info, trio_reply(false))
+        for expire in [true, false] {
+            let advanced: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 783, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let group = store.transaction { mut e => try peer_setup(mut e, info, "") }?
+                        let a = file_access(group)
+                        let p = store.engine.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+                        if expire {
+                            let _ = store.apply_messages(a, p, reply)?
+                            finish_timed_upload(mut store, group, info)?
+                        }
+                        let prior = store.engine.state.clone()
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if expire {
+                            let .Err(err) = try store.expire_group(group, GROUP_DUE) else { fail LocalError.InvalidStore }
+                            err
+                        } else {
+                            let .Err(err) = try store.apply_messages(a, p, reply) else { fail LocalError.InvalidStore }
+                            err
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        if failure == .CommitUncertain {
+                            uncertain += 1
+                            assert (try store.expire_group(group, GROUP_DUE)) is .Err(.CommitUncertain)
+                        } else { assert failure == .StoreFailure }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 783, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                    let stored = next.engine.state.chats[locate_chat(next.engine, group)?]
+                    let absent = stored.rows.is_empty()
+                    if absent == expire { advanced += 1 }
+                    if absent {
+                        assert stored.files.is_empty() && next.engine.next_group_expiry(group)? is .None
+                        assert stored.retired_ids.len() == (if expire { 3 } else { 0 })
+                        assert stored.retired_files.len() == (if expire { 1 } else { 0 })
+                    } else {
+                        assert stored.rows.len() == 3 && stored.files.len() == 1 && stored.retired_ids.is_empty()
+                        assert stored.files[0].phase == (if expire { FilePhase.Completed } else { .Stored })
+                        for row in stored.rows { assert row.timer == .Some(DirectTimer { ttl_seconds: 30, delete_at: .Some(GROUP_DUE) }) }
+                    }
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

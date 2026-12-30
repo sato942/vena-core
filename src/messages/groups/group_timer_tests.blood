@@ -1,0 +1,168 @@
+namespace vena_core
+
+priv const GROUP_DUE: i64 = 1767225630000000
+
+priv fn timed_room() -> str fails { LocalError } {
+    owned_group(send_profile(r#""timedMessages":{"enable":"on","ttl":30}"#), "Room", true)?
+}
+
+priv fn timed_group_batch(info: str, entries: str) -> str {
+    ordinary_reply(info, timed_entry(entries))
+}
+
+test "group timer binds mixed messages and all four file kinds to one reviewed deadline" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let a = file_access(chat)
+    let p = e.prepare_messages(a, mixed_inputs(), FILE_LIMIT, .None)?
+    assert !p.command(e, a)?.contains(" ttl=")
+    let reply = timed_group_batch(info, mixed_reply())
+    let one = timed_entry(media_entry(8, 91, "sndStored"))
+    let body = mixed_reply()
+    let different = timed_entry(body).replace(one, one.replace("00:00:30Z", "00:00:31Z"))
+    let before = e.state.clone()
+    for bad in [ordinary_reply(info, body), reply.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":31"),
+        reply.replace(",\"deleteAt\":\"2026-01-01T00:00:30Z\"", ""), ordinary_reply(info, different),
+        reply.replace(info, owned_group(GROUP_SIMPLE, "Room", true)?)] {
+        assert bad != reply && (try e.apply_messages(a, p, bad)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.apply_messages(a, p, reply)? == .Accepted(mixed_accepted())
+    assert e.apply_messages(a, p, reply)? == .Replay(mixed_accepted())
+    for id in mixed_accepted().item_ids {
+        assert e.item(chat, id)?.timer == .Some(DirectTimer { ttl_seconds: 30, delete_at: .Some(GROUP_DUE) })
+    }
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert e.expire_group(chat, GROUP_DUE - 1)?.is_empty()
+    let saved = e.state.clone()
+    assert (try e.expire_group(chat, GROUP_DUE)) is .Err(.PendingWork)
+    assert e.state == saved && e.file_jobs(chat)?.len() == 4
+    let _ = refresh_support(mut e, chat.session, info, "${roster_row(17)},${roster_row(18)}")?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.apply_messages(a, p, reply)) is .Err(.StaleSession)
+}
+
+test "group timer overrides agree for attachment and raw input and never grant file permissions" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let a = file_access(chat)
+    let files: Vec<AttachmentInput> = [media_input(.File)]
+    let p = e.prepare_timed_attachments(a, files, FILE_LIMIT, 10)?
+    let cmd = p.command(e, a)?
+    assert cmd.starts_with("/_send #42 ttl=10 json [")
+    for bad in [cmd.replace("ttl=10", "ttl=0"), cmd.replace("ttl=10", "ttl=010"), cmd.replace("#42", "#43")] {
+        assert (try raw.prepare_messages(e, a, bad, files, FILE_LIMIT)) is .Err(_)
+    }
+    assert (try raw.prepare_messages(e, a, cmd, [], FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.prepare_timed_attachments(a, files, FILE_LIMIT, std.i64.MAX)) is .Err(.InvalidRequest)
+    let parsed = raw.prepare_messages(e, a, cmd, files, FILE_LIMIT)?
+    let default_reply = timed_group_batch(info, file_batch())
+    let reply = default_reply.replace("itemTimed\":{\"ttl\":30", "itemTimed\":{\"ttl\":10")
+    assert (try e.apply_messages(a, parsed, default_reply)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, parsed, reply)? is .Accepted(_)
+    assert e.apply_attachments(a, p, reply)? is .Replay(_)
+    assert e.item(chat, 8)?.timer == .Some(DirectTimer { ttl_seconds: 10, delete_at: .Some(GROUP_DUE) })
+    let profile = send_profile(r#""timedMessages":{"enable":"on","ttl":30},"files":{"enable":"off"}"#)
+    let limited = owned_group(profile, "Room", true)?
+    let _ = refresh_support(mut e, chat.session, limited, roster_row(17))?
+    assert (try p.command(e, a)) is .Err(.StaleSession)
+    assert (try e.prepare_timed_attachments(a, files, FILE_LIMIT, 10)) is .Err(.Unauthorized)
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    e.end_receive(r)?
+}
+
+test "group timer enabled without a default distinguishes an override from an untimed send" {
+    let e = LocalEngine.new()
+    let info = owned_group(send_profile(r#""timedMessages":{"enable":"on"}"#), "Room", true)?
+    let chat = peer_setup(mut e, info, "")?
+    let a = file_access(chat)
+    let items: Vec<MessageInput> = [.Text(DirectText { text: "soon" })]
+    let plain = e.prepare_messages(a, items, FILE_LIMIT, .None)?
+    let p = e.prepare_messages(a, items, FILE_LIMIT, .Some(30))?
+    let reply = ordinary_reply(info, item_batch(text_entry(11, "soon")))
+    let timed = timed_entry(reply)
+    assert (try e.apply_messages(a, plain, timed)) is .Err(.Unsupported)
+    assert (try e.apply_messages(a, p, reply)) is .Err(.InvalidItem)
+    assert e.apply_messages(a, p, timed)? is .Accepted(_)
+    let copy = e.item(chat, 11)?
+    copy.item_id = 12
+    assert (try e.append(chat, copy)) is .Err(.InvalidRequest)
+    assert e.expire_group(chat, GROUP_DUE)? == [11]
+    assert e.next_group_expiry(chat)? is .None
+    assert (try e.apply_messages(a, p, timed)) is .Err(.AlreadyExists)
+    assert e.apply_messages(a, plain, reply.replace("itemId\":11", "itemId\":12"))? is .Accepted(_)
+    assert e.item(chat, 12)?.timer is .None
+}
+
+test "group timer validates a partial file result before publishing and retires only a resolved transfer" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = peer_setup(mut e, info, "")?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_messages(a, trio_messages(), FILE_LIMIT, .None)?
+    let rows = timed_entry(trio_reply(true))
+    let reply = ordinary_reply(info, rows)
+    let media = timed_entry(media_entry(8, 91, "sndStored"))
+    let bad = ordinary_reply(info, rows.replace(media, media.replace("00:00:30Z", "00:00:31Z")))
+    assert bad != reply && (try e.reconcile_messages(r, a, p, bad, STORE_EVENT)) is .Err(.InvalidItem)
+    assert e.file_jobs(chat)?.is_empty()
+    assert e.reconcile_messages(r, a, p, reply, STORE_EVENT)? is .Applied { .. }
+    let _ = e.cancel_file(r, chat, 8)?
+    let status = e.prepare_file_status(r, chat, 8)?
+    let cancelled = ordinary_reply(info, media.replace("sndStored", "sndCancelled"))
+    let observation = xftp_snapshot(cancelled, profile_user(SIMPLE_PROFILE))
+    assert (try e.apply_file_status(status, observation.replace("00:00:30Z", "00:00:31Z"))) is .Err(.InvalidItem)
+    assert (try e.expire_group(chat, GROUP_DUE)) is .Err(.PendingWork)
+    assert e.apply_file_status(status, observation)? == .Applied
+    assert e.expire_group(chat, GROUP_DUE)?.len() == 2
+    assert e.file_jobs(chat)?.is_empty() && e.next_group_expiry(chat)? is .None
+    assert (try e.reconcile_messages(r, a, p, reply, STORE_EVENT)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+}
+
+test "group timer caption edits keep the original deadline even if preferences change" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let a = file_access(chat)
+    let p = single_upload(e, a)?
+    let original = timed_entry(group_caption_entry(info, .File, "caption", false))
+    assert e.apply_attachments(a, p, support_batch(original))? is .Accepted(_)
+    let id = media_info_id(.File)
+    let current = owned_group(GROUP_SIMPLE, "Room", true)?
+    let _ = refresh_support(mut e, chat.session, current, roster_row(17))?
+    let edit = e.prepare_group_caption(chat, id, "new", .File, [], GROUP_EDIT_TIME)?
+    let reply = group_change(timed_entry(group_caption_entry(current, .File, "new", true)))
+    assert (try edit.command_at(e, GROUP_DUE)) is .Err(.Unauthorized)
+    assert (try e.apply_edit(edit, reply.replace("00:00:30Z", "00:00:31Z"))) is .Err(_)
+    assert e.apply_edit(edit, reply)? is .Updated(_)
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert (try e.prepare_group_caption(chat, id, "late", .File, [], GROUP_DUE)) is .Err(.Unauthorized)
+}
+
+test "group timer expiry removes marked or redacted rows with their moderation receipts" {
+    for redact in [true, false] {
+        let e = LocalEngine.new()
+        let flags = if redact { r#","fullDelete":{"enable":"on"}"# } else { "" }
+        let info = support_actor("moderator", send_profile("\"timedMessages\":{\"enable\":\"on\",\"ttl\":30}$flags"))?
+        let chat = peer_setup(mut e, info, roster_row(17))?
+        let a = file_access(chat)
+        let p = e.prepare_messages(a, [mixed_text("mine")], FILE_LIMIT, .None)?
+        assert e.apply_messages(a, p, support_batch(timed_entry(origin_text(info, true))))? is .Accepted(_)
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [8])?
+        let reply = moderation_response(timed_entry(moderation_text_pair(info, true, redact)?))
+        let _ = e.apply_moderation(action, reply)?
+        assert e.saved_moderation(chat, 8)? is .Some(_)
+        assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+        validate_state(e.state)?
+        assert e.expire_group(chat, GROUP_DUE)? == [8]
+        assert e.next_group_expiry(chat)? is .None
+        assert e.state.chats[locate_chat(e, chat)?].moderations.is_empty()
+        validate_state(e.state)?
+    }
+}

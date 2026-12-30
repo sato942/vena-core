@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[File records](docs/independent.md#file-records-in-history-and-events) now require a status that matches the message direction. Reading a file offer leaves consent and transfer state unchanged. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+[Messages and quotes](docs/independent.md#message-bodies-in-history-and-events) now share checks for text, media, reports, links, cards and unknown records. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
 
-**Next up** · [Check inline and quoted message content in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check non-message content in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

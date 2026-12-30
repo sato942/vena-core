@@ -1238,6 +1238,15 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Reactions](#reaction-counts-in-history-and-events) | Declared variants, distinct emoji, flags and positive totals |
 | [Mentions](#mentions-in-history-and-events) | Group scope, token and optional member reference |
 | [Files](#file-records-in-history-and-events) | File fields, protocol, optional restrictions and source, status and error details |
+| [Message bodies](#message-bodies-in-history-and-events) | All nine declared variants in messages and quotes |
+
+### Message bodies in history and events
+
+The [body reader](../src/engine/item_message.blood) checks the nine [SDK variants](sdk-7.1.3/variants.md#msgcontent) for inline content and quoted snapshots. Every message needs text. Image and video messages also require an image string. Video and voice durations must be nonnegative integers through 2,147,483,647. Reports need a declared reason. An explicit `unknown` record carries a nonempty tag and an object. Other message tags remain unsupported.
+
+The shared reader checks the shape of a link preview against its original JSON and retains the [opaque content fingerprint](../src/messages/links/received_link.blood). A bad preview field or an excessive title fails before dispatch. A supplied URI or image can pass the field checks and still fail local policy. The [quote reader](../src/messages/links/quoted_link.blood) keeps such a projection error separate until the operation needs that preview.
+
+[Message tests](../src/engine/item_message_tests.blood) cover both directions, detached quotes, all declared body types and malformed second items. The [quoted link tests](../src/messages/links/quoted_link_tests.blood) retain exact number tokens across replay.
 
 ### File records in history and events
 

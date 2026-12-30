@@ -2,7 +2,7 @@
 
 31 December 2026 · Dubai · `main` · Blood 0.0.28 · storage schema 44
 
-**[Named text sends](docs/independent.md#named-text-sends) compare the destination, body and live choice with a separate review before issuing a numeric command. Private support stays scoped to the selected thread.** Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
+**[Supplied keys and duplicate batches](docs/compatibility.md#supplied-keys-and-duplicate-batches) now use ordered indexes.** The shared storage helpers reject duplicate IDs and unmatched file jobs before changing history. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,835 | 1,835 |
-| Isolated SDK without relay code and sender or recipient state | 1,797 | 1,797 |
+| Full offline SDK including relay files | 1,840 | 1,840 |
+| Isolated SDK without relay code and sender or recipient state | 1,802 | 1,802 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) ran on both platforms. Debian also passed the full suite with AddressSanitizer. Peer delivery and live interoperability remain unverified.
 
+- [Five new cases](docs/compatibility.md#supplied-keys-and-duplicate-batches) check late duplicates in reaction and owner lists, row insertion, retirement and file replay. The last three reproduced failures in the internal helpers at `2543ae8`. Keep untrusted keys out of unseeded hash tables and keep result order independent of the index.
 - [Named text and live send tests](src/commands/raw_named_text_tests.blood) compare typed commands and supplied responses for contacts, groups, channels, private support and notes. The review checks visible mentions and rejects ambiguous routing. Reopening preserves accepted text and its deadline and requires a new review.
 - [Named group profile tests](src/commands/raw_named_profiles_tests.blood) cover ordinary and public creation, restart, rename, welcome text and deletion. Channel and business updates preserve settings and cannot substitute access claims.
 - [Group prefix tests](src/commands/raw_group_prefix_tests.blood) cover mixed member lists, quoted names and mandatory markers. A duplicate group name invalidates earlier named link, public access and relay allowance reviews while leaving numeric requests independent.

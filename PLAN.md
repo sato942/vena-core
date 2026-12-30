@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** [Named text sends](docs/independent.md#named-text-sends) compare the destination, body and live choice with a separate review before issuing a numeric command. Private support stays scoped to the selected thread. Next, check [direct reply shortcuts](#next-change).
+**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [input and storage checks](docs/compatibility.md#supplied-keys-and-duplicate-batches) use ordered indexes for supplied strings and IDs. They preserve request order and reject repeated identities before writing. Next, check [direct reply shortcuts](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.28. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.28`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,11 +18,11 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,835 | 1,835 |
-| Isolated SDK without relay code or sender/recipient state | 1,797 | 1,797 |
+| Offline SDK including relay files | 1,840 | 1,840 |
+| Isolated SDK without relay code or sender/recipient state | 1,802 | 1,802 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. All five [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.27 and 0.0.28. Debian also passed all 1,835 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. All five [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.27 and 0.0.28. Debian also passed all 1,840 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 

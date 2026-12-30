@@ -8,15 +8,25 @@ The [capability map](#capability-map) reconciles the generated command inventory
 
 ### Implementation audit
 
-**2026-12-31 · Blood 0.0.28 · Windows x64 and Debian x64 under WSL.** The latest run includes [named text sends](independent.md#named-text-sends). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
+**2026-12-31 · Blood 0.0.28 · Windows x64 and Debian x64 under WSL.** The latest run covers [supplied keys and duplicate batches](#supplied-keys-and-duplicate-batches). The [capability map](#capability-map) links each command family to the supporting evidence. The SDK uses [schema 44](local-engine.md#conversion-to-schema-44). These tests use synthetic data and the [pinned SDK declarations](sdk-7.1.3/README.md#source-identity). Peer behavior remains unverified.
 
 | Build | Native development | Native release | Check and lint |
 | --- | --- | --- | --- |
-| Working tree including offline relay files and schema 44 | 1,835 passed on each platform | 1,835 passed on each platform | Passed on both, zero lint findings |
-| Isolated copy using schema 44 without relay files or sender and recipient state | 1,797 passed on each platform | 1,797 passed on each platform | Passed on both, zero lint findings |
+| Working tree including offline relay files and schema 44 | 1,840 passed on each platform | 1,840 passed on each platform | Passed on both, zero lint findings |
+| Isolated copy using schema 44 without relay files or sender and recipient state | 1,802 passed on each platform | 1,802 passed on each platform | Passed on both, zero lint findings |
 | Separate [storage and loopback probes](feasibility.md#run-the-probes) | 5 passed on each platform | 5 passed on each platform | Passed on both, zero lint findings |
 
-[Eleven named send tests](../src/commands/raw_named_text_tests.blood) extend the 1,824-test baseline at `1f3f621`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. Debian also passed all 1,835 tests with AddressSanitizer. All five [SDK guide examples](guide.md#examples) ran as native tests in disposable copies on each platform.
+Five new tests extend the 1,835-test baseline at `2543ae8`. Windows and Debian produced byte-identical discovery lists for the full and isolated builds. Both native modes bypassed the verdict cache and ran all discovered tests with zero failed, skipped or refused. The five separate probes passed in both modes with identical discovery lists on schema 44. Debian also passed all 1,840 tests with AddressSanitizer. All five [SDK guide examples](guide.md#examples) ran in both modes in disposable copies on each platform.
+
+#### Supplied keys and duplicate batches
+
+Blood 0.0.28 recommends `std.SecureMap` when hashing untrusted keys. Its default constructor needs randomness. Vena uses ordered trees to keep these checks deterministic without a hash key. It uses `std.BTreeSet` for membership and `std.BTreeMap` for lookups by string or numeric ID. These indexes are temporary. The original vectors still determine request order, replay results and stored history. A scan of all SDK and probe sources found no remaining uses of `Map`, `Set` or `OrderedMap`. The production grants remain empty and the store stays on schema 44.
+
+The [reaction test](../src/engine/item_reactions_tests.blood) distinguishes two Unicode sequences and rejects an escaped duplicate after 514 observations. The [owner test](../src/connections/plan_signature_tests.blood) accepts 2,048 distinct entries, rejects a duplicate after finding the selected member and refuses an oversized list.
+
+Three new tests failed when run against the original private helpers at `2543ae8`. [Insertion](../src/messages/direct/text_batch_tests.blood) accepted a repeated item ID, [retirement](../src/messages/direct/direct_timer_tests.blood) accepted the same ID twice, and [file replay](../src/files/outgoing_file_tests.blood) accepted two copies of one job. The helpers now reject these batches before writing. The file test also checks repeated file IDs, two jobs for one row and a job without its row. Valid ordered retries still work. These tests call the helpers directly. They do not establish that a public command could bypass its earlier checks.
+
+#### Earlier results
 
 **Earlier live cards.** [Three tests](../src/messages/links/live_card_reaction_tests.blood) cover the complete earlier body, ambiguous matches, phase changes and expiry. [A restart test](../src/messages/links/live_card_reaction_store_tests.blood) confirms a second review leaves the snapshot unchanged. The [interruption test](../src/messages/direct/live_interruption_tests.blood) covers 330 cuts, including ten while applying earlier live card reactions.
 

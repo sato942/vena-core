@@ -1,0 +1,283 @@
+namespace vena_core
+
+priv fn active_public_offer(info: str, kind: MsgContentTag, caption: str, named: bool, active: bool) -> str {
+    let entry = public_edit_offer(info, kind, caption, named)
+    if kind == .Voice && caption.is_empty() { entry = entry.replace("voice message (01:05); ", "voice message (01:05)") }
+    live_entry(entry, active)
+}
+
+test "received live public text preserves the visible author and requires a new event after reading" {
+    for named in [false, true] {
+        let e = LocalEngine.new()
+        let info = if named { channel_info("member")?.replace("channel\"", "group\"") } else { channel_info("observer")? }
+        let original = live_entry(received_public_text(info, named), true)
+        let (group, r) = public_received_setup(mut e, info, 7, original)?
+        let row = e.item(group, 7)?
+        assert row.is_live() && row.unread && !row.editable && !row.item_edited()
+        assert (row.direction == .ChannelReceived) != named && (row.direction == .GroupReceived(17)) == named
+        assert (try e.prepare_live_group_edit(group, 7, "mine", [], LIVE_NOW)) is .Err(_)
+        assert e.record_public_posts(r, group, [7], origin_page(info, original)?, FILE_LIMIT)?.replayed == [7]
+        let next = original.replace("theirs", "next")
+        let stale = e.decode_event(r, group_change(next))?
+        assert e.mark_read(group, [7])? == 1
+        assert (try e.record_group_edit(group, 7, stale)) is .Err(.StaleSession)
+        let changed = next.replace("rcvNew", "rcvRead")
+        let update = e.decode_event(r, group_change(changed))?
+        let .Updated(active) = e.record_group_edit(group, 7, update)? else { fail LocalError.InvalidItem }
+        assert active.is_live() && active.viewed && !active.unread && active.edit_revision == 1
+        assert e.record_group_edit(group, 7, update)? == .Replay(active.clone())
+        let done = changed.replace("itemLive\":true", "itemLive\":false")
+        let finish = e.decode_event(r, group_change(done))?
+        let .Updated(final) = e.record_group_edit(group, 7, finish)? else { fail LocalError.InvalidItem }
+        assert !final.item_edited() && final.live_text == .Some(.Finalized(1)) && final.public_post == row.public_post
+        assert (try e.record_public_posts(r, group, [7], support_batch(original), FILE_LIMIT)) is .Err(.AlreadyExists)
+        assert (try e.record_group_edit(group, 7, update)) is .Err(_)
+        let later = e.decode_event(r, group_change(edited_note(done.replace("next", "last"))))?
+        assert e.record_group_edit(group, 7, later)? is .Updated(_)
+        assert e.item(group, 7)?.item_edited() && e.text_versions(group, 7)?.len() == 3
+        e.end_receive(r)?
+        assert (try e.record_group_edit(group, 7, later)) is .Err(.InvalidReceiver)
+        validate_state(e.state)?
+    }
+}
+
+test "live channel preview references can change without changing the revision or leaving a stale proof" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let initial = live_entry(channel_preview(info, 10).replace("\"look\"", "\"@Old\""), true)
+    let second = live_entry(mentioned_channel_preview(info), true)
+    let (group, r) = public_received_setup(mut e, info, 10, initial)?
+    let row = e.item(group, 10)?
+    let stale = e.decode_event(r, group_change(initial.replace("itemLive\":true", "itemLive\":false")))?
+    let revised = e.decode_event(r, group_change(second))?
+    let .Updated(next) = e.record_group_edit(group, 10, revised)? else { fail LocalError.InvalidItem }
+    assert next.edit_revision == 0 && next.forward_mentions != row.forward_mentions && next.is_live()
+    assert next.group_preview_origin != row.group_preview_origin && next.group_edit_origin == row.group_edit_origin
+    assert e.record_group_edit(group, 10, revised)? == .Replay(next.clone())
+    assert (try e.record_group_edit(group, 10, stale)) is .Err(_)
+    validate_state(e.state)?
+    let changed = second.replace("Title", "New")
+    let change = e.decode_event(r, group_change(changed))?
+    assert e.record_group_edit(group, 10, change)? is .Updated(_)
+    let done = initial.replace("Title", "New").replace("itemLive\":true", "itemLive\":false")
+    let finish = e.decode_event(r, group_change(done))?
+    let .Updated(final) = e.record_group_edit(group, 10, finish)? else { fail LocalError.InvalidItem }
+    assert final.forward_mentions == row.forward_mentions && final.live_text == .Some(.Finalized(1))
+    assert e.text_versions(group, 10)?.len() == 2
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received live public captions preserve four invitations, named and channel authors and separate consent" {
+    for named in [true, false] {
+        let e = LocalEngine.new()
+        let info = if named { channel_info("author")?.replace("channel\"", "group\"") } else { channel_info("observer")? }
+        let group = public_setup(mut e, info)?
+        let r = e.begin_receive(group.session)?
+        for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+            let id = media_info_id(kind)
+            let original = active_public_offer(info, kind, "start", named, true)
+            let first = e.decode_event(r, support_batch(original))?
+            assert (try first.file_offer(e, 0)) is .Err(.Unsupported)
+            assert e.record_file_offer(first, 0, FILE_LIMIT)? is .Accepted(_)
+            assert e.record_file_offer(first, 0, FILE_LIMIT)? is .Replay(_)
+            assert e.record_public_posts(r, group, [id], support_batch(original), FILE_LIMIT)?.replayed == [id]
+            let job = e.file_transfer(group, id)?
+            let row = e.item(group, id)?
+            assert row.is_live() && row.unread && job.phase == .Offered
+            let frame = group_change(active_public_offer(info, kind, "", named, true))
+            let before = e.state.clone()
+            for bad in [frame.replace("fileSize\":33", "fileSize\":34"), frame.replace("rcvInvitation", "rcvComplete"),
+                frame.replace("file-$id", "other"), frame.replace("itemEdited\":false", "itemEdited\":true")] {
+                let event = e.decode_event(r, bad)?
+                assert bad != frame && (try e.record_group_edit(group, id, event)) is .Err(_)
+                assert before == e.state
+            }
+            let change = e.decode_event(r, frame)?
+            let .Updated(updated) = e.record_group_edit(group, id, change)? else { fail LocalError.InvalidItem }
+            assert updated.unread && updated.is_live() && !updated.item_edited() && updated.edit_revision == 1
+            if kind == .Voice { assert updated.text == "voice message (01:05)" } else { assert updated.text.is_empty() }
+            let end = e.decode_event(r, group_change(active_public_offer(info, kind, "", named, false)))?
+            let .Updated(final) = e.record_group_edit(group, id, end)? else { fail LocalError.InvalidItem }
+            assert final.live_text == .Some(.Finalized(1)) && final.public_post == row.public_post
+            assert (try e.record_file_offer(first, 0, FILE_LIMIT)) is .Err(_)
+            assert e.text_versions(group, id)?[1].text == row.text && e.file_transfer(group, id)? == job
+        }
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "live public recovery keeps a finalized preview gap and a distinct open invitation under a fresh receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-live-receive-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("observer")?
+        let initial = live_entry(channel_preview(info, 10), true)
+        let voice = active_public_offer(info, .Voice, "caption", false, true)
+        let end = group_change(active_public_offer(info, .Voice, "caption", false, false))
+        let detail = live_public_read(info)
+        let first = LocalStore.open(dir, 930, key, .Create)?
+        let (stale, versions, job) = {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try public_received_setup(mut e, info, 10, initial) }?
+            let candidate = live_entry(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW), true).replace("Title", "Middle")
+            let event = first.engine.decode_event(r, group_change(candidate))?
+            let pending = first.engine.prepare_group_edit_check(group, 10, event)?
+            assert first.record_group_edit_check(pending, detail)? is .Success(.Recovered(_))
+            let _ = first.record_public_posts(r, group, [14], support_batch(voice), FILE_LIMIT)?
+            let prior = first.engine.decode_event(r, end)?
+            first.end_receive(r)?
+            (prior, first.engine.text_versions(group, 10)?, first.engine.file_transfer(group, 14)?)
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 930, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let group = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let _ = second.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            let r = second.transaction { mut e => try e.begin_receive(group.session) }?
+            assert (try second.record_group_edit(group, 14, stale)) is .Err(.InvalidReceiver)
+            assert second.engine.text_versions(group, 10)? == versions && versions.len() == 3
+            assert second.engine.item(group, 10)?.live_text == .Some(.Finalized(2))
+            assert second.engine.item(group, 14)?.is_live()
+            let finish = second.engine.decode_event(r, end)?
+            assert second.record_group_edit(group, 14, finish)? is .Updated(_)
+            assert second.engine.item(group, 14)?.live_text == .Some(.Finalized(0))
+            assert second.engine.text_versions(group, 14)?.len() == 1
+            assert second.engine.file_transfer(group, 14)? == job && job.phase == .Offered
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "interrupted incoming live post finalization preserves the exact text, preview or file and original report" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let info = channel_info("observer")?
+        let text = live_entry(public_source(info), true)
+        let final = live_entry(public_source(info).replace("theirs", "next"), false)
+        interrupted_public_update(info, 7, text, final, 933)?
+        let link = live_entry(channel_preview(info, 10), true)
+        let next = live_entry(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW), false)
+        interrupted_public_update(info, 10, link, next, 934)?
+        let caption = active_public_offer(info, .Video, "caption", false, true)
+        let done = active_public_offer(info, .Video, "done", false, false)
+        interrupted_public_update(info, 13, caption, done, 935)?
+    }
+}
+
+test "live public offers require a current roster, one media item and separate voice and file permissions" {
+    let e = LocalEngine.new()
+    let prefs = r#""files":{"enable":"on","role":"moderator"},"voice":{"enable":"on","role":"member"},"simplexLinks":{"enable":"off"}"#
+    let info = posting_info("admin", prefs)?.replace("channel\"", "group\"")
+    let group = public_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let image = active_public_offer(info, .Image, "start", true, true)
+    let voice = active_public_offer(info, .Voice, "start", true, true)
+    let initial = e.state.clone()
+    let invalid = e.decode_event(r, support_batch(image))?
+    assert (try e.record_file_offer(invalid, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_public_posts(r, group, [12], support_batch(image), FILE_LIMIT)) is .Err(.Unauthorized)
+    let batch = support_batch("$voice,$image")
+    let compound = e.decode_event(r, batch)?
+    assert (try e.record_file_offer(compound, 0, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try e.record_public_posts(r, group, [14], batch, FILE_LIMIT)) is .Err(.Unsupported)
+    for bad in [voice.replace("file-14", ""), voice.replace("itemEdited\":false", "itemEdited\":true"),
+        supplied_target(voice, "simplex:/contact#demo"), voice.replace("start", "simplex:/invitation#demo")] {
+        assert voice != bad && (try e.record_public_posts(r, group, [14], support_batch(bad), FILE_LIMIT)) is .Err(_)
+    }
+    let own = live_post_text(info, PublicSend { sender: .Member }, "mine")
+    assert (try e.record_public_posts(r, group, [8], support_batch(own), FILE_LIMIT)) is .Err(.Unsupported)
+    let event = e.decode_event(r, support_batch(voice))?
+    assert (try e.record_file_offer(event, 0, AttachmentLimits { max_bytes: 32 })) is .Err(.LimitExceeded)
+    assert e.state == initial
+    let rows = channel_rows().replace(channel_peer(20, "author"), channel_peer(20, "member"))
+    let _ = refresh_support(mut e, group.session, info, rows)?
+    assert (try e.record_file_offer(event, 0, FILE_LIMIT)) is .Err(.StaleSession)
+    let fresh = e.decode_event(r, support_batch(voice))?
+    assert e.record_file_offer(fresh, 0, FILE_LIMIT)? is .Accepted(_)
+    let change = group_change(active_public_offer(info, .Voice, "later", true, false))
+    let stale = e.decode_event(r, change)?
+    let limited = info.replace(r#""voice":{"enable":"on","role":"member"}"#, r#""voice":{"enable":"off"}"#)
+    assert limited != info
+    let _ = refresh_support(mut e, group.session, limited, rows)?
+    assert (try e.record_group_edit(group, 14, stale)) is .Err(.StaleSession)
+    let update = e.decode_event(r, change.replace(info, limited))?
+    assert (try e.record_group_edit(group, 14, update)) is .Err(.Unauthorized)
+    assert e.item(group, 14)?.is_live() && e.file_transfer(group, 14)?.phase == .Offered
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a received channel caption rechecks both the signing report and current transfer before finishing" {
+    let e = LocalEngine.new()
+    let info = channel_info("observer")?
+    let voice = active_public_offer(info, .Voice, "start", false, true)
+    let (group, r) = public_received_setup(mut e, info, 14, voice)?
+    let finish = group_change(active_public_offer(info, .Voice, "later", false, false))
+    let prior = e.decode_event(r, finish)?
+    let slot = check_receipt(e, r, group, 14, .Approve)?
+    let _ = request_receipt(mut e, slot, "folder/demo.bin", .None)?
+    assert (try e.record_group_edit(group, 14, prior)) is .Err(.StaleSession)
+    let after = finish.replace("rcvInvitation", "rcvComplete")
+    let early = e.decode_event(r, after)?
+    let complete = voice.replace("rcvInvitation", "rcvComplete")
+    let result = profile_observation(transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, result.replace("itemLive\":true", "itemLive\":false"))) is .Err(_)
+    assert e.observe_file(r, group, 14, .Event, result)?
+    assert (try e.record_group_edit(group, 14, early)) is .Err(.PendingWork)
+    let job = e.file_transfer(group, 14)?
+    let wrong = e.decode_event(r, after.replace("verified", "signedNoKey"))?
+    assert (try e.record_group_edit(group, 14, wrong)) is .Err(.StaleSession)
+    let event = e.decode_event(r, after)?
+    let .Updated(row) = e.record_group_edit(group, 14, event)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(1)) && !row.item_edited()
+    assert e.file_transfer(group, 14)? == job && job.phase == .Completed && job.path_hash is .Some(_)
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn live_public_read(info: str) -> str {
+    let a = link_version(12, "Title")
+    let b = link_version(14, "Middle", GROUP_UNKNOWN_PREVIEW)
+    let c = link_version(18, "Latest")
+    let head = live_entry(channel_preview(info, 10), false).replace("Title", "Latest")
+    profile_observation(info_response(head, "$c,$b,$a"))
+}
+
+test "live channel preview checks preserve a delayed opaque version when the paired head is already final" {
+    for gap in [true, false] {
+        let e = LocalEngine.new()
+        let info = channel_info("observer")?
+        let initial = live_entry(channel_preview(info, 10), true)
+        let (group, r) = public_received_setup(mut e, info, 10, initial)?
+        if gap {
+            let current = e.decode_event(r, group_change(initial.replace("Title", "Latest")))?
+            assert e.record_group_edit(group, 10, current)? is .Updated(_)
+        }
+        let candidate = live_entry(channel_preview(info, 10, GROUP_UNKNOWN_PREVIEW), true).replace("Title", "Middle")
+        let event = e.decode_event(r, group_change(candidate))?
+        let read = e.local_commands(r)?.prepare_group_edit_check(e, group, event, "/_get item info #42 10")?
+        let reply = live_public_read(info)
+        let before = e.state.clone()
+        for bad in [reply.replace("verified", "signedNoKey"), reply.replace("forwardedByMember\":19", "forwardedByMember\":18"),
+            reply.replace("1.2500", "1.25"), reply.replace("VersionId\":14", "VersionId\":19"),
+            reply.replace("itemEdited\":false", "itemEdited\":true"), reply.replace("Title", "Other")] {
+            assert bad != reply && (try e.record_group_edit_check(read, bad)) is .Err(_)
+            assert before == e.state
+        }
+        let .Success(.Recovered(row)) = e.record_group_edit_check(read, reply)? else { fail LocalError.InvalidItem }
+        assert row.unread && row.live_text == .Some(.Finalized(2)) && !row.item_edited()
+        let versions = e.text_versions(group, 10)?
+        assert versions.len() == 3 && versions[1].stamp is .Some(VersionStamp { version_id: 14, .. })
+        let .Some(middle) = versions[1].link_preview else { fail LocalError.InvalidItem }
+        assert middle.content is .Some(.Unknown { .. }) && middle.title == "Middle"
+        assert (try e.record_group_edit_check(read, reply)) is .Err(_)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}

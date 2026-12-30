@@ -589,6 +589,12 @@ The original `hasLink` value survives changes between plain text and a preview. 
 
 [Tests](../src/channels/public_received_edit_tests.blood) cover both conversions, references, changed reports, restricted links in intervening history, stale reads, projected versions, restart and ten interrupted writes. The [schema 17 fixture](../src/messages/forwarding/remote_origin_store_tests.blood) also checks that migration rejects a later edit field and preserves the historical row without granting edit access.
 
+### Receiving live public posts
+
+Use [`record_public_posts`](../src/channels/public_capture.blood) for a supplied incoming live post or [`record_file_offer`](../src/files/outgoing_file.blood) for a single invitation. Review a current roster and retain the visible sender or channel, signing report, member references and shared ID. A captured sent draft cannot establish local edit authority. The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2353-L2384) handles changes to existing posts separately from updates without an original.
+
+Apply each change with [`record_group_edit`](../src/messages/edits/received_group_edit.blood). Decode again if the original has been read since the event arrived. A mention change or finalization can leave the body revision unchanged. An earlier preview can be established with a paired version read. Changing a caption never accepts a transfer. [Tests](../src/channels/public_received_live_tests.blood) cover delayed observations, restart, separate file approval and thirty interruptions across text, previews and captions. Signatures and delivery remain supplied reports.
+
 ### Recording public link previews
 
 After refreshing the public profile and roster, use [`record_public_posts(receiver, chat, ids, observation, limits)`](../src/channels/public_capture.blood) with the original `apiChat` or `newChatItems` observation. The [preview binding](../src/channels/public_preview.blood) includes the public identity and member references. A channel post can represent the group itself. For a named sender, match the member against the roster. A forwarding member and a [signature report](../src/channels/public_post.blood) remain separate observations.

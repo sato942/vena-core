@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Direct send results](docs/independent.md#supplied-envelopes) preserve item order and check the saved user and contact. Both remaining direct conversation milestones need an official peer.
+[Prepared welcome messages](docs/independent.md#prepared-welcome-messages) can include an unfamiliar web preview when the caller supplies its original content for comparison.
 
-**Next up** · [Preserve unfamiliar preview content in prepared welcome messages](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Preserve unfamiliar preview content in address auto-replies](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

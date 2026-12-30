@@ -20,12 +20,20 @@ priv fn put_link_string(mut out: std.bytes.Bytes, text: str) fails { LocalError 
     std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
 }
 
-pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnectionPlan, response: str, direct_group: Option<bool>) -> PendingChatPreparation fails { LocalError } {
-    let .Observed(plan) = engine.decode_connection_plan(request, response)? else { fail .InvalidItem }
+/// Supply the original unfamiliar preview content separately to approve
+/// its inclusion in a contact, invitation or business welcome.
+pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnectionPlan, response: str,
+    direct_group: Option<bool>, preview_extension: Option<str> = .None) -> PendingChatPreparation fails { LocalError } {
+    check_running(engine, request.session)?
+    check_user_read(engine, request.users)?
+    let doc = direct_document(response)?
+    let .Observed(plan) = read_connection_plan(engine, request, doc.root())? else { fail .InvalidItem }
     if request.signature is .Some(_) { fail .Unsupported }
     if plan.state != .Ok { fail .Unauthorized }
-    let doc = direct_document(plan.details.encode())?
-    let details = doc.root()
+    // A Value round trip can change the number tokens in unknown content.
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(raw) = result.get("connectionPlan") else { fail .InvalidItem }
+    let .Some(details) = raw.get(plan_detail_key(plan.kind)) else { fail .InvalidItem }
     let is_group = plan.kind == .GroupLink
     let key = if is_group { "groupSLinkData_" } else { "contactSLinkData_" }
     let .Some(data) = details.get(key) else { fail .Unavailable }
@@ -63,8 +71,13 @@ pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnec
         group = business
         contact = .Some(review_contact_link(plan.kind, data, profile, business)?)
         if data.get("message") is .Some(message) {
-            welcome = .Some(contact_welcome(message, roster_identity(engine.state, plan.session.user_id))?)
+            welcome = .Some(contact_welcome(message, roster_identity(engine.state, plan.session.user_id), preview_extension is .Some(_))?)
         }
+    }
+    if preview_extension is .Some(json) {
+        let .Some(item) = welcome else { fail .InvalidRequest }
+        let .Some(preview) = item.preview else { fail .InvalidRequest }
+        if preview.content != .Some(review_extension(json)?) { fail .InvalidRequest }
     }
     let action = if is_group { "group" } else { "contact" }
     let out = std.bytes.Bytes.new()
@@ -74,7 +87,7 @@ pub fn LocalEngine.prepare_link_chat(engine: LocalEngine, request: PendingConnec
     out.push_str(" ")
     if reviewed is .Some(ordinary) {
         out.push_str("{\"groupProfile\": ${ordinary.fields}}")
-    } else { put_settings_json(mut out, data, 0)? }
+    } else { put_settings_json(mut out, data, 0, preview_extension is .Some(_))? }
     if out.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
     let command_text = out.to_str() catch { _ => fail .InvalidRequest }
     PendingChatPreparation { session: plan.session, users: engine.prepare_user_read()?, link: plan.link,
@@ -112,6 +125,7 @@ pub fn LocalEngine.decode_prepared_chat_details(engine: LocalEngine, request: Pe
     check_running(engine, request.session)?
     check_user_read(engine, request.users)?
     let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
     let result = direct_result(doc.root(), request.session, "newPreparedChat") catch {
         DirectFailure.Command(kind) => {
             check_command_refusal(engine, request.session, doc.root())?
@@ -151,7 +165,7 @@ pub fn LocalEngine.decode_prepared_chat_details(engine: LocalEngine, request: Pe
     if plan_link(link)? != request.link { fail .InvalidItem }
     let req = HistoryRequest { session: request.session, target, page: .Last(1) }
     let page = decode_page(result, req) catch { _ => fail .InvalidItem }
-    check_link_welcome(request, prepared, page)?
+    check_link_welcome(request, prepared, chat, page)?
     let contact_badge: Option<ReportedBadge> = .None
     let link_domain: Option<UnverifiedContactDomain> = .None
     if request.contact is .Some(contact) {

@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**Direct sends check the active profile and contact.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [welcome previews](#next-independent-task). Stage 4 live integration remains on hold.
+**Prepared welcomes preserve caller-reviewed preview extensions.** The store still writes [schema 37](docs/local-engine.md#conversion-to-schema-37). The next task covers [address replies](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Send result checks follow preview extensions in `5b36192`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 232 implementation files and 388 sibling test files. Welcome preview checks follow direct send result checks in `8cb3aac`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,308 | 1,308 |
-| Isolated SDK without relay code and sender or recipient state | 1,270 | 1,270 |
+| Full offline SDK including relay files | 1,312 | 1,312 |
+| Isolated SDK without relay code and sender or recipient state | 1,274 | 1,274 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Welcome previews](src/connections/link_welcome_tests.blood) check contact, invitation and business plans against the original JSON. Replacing a receiver preserves the session review. Reopening requires a fresh plan and review. The check leaves the saved bytes unchanged.
 - [Send results](src/client/send_result_tests.blood) distinguish caller-supplied acknowledgments, refusals, API errors and repeated events. Plain direct text checks the saved contact revision and expected timer before full or partial acceptance. [Restart](src/messages/links/share_batch_store_tests.blood) preserves the difference between observing a batch and replaying it.
 - [Direct preview extensions](docs/independent.md#direct-preview-extensions) use caller-supplied content. [Tests](src/messages/links/preview_extension_tests.blood) cover number tokens, earlier drafts, delayed reactions and partial responses. [Reopen](src/messages/links/preview_extension_store_tests.blood) retains the fingerprint. Migration from schema 36 leaves received and forwarded previews without a local composition record.
 - [Mixed card batches](docs/independent.md#mixed-direct-batches-with-cards) check each reviewed source, one optional quote and the entire response order. [Partial results](src/messages/links/share_batch_tests.blood) need a unique match. [Store tests](src/messages/links/share_batch_store_tests.blood) cover replay after progress and 20 simulated interruptions.
@@ -71,13 +72,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Preserve unfamiliar preview content in prepared welcome messages.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Preserve unfamiliar preview content in address auto-replies.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [welcome matching](src/connections/link_welcome.blood), [plan preparation](src/connections/link_preparation.blood) and [extension identity](src/messages/links/received_link.blood).
+Start with [auto-reply validation](src/profiles/address_fields.blood), [profile results](src/profiles/profile_results.blood), [bot setup](src/client/bot_profile.blood) and [raw commands](src/commands/raw_profile.blood).
 
-1. Check the contact plan and supplied welcome against the original JSON, including a separately reviewed preview extension. Keep the existing checks for known content.
-2. Match the result in both direct and business chats. Preserve unfamiliar number tokens, reject changed fields and keep file access separate.
-3. Check stale plans, receiver changes and restart. Apply the same review to address replies in the following change.
+1. Require the reviewed preview object on typed, raw and bot settings changes. Compare the full settings and preserve opaque number tokens during repeated synchronization.
+2. Check acknowledgments, replay and later address reads against the active profile and link. Reject mismatched reviews and stale raw receivers.
+3. Reopen the stored reply after an interrupted write. Confirm that reading a welcome cannot create a file job, register a chat or authorize a message.
 
 ## Keep Stage 4 separate
 

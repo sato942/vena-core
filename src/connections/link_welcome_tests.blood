@@ -132,6 +132,123 @@ test "link welcome rejects file jobs quotes and mutations even with an identical
     assert e.state == before
 }
 
+test "welcome preview extensions require a separate approval in contact invitation and business plans" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let before = e.state.clone()
+    for mode in ["CON", "INV", "business"] {
+        let message = reply_link(REACTION_OPAQUE)
+        let plan = card_plan(message, mode)
+        assert (try e.prepare_link_chat(request, plan, .None)) is .Err(.Unsupported)
+        assert (try e.prepare_link_chat(request, plan, .None, .Some(EXTENSION_NEXT))) is .Err(.InvalidRequest)
+        let p = e.prepare_link_chat(request, plan, .None, .Some(EXTENSION_OTHER_ORDER))?
+        let .Some(preview) = p.welcome_preview(e)? else { fail LocalError.InvalidItem }
+        assert preview.content == .Some(review_extension(REACTION_OPAQUE)?) && preview.matches_uri("https://demo.invalid")
+        assert preview.title == "day" && preview.description == "overview" && !preview.has_image()
+        assert p.welcome_card(e, FILE_LIMIT)? is .None
+        assert p.command(e)?.contains(r#""content": {"type": "audio", "data": [2.00, 9007199254740993, "opaque"]}"#)
+        let page = welcome_user(welcome_page(reply_link(EXTENSION_OTHER_ORDER), mode, "test", false))
+        let .Success(decoded) = e.decode_prepared_chat(p, page)? else { fail LocalError.InvalidItem }
+        assert decoded.items.len() == 1 && decoded.items[0].text == "test"
+        for bad in [page.replace("2.00,", "2.0,"), page.replace("993,", "992,"), page.replace("opaque", "other"),
+            page.replace("agentUserId\":17", "agentUserId\":18"), page.replace("audio", "image"),
+            page.replace("overview", "summary"), page.replace("\"result\":", "\"extra\":1,\"result\":"),
+            page.replace("\"chatDir\":", "\"file\":{},\"chatDir\":")] {
+            assert bad != page && (try e.decode_prepared_chat(p, bad)) is .Err(_)
+        }
+    }
+    assert before == e.state
+}
+
+test "welcome preview approval cannot authorize known content, wrappers, other messages or conflicting fields" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let wrapped = r#"{"type":"unknown","tag":"audio","json":{"type":"audio"}}"#
+    let good = welcome_plan(reply_link(REACTION_OPAQUE), "CON")
+    for invalid in [welcome_plan(WELCOME_TEXT, "CON"), welcome_plan(WELCOME_LINK, "CON"),
+        welcome_plan(reply_link(wrapped), "CON"), good.replace("\"result\":", "\"extra\":1,\"result\":"),
+        good.replace("\"data\":", "\"data\":[],\"data\":"), good.replace("audio", "two words"),
+        good.replace("demo.invalid", "bad token"), good.replace("content\":", "extra\":1,\"content\":")] {
+        assert (try e.prepare_link_chat(request, invalid, .None, .Some(REACTION_OPAQUE))) is .Err(_)
+    }
+    for bad in [wrapped, "null", "{}", r#"{"type":"video"}"#, r#"{"type":"audio","type":"audio"}"#] {
+        assert (try e.prepare_link_chat(request, good, .None, .Some(bad.clone()))) is .Err(_)
+    }
+    let known = e.prepare_link_chat(request, welcome_plan(WELCOME_LINK, "CON"), .None)?
+    assert known.welcome_preview(e)? is .Some(ReceivedLinkPreview { content: .Some(.Video(.Some(65))), .. })
+    let plain = e.prepare_link_chat(request, welcome_plan(WELCOME_TEXT, "CON"), .None)?
+    assert plain.welcome_preview(e)? is .None
+}
+
+test "welcome previews retain original number tokens across receiver replacement without granting access" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let request = e.prepare_connection_plan(s, "short", .Unknown)?
+    let json = r#"{"type":"widget","info":{"x":"é","y":[1.20e+3,-0,true,null]}}"#
+    let plan = welcome_plan(reply_link(json), "CON")
+    let page = welcome_page(reply_link(json), "CON", "test", false)
+    let p = e.prepare_link_chat(request, plan, .None, .Some(json))?
+    let before = p.welcome_preview(e)?
+    assert p.command(e)?.contains(r#""x": "\u00e9", "y": [1.20e+3, -0, true, null]"#)
+    e.end_receive(r)?
+    let next = e.begin_receive(s)?
+    assert before == p.welcome_preview(e)? && e.decode_prepared_chat(p, page)? is .Success(_)
+    for bad in [page.replace("1.20e+3", "1200"), page.replace("-0,true", "0,true"), page.replace("true,null", "null,true")] {
+        assert bad != page && (try e.decode_prepared_chat(p, bad)) is .Err(_)
+    }
+    assert (try locate_chat(e, LocalChat { session: s, target: .Direct(49) })) is .Err(.Unauthorized)
+    e.end_receive(next)?
+    e.stop()?
+    assert (try p.welcome_preview(e)) is .Err(_)
+    assert (try e.decode_prepared_chat(p, page)) is .Err(_)
+}
+
+test "welcome extension approval stays in memory and requires a fresh plan on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-welcome-preview-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let message = reply_link(REACTION_OPAQUE)
+        let plan = welcome_plan(message, "business")
+        let reply = welcome_page(message, "business", "test", false)
+        let first = LocalStore.open(dir, 795, key, .Create)?
+        let (old, expected) = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut e => try client_fixture(mut e) }?
+            let before = std.sys.Fs.read(path)?
+            let request = first.engine.prepare_connection_plan(s, "short", .Unknown)?
+            let p = first.engine.prepare_link_chat(request, plan, .None, .Some(REACTION_OPAQUE))?
+            let view = p.welcome_preview(first.engine)?
+            assert first.engine.decode_prepared_chat(p, reply)? is .Success(_)
+            assert before == std.sys.Fs.read(path)?
+            (p, view)
+        }
+        close_clean(move first)?
+        let reopened = LocalStore.open(dir, 795, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try old.welcome_preview(reopened.engine)) is .Err(.StaleSession)
+            assert (try reopened.engine.decode_prepared_chat(old, reply)) is .Err(.StaleSession)
+            let request = reopened.engine.prepare_connection_plan(s, "short", .Unknown)?
+            assert (try reopened.engine.prepare_link_chat(request, plan, .None)) is .Err(.Unsupported)
+            let p = reopened.engine.prepare_link_chat(request, plan, .None, .Some(EXTENSION_OTHER_ORDER))?
+            assert expected == p.welcome_preview(reopened.engine)?
+            assert reopened.engine.decode_prepared_chat(p, reply)? is .Success(_)
+            assert (try reopened.engine.decode_prepared_chat(p, reply.replace("2.00,", "2.0,"))) is .Err(_)
+            assert before == std.sys.Fs.read(path)?
+        }
+        close_clean(move reopened)?
+    }
+}
+
 test "link welcome business video leaves no file job or saved preview after reopen" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
         let temp = std.r#test.TempDir.with_prefix("vena-welcome-")?

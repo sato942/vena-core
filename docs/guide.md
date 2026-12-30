@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,308 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,270 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,312 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,274 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -303,6 +303,8 @@ For [recovery across restart](independent.md#recovering-a-user-change), stage a 
 Use [record_active_user](../src/profiles/profile_state.blood) to save a reviewed profile. [Profile operations](independent.md#profiles-and-addresses) reconcile supplied changes, address settings, auto-accept and bot setup. Changes survive reopen. The snapshot omits password material. A prepared command stays in memory.
 
 For [address auto-replies](independent.md#address-auto-replies), put one structured message in `BotOptions.welcome_content` and call `next_bot_setup` after each supplied result. Raw `prepare_address_settings(engine, session, pq_ratchet, text)` takes the JSON from a canonical command. `review_profile_command(engine, session, action, text)` checks the whole command against a separately selected action. Keep the receiver active until the result and any confirmation have been applied. The address snapshot retains the complete reply. Older readers that lack support for these reply types can reject the snapshot even at schema 34.
+
+For [prepared welcome previews](independent.md#prepared-welcome-messages), pass the complete unfamiliar `content` object as `preview_extension` to `engine.prepare_link_chat(request, response, direct_group, preview_extension)`. Omit it for known content. `pending.welcome_preview(engine)` returns the reviewed display fields and fingerprints. The caller must prepare again after reopening.
 
 Use [`pending.reply_card(engine, limits)`](independent.md#welcome-chat-cards) before applying an address settings result. Compare it with `engine.address_reply_card(session, limits)` after a read, update or reopen. For a prepared contact, invitation or business chat, call `pending.welcome_card(engine, limits)` while the reviewed plan is current. A card exposes the shared chat’s names, kind and fingerprints. Its link grants no access.
 

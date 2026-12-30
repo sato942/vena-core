@@ -1,0 +1,253 @@
+namespace vena_core
+
+priv fn public_caption_batch(info: str, post: PublicSend) -> str {
+    let entries = ""
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        if !entries.is_empty() { entries.push(",") }
+        entries.push(posted(group_caption_entry(info, kind, "caption", false), post.sender, post.sign))
+    }
+    support_batch(entries)
+}
+
+priv fn public_captions(mut e: LocalEngine, info: str, post: PublicSend) -> LocalChat fails { LocalError } {
+    let group = public_setup(mut e, info)?
+    let a = file_access(group)
+    let p = e.prepare_public_attachments(a, post, note_files(), FILE_LIMIT)?
+    let reply = public_caption_batch(info, post)
+    assert e.apply_attachments(a, p, reply)? is .Accepted(_)
+    assert e.apply_attachments(a, p, reply)? is .Replay(_)
+    group
+}
+
+test "public caption edits preserve four transfers, every sender choice and signing report in version reads" {
+    for sender in [PublicSender.Member, .Group] {
+        let e = LocalEngine.new()
+        let info = if sender == .Group { channel_info("owner")? }
+            else { channel_info("member")?.replace("channel\"", "group\"") }
+        let post = PublicSend { sender, sign: sender == .Group }
+        let group = public_captions(mut e, info, post)?
+        let r = e.begin_receive(group.session)?
+        let raw = e.local_commands(r)?
+        let jobs = e.file_jobs(group)?
+        let inputs = note_files()
+        let now = GROUP_EDIT_TIME
+        let index: u64 = 0
+        let ids: Vec<i64> = [11, 12, 13, 14]
+        let replay = e.record_public_posts(r, group, ids, public_caption_batch(info, post), FILE_LIMIT)?
+        assert replay.replayed == ids && replay.inserted.is_empty()
+        for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+            let id = media_info_id(kind)
+            let content = inputs[index].content
+            let row = e.item(group, id)?
+            assert row.editable && row.group_edit_origin is .Some(_) && row.public_post is .Some(_)
+            let original = posted(group_caption_entry(info, kind, "caption", false), sender, post.sign)
+            let same = e.prepare_group_caption(group, id, "caption", content, [], now)?
+            let unchanged = profile_observation(edit_envelope("chatItemNotChanged", original))
+            assert e.apply_edit(same, unchanged)? == .Unchanged(row.clone())
+            let p = e.prepare_group_caption(group, id, "new", content, [], now)?
+            let cmd = p.command_at(e, now)?
+            assert cmd.starts_with("/_update item #42 $id json ") && !cmd.contains("fileSource")
+            assert !cmd.contains("as_group") && !cmd.contains("sign=on")
+            assert (try p.command_at(e, now + 86400000000)) is .Err(.Unauthorized)
+            assert (try raw.prepare_edit(e, group, cmd.replace("#42", "#42(as_group=on)"), now)) is .Err(_)
+            let parsed = raw.prepare_edit(e, group, cmd, now)?
+            let changed = posted(group_caption_entry(info, kind, "new", true), sender, post.sign)
+            let response = group_change(changed)
+            let .Updated(current) = e.apply_edit(parsed, response)? else { fail LocalError.InvalidItem }
+            assert current.public_post == row.public_post && current.group_edit_origin == row.group_edit_origin
+            assert e.apply_edit(p, response)? is .Replay(_)
+            let read = e.prepare_group_item_info(group, id)?
+            let frame = profile_observation(caption_info(changed, kind, "new"))
+            let .Success(details) = e.record_group_item_info(read, frame)? else { fail LocalError.InvalidItem }
+            assert details.versions.len() == 2 && details.versions[1].text == row.text
+            let versions = e.text_versions(group, id)?
+            assert versions.len() == 2 && versions[0].text == current.text && versions[1].text == row.text
+            assert e.file_jobs(group)? == jobs
+            index += 1
+        }
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "public caption edits reject imported rows, changed author reports and owner demotion" {
+    let info = channel_info("owner")?
+    let post = PublicSend { sender: .Group, sign: true }
+    let now = GROUP_EDIT_TIME
+    let imported = LocalEngine.new()
+    let other = public_setup(mut imported, info)?
+    let receiver = imported.begin_receive(other.session)?
+    let frame = public_caption_batch(info, post)
+    let _ = imported.record_public_posts(receiver, other, [11, 12, 13, 14], frame, FILE_LIMIT)?
+    assert !imported.item(other, 11)?.editable
+    assert (try imported.prepare_group_caption(other, 11, "changed", .File, [], now)) is .Err(.Unauthorized)
+    imported.end_receive(receiver)?
+    let e = LocalEngine.new()
+    let group = public_captions(mut e, info, post)?
+    let pending = e.prepare_group_caption(group, 11, "changed", .File, [], now)?
+    let entry = posted(group_caption_entry(info, .File, "changed", true), .Group, true)
+    let before = e.state.clone()
+    for bad in [entry.replace("showGroupAsSender\":true", "showGroupAsSender\":false"),
+        entry.replace("verified", "signedNoKey"), entry.replace("file-11", "file-12"),
+        entry.replace("folder/", "other/"), entry.replace("fileSize\":33", "fileSize\":34"),
+        entry.replace("editable\":true", "editable\":false"), entry.replace(PUBLIC_ID_A, PUBLIC_ID_B),
+        entry.replace("\"itemStatus\":", "\"forwardedByMember\":19,\"itemStatus\":")] {
+        assert bad != entry && (try e.apply_edit(pending, group_change(bad))) is .Err(_)
+        assert e.state == before
+    }
+    let _ = refresh_support(mut e, group.session, channel_info("admin")?, channel_rows())?
+    assert (try pending.command_at(e, now)) is .Err(.StaleSession)
+    assert (try e.apply_edit(pending, group_change(entry))) is .Err(.StaleSession)
+    assert (try e.prepare_group_caption(group, 11, "changed", .File, [], now)) is .Err(.Unauthorized)
+    assert e.text_versions(group, 11)?.len() == 1
+    validate_state(e.state)?
+}
+
+test "public caption edits check connection permissions, visible references and the current voice transfer" {
+    let e = LocalEngine.new()
+    let info = restricted_channel("member")?
+    let post = PublicSend { sender: .Member }
+    let group = public_captions(mut e, info, post)?
+    let now = GROUP_EDIT_TIME
+    assert (try e.prepare_group_caption(group, 14, "simplex:/contact#demo", .Voice(65), [], now)) is .Err(.Unauthorized)
+    assert (try e.prepare_group_caption(group, 14, "new", .Voice(66), [], now)) is .Err(.InvalidItem)
+    let r = e.begin_receive(group.session)?
+    let p = e.prepare_group_caption(group, 14, "@test", .Voice(65), [pick_mention("test", 17)], now)?
+    let entry = group_caption_entry(info, .Voice, "@test", true)
+    let current = with_mentions(entry, mention_key("test", 17, "test"), mention_part("test", "@test"))
+    let wrong = with_mentions(entry, mention_key("test", 20, "test"), mention_part("test", "@test"))
+    for bad in [wrong, entry, supplied_target(entry, "simplex:/contact#demo")] {
+        assert (try e.apply_edit(p, group_change(bad))) is .Err(_)
+    }
+    assert e.apply_edit(p, group_change(current))? is .Updated(_)
+    let next = e.prepare_group_caption(group, 14, "", .Voice(65), [], now)?
+    let complete = current.replace("sndStored", "sndComplete")
+    let meta = SEND_META.replace("91", "104")
+    let event = profile_observation(transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$complete"))
+    assert (try e.observe_file(r, group, 14, .Event, event.replace("itemEdited\":true", "itemEdited\":false"))) is .Err(_)
+    assert e.observe_file(r, group, 14, .Event, event)?
+    assert (try next.command_at(e, now)) is .Err(.StaleSession)
+    let clear = e.prepare_group_caption(group, 14, "", .Voice(65), [], now)?
+    let empty = group_caption_entry(info, .Voice, "", true).replace("sndStored", "sndComplete")
+    let .Updated(row) = e.apply_edit(clear, group_change(empty))? else { fail LocalError.InvalidItem }
+    assert row.text == "voice message (01:05)" && row.forward_mentions is .None
+    assert e.file_transfer(group, 14)?.phase == .Completed
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "public caption edits keep signing and file identity across restart and reject altered bindings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-public-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("owner")?
+        let post = PublicSend { sender: .Group, sign: true }
+        let now = GROUP_EDIT_TIME
+        let entry = posted(group_caption_entry(info, .Video, "changed", true), .Group, true)
+        let response = group_change(entry)
+        let video = AttachmentContent.Video { preview: PREVIEW, seconds: 20 }
+        let first = LocalStore.open(dir, 918, key, .Create)?
+        let (old, versions, jobs) = {
+            errdefer LocalStore.release(move first)
+            let group = first.transaction { mut e => try public_captions(mut e, info, post) }?
+            let p = first.engine.prepare_group_caption(group, 13, "changed", video, [], now)?
+            assert first.apply_edit(p, response)? is .Updated(_)
+            let read = first.engine.prepare_group_item_info(group, 13)?
+            let detail = profile_observation(caption_info(entry, .Video, "changed"))
+            assert first.record_group_item_info(read, detail)? is .Success(_)
+            (p, first.engine.text_versions(group, 13)?, first.engine.file_jobs(group)?)
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 918, key, .Existing)?
+        let (saved, row) = {
+            errdefer LocalStore.release(move next)
+            let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            assert (try next.apply_edit(old, response)) is .Err(.StaleSession)
+            assert (try next.engine.text_versions(group, 13)) is .Err(.StaleSession)
+            assert (try next.engine.prepare_group_caption(group, 13, "again", video, [], now)) is .Err(.StaleSession)
+            let _ = next.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+            assert next.engine.text_versions(group, 13)? == versions && versions[0].stamp is .Some(_)
+            let p = next.engine.prepare_group_caption(group, 13, "again", video, [], now)?
+            let reply = group_change(posted(group_caption_entry(info, .Video, "again", true), .Group, true))
+            assert next.apply_edit(p, reply)? is .Updated(_)
+            let before = std.sys.Fs.read(path)?
+            assert next.apply_edit(p, reply)? is .Replay(_)
+            assert before == std.sys.Fs.read(path)? && next.engine.file_jobs(group)? == jobs
+            assert next.engine.text_versions(group, 13)?.len() == 3
+            (std.json.encode(next.engine.state), next.engine.item(group, 13)?)
+        }
+        close_clean(move next)?
+        let .Some(origin) = row.group_edit_origin else { fail LocalError.InvalidItem }
+        let .Some(report) = row.public_post else { fail LocalError.InvalidItem }
+        let altered = report.clone()
+        altered.signature_report = .None
+        let named = report.clone()
+        named.member = .Some(file_digest("other"))
+        for bad in [saved.replace(origin, file_digest("wrong")), saved.replace("file-13", "other-id"),
+            saved.replace(std.json.encode(report), std.json.encode(altered)),
+            saved.replace(std.json.encode(report), std.json.encode(named))] {
+            assert bad != saved
+            publish_snapshot(path, 918, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 918, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "public caption interruptions keep the original attachment and a complete caption history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = channel_info("member")?
+        let post = PublicSend { sender: .Member }
+        let response = group_change(group_caption_entry(info, .Image, "changed", true))
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 919, key, .Create)?
+                let (original, jobs) = {
+                    errdefer LocalStore.release(move store)
+                    let group = store.transaction { mut e => try public_captions(mut e, info, post) }?
+                    let edit = store.engine.prepare_group_caption(group, 12, "changed", .Image(PREVIEW), [], GROUP_EDIT_TIME)?
+                    let prior = store.engine.state.clone()
+                    let row = store.engine.item(group, 12)?
+                    let transfers = store.engine.file_jobs(group)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let .Err(err) = try store.apply_edit(edit, response) else { fail LocalError.InvalidStore }
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    if err == .CommitUncertain {
+                        uncertain += 1
+                        assert (try store.apply_edit(edit, response)) is .Err(.CommitUncertain)
+                    } else { assert err == .StoreFailure }
+                    (row, transfers)
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 919, key, .Existing)?
+                defer LocalStore.release(move next)
+                let group = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let _ = next.transaction { mut e => try refresh_support(mut e, group.session, info, channel_rows()) }?
+                let item = next.engine.item(group, 12)?
+                let versions = next.engine.text_versions(group, 12)?
+                assert next.engine.file_jobs(group)? == jobs && item.public_post == original.public_post
+                assert item.group_edit_origin == original.group_edit_origin
+                if item == original {
+                    assert versions.len() == 1 && versions[0].text == "caption"
+                } else {
+                    advanced += 1
+                    assert item.edit_revision == 1 && item.text == "changed"
+                    assert versions.len() == 2 && versions[0].text == item.text && versions[1].text == original.text
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

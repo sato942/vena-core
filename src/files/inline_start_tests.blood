@@ -1,0 +1,206 @@
+namespace vena_core
+
+priv fn inline_recipient(file: i64, conn: i64, member: Option<i64>) -> str {
+    send_recipient(conn, member, "connected").replace("fileId\":91", "fileId\":$file")
+        .replace("\"fileDescrId\":$conn", "\"fileInline\":\"offer\"")
+}
+
+priv fn inline_start_frame(entry: str, recipient: str, complete: bool = false) -> str {
+    let current = entry.replace("\"sndStored\"", r#""sndTransfer","sndProgress":0,"sndTotal":1"#)
+    let fields = "\"chatItem\":$current,\"sndFileTransfer\":$recipient"
+    if complete { connection_answer("sndFileStart", fields) } else { transfer_frame("sndFileStart", fields) }
+}
+
+priv fn outgoing_media(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = sent_captions(mut e)?.source
+    record_initial(mut e, chat, direct_info_frame(metadata_direct(30, "")))?
+    chat
+}
+
+test "an individual image or voice start cannot replace known progress or complete an XFTP upload" {
+    let e = LocalEngine.new()
+    let chat = outgoing_media(mut e)?
+    let r = e.begin_receive(chat.session)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let file = id + 90
+        let row = inline_recipient(file, 11, .None)
+        let entry = direct_caption_entry(kind, "caption", false)
+        let start = inline_start_frame(entry, row)
+        if kind is .File | .Video {
+            assert (try e.review_inline_start(r, chat, id, start)) is .Err(.Unsupported)
+            assert (try e.observe_file(r, chat, id, .Event, start)) is .Err(.Unsupported)
+            continue
+        }
+        let progress = send_progress(7, 52).replace("fileId\":91", "fileId\":$file")
+        assert e.observe_file(r, chat, id, .Event, progress)?
+        let before = e.state.clone()
+        let report = e.review_inline_start(r, chat, id, start)?
+        assert report == FileRecipient { member_id: .None, status: .Connected, inline_offer: true }
+        assert !e.observe_file(r, chat, id, .Event, start)? && !e.observe_file(r, chat, id, .Event, start)?
+        assert e.state == before && e.file_transfer(chat, id)?.progress == .Some(FileProgress { transferred: 7, total: 52 })
+        let done = entry.replace("sndStored", "sndComplete")
+        let meta = SEND_META.replace("fileId\":91", "fileId\":$file")
+        let finish = transfer_frame("sndFileCompleteXFTP", "$meta,\"chatItem\":$done")
+        assert e.observe_file(r, chat, id, .Event, finish)?
+        assert e.file_transfer(chat, id)?.phase == .Completed
+        assert (try e.review_inline_start(r, chat, id, start)) is .Err(.Unavailable)
+    }
+    validate_state(e.state)?
+}
+
+test "inline start rejects mismatched media mode connection and progress before reporting a recipient" {
+    let e = LocalEngine.new()
+    let chat = outgoing_media(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let row = inline_recipient(104, 11, .None)
+    let original = direct_caption_entry(.Voice, "caption", false)
+    let start = inline_start_frame(original, row)
+    let before = e.state.clone()
+    for bad in [start.replace("connected", "complete"), start.replace("offer", "sent"),
+        start.replace("itemEdited\":false", "itemEdited\":true"), start.replace("hasLink\":false", "hasLink\":true"),
+        start.replace("itemEdited\":false", "itemLive\":true,\"itemEdited\":false"),
+        start.replace("fileInline", "fileDescrId\":8,\"fileInline"), start.replace("file-14", "other"),
+        start.replace("sndProgress\":0", "sndProgress\":1"), start.replace("sndTotal\":1", "sndTotal\":2"),
+        start.replace("duration\":65", "duration\":66"), start.replace("folder/", "other/"),
+        start.replace("sndFileStart", "sndFileComplete"), start.replace("userId\":7", "userId\":9"),
+        start.replace(row, inline_recipient(104, 11, .Some(17))), start.replace(row, inline_recipient(104, 21, .None)),
+        start.replace(row, send_recipient(11, .None, "connected").replace("91", "104"))] {
+        assert bad != start && (try e.review_inline_start(r, chat, 14, bad)) is .Err(_)
+        assert (try e.observe_file(r, chat, 14, .Event, bad)) is .Err(_)
+        assert before == e.state
+    }
+    let _ = e.cancel_file(r, chat, 14)?
+    assert (try e.observe_file(r, chat, 14, .Event, start)) is .Err(.Unavailable)
+    let cancellation = recipient_cancel(row).replace("fileId\":91", "fileId\":104")
+    let .Some(rows) = e.observe_send_cancellation(r, chat, 14, cancellation)? else { fail LocalError.InvalidItem }
+    assert rows == [FileRecipient { member_id: .None, status: .Connected, inline_offer: true }]
+    assert e.file_transfer(chat, 14)?.phase == .Cancelled
+    validate_state(e.state)?
+}
+
+test "an ordinary group inline start identifies one current member and can coexist with descriptor recipients" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let chat = peer_setup(mut e, info, "${recipient_peer(17, 18)},${recipient_peer(21, 22)}")?
+    let a = file_access(chat)
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_attachments(a, [media_input(.Voice(65))], FILE_LIMIT)?
+    let entry = group_caption_entry(info, .Voice, "caption", false)
+    let _ = e.apply_attachments(a, p, support_batch(entry))?
+    let first = inline_recipient(104, 18, .Some(17))
+    let second = send_recipient(22, .Some(21), "complete").replace("fileId\":91", "fileId\":104")
+    let start = profile_observation(inline_start_frame(entry, first))
+    let saved = e.state.clone()
+    for bad in [start.replace(first, second), start.replace(first, inline_recipient(104, 18, .Some(21))),
+        start.replace(first, inline_recipient(104, 18, .None)), start.replace("file-14", "other")] {
+        assert bad != start && (try e.observe_file(r, chat, 14, .Event, bad)) is .Err(_)
+    }
+    let report = e.review_inline_start(r, chat, 14, start)?
+    assert report.member_id == .Some(17) && report.inline_offer
+    assert !e.observe_file(r, chat, 14, .Event, start)? && saved == e.state
+    let _ = e.cancel_file(r, chat, 14)?
+    let reply = profile_observation(recipient_cancel("$first,$second").replace("fileId\":91", "fileId\":104"))
+    let .Some(rows) = e.observe_send_cancellation(r, chat, 14, reply)? else { fail LocalError.InvalidItem }
+    assert rows == [report, FileRecipient { member_id: .Some(21), status: .Complete }]
+    assert e.file_transfer(chat, 14)?.phase == .Cancelled
+    validate_state(e.state)?
+}
+
+test "complete inline dispatch validates the nested connection and agent before a callback or subscriber copy" {
+    let e = LocalEngine.new()
+    let chat = outgoing_media(mut e)?
+    let client = e.start_dispatch(chat.session, true)?
+    let r = client.receiver()
+    client.register(Handler { id: 1, route: .Event("sndFileStart") })?
+    let watch = client.subscribe(e, .None, 1)?
+    let original = source_media_entry(12, .Image)
+    let entry = complete_media(original)
+    let peer = inline_recipient(102, 11, .None).replace("agent-11", "example")
+    let start = inline_start_frame(entry, peer, true)
+    let saved = e.state.clone()
+    let seen: u64 = 0
+    for bad in [inline_start_frame(original, peer, true), inline_start_frame(entry, peer),
+        start.replace(peer, peer.replace("example", "different")),
+        inline_start_frame(entry.replace("\"connId\":11", "\"connId\":12"), peer, true),
+        start.replace("offer", "sent")] {
+        assert bad != start
+        let input = delivery_input(r, bad, 1)
+        let result = try client.receive(mut e, input) { _, _ =>
+            seen += 1
+            .Continue
+        }
+        assert result is .Err(_) && seen == 0
+    }
+    let input = delivery_input(r, start, 1)
+    let outcome = client.receive(mut e, input) { _, _ =>
+        seen += 1
+        .Continue
+    }?
+    assert outcome.event.effect() is .Transfer { changed: false, item_id: 12, .. }
+    assert seen == 1 && outcome.event.targets() == [chat.target] && e.state == saved
+    let report = e.review_inline_start(r, chat, 12, outcome.event.envelope())?
+    assert report.inline_offer && report.member_id is .None
+    let .Some(buffered) = client.next_delivery(e, watch)? else { fail LocalError.InvalidItem }
+    assert buffered.envelope() == start && client.next_delivery(e, watch)? is .None
+    let _ = client.finish(mut e)?
+}
+
+test "queued inline starts are withheld after the reviewed group connection changes" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let chat = peer_setup(mut e, info, recipient_peer(17, 18))?
+    let a = file_access(chat)
+    let p = e.prepare_attachments(a, [media_input(.Image(PREVIEW))], FILE_LIMIT)?
+    let entry = group_caption_entry(info, .Image, "caption", false)
+    let _ = e.apply_attachments(a, p, support_batch(entry))?
+    let client = e.start_dispatch(chat.session)?
+    let r = client.receiver()
+    let watch = client.subscribe(e, .Some("sndFileStart"), 1)?
+    let start = profile_observation(inline_start_frame(entry, inline_recipient(102, 18, .Some(17))))
+    let outcome = deliver_sample(mut client, mut e, delivery_input(r, start, 1))?
+    assert outcome.event.targets() == [chat.target]
+    let _ = refresh_support(mut e, chat.session, info, recipient_peer(17, 19))?
+    assert (try client.next_delivery(e, watch)) is .Err(.Unauthorized)
+    assert client.unsubscribe(watch)? == 1
+    assert (try deliver_sample(mut client, mut e, delivery_input(r, start, 2))) is .Err(.Unauthorized)
+    assert e.file_transfer(chat, 12)?.phase == .Stored
+    let _ = client.finish(mut e)?
+}
+
+test "a stored inline observation makes no write and reopening requires a fresh receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-inline-start-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let entry = direct_caption_entry(.Voice, "caption", false)
+        let start = inline_start_frame(entry, inline_recipient(104, 11, .None))
+        let store = LocalStore.open(dir, 957, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try outgoing_media(mut e) }?
+            let client = store.transaction { mut e => try e.start_dispatch(chat.session) }?
+            let r = client.receiver()
+            let input = delivery_input(r, start, 1)
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            let delivery = store.receive_event(mut client, input, { _, _ => .Continue })?
+            assert delivery.event.effect() is .Transfer { changed: false, item_id: 14, .. }
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+            let _ = store.finish_dispatch(mut client)?
+            r
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 957, key, .Existing)?
+        defer LocalStore.release(move next)
+        let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+        let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+        assert (try next.engine.review_inline_start(old, chat, 14, start)) is .Err(.InvalidReceiver)
+        assert next.engine.file_transfer(chat, 14)?.phase == .Stored
+        assert next.engine.review_inline_start(r, chat, 14, start)?.inline_offer
+        let _ = next.transaction { mut e => try e.cancel_file(r, chat, 14) }?
+        assert (try next.engine.review_inline_start(r, chat, 14, start)) is .Err(.Unavailable)
+        next.end_receive(r)?
+    }
+}

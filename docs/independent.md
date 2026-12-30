@@ -1602,7 +1602,7 @@ With a store use `store.serve_events` or `store.events(mut client)` and `cursor.
 
 ### Receive a supplied event
 
-[The event catalogue](sdk-7.1.3/events.md#which-events-vena-can-consume) maps all 54 SDK tags. [Event fields](../src/client/event_fields.blood) also cover core-only `chatInfoUpdated` and two XFTP progress tags. The 1 MiB envelope limit, duplicate-key checks, active lease and known user identities apply before dispatch. Eight tags omit the user and belong to the supplied lease. No remote host envelope is accepted. Records are projections. In particular, a signed status, a domain or a relay observation cannot confer trust.
+[The event catalogue](sdk-7.1.3/events.md#which-events-vena-can-consume) maps all 54 SDK tags. [Event fields](../src/client/event_fields.blood) also cover core-only `chatInfoUpdated`, [individual inline starts](#individual-inline-starts) and two XFTP progress tags. The 1 MiB envelope limit, duplicate-key checks, active lease and known user identities apply before dispatch. Eight tags omit the user and belong to the supplied lease. No remote host envelope is accepted. Records are projections. In particular, a signed status, a domain or a relay observation cannot confer trust.
 
 | Path | What happens before the visitor |
 | --- | --- |
@@ -2225,6 +2225,14 @@ The native [progress events](https://github.com/simplex-chat/simplex-chat/blob/9
 For transient use, [`ClientEvent.file_offer`](../src/files/incoming_file.blood) returns an independent tracker tied to the original lease for an untimed offer in `newChatItems`. Notices and marked items are rejected. An active or retired journal ID blocks this path, including on an existing tracker. `receive_command` formats optional encryption and inline flags and `cancel_command` records intent. `observe` accepts results or events. Warnings set `warned` without reporting a phase change. This path has no destination check or persistent deduplication. Choose a single owner for an offer.
 
 [Offer](../src/files/incoming_file_tests.blood), [event](../src/files/file_events_tests.blood), [reopen](../src/files/file_store_tests.blood) and [interruption](../src/files/file_interruption_tests.blood) tests use synthetic inputs. Destination checks do not reserve a filename or prevent later substitution. Exclusive publication, path alias handling, byte verification, actual cancellation, file protection, transfer resumption and disk cleanup remain open.
+
+### Individual inline starts
+
+The pinned [direct](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2551-L2584) and [group](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2659-L2680) paths can emit `sndFileStart` before deciding whether to send inline. For an XFTP job this applies only to images and voice. Use [`review_inline_start`](../src/files/inline_start.blood) with the current receiver, chat, item ID and supplied event. The item must carry a 0/1 transfer marker. The [recipient record](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Files.hs#L126-L147) must be connected, specify the inline offer and omit a descriptor ID. Check the exact file, source, media and current connection. A paired cancellation may include both inline and descriptor recipients.
+
+Client dispatch reports a `Transfer` effect with `changed` false. The same observation through `observe_file` returns false. Repeated starts do not advance or reset the XFTP upload. [Completion for an XFTP item](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2586-L2596) uses `sndFileCompleteXFTP` without an individual recipient. The separate SMP completion and receiver-cancellation declarations in the [native index](sdk-7.1.3/core-index.md) cannot establish a change to a specific XFTP recipient.
+
+[Six cases](../src/files/inline_start_tests.blood) check media and connection substitutions, callbacks, stored delivery, subscriber access after a roster change and reopening. A queued start with a replaced connection is withheld. An observation issues no transfer command, writes no journal entry and proves no delivery.
 
 ### Recipients in an outgoing cancellation
 

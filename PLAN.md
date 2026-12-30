@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [56 of 83 milestones verified (67%)](PROGRESS.md) · Stage 4 live integration on hold.** [Outgoing cancellations](docs/independent.md#recipients-in-an-outgoing-cancellation) check the reported file recipients against current contact, group, support and channel connections. Next is [individual inline starts](#next-change).
+**30 December 2026 · [56 of 83 milestones verified (67%)](PROGRESS.md) · Stage 4 live integration on hold.** [Individual inline starts](docs/independent.md#individual-inline-starts) identify one image or voice recipient and preserve whole-job progress. Next is [file cancellation recovery](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,726 | 1,726 |
-| Isolated SDK without relay code or sender/recipient state | 1,688 | 1,688 |
+| Offline SDK including relay files | 1,732 | 1,732 |
+| Isolated SDK without relay code or sender/recipient state | 1,694 | 1,694 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Review individual inline starts for outgoing XFTP images and voice.** Start with [recipient checks](src/files/file_recipients.blood), [file events](src/files/file_events.blood) and the [native event index](docs/sdk-7.1.3/core-index.md).
+**Reconcile ambiguous file cancellations after restart using paired evidence.** Start with [status reads](src/files/file_status.blood), [incoming files](src/files/incoming_file.blood) and [transfer records](src/files/transfer_records.blood).
 
-1. Check the pinned inline start and completion events against the existing XFTP jobs. Distinguish emitted events from declarations.
-2. Match the exact item, media, connection, inline mode and recipient. Reject switched identities, ineligible file types and stale observations.
-3. Keep individual reports separate from upload progress, whole-job completion and peer delivery. Check cancellation and reopening.
+1. Distinguish an XFTP reset to an invitation from local and sender cancellation. Keep a status without a decisive actor unresolved.
+2. Check the matching command result or sender event against the saved transfer, destination, descriptor and current receiver after restart.
+3. Exercise delayed replies, conflicting evidence and interrupted publication. Never infer consent to retry or open a path from an observation.
 
 ### Later local work
 
@@ -43,7 +43,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
-| 4 · Stage 8 | Check individual inline starts, ambiguous status and safe publication. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
+| 4 · Stage 8 | Check ambiguous status and safe publication. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
@@ -178,7 +178,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Transient offer tests](src/files/incoming_file_tests.blood) check the exact file ID, descriptor, progress and warnings independently. [Complete transfer checks](src/files/transfer_records_tests.blood) bind nested descriptions to the saved job and check optional item records, progress and errors. [Timed receipt](src/files/file_timing.blood) checks a caller clock against the first-read deadline. [Receive decisions](docs/independent.md#incoming-files) check relay consent and caller-chosen destinations. [Journal tests](src/files/file_store_tests.blood) cover restart, progress, cancellation and local cleanup. [Simulated interruptions](src/files/file_interruption_tests.blood) cover atomic publication of history and metadata. [File status reads](docs/independent.md#checking-xftp-file-status) check the active user, chat, item and destination before updating a transfer after restart. [Group first reads](docs/independent.md#received-group-timers) preserve the original deadline through replay and protect active transfers from expiry. [Restricted link checks](docs/independent.md#restricted-group-links) include formatted targets and split labels on receipt, edit and forwarding. [Web links in forwards and posts](docs/independent.md#web-links-in-forwards-and-public-posts) need matching display and destination evidence under the restricted policy. [Received web edits](docs/independent.md#web-links-in-received-edits) preserve the original link flag and check newly supplied versions separately. [Sent live text](docs/independent.md#sending-live-group-text) starts expiry on finalization. [Received live text](docs/independent.md#receiving-live-group-text) uses the first read, including when the sender is still typing.
 
-[Standalone upload reports](docs/independent.md#standalone-xftp-upload-redirects) cover the original, one redirect, the second transfer’s progress, errors and completion within a receiver lease. A restart requires new evidence. [Inline offers](docs/independent.md#inline-smp-offers) require local approval and keep the destination through restart. [Already accepted voice](docs/independent.md#already-accepted-inline-voice) stays with the observing receiver. [Outgoing cancellation rows](docs/independent.md#recipients-in-an-outgoing-cancellation) identify the status of each reported recipient before cancellation. Open local cases include ambiguous invitation resets and cancellations without an identifiable actor, individual inline starts and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
+[Standalone upload reports](docs/independent.md#standalone-xftp-upload-redirects) cover the original, one redirect, the second transfer’s progress, errors and completion within a receiver lease. A restart requires new evidence. [Inline offers](docs/independent.md#inline-smp-offers) require local approval and keep the destination through restart. [Already accepted voice](docs/independent.md#already-accepted-inline-voice) stays with the observing receiver. [Outgoing cancellation rows](docs/independent.md#recipients-in-an-outgoing-cancellation) identify the status of each reported recipient before cancellation. [Individual starts](docs/independent.md#individual-inline-starts) can precede an inline send decision. Remaining local work covers recovery from ambiguous invitation resets or cancellation reports and safe destination handling. Protected byte transfer, resumption and recipient verification require a relay and a peer.
 
 ### 9. Raw operations, remote control and platforms
 
@@ -261,7 +261,7 @@ The [direct text path](docs/independent.md#direct-text-batches) connects a typed
 
 [SDK user operations](docs/independent.md#sdk-users) now check active-user and list responses, [profile creation](src/users/user_profile_creation_tests.blood), activation and removal. The [store tests](src/users/user_store_tests.blood) confirm that local profile IDs and selection survive reopen. A deletion response needs a matching roster before local removal. [Profile storage](docs/local-engine.md#conversion-to-schema-17) also saves reviewed profiles, preferences, addresses, selected contact and group details and custom data. [Setup](docs/independent.md#profiles-and-addresses) resumes after address creation. [Metadata changes](docs/independent.md#chat-metadata-and-custom-data) need a scoped result or confirmation read. [Staged user changes](docs/independent.md#recovering-a-user-change) survive restart. Ordinary request handles stay in memory.
 
-[Client dispatch](docs/independent.md#client-and-bot-behavior) now routes supplied events for all 54 SDK tags plus three native tags. The [event map](docs/sdk-7.1.3/events.md#which-events-vena-can-consume) distinguishes notification, tracked observation and local state change. [Subscriber limits](src/client/client_subscriptions.blood) apply before delivery. [Shutdown](src/client/client_shutdown.blood) reports outstanding work.
+[Client dispatch](docs/independent.md#client-and-bot-behavior) now routes supplied events for all 54 SDK tags plus four native tags. The [event map](docs/sdk-7.1.3/events.md#which-events-vena-can-consume) distinguishes notification, tracked observation and local state change. [Subscriber limits](src/client/client_subscriptions.blood) apply before delivery. [Shutdown](src/client/client_shutdown.blood) reports outstanding work.
 
 [Reviewed rosters](docs/independent.md#reviewed-group-members) now bind the public group, actor, members and profile. [Member results](src/groups/member_results.blood) check changes by ID, retain omissions in a transient report and require a fresh list. [Reopen](src/groups/roster_store_tests.blood) and [interruption tests](src/groups/roster_interruption_tests.blood) cover roster migration, stale authority and retired identities. The canonical raw member-list command reads the saved projection.
 

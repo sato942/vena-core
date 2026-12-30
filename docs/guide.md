@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,726 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,688 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,732 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,694 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -297,6 +297,8 @@ For an [inline SMP offer](independent.md#inline-smp-offers), use `receive_into` 
 For an [already accepted SMP voice item](independent.md#already-accepted-inline-voice), call `event.inline_voice(engine, index, limits)` and follow the returned review with `observe`. The review expires with the receiver. It issues no file command.
 
 For [outgoing cancellation](independent.md#recipients-in-an-outgoing-cancellation), call `observe_send_cancellation(receiver, chat, item_id, envelope)` with the paired reply. The first application returns the reported recipients in order. A repeat returns `.None`. The journal saves the overall phase only.
+
+An [individual inline start](independent.md#individual-inline-starts) arrives as `sndFileStart` with a `Transfer` effect and `changed: false`. Pass the receiver, chat, item ID and original envelope to `review_inline_start` for the specific recipient.
 
 ## Local notes
 

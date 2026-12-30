@@ -1,6 +1,6 @@
 namespace vena_core
 
-/// Each row is the controller's observation just before local cancellation.
+/// An individual observation from an inline start or cancellation.
 /// A completed descriptor is not confirmation of a peer's download.
 @derive(Copy, Eq)
 pub enum RecipientFileStatus { New, Accepted, Connected, Complete, Cancelled }
@@ -9,6 +9,7 @@ pub enum RecipientFileStatus { New, Accepted, Connected, Complete, Cancelled }
 pub struct FileRecipient {
     pub member_id: Option<i64>
     pub status: RecipientFileStatus
+    pub inline_offer: bool = false
 }
 
 priv fn recipient_status(node: std.json.DocNode) -> RecipientFileStatus fails { LocalError } {
@@ -56,6 +57,57 @@ priv fn recipient_connections(engine: LocalEngine, chat: LocalChat, kind: MsgCon
     move allowed
 }
 
+priv struct RecipientScope {
+    direct: bool
+    contact: Option<i64> = .None
+    members: Map<i64, i64>
+}
+
+priv fn recipient_scope(engine: LocalEngine, chat: LocalChat, kind: MsgContentTag, report: bool)
+    -> RecipientScope fails { LocalError } {
+    let scope = RecipientScope { direct: chat.target is .Direct(_), members: Map.new() }
+    if scope.direct {
+        if engine.chat_metadata(chat)? is .Some(data) {
+            let .Direct(peer) = data.subject else { fail .Unauthorized }
+            if peer.chat_deleted || peer.status != .Active || peer.connection_id is .None { fail .Unauthorized }
+            scope.contact = peer.connection_id
+        } else if report || engine.complete_events {
+            // Reduced file-only observations cannot identify a recipient.
+            fail .Unavailable
+        }
+    } else { scope.members = recipient_connections(engine, chat, kind)? }
+    move scope
+}
+
+priv fn check_direct_recipient_entry(entry: std.json.DocNode, report: std.json.DocNode) fails { LocalError } {
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(contact) = info.get("contact") else { fail .InvalidItem }
+    let .Some(conn) = contact.get("activeConn") else { return }
+    if file_number(conn, "connId")? != file_number(report, "connId")? { fail .Unauthorized }
+    if conn.get("agentConnId") is .Some(_) && transfer_text(conn, "agentConnId")? != transfer_text(report, "agentConnId")? {
+        fail .Unauthorized
+    }
+}
+
+priv fn reviewed_recipient(scope: RecipientScope, job: FileTransfer, row: std.json.DocNode) -> FileRecipient fails { LocalError } {
+    only_fields(row, ["fileId", "fileName", "filePath", "fileSize", "chunkSize", "recipientDisplayName",
+        "connId", "agentConnId", "groupMemberId", "fileStatus", "fileDescrId", "fileInline"])?
+    let inline_offer = row.get("fileInline") is .Some(_)
+    check_send_metadata(row, job, inline_offer)?
+    let _ = transfer_text(row, "recipientDisplayName")?
+    let _ = transfer_text(row, "agentConnId")?
+    let conn = file_number(row, "connId")?
+    let member = optional_contact_id(row, "groupMemberId")?
+    if scope.direct {
+        if member is .Some(_) || (scope.contact is .Some(expected) && conn != expected) { fail .Unauthorized }
+    } else {
+        let .Some(id) = member else { fail .Unauthorized }
+        let expected = scope.members.get(id) catch { _ => fail .Unauthorized }
+        if conn != expected { fail .Unauthorized }
+    }
+    FileRecipient { member_id: member, status: recipient_status(row)?, inline_offer }
+}
+
 priv fn cancellation_recipients(engine: LocalEngine, chat: LocalChat, job: FileTransfer,
     result: std.json.DocNode, report: bool) -> Vec<FileRecipient> fails { LocalError } {
     only_fields(result, ["type", "user", "chatItem_", "fileTransferMeta", "sndFileTransfers"])?
@@ -65,31 +117,17 @@ priv fn cancellation_recipients(engine: LocalEngine, chat: LocalChat, job: FileT
     let .Some(list) = result.get("sndFileTransfers") else { fail .InvalidItem }
     if !list.is_array() || list.len() > MAX_FILE_JOBS { fail .InvalidItem }
     if list.len() == 0 { return [] }
-    let direct = chat.target is .Direct(_)
-    let contact: Option<i64> = .None
-    let allowed: Map<i64, i64> = Map.new()
-    if direct {
-        if list.len() != 1 { fail .InvalidItem }
-        if engine.chat_metadata(chat)? is .Some(data) {
-            let .Direct(peer) = data.subject else { fail .Unauthorized }
-            if peer.chat_deleted || peer.status != .Active || peer.connection_id is .None { fail .Unauthorized }
-            contact = peer.connection_id
-        } else if report || engine.complete_events {
-            // Reduced file-only observations cannot identify a recipient.
-            fail .Unavailable
-        }
-    } else { allowed = recipient_connections(engine, chat, job.kind)? }
+    let scope = recipient_scope(engine, chat, job.kind, report)?
+    if scope.direct && list.len() != 1 { fail .InvalidItem }
     let recipients: Vec<FileRecipient> = []
     let connections: Map<i64, bool> = Map.new()
     let agents: Map<str, bool> = Map.new()
     let descriptors: Map<i64, bool> = Map.new()
     let items = list.elems()
     while items.next(list) is .Some(row) {
-        only_fields(row, ["fileId", "fileName", "filePath", "fileSize", "chunkSize", "recipientDisplayName",
-            "connId", "agentConnId", "groupMemberId", "fileStatus", "fileDescrId"])?
-        check_send_metadata(row, job)?
+        let recipient = reviewed_recipient(scope, job, row)?
+        if scope.direct && result.get("chatItem_") is .Some(entry) { check_direct_recipient_entry(entry, row)? }
         if file_number(row, "chunkSize")? != chunk { fail .InvalidItem }
-        let _ = transfer_text(row, "recipientDisplayName")?
         let conn = file_number(row, "connId")?
         let agent = transfer_text(row, "agentConnId")?
         if connections.contains(conn) || agents.contains(agent) { fail .InvalidItem }
@@ -100,15 +138,7 @@ priv fn cancellation_recipients(engine: LocalEngine, chat: LocalChat, job: FileT
             if descriptors.contains(descriptor) { fail .InvalidItem }
             descriptors.insert(descriptor, true)
         }
-        let member = optional_contact_id(row, "groupMemberId")?
-        if direct {
-            if member is .Some(_) || (contact is .Some(expected) && conn != expected) { fail .Unauthorized }
-        } else {
-            let .Some(id) = member else { fail .Unauthorized }
-            let expected = allowed.get(id) catch { _ => fail .Unauthorized }
-            if conn != expected { fail .Unauthorized }
-        }
-        recipients.push(FileRecipient { member_id: member, status: recipient_status(row)? })
+        recipients.push(recipient)
     }
     move recipients
 }

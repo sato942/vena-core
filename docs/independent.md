@@ -2143,6 +2143,14 @@ The [pinned handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e
 
 Inspect the numeric command before using a supplied result. The [authority checks](../src/groups/group_roles.blood) still require the original receiver, the current roster, permission for every selected member and a unique group name. [Tests](../src/commands/raw_named_members_tests.blood) compare typed and numeric requests, reject changed options or identities and check a role change through a refreshed list.
 
+### Named group invitations
+
+The [pinned command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3315-L3317) resolves the group and [contact local name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L950-L953) within the current account. Pass the selected group, contact source and role separately to [`review_named_invitation`](../src/commands/raw_groups.blood). Use `/add #demo @local` for a member or `/a #'Study Hall' @'First Name' moderator` for a moderator. Omitting the role always means member.
+
+Each name must be unique among the registered chats of that kind for this account. Unknown metadata blocks the lookup. The [typed permission checks](../src/groups/invitations/group_invitations.blood) still apply to shared contacts. An invitation through a member of another group requires the separate numeric form. Review and stage the numeric request while the receiver and both identities are current.
+
+[Recovery tests](../src/commands/raw_named_invitation_tests.blood) pair the numeric command with a supplied reply under a new receiver after reopening. The reservation contains the source, target and role. It retains no command text. Only a matching membership refresh confirms the reported local row. Peer receipt remains unknown.
+
 ### Joining by local name
 
 [`prepare_named_join(chat, notifications)`](../src/groups/invitations/named_join.blood) uses the same invited membership and reviewed host as a numeric join. The [native aliases](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6926) resolve the [current user’s local display name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L2931-L2935) before [delegating to the numeric handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3318-L3320). Keep the approved group ID separate from the name. Vena checks for duplicate names among the user’s registered groups and refuses the lookup if another registered group has no metadata. This cannot establish uniqueness outside the supplied data.

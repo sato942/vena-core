@@ -83,7 +83,7 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6920 | Review | [Group creation](../src/commands/raw_group_profiles_tests.blood) uses an explicit user and JSON profile. |
 | 6921 | Gap | Interactive public group creation. |
 | 6922–6924 | Review | [Public creation](../src/channels/public_group_creation_tests.blood), [relay list](../src/channels/channel_queries_tests.blood) and [addition](../src/channels/relay_addition_tests.blood) require independent choices. |
-| 6925 | Gap | Named invitation with `/add` or `/a`. |
+| 6925 | Review | [Named invitations](independent.md#named-group-invitations) accept `/add` and `/a` for an independently selected contact. Numeric staging preserves the reviewed role. |
 | 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
 | 6927–6931 | Review | [Named member actions](independent.md#named-member-actions) compare approval, role, blocking and ordered removals with numeric requests at 6827 and 6829–6831. |
 | 6932 | Review | [Leaving by name](independent.md#named-rosters-and-leaving) accepts `/leave` and `/l` after checking the group and pending work. |
@@ -145,6 +145,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare named invitations with the numeric path. Keep the independently selected group, contact and role authoritative.
-2. Check user list, active user and profile or address aliases against independently selected sessions. Keep names, credentials and confirmation decisions outside untrusted command text.
+1. Compare user reads, creation, selection and removal. Keep credentials and confirmation decisions outside untrusted command text.
+2. Check profile and address aliases against independently selected sessions.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

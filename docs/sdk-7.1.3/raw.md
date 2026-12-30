@@ -65,6 +65,8 @@ The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 [Named member actions](../independent.md#named-member-actions) match approval, role changes, blocking and removal to the independently selected numeric operation. Each local name must agree with the supplied list for the current roster.
 
+[Named invitations](../independent.md#named-group-invitations) use `/add` or `/a` with the group and contact local names. The role defaults to member. Vena prepares the corresponding numeric invitation after checking both selected identities.
+
 [Raw file actions](../independent.md#raw-file-receipt-and-cancellation) match `/freceive` and `/fr` against an independently approved destination, and `/fcancel` and `/fc` against the chosen transfer. They record the same requests as the typed API. [XFTP status reads](../independent.md#checking-xftp-file-status) accept `/fstatus` and `/fs` for an active job.
 
 Unrecorded tags or settings return `Unavailable`. See the [native Blood cases](../../src/commands/raw_commands_tests.blood) for the 25 typed and raw history comparisons, rejected syntax, rollback and reopen. [Member contact acceptance](../../src/groups/member_contacts/member_contact.blood) is a separate typed tracker and command builder. It has no raw execution route. Native administration, export, SQL, process control and extension hooks are unavailable.

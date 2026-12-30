@@ -1231,6 +1231,14 @@ The [format reader](../src/engine/item_format.blood) checks the SDK's [inline fo
 
 These checks validate the supplied structure. They do not rerender Markdown, open links, check host ownership or grant membership from a formatted mention. Unknown formatting tags are rejected for this pinned version.
 
+### Item metadata in history and events
+
+The [shared reader](../src/engine/item_metadata.blood) requires an RFC 3339 `itemTs` and keeps its original offset and fractional digits. Vena also reads partial controller projections. The [full SDK record](sdk-7.1.3/records.md#cimeta) requires creation and update times and several flags that projections may omit. Supplied times must parse and all eight flag fields must be booleans. Shared IDs must be nonempty and bounded. A forwarding member ID must fit the nonnegative signed 64-bit range.
+
+A supplied [timer](sdk-7.1.3/records.md#citimed) needs a positive integer lifetime in seconds that fits Vena’s microsecond duration. An optional deletion time must parse. Only local intake can check the read clock, expiry and expected lifetime. The reader accepts the declared [signature reports](sdk-7.1.3/variants.md#msgverified) without authenticating a key. Forward origins and deletion records still need separate checks.
+
+[Metadata tests](../src/engine/item_metadata_tests.blood) exercise all five chat scopes, partial fields, mixed batches and update events. A failed decode leaves the session and history unchanged.
+
 ### Quote identity in history and events
 
 The [shared decoder](../src/engine/history.blood) requires a valid send time on each [CIQuote](sdk-7.1.3/records.md#ciquote). Vena accepts RFC 3339 timestamps with an offset or UTC and preserves the supplied string. The local item ID, shared ID and direction can each be absent. A supplied item ID must be a nonnegative integer distinct from the reply. A supplied shared ID must be a nonempty string within the local text limit.

@@ -1,0 +1,79 @@
+namespace vena_core
+
+priv fn with_item_fields(item: str, fields: str) -> str {
+    item.replace("\"itemId\":", "$fields,\"itemId\":")
+}
+
+test "item metadata preserves timestamp spelling and optional projections across all five scopes" {
+    let chats = targets()
+    let pages = infos()
+    let dirs = [r#"{"type":"directRcv"}"#, r#"{"type":"channelRcv"}"#, r#"{"type":"localRcv"}"#,
+        r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":17}}"#,
+        r#"{"type":"groupRcv","groupMember":{"groupId":42,"groupMemberId":18}}"#]
+    let common = r#""createdAt":"1969-12-31T23:59:59.999999Z","updatedAt":"2024-02-29T00:00:00Z","itemEdited":false,"itemLive":false,"sentViaProxy":true,"hasLink":false,"userMention":false,"deletable":true,"editable":false,"showGroupAsSender":false"#
+    let ts = "1970-01-01T04:00:00.000000123+04:00"
+    for i in 0..chats.len() {
+        let raw = RECEIVED.replace("DIRECTION", dirs[i])
+        let rich = with_item_fields(raw, common).replace("itemId\":71", "itemId\":72").replace("2026-01-01T00:00:00Z", ts)
+        let frame = api_chat(pages[i], "[$raw,$rich]", STATS, "")
+        let req = request(chats[i])
+        let .Page(page) = req.decode(test_session(), frame)? else { fail HistoryError.UnexpectedResult }
+        assert page.items.len() == 2 && page.items[1].timestamp == ts
+        let .Some(meta) = page.items[0].record.get_view("meta") else { fail HistoryError.Malformed }
+        assert meta.get_view("editable") is .None && meta.get_view("createdAt") is .None
+        assert (try req.decode(test_session(), frame.replace("userId\":7", "userId\":8"))) is .Err(.WrongUser)
+        for bad in [frame.replace(ts, "2026-01-01"), frame.replace("2024-02-29", "2023-02-29"),
+            frame.replace("1969-12-31T23:59:59.999999Z", "1969-12-31T23:59:59")] {
+            assert (try req.decode(test_session(), bad)) is .Err(.Malformed)
+        }
+    }
+}
+
+test "item metadata keeps supplied timers and signature reports separate from local effects" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let base = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    for fields in [r#""itemTimed":{"ttl":30}"#, r#""itemTimed":{"ttl":30,"deleteAt":"2026-01-01T00:00:30Z"}"#,
+        r#""itemSharedMsgId":"opaque","forwardedByMember":9007199254740993"#, r#""msgVerified":{"type":"sigMissing"}"#,
+        r#""msgVerified":{"type":"signed","sigStatus":"verified"}"#, r#""msgVerified":{"type":"signed","sigStatus":"signedNoKey"}"#] {
+        let item = with_item_fields(base, fields)
+        let entry = item_entry(DIRECT, item)
+        let event = e.decode_event(r, item_batch(entry))?
+        assert event.items.len() == 1
+        let .Page(page) = request(.Direct(42)).decode(test_session(), api_chat(DIRECT, "[$item]", STATS, ""))? else {
+            fail HistoryError.UnexpectedResult
+        }
+        assert page.items.len() == 1 && e.state == before
+    }
+    e.end_receive(r)?
+}
+
+test "item metadata rejects malformed fields before returning mixed pages batches or updates" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let first = received_entry("first")
+    let raw = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let malformed: Vec<str> = [r#""itemTimed":{}"#, r#""itemTimed":{"ttl":0}"#, r#""itemTimed":{"ttl":-1}"#,
+        r#""itemTimed":{"ttl":1.0}"#, r#""itemTimed":{"ttl":9223372036855}"#, r#""itemTimed":{"ttl":1,"deleteAt":null}"#,
+        r#""itemTimed":{"ttl":1,"other":false}"#, r#""itemTimed":{"ttl":30,"deleteAt":"2026-02-29T00:00:00Z"}"#,
+        r#""forwardedByMember":-1"#, r#""forwardedByMember":9223372036854775808"#, r#""itemSharedMsgId":"""#,
+        r#""itemSharedMsgId":false"#, r#""msgVerified":{"type":"signed","sigStatus":"okay"}"#,
+        r#""msgVerified":{"type":"sigMissing","sigStatus":"verified"}"#, r#""updatedAt":false"#, r#""createdAt":"bad""#]
+    for field in ["sentViaProxy", "itemEdited", "itemLive", "userMention", "hasLink", "deletable", "editable", "showGroupAsSender"] {
+        malformed.push("\"$field\":\"false\"")
+    }
+    for fields in malformed {
+        let bad = with_item_fields(raw, fields).replace("itemId\":71", "itemId\":72")
+        let frame = api_chat(DIRECT, "[$raw,$bad]", STATS, "")
+        assert (try request(.Direct(42)).decode(test_session(), frame)) is .Err(.Malformed)
+        let entry = item_entry(DIRECT, bad)
+        assert (try e.decode_event(r, item_batch("$first,$entry"))) is .Err(.Malformed)
+        assert (try e.decode_event(r, edit_envelope("chatItemUpdated", entry))) is .Err(.Malformed)
+        assert e.state == before
+    }
+    e.end_receive(r)?
+}

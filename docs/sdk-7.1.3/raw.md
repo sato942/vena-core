@@ -17,6 +17,8 @@ The [Blood executor](../../src/commands/raw_commands.blood) requires a live loca
 | `/_get tags 7` | `Tags` from `record_tags` for the current user and receiver. |
 | `/network` or `/net` | `Network` from [`record_network`](../../src/commands/network_settings.blood) on that receiver. No host settings are read or changed. |
 
+[Raw user reviews](../independent.md#raw-user-commands) compare `/u`, `/user` and `/users` with a current read. User changes use the corresponding directory and independent choices. Named deletion always sets `del_smp=on`. A hidden row with no visible name requires numeric review.
+
 [Network and server reviews](../independent.md#network-changes-and-server-lists) accept canonical `/_network` configuration JSON and the active user's `/_servers` read. The executor cannot apply either command. A server list after the user ID would select the separate native setter and is rejected.
 
 Outside the executor, [raw preparation](../../src/commands/raw_direct.blood) validates canonical `/_delete item` and `/_reaction` commands. The caller supplies the authorized chat and a clock for deletion. [Reaction commands](../independent.md#direct-reactions) require current permission and a clock for a running timer. Both preparations expire with the receiver. [Tests](../../src/commands/raw_direct_tests.blood) confirm that only the typed application path can change the reviewed row.

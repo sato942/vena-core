@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,771 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,733 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,778 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,740 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -319,6 +319,8 @@ Use [`prepare_edit` or `prepare_note_caption`](independent.md#note-edits-and-ver
 ## Read and switch profiles
 
 Use [prepare_user_read](../src/users/user_reads.blood) to check an active user or a complete list against the registered profile IDs. The [user guide](independent.md#sdk-users) covers first use, creation, selection and removal. The [activation tests](../src/users/user_activation_tests.blood) switch profiles, reopen the store and recover queued work under the original profile. A supplied selection never verifies a password.
+
+[Raw user commands](independent.md#raw-user-commands) use `read.decode_active_command(engine, text, envelope)` or `read.decode_list_command(engine, text, envelope)`. Use the returned directory for `review_user_creation`, `review_activation` or `review_user_removal`. Compare the canonical request before staging. Keep passwords and command text out of logs.
 
 For [creation](independent.md#create-or-select-a-profile), pass the reviewed directory and an optional `NewUserProfile` to `prepare_user_creation` while stopped. Besides the two names, you can supply descriptions, a supported image, preferences and a `ChatPeerType`. A named request checks the complete profile on return. [Sharing a contact address](independent.md#preparing-direct-chat-shares) requires its own review.
 

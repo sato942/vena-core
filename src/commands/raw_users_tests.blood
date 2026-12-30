@@ -1,0 +1,214 @@
+namespace vena_core
+
+test "raw user reads distinguish active and directory results before startup and hide inactive profiles" {
+    let e = LocalEngine.with_owner(81)
+    let first = e.prepare_user_read()?
+    for text in ["/u", "/user"] {
+        assert first.decode_active_command(e, text, NO_ACTIVE_USER)? == .Absent
+        assert first.decode_active_command(e, text, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert (try first.decode_active_command(e, text, roster_result(""))) is .Err(_)
+    }
+    assert first.decode_list_command(e, "/users", NO_ACTIVE_USER)? == .ApiError(.Chat)
+    assert first.decode_list_command(e, "/users", roster_result(""))? == .Listed(empty_users(e)?)
+    for text in ["/users ", "/user 7", "/u 'test'", "/u\n/users", "/_user", "/userlist"] {
+        assert (try first.decode_list_command(e, text, NO_ACTIVE_USER)) is .Err(.InvalidRequest)
+        assert (try first.decode_active_command(e, text, NO_ACTIVE_USER)) is .Err(.InvalidRequest)
+    }
+    let session = user_pair(mut e)?
+    assert (try first.decode_active_command(e, "/u", NO_ACTIVE_USER)) is .Err(.StaleSession)
+    let r = e.begin_receive(session)?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let read = e.prepare_user_read()?
+    let a = demo_user(7, true, 4)
+    let b = hidden_demo_user(9, false, 1)
+    let frame = roster_result("${roster_entry(b, 42)},${roster_entry(a, 3)}")
+    let .Listed(users) = read.decode_list_command(e, "/users", frame)? else { fail LocalError.InvalidProfile }
+    assert users == reviewed_pair(e, b, 4)? && users.entries(e)?[0] == .Hidden(9)
+    assert read.decode_active_command(e, "/u", active_result(a))? == e.decode_active_user(read, active_result(a))?
+    assert (try read.decode_active_command(e, "/users", active_result(a))) is .Err(.InvalidRequest)
+    assert (try read.decode_list_command(e, "/user", frame)) is .Err(.InvalidRequest)
+    assert (try read.decode_list_command(e, "/users", frame.replace("userContactId\":29", "userContactId\":27"))) is .Err(.InvalidProfile)
+    assert (try raw.execute(mut e, "/users")) is .Err(.Unsupported)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "reviewed creation preserves helper defaults and accepts only a lossless named profile" {
+    let e = LocalEngine.new()
+    let users = empty_users(e)?
+    let auto = e.prepare_user_creation(users, .None)?.command(e)?
+    assert users.review_user_creation(e, .None, auto)?.command(e)? == auto
+    assert (try users.review_user_creation(e, .None, "/create user demo")) is .Err(.InvalidRequest)
+    let person = NewUserProfile { display_name: "Study Group", full_name: "", short_description: .Some("My description") }
+    let profile: Option<NewUserProfile> = .Some(person.clone())
+    let expected = e.prepare_user_creation(users, profile)?
+    let json = expected.command(e)?
+    let text = "/create user 'Study Group' My description"
+    let p = users.review_user_creation(e, profile, text)?
+    assert p.command(e)? == json && users.review_user_creation(e, profile, json)?.command(e)? == json
+    let extra = person.clone()
+    extra.full_name = "Different"
+    assert (try users.review_user_creation(e, .Some(extra), text)) is .Err(.InvalidRequest)
+    for bad in ["/create user Study Group My description", "/create user 'Study Group'", "$text service=on",
+        "$text ", text.replace("user", "bot"), text.replace("user", "chat relay user"),
+        json.replace("false", "true"), json.replace("My description", "Other")] {
+        assert (try users.review_user_creation(e, profile, bad)) is .Err(.InvalidRequest)
+    }
+    let body = created_user(7, "Study Group", 1).replace("\"localAlias\":", "\"shortDescr\":\"My description\",\"localAlias\":")
+    let other = e.clone()
+    assert e.apply_user_creation(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.apply_user_creation(p, active_result(body))? == other.apply_user_creation(expected, active_result(body))?
+    assert e.state == other.state
+    assert (try users.review_user_creation(e, profile, text)) is .Err(.StaleSession)
+}
+
+test "raw user selection checks the reviewed local name, current directory and idle receiver" {
+    let e = LocalEngine.new()
+    let s = user_pair(mut e)?
+    let target = demo_user(9, false, 1).replace("test-9", "Second User")
+    let users = reviewed_pair(e, target, 4)?
+    let expected = e.prepare_activation(users, 9)?
+    let ok = active_result(demo_user(9, true, 5).replace("test-9", "Second User"))
+    let before = e.state.clone()
+    for text in ["/user 'Second User'", "/u 'Second User'", "/_user 9"] {
+        let p = users.review_activation(e, 9, .None, text)?
+        assert p.command(e, .None)? == "/_user 9"
+        let a = e.clone()
+        let b = e.clone()
+        assert a.apply_activation(p, NO_ACTIVE_USER)? == b.apply_activation(expected, NO_ACTIVE_USER)?
+        assert (try a.apply_activation(p, ok.replace("profileId\":39", "profileId\":50"))) is .Err(.InvalidProfile)
+        assert a.apply_activation(p, ok)? == b.apply_activation(expected, ok)?
+        assert a.state == b.state && a.current()? == b.current()?
+        assert (try users.review_activation(a, 9, .None, text)) is .Err(.StaleSession)
+    }
+    for bad in ["/u Second User", "/u example", "/u test-7", "/u 'Second User' password",
+        "/u 'Second User' \"password\"", "/_user 09", "/_user 7", "/user", "/u 'Second User'\n/users"] {
+        assert (try users.review_activation(e, 9, .None, bad)) is .Err(.InvalidRequest)
+    }
+    let duplicate = reviewed_pair(e, target.replace("Second User", "test-7"), 4)?
+    assert (try duplicate.review_activation(e, 9, .None, "/u test-7")) is .Err(.InvalidProfile)
+    let r = e.begin_receive(s)?
+    assert (try users.review_activation(e, 9, .None, "/u 'Second User'")) is .Err(.ReceiverBusy)
+    assert (try users.review_user_removal(e, 9, REMOVE_LOCAL, .None, "/_delete user 9 del_smp=off")) is .Err(.ReceiverBusy)
+    e.end_receive(r)?
+    assert e.state == before
+}
+
+test "hidden user commands cannot select by guessed name or choose their own credential" {
+    let e = LocalEngine.new()
+    let _ = user_pair(mut e)?
+    let users = reviewed_pair(e, hidden_demo_user(9, false, 1), 4)?
+    let password: Option<str> = .Some("a\né")
+    let select = r#"/_user 9 "a\n\u00e9""#
+    let remove = r#"/_delete user 9 del_smp=off "a\n\u00e9""#
+    let consent = UserRemovalOptions { delete_smp: true, approve_local_removal: true }
+    assert users.review_activation(e, 9, password, select)?.command(e, password)? == select
+    assert users.review_user_removal(e, 9, REMOVE_LOCAL, password, remove)?.command(e, password)? == remove
+    assert (try users.review_activation(e, 9, .None, select)) is .Err(.Unauthorized)
+    assert (try users.review_user_removal(e, 9, REMOVE_LOCAL, .None, remove)) is .Err(.Unauthorized)
+    assert (try users.review_activation(e, 9, .Some("other"), select)) is .Err(_)
+    assert (try users.review_user_removal(e, 9, REMOVE_LOCAL, .Some("other"), remove)) is .Err(_)
+    assert (try users.review_activation(e, 9, password, r#"/u test-9 "a\n\u00e9""#)) is .Err(.Unavailable)
+    assert (try users.review_user_removal(e, 9, consent, password, r#"/delete user test-9 "a\n\u00e9""#)) is .Err(.Unavailable)
+    assert (try users.review_activation(e, 7, .None, "/u test-7")) is .Err(.Unavailable)
+    assert users.review_activation(e, 7, .None, "/_user 7")?.command(e, .None)? == "/_user 7"
+    assert !std.json.encode(e.state).contains("fixture")
+}
+
+test "named user removal requires queue deletion consent and a matching survivor read" {
+    let e = LocalEngine.new()
+    let _ = user_pair(mut e)?
+    let users = reviewed_pair(e, demo_user(9, false, 1), 2)?
+    let consent = UserRemovalOptions { delete_smp: true, approve_local_removal: true }
+    let off = "/_delete user 9 del_smp=off"
+    let on = "/_delete user 9 del_smp=on"
+    let named = "/delete user test-9"
+    let denied = UserRemovalOptions { delete_smp: true }
+    assert (try users.review_user_removal(e, 9, denied, .None, named)) is .Err(.Unauthorized)
+    assert (try users.review_user_removal(e, 9, REMOVE_LOCAL, .None, named)) is .Err(.InvalidRequest)
+    assert (try users.review_user_removal(e, 9, REMOVE_LOCAL, .None, on)) is .Err(.InvalidRequest)
+    for bad in [off.clone(), "/delete user test-7", "/delete user example", "$named off", "$named \"other\"", "/_delete user 7 del_smp=on"] {
+        assert (try users.review_user_removal(e, 9, consent, .None, bad)) is .Err(.InvalidRequest)
+    }
+    assert users.review_user_removal(e, 9, REMOVE_LOCAL, .None, off)?.command(e, .None)? == off
+    for text in [on.clone(), named, "/delete user 'test-9'"] {
+        let a = e.clone()
+        let b = e.clone()
+        let raw = users.review_user_removal(a, 9, consent, .None, text)?
+        let typed = b.prepare_user_removal(users, 9, consent)?
+        assert raw.command(a, .None)? == typed.command(b, .None)? && raw.command(a, .None)? == on
+        assert a.decode_user_removal(raw, MUTATION_API_ERROR)? is .ApiError(.Agent)
+        let .Verify(one) = a.decode_user_removal(raw, USER_REMOVED_OK)? else { fail LocalError.InvalidProfile }
+        let .Verify(two) = b.decode_user_removal(typed, USER_REMOVED_OK)? else { fail LocalError.InvalidProfile }
+        let list = roster_result(roster_entry(demo_user(7, true, 2), 1))
+        assert (try a.apply_user_removal(one, roster_result(""))) is .Err(_)
+        assert a.state == e.state
+        assert a.apply_user_removal(one, list)? == b.apply_user_removal(two, list)?
+        assert a.state == b.state && a.state.users == [7]
+        assert (try a.apply_user_removal(one, list)) is .Err(.StaleSession)
+    }
+}
+
+test "named creation preserves 160 Unicode characters and refuses trimming or truncation" {
+    let e = LocalEngine.new()
+    let users = empty_users(e)?
+    let value = ""
+    for _ in 0..160 { value.push("م") }
+    let person = NewUserProfile { display_name: "Study", full_name: "", short_description: .Some(value.clone()) }
+    let expected = e.prepare_user_creation(users, .Some(person.clone()))?.command(e)?
+    assert users.review_user_creation(e, .Some(person.clone()), "/create user Study $value")?.command(e)? == expected
+    for bad in ["$value!", " hello", "hello ", "hello\n/u", ""] {
+        let candidate = person.clone()
+        candidate.short_description = .Some(bad.clone())
+        assert (try users.review_user_creation(e, .Some(candidate), "/create user Study $bad")) is .Err(_)
+    }
+}
+
+test "staged raw selection reopens without command text and needs paired current identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-raw-select-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 945, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let _ = store.transaction { mut e => try user_pair(mut e) }?
+            let users = reviewed_pair(store.engine, demo_user(9, false, 1), 2)?
+            let secret: Option<str> = .Some("test-only")
+            let named = r#"/u test-9 "test-only""#
+            let plan = users.review_activation(store.engine, 9, secret, named)?
+            assert store.stage_activation(plan, secret)? == r#"/_user 9 "test-only""#
+            let data = std.json.encode(store.engine.state)
+            assert !data.contains("test-only") && !data.contains("/_user") && !data.contains("test-9")
+            assert (try users.review_activation(store.engine, 9, secret, named)) is .Err(.PendingWork)
+            current_change(store)?
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 945, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let review = current_change(next)?
+            let path = "$dir/vena.snapshot"
+            let prior = std.sys.Fs.read(path)?
+            let target = demo_user(9, true, 3)
+            let active = active_result(target)
+            let a = roster_entry(target, 1)
+            let b = roster_entry(demo_user(7, false, 2), 0)
+            let list = roster_result("$b,$a")
+            assert (try next.resolve_user_change(old, .ConfirmChange, active, list)) is .Err(.StaleSession)
+            let changed = list.replace("profileId\":39", "profileId\":49")
+            assert (try next.resolve_user_change(review, .ConfirmChange, active, changed)) is .Err(.InvalidProfile)
+            assert prior == std.sys.Fs.read(path)?
+            let .Some(s) = next.resolve_user_change(review, .ConfirmChange, active, list)? else { fail LocalError.InvalidProfile }
+            assert s.user_id == 9
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 945, key, .Existing)?
+        defer LocalStore.release(move last)
+        assert last.pending_user_change()? is .None && last.engine.state.active == .Some(9)
+        assert !std.json.encode(last.engine.state).contains("test-only")
+    }
+}

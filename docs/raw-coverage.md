@@ -11,13 +11,14 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | Parser lines | Route | Evidence and limits |
 | --- | --- | --- |
 | 6675–6680 | Gap | Named mute, receipts and member filtering. Group-wide blocking is a different operation. |
-| 6681 | Typed | [User creation](../src/users/user_creation.blood) builds the JSON request from reviewed fields. [Profile cases](../src/users/user_profile_creation_tests.blood) check the supplied user. |
-| 6682–6684 | Gap | Interactive creation, relay users and bot syntax. |
-| 6685–6686 | Typed | [User list](../src/users/user_reads_tests.blood) and [selection](../src/users/user_activation_tests.blood) use the reviewed roster. |
-| 6687–6692 | Gap | Selection by display name and receipt defaults. |
+| 6681 | Review | [User creation](../src/commands/raw_users.blood) compares the full helper JSON with the requested profile and defaults. |
+| 6682 | Review | [Named creation](independent.md#raw-user-commands) accepts a display name and optional lossless short description with default flags. |
+| 6683–6684 | Gap | Interactive relay users and bot syntax. |
+| 6685–6687 | Review | [User list and selection](../src/commands/raw_users_tests.blood) use a current read, numeric ID or visible local name and a separately supplied optional JSON credential. |
+| 6688–6692 | Gap | Receipt defaults. |
 | 6693–6696 | Review | [Profile commands](../src/commands/raw_profile_tests.blood) cover 6693 and 6695 with an explicit user. The implicit forms at 6694 and 6696 remain open. |
 | 6697–6705 | Gap | Hide, unhide, mute and client service changes. Reading a hidden profile does not implement these commands. |
-| 6706–6708 | Typed | [Removal](../src/users/user_removal_tests.blood) by ID and [active user](../src/users/user_reads_tests.blood). No deletion by name or bare `/u` review. |
+| 6706–6708 | Review | [Removal and active user](independent.md#raw-user-commands) check explicit consent, the SMP flag and survivor identities. `/user` and `/u` decode active-user results. |
 | 6709–6716 | Typed | [Local lifecycle](../src/engine/local_engine.blood) only. The two native starts use different defaults. There is no raw controller start or stop. |
 | 6717–6721 | Held | App activation, suspension, connection changes and resubscription. |
 | 6723–6729 | Outside | Host folders, file paths and default file encryption settings. |
@@ -145,6 +146,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare user reads, creation, selection and removal. Keep credentials and confirmation decisions outside untrusted command text.
-2. Check profile and address aliases against independently selected sessions.
+1. Check profile and address aliases against independently selected sessions.
+2. Compare contact and group queries and metadata changes with the corresponding scoped requests.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

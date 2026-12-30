@@ -2,11 +2,11 @@
 
 31 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Named invitations](docs/independent.md#named-group-invitations) check both local names and the requested role before staging the numeric invitation.** Next is [raw user commands](#next-independent-task). Stage 4 live integration remains on hold.
+**[Raw user reviews](docs/independent.md#raw-user-commands) match user reads and changes to the reviewed directory, supplied credentials and explicit removal choices.** Next is [implicit profile and address commands](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 268 implementation files and 473 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 269 implementation files and 474 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,771 | 1,771 |
-| Isolated SDK without relay code and sender or recipient state | 1,733 | 1,733 |
+| Full offline SDK including relay files | 1,778 | 1,778 |
+| Isolated SDK without relay code and sender or recipient state | 1,740 | 1,740 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Raw user commands](src/commands/raw_users_tests.blood) compare the typed choices, preserve hidden identities and require independent consent for deletion. A staged selection survived two reopens without saving command text or credentials.
 - [Named invitation tests](src/commands/raw_named_invitation_tests.blood) cover `/add` and `/a` with the member default, shared contact permissions, result checks, reissue and recovery of the numeric request after restart.
 - [Named member actions](src/commands/raw_named_members_tests.blood) use a complete supplied roster to compare local names with ordered member IDs. The resulting numeric request keeps the original receiver and group revision.
 - [Named roster and leave cases](src/commands/raw_named_groups_tests.blood) compare the long and short forms with the numeric paths, including stored history, private work, ambiguous names and replay.
@@ -149,13 +150,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Compare raw user reads and changes with independently reviewed choices.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check implicit profile and address commands against the active account.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [user reads](src/users/user_reads.blood) and [staged changes](src/users/user_change.blood).
+Use the [parser map](docs/raw-coverage.md), [profile choices](src/profiles/profile_commands.blood) and [raw profile checks](src/commands/raw_profile.blood).
 
-1. Check `/users`, `/user` and `/u` against a current read, including first use and hidden records.
-2. Compare supported creation, selection and removal commands against typed choices. Keep credentials and explicit removal approval separate from the input.
-3. Exercise stale rosters, failed results and recovery. Then compare implicit profile and address commands.
+1. Compare the address, profile address and automatic acceptance aliases with the numeric user commands.
+2. Check which profile fields each shorthand changes or clears. Preserve settings outside its scope.
+3. Exercise receiver replacement, stale profile observations, failure and replay. Record unsupported forms separately.
 
 ## Keep Stage 4 separate
 

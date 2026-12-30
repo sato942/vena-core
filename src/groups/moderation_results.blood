@@ -1,0 +1,139 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum ModerationEffect { Marked, Redacted }
+
+/// A supplied command result. The controller can omit individual items
+/// on lookup or write errors, including every item in the request.
+@derive(Eq)
+pub struct ModerationReport {
+    pub reported: Vec<i64>
+    pub omitted: Vec<i64>
+    pub effect: Option<ModerationEffect>
+    pub deleted_at: Option<i64>
+}
+
+priv fn moderation_policy(data: ChatMetadata, role: GroupRole) -> ModerationEffect fails { LocalError } {
+    let fields = if data.business_group is .Some(.Observed(profile)) {
+        profile.effective_preferences()?
+    } else { group_send_preferences(data)? }
+    let prefs = direct_document(fields)?
+    if group_feature_allowed(prefs.root(), "fullDelete", role)? { .Redacted } else { .Marked }
+}
+
+// Compare the unchanged fields in both directions, preserving numeric
+// tokens even in an unfamiliar link preview. Object order is irrelevant.
+priv fn unchanged_moderation_fields(before: std.json.DocNode, after: std.json.DocNode, skip: Vec<str>)
+    fails { LocalError } {
+    let fields = before.fields()
+    while fields.next(before) is .Some(field) {
+        let key = field.key_str()
+        if skip.contains(key) { continue }
+        let .Some(value) = after.get(key) else { fail .InvalidItem }
+        if !equal_custom_node(field.value, value) { fail .InvalidItem }
+    }
+    let other = after.fields()
+    while other.next(after) is .Some(field) {
+        let key = field.key_str()
+        if !skip.contains(key) && before.get(key) is .None { fail .InvalidItem }
+    }
+}
+
+priv fn moderation_replacement(chat: LocalChat, before: std.json.DocNode, after: std.json.DocNode,
+    member: std.json.DocNode, effect: ModerationEffect) -> i64 fails { LocalError } {
+    let .Some(old) = before.get("chatItem") else { fail .InvalidItem }
+    let .Some(next) = after.get("chatItem") else { fail .InvalidItem }
+    let .Some(meta) = next.get("meta") else { fail .InvalidItem }
+    let .Some(prior) = old.get("meta") else { fail .InvalidItem }
+    let .Some(marker) = meta.get("itemDeleted") else { fail .InvalidItem }
+    let .Some(actor) = marker.get("byGroupMember") else { fail .InvalidItem }
+    if prior.get("itemDeleted") is .Some(_) || contact_string(marker, "type")? != "moderated" ||
+        !equal_custom_node(actor, member) || contact_flag(meta, "editable")? || contact_flag(meta, "deletable")? {
+        fail .InvalidItem
+    }
+    let replacement = direct_record(after, chat)?
+    unchanged_moderation_fields(before, after, ["chatItem"])?
+    if effect == .Redacted {
+        unchanged_moderation_fields(old, next, ["meta", "content", "formattedText", "markdownBlocks"])?
+        unchanged_moderation_fields(prior, meta, ["itemDeleted", "editable", "deletable", "itemText"])?
+        if next.get("formattedText") is .Some(_) || next.get("markdownBlocks") is .Some(_) ||
+            replacement.text != "moderated" { fail .InvalidItem }
+        let .Some(content) = next.get("content") else { fail .InvalidItem }
+        let tag = if replacement.direction == .GroupSent { "sndModerated" } else { "rcvModerated" }
+        if content.len() != 1 || contact_string(content, "type")? != tag { fail .InvalidItem }
+    } else {
+        unchanged_moderation_fields(old, next, ["meta"])?
+        unchanged_moderation_fields(prior, meta, ["itemDeleted", "editable", "deletable"])?
+    }
+    text_micros(contact_string(marker, "deletedTs")?)?
+}
+
+priv fn moderation_deletion(engine: LocalEngine, read: MetadataRead, identity: UserIdentity, pair: std.json.DocNode,
+    original: std.json.DocNode, item: HistoryItem, effect: ModerationEffect) -> i64 fails { LocalError } {
+    only_fields(pair, ["deletedChatItem", "toChatItem"])?
+    only_fields(original, ["chatInfo", "chatItem"])?
+    let .Some(after) = pair.get("toChatItem") else { fail .InvalidItem }
+    let .Some(info) = original.get("chatInfo") else { fail .InvalidItem }
+    let .Some(group) = info.get("groupInfo") else { fail .InvalidItem }
+    let .Some(member) = group.get("membership") else { fail .InvalidItem }
+    let .Some(record) = original.get("chatItem") else { fail .InvalidItem }
+    let chat = read.chat
+    direct_info(original, chat)?
+    match_group_info(read, group)?
+    if contact_id_field(member, "memberContactId")? != identity.user_contact_id ||
+        contact_id_field(member, "memberContactProfileId")? != identity.profile_id { fail .InvalidProfile }
+    let row = engine.item(chat, item.item_id)?
+    let _ = observed_group_author(engine, chat, row, record)?
+    let job: Option<FileTransfer> = if requires_file_job(row) { .Some(engine.file_transfer(chat, row.item_id)?) } else { .None }
+    check_stored_item(record, item, row, job)?
+    let _ = reviewed_group_mentions(engine, chat, row, record, .Observe)?
+    moderation_replacement(chat, original, after, member, effect)?
+}
+
+/// Decode only against a fresh saved roster. The report leaves local
+/// history and transfers untouched and cannot establish remote deletion.
+pub fn LocalEngine.decode_moderation(engine: LocalEngine, action: GroupAction, envelope: str)
+    -> ConnectionResult<ModerationReport> fails { LocalError } {
+    if !(action.operation is .Moderate) { fail .InvalidRequest }
+    let roster = engine.saved_roster(action.chat)?
+    let _ = action.command(engine, roster)?
+    let session = action.chat.session
+    let doc = direct_document(envelope)?
+    check_group_envelope(engine, session, doc.root())?
+    let result = direct_result(doc.root(), session, "chatItemsDeleted") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let identity = group_writer_result(engine, session, result)?
+    if result.len() != 5 || !contact_flag(result, "byUser")? || contact_flag(result, "timed")? { fail .InvalidItem }
+    let .Some(list) = result.get("chatItemDeletions") else { fail .InvalidItem }
+    if !list.is_array() || list.len() > action.ids.len() { fail .InvalidItem }
+    let read = engine.prepare_metadata(action.chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    check_group_identity(data, .Some(identity))?
+    let policy = moderation_policy(data, roster.actor.role)?
+    let report = ModerationReport { reported: [], omitted: [], effect: .None, deleted_at: .None }
+    let entries = list.elems()
+    let index: u64 = 0
+    while entries.next(list) is .Some(pair) {
+        let .Some(original) = pair.get("deletedChatItem") else { fail .InvalidItem }
+        let item = direct_record(original, action.chat)?
+        while index < action.ids.len() && action.ids[index] != item.item_id {
+            report.omitted.push(action.ids[index])
+            index += 1
+        }
+        if index == action.ids.len() { fail .InvalidItem }
+        let stamp = moderation_deletion(engine, read, identity, pair, original, item, policy)?
+        if report.deleted_at is .Some(first) && first != stamp { fail .InvalidItem }
+        report.reported.push(item.item_id)
+        report.deleted_at = .Some(stamp)
+        report.effect = .Some(policy)
+        index += 1
+    }
+    while index < action.ids.len() {
+        report.omitted.push(action.ids[index])
+        index += 1
+    }
+    .Success(move report)
+}

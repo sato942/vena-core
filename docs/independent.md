@@ -1771,6 +1771,17 @@ The pinned [member deletion command](https://github.com/simplex-chat/simplex-cha
 
 [Tests](../src/groups/moderation_tests.blood) cover mixed directions, changed roles, absent and duplicate IDs, an expired receiver, relayed posts and reopening a captured message under a new session. [Existing group cases](../src/groups/group_roles_tests.blood) include private support and disappearing items. Command preparation leaves the saved snapshot unchanged. A signed event and remote deletion remain unverified.
 
+### Group moderation results
+
+Call [`decode_moderation(action, envelope)`](../src/groups/moderation_results.blood) against a current saved roster. The [result](sdk-7.1.3/messages.md#response-chatitemsdeleted) must belong to the active user, with `byUser` true and `timed` false. The controller can [omit failed lookups](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5129-L5136) and [failed writes](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L564-L585). The successful entries must follow request order. `ModerationReport.reported` lists those IDs and `omitted` lists every unresolved ID, including the entire selection for an empty response.
+
+Each [deletion](sdk-7.1.3/records.md#chatitemdeletion) must include the original and its replacement. The [saved group policy](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4289-L4297) determines which change is permitted.
+
+- [Marked](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2960-L2975) keeps the content, formatting and metadata except the moderation marker and the two action flags.
+- [Redacted](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2857-L2875) replaces the original with `sndModerated` or `rcvModerated`, uses the [moderated text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages/CIContent.hs#L466-L472) and removes formatting and markdown blocks.
+
+Both require disabled editing and deletion, the same actor as the group membership, and a common deletion time across the batch. `deleted_at` uses Unix microseconds. The [tests](../src/groups/moderation_results_tests.blood) cover both directions, empty responses, public and business profiles, altered mentions and transfers, a stale receiver and fresh review on reopen. Decoding alone leaves the snapshot unchanged.
+
 ### Member contacts
 
 The [Python helpers](sdk-7.1.3/helpers.md#users-and-member-contacts) can create a direct contact from a group member, send an invitation and accept an incoming invitation. Vena checks supplied responses and observations. It never creates a network connection or sends a message.

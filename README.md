@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 40](docs/local-engine.md#conversion-to-schema-40) preserves business and customer identities. Older stores require explicit migration.
 
-**Next up** · [Check full and partial group moderation results against the reviewed messages](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Save confirmed group moderation changes and recover them after restart](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

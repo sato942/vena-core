@@ -1,0 +1,214 @@
+namespace vena_core
+
+priv fn moderation_response(pairs: str) -> str {
+    deletion_response(pairs).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+}
+
+priv fn moderation_pair(old: str, next: str) -> str {
+    "{\"deletedChatItem\":$old,\"toChatItem\":$next}"
+}
+
+priv fn moderation_marked(info: str, old: str) -> str fails { LocalError } {
+    let doc = direct_document(info)?
+    let .Some(member) = doc.root().get("membership") else { fail .InvalidItem }
+    let marker = "{\"type\":\"moderated\",\"deletedTs\":\"2026-01-01T00:00:01Z\",\"byGroupMember\":${member.to_value().encode()}}"
+    old.replace("\"editable\":false,", "").replace("\"editable\":true,", "")
+        .replace("\"meta\":{", "\"meta\":{\"editable\":false,\"deletable\":false,\"itemDeleted\":$marker,")
+}
+
+priv fn moderation_text_pair(info: str, sent: bool, redact: bool) -> str fails { LocalError } {
+    let old = origin_text(info, sent)
+    let marked = moderation_marked(info, old)?
+    if !redact { return moderation_pair(old, marked) }
+    let dir = if sent { "snd" } else { "rcv" }
+    let text = if sent { "mine" } else { "theirs" }
+    let original = "{\"type\":\"${dir}MsgContent\",\"msgContent\":{\"type\":\"text\",\"text\":\"$text\"}}"
+    let next = marked.replace(original, "{\"type\":\"${dir}Moderated\"}")
+        .replace("\"itemText\":\"$text\"", "\"itemText\":\"moderated\"")
+    moderation_pair(old, next)
+}
+
+test "moderation checks both directions and reports omissions in original order without mutating the rows" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let chat = group_origin_setup(mut e, info)?
+    let action = e.saved_roster(chat)?.prepare(e, .Moderate, [8, 7])?
+    let sent = moderation_text_pair(info, true, false)?
+    let received = moderation_text_pair(info, false, false)?
+    let before = e.state.clone()
+    let both = moderation_response("$sent,$received")
+    let .Success(full) = e.decode_moderation(action, both)? else { fail LocalError.InvalidItem }
+    assert full.reported == [8, 7] && full.omitted.is_empty()
+    assert full.effect == .Some(.Marked) && full.deleted_at == .Some(1767225601000000)
+    let .Success(replay) = e.decode_moderation(action, both)? else { fail LocalError.InvalidItem }
+    assert full == replay
+    let .Success(first) = e.decode_moderation(action, moderation_response(sent))? else { fail LocalError.InvalidItem }
+    assert first.reported == [8] && first.omitted == [7]
+    let .Success(last) = e.decode_moderation(action, moderation_response(received))? else { fail LocalError.InvalidItem }
+    assert last.reported == [7] && last.omitted == [8]
+    let .Success(none) = e.decode_moderation(action, moderation_response(""))? else { fail LocalError.InvalidItem }
+    assert none.omitted == [8, 7] && none.reported.is_empty() && none.effect is .None && none.deleted_at is .None
+    for bad in ["$received,$sent", "$sent,$sent", "$received,$received", "$sent,$received,$sent",
+        "$sent,${received.replace("00:00:01Z", "00:00:02Z")}", remove_entry(origin_text(info, true))] {
+        assert (try e.decode_moderation(action, moderation_response(bad))) is .Err(_)
+    }
+    assert e.state == before
+}
+
+test "the saved full deletion policy determines whether moderation replaces or marks the message" {
+    for enabled in [true, false] {
+        let e = LocalEngine.new()
+        let profile = if enabled { send_profile(r#""fullDelete":{"enable":"on"}"#) } else { GROUP_SIMPLE }
+        let info = support_actor("admin", profile)?
+        let chat = group_origin_setup(mut e, info)?
+        let action = e.saved_roster(chat)?.prepare(e, .Moderate, [7, 8])?
+        let first = moderation_text_pair(info, false, enabled)?
+        let last = moderation_text_pair(info, true, enabled)?
+        let other = moderation_text_pair(info, false, !enabled)?
+        let frame = moderation_response("$first,$last")
+        let .Success(report) = e.decode_moderation(action, frame)? else { fail LocalError.InvalidItem }
+        assert report.effect == .Some(if enabled { ModerationEffect.Redacted } else { .Marked })
+        assert (try e.decode_moderation(action, moderation_response("$other,$last"))) is .Err(_)
+        assert (try e.decode_moderation(action, moderation_response(other))) is .Err(_)
+        if enabled {
+            for bad in [frame.replace("rcvModerated", "sndModerated"), frame.replace("sndModerated", "sndDeleted"),
+                frame.replace("itemText\":\"moderated", "itemText\":\"kept"),
+                frame.replace("\"rcvModerated\"", "\"rcvModerated\",\"msgContent\":{}"),
+                frame.replace("\"type\":\"sndModerated\"}", "\"type\":\"sndModerated\"},\"formattedText\":[]")] {
+                assert bad != frame && (try e.decode_moderation(action, bad)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "moderation binds both observations to the same group, active user and author" {
+    let e = LocalEngine.new()
+    let info = support_actor("admin", GROUP_SIMPLE)?
+    let chat = group_origin_setup(mut e, info)?
+    let old = origin_text(info, false)
+    let next = moderation_marked(info, old)?
+    let frame = moderation_response(moderation_pair(old, next))
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let action = raw.prepare_group_action(e, chat, "/_delete member item #42 7")?
+    assert e.decode_moderation(action, frame)? is .Success(_)
+    for bad in [frame.replace("agentUserId\":17", "agentUserId\":18"), frame.replace("byUser\":true", "byUser\":false"),
+        frame.replace("timed\":false", "timed\":true"), frame.replace("demo-token-17", "different"),
+        frame.replace("memberContactId\":27", "memberContactId\":28"), frame.replace("memberContactProfileId\":37", "memberContactProfileId\":38"),
+        frame.replace("demo-creator", "another"), frame.replace("file-7", "other"), frame.replace("theirs", "new"),
+        frame.replace("groupId\":42", "groupId\":99"), frame.replace("\"type\":\"group\",", "\"type\":\"group\",\"groupChatScope\":{\"type\":\"memberSupport\"},"),
+        frame.replace("itemId\":7", "itemId\":8"), frame.replace("00:00:01Z", "not-a-date")] {
+        assert bad != frame && (try e.decode_moderation(action, bad)) is .Err(_)
+    }
+    for bad in [next.replace("demo-creator", "another"), next.replace("file-7", "file-8"),
+        next.replace("theirs", "other"), next.replace("deletable\":false", "deletable\":true"),
+        next.replace("editable\":false", "editable\":true"), next.replace("rcvNew", "rcvRead"),
+        next.replace("\"deletedTs\":\"2026-01-01T00:00:01Z\",", ""), next.replace("\"mentions\":{}", "\"mentions\":{\"x\":{}}"),
+        next.replace("itemEdited\":false", "itemEdited\":true"), next.replace("moderated", "blocked")] {
+        assert bad != next && (try e.decode_moderation(action, moderation_response(moderation_pair(old, bad)))) is .Err(_)
+    }
+    let error = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${profile_user(SIMPLE_PROFILE)},\"chatError\":")
+    assert e.decode_moderation(action, error)? is .CommandError(.Store)
+    assert e.decode_moderation(action, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_moderation(action, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try e.decode_moderation(action, error.replace("agentUserId\":17", "agentUserId\":42"))) is .Err(_)
+    e.end_receive(r)?
+    assert (try e.decode_moderation(action, frame)) is .Err(.InvalidReceiver)
+}
+
+test "moderation of a channel post preserves its public identity and the forwarding relay separately" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let chat = public_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let post = public_source(info)
+    let _ = e.record_public_posts(r, chat, [7], support_batch(post), FILE_LIMIT)?
+    let roster = e.saved_roster(chat)?
+    let action = roster.prepare(e, .Moderate, [7])?
+    let frame = moderation_response(moderation_pair(post, moderation_marked(info, post)?))
+    assert e.decode_moderation(action, frame)? is .Success(_)
+    for bad in [frame.replace(PUBLIC_ID_A, PUBLIC_ID_B), frame.replace("forwardedByMember\":19", "forwardedByMember\":21"),
+        frame.replace("verified", "signedNoKey"), frame.replace("showGroupAsSender\":true", "showGroupAsSender\":false")] {
+        assert bad != frame && (try e.decode_moderation(action, bad)) is .Err(_)
+    }
+    let _ = refresh_support(mut e, chat.session, channel_info("moderator")?, channel_rows())?
+    assert (try e.decode_moderation(action, frame)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "marked group previews, mentions and file offers must repeat the original observation without changing consent" {
+    let e = LocalEngine.new()
+    let info = mention_info()?.replace("\"author\"", "\"admin\"")
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, group_preview_batch(info))?
+    let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+    let review = e.saved_roster(chat)?.prepare(e, .Moderate, [10, 14])?
+    let link = addressed_preview(info)
+    let voice = mention_offer(info, .Voice)
+    let a = moderation_pair(link, moderation_marked(info, link)?)
+    let b = moderation_pair(voice, moderation_marked(info, voice)?)
+    let frame = moderation_response("$a,$b")
+    let before = e.state.clone()
+    let .Success(report) = e.decode_moderation(review, frame)? else { fail LocalError.InvalidItem }
+    assert report.reported == [10, 14] && report.effect == .Some(.Marked)
+    for bad in [frame.replace("Summary", "else"), frame.replace("demo-token-18", "demo-token-19"),
+        frame.replace("demo.bin", "changed.bin"), frame.replace("rcvInvitation", "rcvAccepted")] {
+        assert bad != frame && (try e.decode_moderation(review, bad)) is .Err(_)
+    }
+    assert e.state == before && e.file_transfer(chat, 14)?.phase == .Offered
+    e.end_receive(r)?
+}
+
+test "business moderation checks the moderator-only full deletion default and the customer identity" {
+    let e = LocalEngine.new()
+    let info = customer_group()?
+    let chat = business_owner_room(mut e)?
+    let _ = e.append(chat, LocalItem {
+        item_id: 8, created_at: 123, item_ts: 1767225600000000, direction: .GroupSent
+        text: "mine", content: .Some(.Text), shared_msg_id: .Some("file-8")
+    })?
+    let action = e.saved_roster(chat)?.prepare(e, .Moderate, [8])?
+    let answer = moderation_response(moderation_text_pair(info, true, true)?)
+    let .Success(report) = e.decode_moderation(action, answer)? else { fail LocalError.InvalidItem }
+    assert report.effect == .Some(.Redacted)
+    let marked = moderation_response(moderation_text_pair(info, true, false)?)
+    assert (try e.decode_moderation(action, marked)) is .Err(_)
+    assert (try e.decode_moderation(action, answer.replace("demo-token-8", "other"))) is .Err(_)
+}
+
+test "a moderation response needs a new review after restart and does not persist a deletion on decode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-moderation-report-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("moderator", GROUP_SIMPLE)?
+        let answer = moderation_response(moderation_text_pair(info, false, false)?)
+        let first = LocalStore.open(dir, 1056, key, .Create)?
+        let action = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try group_origin_setup(mut e, info) }?
+            let request = first.engine.saved_roster(chat)?.prepare(first.engine, .Moderate, [7, 8])?
+            let .Success(report) = first.engine.decode_moderation(request, answer)? else { fail LocalError.InvalidItem }
+            assert report.omitted == [8]
+            request
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 1056, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let roster = second.engine.saved_roster(chat)?
+            let bytes = std.sys.Fs.read(path)?
+            assert (try second.engine.decode_moderation(action, answer)) is .Err(.StaleSession)
+            let fresh = roster.prepare(second.engine, .Moderate, [7, 8])?
+            let .Success(report) = second.engine.decode_moderation(fresh, answer)? else { fail LocalError.InvalidItem }
+            assert report.reported == [7] && report.omitted == [8]
+            assert second.engine.item(chat, 7)?.deleted_at is .None && second.engine.item(chat, 8)?.text == "mine"
+            assert bytes == std.sys.Fs.read(path)?
+        }
+        close_clean(move second)?
+    }
+}

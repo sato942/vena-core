@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Moderation commands](docs/independent.md#group-moderation) now require a shared message ID and current authority.** Next are [moderation results](#next-independent-task). Stage 4 live integration remains on hold.
+**[Moderation results](docs/independent.md#group-moderation-results) distinguish marked messages, redactions and omissions.** Next is [saving those changes](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 245 implementation files and 417 sibling test files. Moderation preparation follows profile size checks in `a8a9f6b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 246 implementation files and 418 sibling test files. Moderation results follow command preparation in `fe4c8d4`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **54/83 (65%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **8/11** after creation recovery, relay request checks, account-specific links and business profile changes. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,470 | 1,470 |
-| Isolated SDK without relay code and sender or recipient state | 1,432 | 1,432 |
+| Full offline SDK including relay files | 1,477 | 1,477 |
+| Isolated SDK without relay code and sender or recipient state | 1,439 | 1,439 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Moderation results](src/groups/moderation_results_tests.blood) check the actor, original and replacement for each successful item in request order. Decoding leaves both history and file state unchanged, including across restart.
 - [Moderation preparation](src/groups/moderation_tests.blood) covers typed and raw commands, equal roles, own sends, authorless channel posts and stale reviews. Reopening requires a new review. Preparing the command leaves stored history unchanged.
 - [Profile size cases](src/profiles/profile_size_tests.blood) reproduce a compact group event that looked like 14,694 bytes but needed 14,702. They cover the corrected boundary, alternate ranges, retained domains and partial access checks. Measurements use source rules and synthetic data.
 - [Business owner commands](src/groups/business_update_tests.blood) check both parties and the member’s declared version range. [Recovery](src/groups/business_update_store_tests.blood) covers replay, a lost result, reopening and ten interrupted writes. The notification comparison conveys no delivery evidence.
@@ -99,13 +100,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check full and partial group moderation results against the reviewed messages.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Save confirmed group moderation changes and recover them after restart.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [moderation review](src/groups/moderation.blood), [the result shape](docs/sdk-7.1.3/messages.md#response-chatitemsdeleted) and [direct deletion](src/messages/direct/direct_delete.blood).
+Start with [the moderation report](src/groups/moderation_results.blood), [history rows](src/engine/local_history.blood) and [snapshot validation](src/engine/local_store.blood).
 
-1. Match the user, group, author, shared ID, content and order of every returned item. Keep missing rows unresolved.
-2. Distinguish a marked message from a moderated replacement using the saved group preference and the returned actor. Reject crossed support and channel records.
-3. Exercise replay, stale results and reopening. Keep supplied results, durable changes and peer deletion separate.
+1. Apply only the reported rows in one transaction. Preserve omitted messages and distinguish retained bodies from redacted content.
+2. Check edit history, forwarding restrictions, transferred files and replay. Reject stale actions after changes to the message or roster.
+3. Verify restart, interrupted publication and recovery of earlier data. Keep signing, remote deletion and file cleanup evidence separate.
 
 ## Keep Stage 4 separate
 

@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking contact list and detail results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking direct contact requests and decisions before registration or recovery](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -65,7 +65,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **82% · 9/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
-- [x] Prepare [connections](docs/independent.md#connection-plans) with optional [first messages](src/connections/connection_message_tests.blood), check [supplied replies](src/connections/connection_results_tests.blood) and [prepared starts](src/connections/prepared_connection_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
+- [x] Prepare [connections](docs/independent.md#connection-plans) with optional [first messages](src/connections/connection_message_tests.blood), check [supplied replies](src/connections/connection_results_tests.blood), [prepared starts](src/connections/prepared_connection_tests.blood) and [contact details](src/contacts/complete_contact_reads_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
 - [x] Record [incoming batches](docs/independent.md#receiving-direct-batches) and reconcile [partial outcomes](docs/independent.md#partial-direct-results).
 - [x] Preserve [edit history](docs/independent.md#retained-edit-history) and check [delayed changes](docs/independent.md#checking-delayed-direct-edits).

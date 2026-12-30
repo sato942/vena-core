@@ -1,0 +1,172 @@
+namespace vena_core
+
+priv const READ_RECEIVE: str = r#"{"rcvServer":"receive.invalid","status":"new","rcvSwitchStatus":"switch_started","canAbortSwitch":true,"subStatus":{"type":"removed","subError":"offline"}}"#
+priv const READ_SEND: str = r#"{"sndServer":"send.invalid","status":"active","sndSwitchStatus":"sending_qkey"}"#
+
+priv fn read_stats_example() -> str {
+    "{\"connAgentVersion\":12,\"rcvQueuesInfo\":[$READ_RECEIVE],\"sndQueuesInfo\":[$READ_SEND],\"ratchetSyncState\":\"ok\",\"ratchetSyncSupported\":true,\"subStatus\":{\"type\":\"active\"}}"
+}
+
+priv fn read_contact_example() -> str fails { LocalError } {
+    let fragment = full_page_contact().strip_prefix(r#"{"type":"direct","contact":"#) catch { _ => fail .InvalidItem }
+    fragment.strip_suffix("}") catch { _ => fail .InvalidItem }
+}
+
+priv fn detail_example(record: str, stats: str) -> str {
+    connection_answer("contactInfo", "\"contact\":$record,\"connectionStats_\":$stats")
+}
+
+priv fn registered_read_chat(mut engine: LocalEngine) -> LocalChat fails { LocalError } {
+    let s = profile_setup(mut engine)?
+    let chat = text_chat(s)
+    engine.register(chat, .None)?
+    chat
+}
+
+test "complete contacts bind user and nested observations before exposing a supplied list" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let s = chat.session
+    let before = e.state.clone()
+    let row = read_contact_example()?
+    let next = row.replace(":42,", ":49,").replace(":42}", ":49}").replace("connId\":11", "connId\":12")
+        .replace("profileId\":5", "profileId\":9").replace("active\"", "deletedByUser\"")
+    let list = connection_answer("contactsList", "\"contacts\":[$next,$row]")
+    let .Success(records) = e.decode_complete_contacts(s, list)? else { fail LocalError.InvalidItem }
+    assert records.len() == 2 && records[1].chat == chat && records[0].chat.target == .Direct(49)
+    assert records[0].status == .DeletedByUser && records[0].connection_id == .Some(12)
+    assert (try e.contact_info_command(records[0].chat)) is .Err(.Unauthorized)
+    let repeated = list.replace("connId\":12", "connId\":11")
+    assert (try e.decode_complete_contacts(s, repeated)) is .Err(.InvalidItem)
+    let empty = connection_answer("contactsList", "\"contacts\":[]")
+    assert e.decode_complete_contacts(s, empty)? is .Success(_)
+    for bad in [list.replace(next, row), list.replace("profileId\":37", "profileId\":38"),
+        list.replace("entityId\":42", "entityId\":43"), list.replace("contactUsed\":true", "contactUsed\":4"),
+        list.replace("maxVersion\":22", "maxVersion\":0"), list.replace("\"contacts\":", "\"contact\":{},\"contacts\":")] {
+        assert bad != list && (try e.decode_contacts(s, bad)) is .Err(_)
+        assert (try e.decode_complete_contacts(s, bad)) is .Err(_)
+    }
+    for reduced in [list.replace("\"agentConnId\":\"example\",", ""), list.replace("\"contactUsed\":true,", ""),
+        list.replace("\"fullPreferences\":$SHARE_PREFS,", "")] {
+        assert e.decode_contacts(s, reduced)? is .Success(_)
+        assert (try e.decode_complete_contacts(s, reduced)) is .Err(.InvalidItem)
+    }
+    assert before == e.state
+}
+
+test "contact statistics check both queue directions, switches, subscription variants and sync reports" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let row = read_contact_example()?
+    let stats = read_stats_example()
+    let answer = detail_example(row, stats)
+    let .Success(result) = e.decode_complete_contact_info(chat, answer)? else { fail LocalError.InvalidItem }
+    assert result.contact.chat == chat && result.custom_profile is .None
+    let .Some(kept) = result.connection_stats else { fail LocalError.InvalidItem }
+    let doc = direct_document(stats)?
+    assert same_fields(kept, doc.root().to_value())
+    for state in ["ok", "allowed", "required", "started", "agreed"] {
+        assert e.decode_complete_contact_info(chat, answer.replace("\"ok\"", "\"$state\""))? is .Success(_)
+    }
+    for status in ["new", "confirmed", "secured", "active", "disabled"] {
+        assert e.decode_complete_contact_info(chat, answer.replace("\"new\"", "\"$status\""))? is .Success(_)
+    }
+    for change in ["switch_started", "sending_qadd", "sending_quse", "received_message", "received_qend"] {
+        assert e.decode_complete_contact_info(chat, answer.replace("switch_started", change))? is .Success(_)
+    }
+    for change in ["sending_qkey", "sending_qtest", "securing_queue", "sending_qend"] {
+        assert e.decode_complete_contact_info(chat, answer.replace("sending_qkey", change))? is .Success(_)
+    }
+    for kind in ["active", "pending", "noSub"] {
+        let observed = answer.replace(r#""removed","subError":"offline""#, "\"$kind\"")
+        assert observed != answer && e.decode_complete_contact_info(chat, observed)? is .Success(_)
+    }
+    let blank = stats.replace(READ_RECEIVE, "").replace(READ_SEND, "").replace(r#","subStatus":{"type":"active"}"#, "")
+    assert e.decode_complete_contact_info(chat, detail_example(row, blank))? is .Success(_)
+    for bad in ["{}", stats.replace(":12", ":-1"), stats.replace("rcvQueuesInfo", "unexpected"),
+        stats.replace("switch_started", "sending_qkey"), stats.replace("sending_qkey", "switch_started"),
+        stats.replace("true", "1"), stats.replace("\"new\"", "\"bad\""), stats.replace("\"ok\"", "\"future\""),
+        stats.replace("rcvServer", "sndServer"), stats.replace("sndServer", "rcvServer"), stats.replace("removed", "active"),
+        stats.replace("subError", "message"), stats.replace("active\"}", "bad\"}"),
+        stats.replace(READ_SEND, "$READ_SEND,{}"), stats.replace("[$READ_RECEIVE]", "{}")] {
+        assert bad != stats && (try e.decode_complete_contact_info(chat, detail_example(row, bad))) is .Err(_)
+    }
+}
+
+test "contact detail associates the custom profile and statistics with the reported active connection" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let before = e.state.clone()
+    let record = read_contact_example()?
+    let doc = direct_document(record)?
+    let .Some(conn) = doc.root().get("activeConn") else { fail LocalError.InvalidItem }
+    let connection = conn.to_value().encode()
+    let base = record.replace(",\"activeConn\":$connection", "")
+    let disconnected = connection_answer("contactInfo", "\"contact\":$base")
+    let .Success(detail) = e.decode_complete_contact_info(chat, disconnected)? else { fail LocalError.InvalidItem }
+    assert detail.connection_stats is .None && detail.contact.connection_id is .None
+    let stats = read_stats_example()
+    let private_row = record.replace("\"connId\":11", "\"connId\":12,\"customUserProfileId\":17")
+    let fields = "\"contact\":$private_row,\"connectionStats_\":$stats,\"customUserProfile\":$LINK_PROFILE"
+    let answer = connection_answer("contactInfo", fields)
+    let .Success(incognito) = e.decode_complete_contact_info(chat, answer)? else { fail LocalError.InvalidItem }
+    assert incognito.contact.connection_id == .Some(12) && incognito.custom_profile is .Some(_)
+    for bad in [detail_example(base, stats), detail_example(private_row, stats), answer.replace(private_row, record),
+        answer.replace(LINK_PROFILE, "{}"), answer.replace(LINK_PROFILE, SIMPLE_PROFILE.replace("fullName", "bad")),
+        answer.replace("profileId\":37", "profileId\":38"), answer.replace("entityId\":42", "entityId\":43"),
+        answer.replace("\"contact\":", "\"contacts\":[],\"contact\":"), connection_answer("contactInfo", "\"contact\":$record")] {
+        assert (try e.decode_complete_contact_info(chat, bad)) is .Err(_)
+    }
+    let partial = detail_example(record, "{}")
+    assert e.decode_contact_info(chat, partial)? is .Success(_)
+    let missing = contact_response("contactInfo", 42)
+    assert (try e.decode_contact_info(chat, missing)) is .Err(.InvalidItem)
+    assert e.decode_contact_info(chat, profile_observation(missing))? is .Success(_)
+    assert e.state == before
+}
+
+test "contact reads scope refusals to the active identity even when no contact is returned" {
+    let e = LocalEngine.new()
+    let chat = registered_read_chat(mut e)?
+    let user = complete_connection_user()
+    let error = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$user,\"chatError\":")
+    assert e.decode_complete_contacts(chat.session, error)? is .CommandError(.Store)
+    assert e.decode_complete_contact_info(chat, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.decode_complete_contact_info(chat, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [error.replace("profileId\":37", "profileId\":38"), error.replace("\"chatError\":", "\"contacts\":[],\"chatError\":")] {
+        assert (try e.decode_contacts(chat.session, bad)) is .Err(_)
+        assert (try e.decode_complete_contact_info(chat, bad)) is .Err(_)
+    }
+}
+
+test "complete contact reads after reopen require fresh scope and preserve the snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-reads-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 729, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            first.transaction { mut e => try registered_read_chat(mut e) }?
+        }
+        close_clean(move first)?
+        let reopened = LocalStore.open(dir, 729, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            let row = read_contact_example()?
+            let list = connection_answer("contactsList", "\"contacts\":[$row]")
+            let info = detail_example(row, read_stats_example())
+            assert (try reopened.engine.decode_complete_contacts(old.session, list)) is .Err(.StaleSession)
+            assert (try reopened.engine.decode_complete_contact_info(old, info)) is .Err(.StaleSession)
+            let .Success(entries) = reopened.engine.decode_complete_contacts(s, list)? else { fail LocalError.InvalidItem }
+            let .Success(detail) = reopened.engine.decode_complete_contact_info(text_chat(s), info)? else { fail LocalError.InvalidItem }
+            assert entries.len() == 1 && detail.contact == entries[0]
+            assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+        }
+        close_clean(move reopened)?
+    }
+}

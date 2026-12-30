@@ -581,6 +581,8 @@ ChatApi · [`api_reject_contact_request`](helpers.md#connections)
 
 ## APIListContacts
 
+Vena offers [projected and complete contact lists](../independent.md#contact-observations-and-decisions). Neither grants chat access.
+
 **Vena** reads [contact lists and registered contact details](../../src/contacts/contact_reads.blood) without changing chat authorization. A [separately paired list](../../src/contacts/contact_recovery.blood) can record a ready contact for an outstanding acceptance.
 
 [L686](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L686) · Network usage no · `userId: int` (int64)
@@ -638,6 +640,8 @@ Returns [itemsReadForChat](messages.md#response-itemsreadforchat), [chatCmdError
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
 ## APIContactInfo
+
+Vena checks [associated statistics and custom profiles](../../src/contacts/complete_contact_reads_tests.blood) in complete detail reads. A fresh read can observe a changed contact.
 
 [L755](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L755) · Network usage no · `contactId: int` (int64)
 

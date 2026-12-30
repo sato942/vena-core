@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Prepared connections](docs/independent.md#prepared-connections) can include a first message. A start response alone leaves message history unchanged.
+[Contact reads](docs/independent.md#contact-observations-and-decisions) check supplied lists and details against the active profile. Complete reads also check the reported connection and queue fields.
 
-**Next up** · [Check contact list and detail results against the active profile](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check direct contact requests and decisions before registration or recovery](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

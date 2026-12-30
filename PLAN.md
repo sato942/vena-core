@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Prepared connections](docs/independent.md#prepared-connections) accept eight first-message types. The next task covers [contact lists and details](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Contact reads](docs/independent.md#contact-observations-and-decisions) can check complete contact records and queue reports. The next task covers [contact decisions](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,330 | 1,330 |
-| Isolated SDK without relay code or sender/recipient state | 1,292 | 1,292 |
+| Offline SDK including relay files | 1,335 | 1,335 |
+| Isolated SDK without relay code or sender/recipient state | 1,297 | 1,297 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check contact list and detail results against the active profile.** Compare [contact reads](src/contacts/contact_reads.blood) with the [list](docs/sdk-7.1.3/messages.md#response-contactslist) and [detail](docs/sdk-7.1.3/messages.md#response-contactinfo) declarations.
+**Check direct contact requests and decisions before registration or recovery.** Start with [direct requests](src/contacts/contact_requests.blood) and [decision recovery](src/contacts/contact_recovery.blood).
 
-1. Check the active user and each returned contact against the pinned declarations. Preserve the smaller projection for callers with partial observations.
-2. Validate optional connection statistics and custom profiles in a complete contact detail read. Keep supplied observations separate from registered chats and saved metadata.
-3. Exercise wrong users, malformed nested records, errors, multiple contacts, changed sessions and restart. Verify that reads leave the store untouched.
+1. Compare supplied request, acceptance, rejection and connected records with the pinned declarations. Keep the original receiver and profile identity together.
+2. Recheck each contact and any incognito profile, including every row in a recovery list. Preserve the distinction between accepting, ready and explicitly registered.
+3. Exercise malformed nested fields, wrong profiles, repeated decisions and restart. Verify a failed review leaves the earlier decision and chat access unchanged.
 
 ### Later local work
 
@@ -134,7 +134,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [Received text, links and invitations](src/messages/direct/incoming_messages.blood) preserve first-read deadlines on replay. [Received changes](src/messages/edits/received_change.blood) require an active lease and an exact review. The application supplies current contact settings and owns [expiry scheduling](docs/independent.md#running-direct-expiry).
 
-[Plan decoding](docs/independent.md#connection-plans), [preparation](docs/independent.md#prepared-connections) and [contact reads and decisions](docs/independent.md#contact-observations-and-decisions) work with supplied data. Registration, recorded metadata and [direct decisions](docs/independent.md#recovering-direct-contact-decisions) survive a receiver change. Command handles expire with their lease. [Customer-side business links](docs/independent.md#customer-side-business-links) require the supplied progress and join events plus approval for both targets.
+[Plan decoding](docs/independent.md#connection-plans), [preparation](docs/independent.md#prepared-connections) and [contact reads and decisions](docs/independent.md#contact-observations-and-decisions) work with supplied data. [Complete reads](src/contacts/complete_contact_reads_tests.blood) check the active profile, contact fields, connection statistics and optional incognito profile. Registration, recorded metadata and [direct decisions](docs/independent.md#recovering-direct-contact-decisions) survive a receiver change. Command handles expire with their lease. [Customer-side business links](docs/independent.md#customer-side-business-links) require the supplied progress and join events plus approval for both targets.
 
 [Missing direct originals](docs/independent.md#direct-edits-without-a-local-original) have a separate recovery path for text, links, [live cards](docs/independent.md#recovering-live-chat-cards) and [attachment captions](docs/independent.md#recovering-direct-captions). [Missing ordinary group text, links and captions](docs/independent.md#group-edits-without-a-local-original) also require independent history evidence.
 

@@ -6,7 +6,7 @@ Each link identifies a distinct [declared event](https://github.com/simplex-chat
 
 ## Which events Vena can consume
 
-[`ClientDispatch.receive` and `LocalStore.receive_event`](../../src/client/client_receive.blood) accept supplied events for the 54 SDK tags and four selected native tags. See the [client guide](../independent.md#receive-a-supplied-event) for ordering, pause, shutdown and replay. The default receiver checks routing fields and selected projections. [Complete event checks](../independent.md#complete-event-records) also require the SDK user, chat and item records for these routes. A handler can receive an observation without applying a state change. The caller owns the event source.
+[`ClientDispatch.receive` and `LocalStore.receive_event`](../../src/client/client_receive.blood) accept supplied events for the 54 SDK tags and five selected native tags. See the [client guide](../independent.md#receive-a-supplied-event) for ordering, pause, shutdown and replay. The default receiver checks routing fields and selected projections. [Complete event checks](../independent.md#complete-event-records) also require the SDK user, chat and item records for these routes. A handler can receive an observation without applying a state change. The caller owns the event source.
 
 | Route | Tags | Correlation |
 | --- | --- | --- |
@@ -24,6 +24,7 @@ Each link identifies a distinct [declared event](https://github.com/simplex-chat
 | [Outgoing attachment jobs](../../src/files/file_events.blood) | `sndFileCompleteXFTP`, `sndFileWarning` and `sndFileError` | Check transfer metadata and any supplied item against the saved job. Terminal outcomes cannot replace each other. |
 | [Native progress](../../src/files/file_progress.blood) | `sndFileProgressXFTP` and `rcvFileProgressXFTP`, [outside the generated catalogue](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L1025-L1040) | Require a matching XFTP job. Even full progress needs a separate completion observation. |
 | [Individual inline start](../independent.md#individual-inline-starts) | `sndFileStart`, a [native event](core-index.md) | Match the XFTP image or voice and its recipient. The controller may decide against sending inline. |
+| [Cancellation during receipt](../independent.md#receive-cancellation-recovery) | `rcvFileAcceptedSndCancelled`, also a [native event](core-index.md) | Require a requested receipt. The same tag is a separate [SDK response](messages.md#response-rcvfileacceptedsndcancelled). |
 
 `LocalEngine.next_event` returns a local [preview error](../local-engine.md#rows-and-previews). It does not return the Python `chatErrors` payload. The [ordinary event matrix](../../src/client/event_observations_tests.blood), [group invitation tests](../../src/groups/invitations/group_transition_tests.blood), [tracked cases](../../src/client/client_receive_tests.blood) and [file fixtures](../../src/client/event_files_tests.blood) use synthetic values. Registering an exact tag only affects selection after successful decoding.
 

@@ -1602,7 +1602,7 @@ With a store use `store.serve_events` or `store.events(mut client)` and `cursor.
 
 ### Receive a supplied event
 
-[The event catalogue](sdk-7.1.3/events.md#which-events-vena-can-consume) maps all 54 SDK tags. [Event fields](../src/client/event_fields.blood) also cover core-only `chatInfoUpdated`, [individual inline starts](#individual-inline-starts) and two XFTP progress tags. The 1 MiB envelope limit, duplicate-key checks, active lease and known user identities apply before dispatch. Eight tags omit the user and belong to the supplied lease. No remote host envelope is accepted. Records are projections. In particular, a signed status, a domain or a relay observation cannot confer trust.
+[The event catalogue](sdk-7.1.3/events.md#which-events-vena-can-consume) maps all 54 SDK tags. [Event fields](../src/client/event_fields.blood) also cover core-only `chatInfoUpdated`, [individual inline starts](#individual-inline-starts), [cancellation during acceptance](#receive-cancellation-recovery) and two XFTP progress tags. The 1 MiB envelope limit, duplicate-key checks, active lease and known user identities apply before dispatch. Eight tags omit the user and belong to the supplied lease. No remote host envelope is accepted. Records are projections. In particular, a signed status, a domain or a relay observation cannot confer trust.
 
 | Path | What happens before the visitor |
 | --- | --- |
@@ -2225,6 +2225,16 @@ The native [progress events](https://github.com/simplex-chat/simplex-chat/blob/9
 For transient use, [`ClientEvent.file_offer`](../src/files/incoming_file.blood) returns an independent tracker tied to the original lease for an untimed offer in `newChatItems`. Notices and marked items are rejected. An active or retired journal ID blocks this path, including on an existing tracker. `receive_command` formats optional encryption and inline flags and `cancel_command` records intent. `observe` accepts results or events. Warnings set `warned` without reporting a phase change. This path has no destination check or persistent deduplication. Choose a single owner for an offer.
 
 [Offer](../src/files/incoming_file_tests.blood), [event](../src/files/file_events_tests.blood), [reopen](../src/files/file_store_tests.blood) and [interruption](../src/files/file_interruption_tests.blood) tests use synthetic inputs. Destination checks do not reserve a filename or prevent later substitution. Exclusive publication, path alias handling, byte verification, actual cancellation, file protection, transfer resumption and disk cleanup remain open.
+
+### Receive cancellation recovery
+
+Use `prepare_file_status` on the reopened job. A [local XFTP cancellation](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3609-L3624) can reset a chat item to `rcvInvitation`. An invitation can also be the initial state. A status of `rcvCancelled` alone gives no actor. Both return `.Unresolved` and preserve any pending request. Do not retry receipt from either observation.
+
+Apply the matching `rcvFileCancelled` response with `.CancelResult` or a `rcvFileSndCancelled` event with `.Event`. The [group subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2644-L2658) can return the item from before cancellation. The [direct path](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2541-L2549) reads the item afterwards. Vena checks the transfer, prior status, reported destination and any saved descriptor. A prior group invitation, acceptance or progress record requires the matching sender event and compatible transfer state. Replayed results cannot replace a terminal outcome.
+
+The controller can also report `rcvFileAcceptedSndCancelled` while [attempting receipt](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L755-L790). This is both an SDK response and a native event. Use `.ReceiveResult` for the reply or `.Event` for the event. It can settle a requested receive as `.SenderCancelled`. This is the controller's classification of the failure and gives no independent evidence of a sender action.
+
+[Cancellation cases](../src/files/receive_cancellation_tests.blood) check the descriptor substitution accepted at `7630fad`, command and event routing and prior group records. [Recovery cases](../src/files/receive_cancellation_store_tests.blood) reopen pending jobs and completed decisions. Twenty interrupted publications preserved either the pending request or one terminal result with its original descriptor. These observations never open or remove attachment bytes.
 
 ### Individual inline starts
 

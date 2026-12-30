@@ -1,0 +1,180 @@
+namespace vena_core
+
+priv fn reset_receipt(mut e: LocalEngine, complete: bool) -> (LocalChat, Receiver) fails { LocalError } {
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session, complete)?
+    let event = complete_offer(e, r)?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    assert e.observe_file(r, chat, 8, .Event, complete_descriptor())?
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "approved.bin", .None)?
+    let _ = e.cancel_file(r, chat, 8)?
+    (chat, r)
+}
+
+priv fn cancellation_reply() -> str {
+    let meta = receive_report(REPORT_ACTIVE)
+    let item = complete_media(inbound_media("rcvInvitation"))
+    connection_answer("rcvFileCancelled", "$meta,\"chatItem_\":$item")
+}
+
+priv fn sender_cancellation() -> str {
+    let meta = receive_report(REPORT_ACTIVE)
+    let item = complete_media(inbound_media("rcvCancelled"))
+    connection_answer("rcvFileSndCancelled", "$meta,\"chatItem\":$item")
+}
+
+test "complete and reduced XFTP cancellation reject conflicting transfer evidence before changing the pending job" {
+    for strict in [true, false] {
+        let e = LocalEngine.new()
+        let (chat, r) = reset_receipt(mut e, strict)?
+        let reply = cancellation_reply()
+        let saved = e.state.clone()
+        for bad in [reply.replace("synthetic-descriptor", "synthetic-other"), reply.replace("Id\":2,", "Id\":99,"),
+            reply.replace("No\":3", "No\":2"), reply.replace("approved.bin", "different.bin"),
+            reply.replace("accepted\"", "complete\""), reply.replace("cancelled\":false", "cancelled\":true"),
+            reply.replace("normal", "roster"), reply.replace("rcvInvitation", "rcvComplete"),
+            reply.replace("rcvFileTransfer", "unexpected\":false,\"rcvFileTransfer"),
+            reply.replace("userId\":7", "userId\":8")] {
+            assert bad != reply
+            assert (try e.observe_file(r, chat, 8, .CancelResult, bad)) is .Err(_)
+            assert e.state == saved
+        }
+        if strict {
+            assert (try e.observe_file(r, chat, 8, .CancelResult, transfer_frame("rcvFileCancelled", RECEIVE_META))) is .Err(_)
+            let reduced = reply.replace(complete_media(inbound_media("rcvInvitation")), inbound_media("rcvInvitation"))
+            assert (try e.observe_file(r, chat, 8, .CancelResult, reduced)) is .Err(_)
+        }
+        assert e.observe_file(r, chat, 8, .CancelResult, reply)?
+        assert !e.observe_file(r, chat, 8, .CancelResult, reply)?
+        assert (try e.observe_file(r, chat, 8, .Event, sender_cancellation())) is .Err(.Unavailable)
+        assert e.file_transfer(chat, 8)?.phase == .Cancelled
+        validate_state(e.state)?
+    }
+}
+
+test "a transient XFTP cancellation checks the descriptor before a paired invitation reset" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s, true)?
+    let event = complete_offer(e, r)?
+    let file = event.file_offer(e, 0)?
+    assert file.observe(e, r, .Event, complete_descriptor())?
+    let _ = file.receive_command(e, .Approve, .None, .None)?
+    let _ = file.cancel_command(e)?
+    let reply = cancellation_reply()
+    assert (try file.observe(e, r, .CancelResult, reply.replace("synthetic-descriptor", "synthetic-wrong"))) is .Err(_)
+    assert file.cancel_pending() && file.phase() == .Requested
+    assert file.observe(e, r, .CancelResult, reply)?
+    assert !file.cancel_pending() && file.phase() == .Cancelled
+}
+
+test "the native acceptance cancellation event needs a receive request and cannot replace an accepted download" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let client = e.start_dispatch(s, true)?
+    let r = client.receiver()
+    let event = complete_offer(e, r)?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let tag = "rcvFileAcceptedSndCancelled"
+    let frame = connection_answer(tag, receive_report(REPORT_NEW))
+    let input = delivery_input(r, frame, 1)
+    assert (try deliver_sample(mut client, mut e, input)) is .Err(.InvalidRequest)
+    let slot = check_receipt(e, r, chat, 8, .Approve)?
+    let _ = request_receipt(mut e, slot, "approved.bin", .None)?
+    let other = e.clone()
+    let accepted = complete_media(inbound_media("rcvAccepted")).replace("\"fileStatus\":", r#""fileSource":{"filePath":"approved.bin"},"fileStatus":"#)
+    let answer = connection_answer("rcvFileAccepted", "\"chatItem\":$accepted")
+    assert other.observe_file(r, chat, 8, .ReceiveResult, answer)?
+    assert (try other.observe_file(r, chat, 8, .Event, frame)) is .Err(.InvalidRequest)
+    assert other.file_transfer(chat, 8)?.phase == .Accepted
+    let bad = connection_answer(tag, receive_report(REPORT_ACTIVE))
+    assert (try e.observe_file(r, chat, 8, .Event, bad)) is .Err(.InvalidItem)
+    routed_file(mut client, mut e, tag, frame, true)?
+    routed_file(mut client, mut e, tag, frame, false)?
+    assert e.file_transfer(chat, 8)?.phase == .SenderCancelled
+    assert !e.observe_file(r, chat, 8, .ReceiveResult, frame)?
+    let _ = client.finish(mut e)?
+}
+
+test "the sender cancellation group event can carry the invitation read before the native update" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let item = group_edit_offer(info, .File, "caption")
+    let event = e.decode_event(r, support_batch(item))?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let meta = receive_report(REPORT_NEW).replace("fileId\":91", "fileId\":101,\"grpMemberId\":17")
+    let frame = profile_observation(transfer_frame("rcvFileSndCancelled", "$meta,\"chatItem\":$item"))
+    for bad in [frame.replace("grpMemberId\":17", "grpMemberId\":18"), frame.replace(",\"grpMemberId\":17", ""),
+        frame.replace("demo-token-17", "replacement"), frame.replace("rcvInvitation", "rcvAccepted"),
+        frame.replace("file-11", "wrong"), frame.replace("rcvInvitation", "rcvComplete")] {
+        assert bad != frame
+        assert (try e.observe_file(r, group, 11, .Event, bad)) is .Err(_)
+        assert e.file_transfer(group, 11)?.phase == .Offered
+    }
+    assert e.observe_file(r, group, 11, .Event, frame)?
+    assert !e.observe_file(r, group, 11, .Event, frame)?
+    assert e.file_transfer(group, 11)?.phase == .SenderCancelled
+    validate_state(e.state)?
+}
+
+test "a transient group offer refuses a replaced sender or shared message in a cancellation" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let group = peer_setup(mut e, info, mention_roster("New"))?
+    let r = e.begin_receive(group.session)?
+    let item = group_edit_offer(info, .File, "caption")
+    let event = e.decode_event(r, support_batch(item))?
+    let transient = event.file_offer(e, 0)?
+    let meta = receive_report(REPORT_NEW).replace("fileId\":91", "fileId\":101,\"grpMemberId\":17")
+    let frame = profile_observation(transfer_frame("rcvFileSndCancelled", "$meta,\"chatItem\":$item"))
+    for bad in [frame.replace("demo-token-17", "replacement"), frame.replace("file-11", "rewritten")] {
+        assert (try transient.observe(e, r, .Event, bad)) is .Err(.Unauthorized)
+        assert transient.phase() == .Offered
+    }
+    assert transient.observe(e, r, .Event, frame)?
+    assert transient.phase() == .SenderCancelled
+    assert e.file_jobs(group)?.is_empty()
+}
+
+test "group sender cancellation accepts a matching earlier receipt but refuses changed destinations and regressing progress" {
+    for progress in [true, false] {
+        let e = LocalEngine.new()
+        let info = mention_info()?
+        let group = peer_setup(mut e, info, mention_roster("New"))?
+        let r = e.begin_receive(group.session)?
+        let item = group_edit_offer(info, .File, "caption")
+        let event = e.decode_event(r, support_batch(item))?
+        let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+        let slot = check_receipt(e, r, group, 11, .Approve)?
+        let _ = request_receipt(mut e, slot, "approved.bin", .None)?
+        let source = item.replace("\"fileStatus\":", r#""fileSource":{"filePath":"approved.bin"},"fileStatus":"#)
+        let accepted = source.replace("rcvInvitation", "rcvAccepted")
+        let reply = profile_observation(transfer_frame("rcvFileAccepted", "\"chatItem\":$accepted"))
+        assert e.observe_file(r, group, 11, .ReceiveResult, reply)?
+        let meta = receive_report(REPORT_ACTIVE).replace("fileId\":91", "fileId\":101,\"grpMemberId\":17")
+        let previous = accepted.clone()
+        if progress {
+            let fields = "$meta,\"receivedSize\":8,\"totalSize\":33"
+            let frame = profile_observation(transfer_frame("rcvFileProgressXFTP", fields))
+            assert e.observe_file(r, group, 11, .Event, frame)?
+            previous = accepted.replace("\"rcvAccepted\"", r#""rcvTransfer","rcvProgress":8,"rcvTotal":33"#)
+        }
+        let frame = profile_observation(transfer_frame("rcvFileSndCancelled", "$meta,\"chatItem\":$previous"))
+        let saved = e.state.clone()
+        if progress {
+            assert (try e.observe_file(r, group, 11, .Event, frame.replace("Progress\":8", "Progress\":7"))) is .Err(_)
+        }
+        for bad in [frame.replace("approved.bin", "other.bin"), frame.replace("file-11", "other"), frame.replace(previous, item)] {
+            assert (try e.observe_file(r, group, 11, .Event, bad)) is .Err(_)
+            assert e.state == saved
+        }
+        assert e.observe_file(r, group, 11, .Event, frame)?
+        assert e.file_transfer(group, 11)?.phase == .SenderCancelled
+        assert !e.observe_file(r, group, 11, .Event, frame)?
+        validate_state(e.state)?
+    }
+}

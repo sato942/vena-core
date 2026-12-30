@@ -39,6 +39,8 @@ pub struct IncomingFile {
     priv warning: bool = false
     priv inline_destination: Option<str> = .None
     priv instant_voice: bool = false
+    priv sender: Option<MemberRecord> = .None
+    priv shared: Option<str> = .None
 }
 
 pub fn IncomingFile.phase(file: IncomingFile) -> FilePhase { file.phase }
@@ -92,9 +94,18 @@ pub fn ClientEvent.file_offer(event: ClientEvent, engine: LocalEngine, index: u6
     if bytes <= 0 { fail .InvalidItem }
     let id = file_number(file, "fileId")?
     check_transient_id(engine, item.chat.session, id)?
+    let sender: Option<MemberRecord> = .None
+    let shared: Option<str> = .None
+    if item.chat.target is .Group(group) && item.item.direction is .GroupReceived(_) {
+        let .Some(dir) = doc.root().get("chatDir") else { fail .InvalidItem }
+        if dir.get("groupMember") is .Some(member) {
+            if (try member_record(group, member)) is .Ok(author) { sender = .Some(author.clone()) }
+        }
+        if doc.root().get("meta") is .Some(meta) { shared = shared_id(meta.to_value(), "itemSharedMsgId")? }
+    }
     IncomingFile {
         owner: event.owner, chat: item.chat, item_id: item.item.item_id, direction: item.item.direction
-        file_id: id, bytes, protocol, name
+        file_id: id, bytes, protocol, name, sender, shared
     }
 }
 
@@ -138,7 +149,7 @@ pub fn IncomingFile.cancel_command(mut file: IncomingFile, engine: LocalEngine) 
     "/fcancel ${file.file_id}"
 }
 
-priv fn check_file_entry(file: IncomingFile, entry: std.json.DocNode, tag: str) fails { LocalError } {
+priv fn check_file_entry(file: IncomingFile, entry: std.json.DocNode, tag: str, result: std.json.DocNode) fails { LocalError } {
     let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
     let target = decode_target(info, file.chat.session.user_id) catch { _ => fail .InvalidItem }
     if target != file.chat.target { fail .Unauthorized }
@@ -162,7 +173,7 @@ priv fn check_file_entry(file: IncomingFile, entry: std.json.DocNode, tag: str) 
     // invitation. A status read alone cannot attribute that reset.
     if tag == "rcvFileCancelled" && state != "rcvCancelled" &&
         !(file.protocol == "XFTP" && state == "rcvInvitation") { fail .InvalidItem }
-    if tag == "rcvFileSndCancelled" && state != "rcvCancelled" { fail .InvalidItem }
+    if tag == "rcvFileSndCancelled" && state != "rcvCancelled" { check_group_cancel_item(file, state, status, result)? }
 }
 
 priv fn file_transition(file: IncomingFile, input: FileInput, result: std.json.DocNode) -> FilePhase fails { LocalError } {
@@ -210,11 +221,12 @@ priv fn file_transition(file: IncomingFile, input: FileInput, result: std.json.D
     if !optional && result.get("chatItem_") is .Some(_) { fail .InvalidItem }
     if optional || tag == "rcvFileAcceptedSndCancelled" {
         if result.get("chatItem") is .Some(_) { fail .InvalidItem }
-        if result.get("chatItem_") is .Some(entry) { check_file_entry(file, entry, tag)? }
+        if result.get("chatItem_") is .Some(entry) { check_file_entry(file, entry, tag, result)? }
     } else {
         let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
-        check_file_entry(file, entry, tag)?
+        check_file_entry(file, entry, tag, result)?
     }
+    if tag == "rcvFileAcceptedSndCancelled" && !(file.phase is .Requested | .SenderCancelled) { fail .InvalidRequest }
     match input {
         .CancelResult => {
             if tag != "rcvFileCancelled" || (!file.cancelling && file.phase != .Cancelled) { fail .InvalidRequest }
@@ -230,7 +242,7 @@ priv fn file_transition(file: IncomingFile, input: FileInput, result: std.json.D
             "rcvFileStart" | "rcvFileProgressXFTP" => .Started
             "rcvFileDescrReady" => file.phase
             "rcvFileComplete" => .Completed
-            "rcvFileSndCancelled" => .SenderCancelled
+            "rcvFileSndCancelled" | "rcvFileAcceptedSndCancelled" => .SenderCancelled
             "rcvFileError" => .Failed
             "rcvFileWarning" => file.phase
             _ => fail .Unsupported
@@ -254,6 +266,11 @@ pub fn IncomingFile.observe(mut file: IncomingFile, engine: LocalEngine, source:
     }
     if input == .Event && engine.complete_events {
         complete_transfer_event(engine, source, doc.root(), result, file.protocol == "XFTP", file.descriptor)?
+    }
+    check_receive_cancellation(engine, source, doc.root(), result, file.protocol == "XFTP", file.descriptor)?
+    if file_text(result, "type")? == "rcvFileSndCancelled" && file.chat.target is .Group(group) &&
+        file.direction is .GroupReceived(id) {
+        check_transient_sender(engine, file, group, id, result)?
     }
     if file.protocol != "SMP" { return observe_incoming(mut file, input, result)? }
     let destination = inline_destination(file, result)?

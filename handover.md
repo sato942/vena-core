@@ -2,13 +2,13 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Individual inline starts](docs/independent.md#individual-inline-starts) identify one image or voice recipient and preserve whole-job progress.** Next is [file cancellation recovery](#next-independent-task). Stage 4 live integration remains on hold.
+**[Receive cancellation recovery](docs/independent.md#receive-cancellation-recovery) distinguishes the supplied command reply from a sender event after restart. An invitation reset alone remains unresolved.** Next is [safe byte publication](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 264 implementation files and 464 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 265 implementation files and 466 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **56/83 (67%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **5/9** after restricted links and local live and public media. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **57/83 (69%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **6/9** after local file submission, timing, redirect, inline and cancellation recovery checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,732 | 1,732 |
-| Isolated SDK without relay code and sender or recipient state | 1,694 | 1,694 |
+| Full offline SDK including relay files | 1,740 | 1,740 |
+| Isolated SDK without relay code and sender or recipient state | 1,702 | 1,702 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Receive cancellation recovery](src/files/receive_cancellation_store_tests.blood) preserves ambiguous status until a paired observation. Fixed descriptor substitution reproduced at `7630fad`, checked the prior item carried by a group sender event and handled `rcvFileAcceptedSndCancelled` on both native paths.
 - [Individual inline starts](src/files/inline_start_tests.blood) route the native `sndFileStart` for images and voice. The 0/1 marker and each connected recipient leave the XFTP job unchanged. Recheck queued events against the current connection.
 - [Recipient checks](src/files/file_recipients_tests.blood) reject the unrelated group member reproduced on `a65725c` and preserve eligible moderators on support replies. Only the overall cancellation persists. The individual reports cannot confirm a download.
 - [Already accepted inline voice](src/files/inline_voice_tests.blood) can be reviewed under the current receiver in direct chats, ordinary groups, public groups and channels. A reported path grants no local consent. A restart drops the review.
@@ -140,13 +141,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Reconcile ambiguous file cancellations after restart using paired evidence.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Publish reviewed file bytes exclusively in a private destination.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [status reads](src/files/file_status.blood), [incoming files](src/files/incoming_file.blood) and [transfer records](src/files/transfer_records.blood).
+Start with [destination checks](src/files/file_actions.blood), [transfer state](src/files/file_journal.blood) and [timed receipt](src/files/file_timing.blood).
 
-1. Distinguish an XFTP reset to an invitation from local and sender cancellation. Keep a status without a decisive actor unresolved.
-2. Check the matching command result or sender event against the saved transfer, destination, descriptor and current receiver after restart.
-3. Exercise delayed replies, conflicting evidence and interrupted publication. Never infer consent to retry or open a path from an observation.
+1. Bind the supplied bytes, size and reviewed destination to one completed receive job. Keep peer verification separate.
+2. Use Blood filesystem operations that refuse to replace an existing entry. Check aliases and substitutions on Windows and Debian.
+3. Demonstrate cleanup after failure or interruption in disposable directories. Preserve other files, caller data and any destination whose ownership is uncertain.
 
 ## Keep Stage 4 separate
 

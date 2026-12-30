@@ -1,0 +1,113 @@
+namespace vena_core
+
+test "an invitation or cancelled status stays unresolved across restart until a matching command or sender event arrives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        for local in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-xftp-cancel-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+            defer std.crypto.Secret.wipe(move key)
+            let store = LocalStore.open(dir, 962, key, .Create)?
+            let old = {
+                errdefer LocalStore.release(move store)
+                let (_, r) = store.transaction { mut e => try reset_receipt(mut e, true) }?
+                store.end_receive(r)?
+                r
+            }
+            close_clean(move store)?
+            let next = LocalStore.open(dir, 962, key, .Existing)?
+            let input: FileInput = if local { .CancelResult } else { .Event }
+            let reply = if local { cancellation_reply() } else { sender_cancellation() }
+            let phase: FilePhase = if local { .Cancelled } else { .SenderCancelled }
+            {
+                errdefer LocalStore.release(move next)
+                let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                let r = next.transaction { mut e => try e.begin_receive(chat.session, true) }?
+                let read = next.engine.prepare_file_status(r, chat, 8)?
+                let before = std.sys.Fs.read("$dir/vena.snapshot")?
+                for state in ["rcvInvitation", "rcvCancelled"] {
+                    let snapshot = xftp_snapshot(complete_media(inbound_media(state)), complete_connection_user())
+                    assert next.apply_file_status(read, snapshot)? == .Unresolved
+                }
+                assert (try next.transaction { mut e => try e.observe_file(old, chat, 8, input, reply) }) is .Err(.InvalidReceiver)
+                for bad in [reply.replace("synthetic-descriptor", "synthetic-different"), reply.replace("approved.bin", "wrong.bin")] {
+                    assert (try next.transaction { mut e => try e.observe_file(r, chat, 8, input, bad) }) is .Err(_)
+                }
+                assert next.engine.file_transfer(chat, 8)?.cancel_pending
+                assert before == std.sys.Fs.read("$dir/vena.snapshot")?
+                assert next.transaction { mut e => try e.observe_file(r, chat, 8, input, reply) }?
+                assert (try read.command(next.engine)) is .Err(.StaleSession)
+                next.end_receive(r)?
+            }
+            close_clean(move next)?
+            let final_store = LocalStore.open(dir, 962, key, .Existing)?
+            defer LocalStore.release(move final_store)
+            let chat = text_chat(final_store.transaction { mut e => try startup(mut e) }?)
+            let r = final_store.transaction { mut e => try e.begin_receive(chat.session, true) }?
+            let job = final_store.engine.file_transfer(chat, 8)?
+            assert job.phase == phase && !job.cancel_pending && job.descriptor is .Some(_)
+            let snapshot = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert !final_store.transaction { mut e => try e.observe_file(r, chat, 8, input, reply) }?
+            let opposite = if local { sender_cancellation() } else { cancellation_reply() }
+            let other: FileInput = if local { .Event } else { .CancelResult }
+            assert (try final_store.transaction { mut e => try e.observe_file(r, chat, 8, other, opposite) }) is .Err(_)
+            assert snapshot == std.sys.Fs.read("$dir/vena.snapshot")?
+            let state = std.json.encode(final_store.engine.state)
+            assert !state.contains("approved.bin") && !state.contains("synthetic-descriptor")
+            final_store.end_receive(r)?
+        }
+    }
+}
+
+test "interrupted receive cancellation restores the prior request or one terminal actor and descriptor" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for local in [true, false] {
+            let uncertain: u64 = 0
+            let advanced: u64 = 0
+            let input: FileInput = if local { .CancelResult } else { .Event }
+            let reply = if local { cancellation_reply() } else { sender_cancellation() }
+            for edge in 1..=5 {
+                for before in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 963, key, .Create)?
+                    let old = {
+                        errdefer LocalStore.release(move store)
+                        let (chat, r) = store.transaction { mut e => try reset_receipt(mut e, true) }?
+                        let prior = store.engine.file_transfer(chat, 8)?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let outcome = try store.transaction { mut e => try e.observe_file(r, chat, 8, input, reply) }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.file_transfer(chat, 8)? == prior
+                        match outcome {
+                            .Err(.CommitUncertain) => uncertain += 1
+                            .Err(.StoreFailure) => {}
+                            _ => fail LocalError.InvalidStore
+                        }
+                        store.end_receive(r)?
+                        prior
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let next = LocalStore.open(".", 963, key, .Existing)?
+                    defer LocalStore.release(move next)
+                    let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+                    let job = next.engine.file_transfer(chat, 8)?
+                    let expected = old.clone()
+                    expected.phase = if local { .Cancelled } else { .SenderCancelled }
+                    expected.cancel_pending = false
+                    assert job == old || job == expected
+                    if job == expected { advanced += 1 }
+                    let r = next.transaction { mut e => try e.begin_receive(chat.session, true) }?
+                    let changed = next.transaction { mut e => try e.observe_file(r, chat, 8, input, reply) }?
+                    assert changed == (job == old)
+                    assert next.engine.file_transfer(chat, 8)? == expected
+                    next.end_receive(r)?
+                }
+            }
+            assert advanced > 0 && advanced < 10 && uncertain > 0
+        }
+    }
+}

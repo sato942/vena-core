@@ -1,0 +1,92 @@
+namespace vena_core
+
+priv fn receive_cancellation(tag: str) -> bool {
+    tag == "rcvFileCancelled" || tag == "rcvFileAcceptedSndCancelled" || tag == "rcvFileSndCancelled"
+}
+
+// A cancellation response is outside the event decoder. Check any
+// supplied transfer evidence on both paths before settling the request.
+priv fn check_receive_cancellation(engine: LocalEngine, receiver: Receiver, root: std.json.DocNode,
+    result: std.json.DocNode, xftp: bool, previous: Option<FileDescriptor>) fails { LocalError } {
+    let tag = file_text(result, "type")?
+    if !receive_cancellation(tag) { return }
+    if root.len() != 1 { fail .InvalidItem }
+    let fields: Vec<str> = match tag {
+        "rcvFileCancelled" => ["type", "user", "chatItem_", "rcvFileTransfer"]
+        "rcvFileSndCancelled" => ["type", "user", "chatItem", "rcvFileTransfer"]
+        _ => ["type", "user", "rcvFileTransfer"]
+    }
+    only_fields(result, fields) catch { _ => fail .InvalidItem }
+    let .Some(report) = result.get("rcvFileTransfer") else { fail .InvalidItem }
+    if engine.complete_events && tag == "rcvFileCancelled" {
+        let .Some(user) = result.get("user") else { fail .InvalidItem }
+        complete_user_fields(user) catch { _ => fail .InvalidItem }
+        if result.get("chatItem_") is .Some(entry) {
+            complete_event_entry(receiver, user, entry, true) catch { _ => fail .InvalidItem }
+        }
+    }
+    if engine.complete_events && tag == "rcvFileAcceptedSndCancelled" {
+        complete_event_records(receiver, tag, result) catch { _ => fail .InvalidItem }
+    }
+    if report.get("cancelled") is .Some(_) && contact_flag(report, "cancelled")? { fail .InvalidItem }
+    if report.get("fileStatus") is .Some(status) {
+        let phase = file_text(status, "type")?
+        if phase == "complete" || (tag == "rcvFileAcceptedSndCancelled" && phase != "new") { fail .InvalidItem }
+    }
+    // Inline offers and instant voice are checked with their own modes
+    // in file_transition. A reduced XFTP record may identify just a file.
+    if !xftp { return }
+    if report.get("rcvFileInline") is .Some(_) { fail .Unauthorized }
+    if engine.complete_events || report.get("xftpRcvFile") is .Some(_) || report.get("fileType") is .Some(_) {
+        complete_receive_transfer(result, tag, report, true, previous)?
+        if report.get("xftpRcvFile") is .None { fail .InvalidItem }
+        return
+    }
+    only_fields(report, ["fileId", "fileInvitation", "fileStatus", "grpMemberId", "cancelled"])?
+    if report.get("fileStatus") is .Some(status) { transfer_status(status, false)? }
+    if report.get("fileInvitation") is .Some(invite) {
+        only_fields(invite, ["fileSize", "fileName"])?
+    }
+}
+
+priv fn check_transient_sender(engine: LocalEngine, file: IncomingFile, group: i64, id: i64, result: std.json.DocNode)
+    fails { LocalError } {
+    let .Some(original) = file.sender else { fail .Unavailable }
+    let .Some(entry) = result.get("chatItem") else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+    let .Some(dir) = record.get("chatDir") else { fail .InvalidItem }
+    let .Some(peer) = dir.get("groupMember") else { fail .InvalidItem }
+    let .Some(meta) = record.get("meta") else { fail .InvalidItem }
+    let sender = member_record(group, peer)?
+    group_read_authority(engine, file.chat)?
+    let current = engine.saved_member(file.chat, id)?
+    if !same_member_identity(original, sender) || !same_member_identity(current, sender) ||
+        shared_id(meta.to_value(), "itemSharedMsgId")? != file.shared { fail .Unauthorized }
+}
+
+// The group subscriber can carry the chat item it read just before
+// cancellation. Only a matching sender event can explain this old state.
+priv fn check_group_cancel_item(file: IncomingFile, state: str, status: std.json.DocNode, result: std.json.DocNode)
+    fails { LocalError } {
+    if !(file.direction is .GroupReceived(_) | .ChannelReceived) { fail .InvalidItem }
+    let .Some(report) = result.get("rcvFileTransfer") else { fail .InvalidItem }
+    if file.direction is .GroupReceived(id) && optional_contact_id(report, "grpMemberId")? != .Some(id) {
+        fail .Unauthorized
+    }
+    let .Some(before) = report.get("fileStatus") else { fail .InvalidItem }
+    let phase = file_text(before, "type")?
+    match state {
+        "rcvInvitation" => {
+            if phase != "new" || file.phase is .Accepted | .Started { fail .InvalidItem }
+        }
+        "rcvAccepted" => {
+            if phase != "accepted" || file.phase is .Offered | .Started { fail .InvalidItem }
+        }
+        "rcvTransfer" => {
+            if (phase != "accepted" && phase != "connected") || file.phase == .Offered { fail .InvalidItem }
+            let counters = progress_pair(status, "rcvProgress", "rcvTotal")?
+            let _ = checked_progress(counters, file.progress, false)?
+        }
+        _ => fail .InvalidItem
+    }
+}

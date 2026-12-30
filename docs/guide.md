@@ -24,7 +24,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,417 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,379 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+The [verification record](compatibility.md#implementation-audit) reports **1,422 passing tests** on Blood 0.0.27 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,384 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -212,7 +212,7 @@ See [event routing](sdk-7.1.3/events.md#which-events-vena-can-consume) for the r
 
 For [message patterns](independent.md#message-pattern-search), use `text_pattern` for search and `text` for equality. A final line feed can follow a dollar anchor. Use terminal `\Z` for a strict end.
 
-For [service replies](independent.md#recovering-service-replies), call `LocalStore.stage_service_reply` before submitting and retain the exact command for reconciliation. A later receiver can inspect the saved status and record a paired acceptance. Only the original receiver can match a sent notice. Check [system event details](independent.md#system-events-and-error-details) for malformed error batches and controller state validation.
+For [service replies](independent.md#recovering-service-replies), call `LocalStore.stage_service_reply` before submitting and retain the exact command for reconciliation. A later receiver can inspect the saved status and record a paired acceptance. Only the original receiver can match a sent notice. Check [system event details](independent.md#system-events-and-error-details) for malformed error batches and controller state validation. Use `request.data_json()` for exact request numbers. The optional final `complete` flag on service result methods requires full user and error records independently of the event setting.
 
 For [asynchronous polling](independent.md#polling-a-supplied-source), use `client.serve` in a caller-owned task or acquire a cursor with `client.events(engine)` and call `cursor.next`. The source receives the lease, a maximum wait in microseconds and a cancellation token. The iterator yields after dispatch. Use `store.serve_events` or `cursor.next_store` for persistence. Use `client.serve_shared` with a store mutex when other workers also write. [Cancel and join workers](../src/engine/worker_shutdown_tests.blood) before closing the store.
 

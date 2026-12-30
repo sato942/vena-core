@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Client startup and profile sync](docs/independent.md#client-startup-and-profile-sync) distinguish a proposed replacement from a confirmed change.** Next is [service recovery](#next-independent-task). Stage 4 live integration remains on hold.
+**[Service recovery](docs/independent.md#recovering-service-replies) checks the original request, profile and paired command.** Next is [group creation recovery](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 239 implementation files and 405 sibling test files. Lifecycle comparisons follow callback tests in `bb36322`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 239 implementation files and 406 sibling test files. Service identity checks follow the lifecycle comparison in `f3c23eb`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **53/83 (64%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,417 | 1,417 |
-| Isolated SDK without relay code and sender or recipient state | 1,379 | 1,379 |
+| Full offline SDK including relay files | 1,422 | 1,422 |
+| Isolated SDK without relay code and sender or recipient state | 1,384 | 1,384 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Service identity tests](src/client/service_identity_tests.blood) reject a different body or signer from a dispatcher copy and an identity change during a transient request. Complete results can record a paired acceptance after reopen. The replacement receiver still cannot claim a sent notice or establish requester receipt.
 - [Client lifecycle tests](src/client/client_lifecycle_tests.blood) cover setup rollback within a transaction, cancellation before polling, a busy close, outstanding waits and reopening after a confirmed change. [Explicit sync](src/client/client_profile_tests.blood) rechecks the active user and the bot’s saved address state. It bypasses the startup opt-out.
 - [Callback order](src/client/callback_order_tests.blood) matches for a seven-item batch including cancellation, expiry, two claims and five callback failures. A predicate failure ends the batch. The complete original remains available to subscribers and the iterator proceeds on its next poll.
 - [Client utilities](src/client/utility_results_tests.blood) keep the support recipient separate from the author, preserve large IDs and reject unknown scopes. Pending connections and requests have display labels only. The command parser reads nested text, even when a preview says something else.
@@ -91,13 +92,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check uncertain service replies against the original request and active profile after restart.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Recover uncertain ordinary and public group creation after restart.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [service requests](src/client/client_services.blood), [durable reviews](src/client/service_recovery.blood) and the [acceptance format](docs/sdk-7.1.3/messages.md#response-servicereplyaccepted).
+Start with [ordinary creation](src/groups/group_creation.blood), [public creation](src/channels/public_group_creation.blood) and [staged invitations](src/groups/invitations/invitation_submissions.blood).
 
-1. Check the identity and shape of successful and failed replies for both in-memory and saved work. Preserve the distinction between a reduced result and a complete user.
-2. Test replay, late acceptance and conflicting responses on a new lease. Keep unpaired submissions unresolved and reject a userless sent notice from another receiver.
-3. Verify the saved review after reopening and interrupted publication. Keep independent requester receipt open while Stage 4 is on hold.
+1. Reserve a creation before submission. Bind its exact command, user, profile and registered group targets. Preserve incognito choice and relay order without saving a command or invitation.
+2. Reopen under the same user and require a fresh review. Recheck the paired result before registration. Keep missing or ambiguous results unresolved. Allow explicit abandonment without inferring permission to retry.
+3. Check both creation paths, duplicate and conflicting results, stale reviews, user removal, migration and interrupted publications. Keep membership, relay and signature claims separate.
 
 ## Keep Stage 4 separate
 

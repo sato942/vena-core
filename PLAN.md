@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [53 of 83 milestones verified (64%)](PROGRESS.md) · Stage 4 live integration on hold.** [Client startup and profile sync](docs/independent.md#client-startup-and-profile-sync) separate comparison from confirmation. Next is [service recovery](#next-change).
+**30 December 2026 · [53 of 83 milestones verified (64%)](PROGRESS.md) · Stage 4 live integration on hold.** [Service recovery](docs/independent.md#recovering-service-replies) checks the original request and the active identity. Next is [group creation recovery](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,8 +18,8 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,417 | 1,417 |
-| Isolated SDK without relay code or sender/recipient state | 1,379 | 1,379 |
+| Offline SDK including relay files | 1,422 | 1,422 |
+| Isolated SDK without relay code or sender/recipient state | 1,384 | 1,384 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
@@ -28,11 +28,11 @@ Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compi
 
 ### Next change
 
-**Check uncertain service replies against the original request and active profile after restart.** Start with [service requests](src/client/client_services.blood), [durable reviews](src/client/service_recovery.blood) and the [acceptance format](docs/sdk-7.1.3/messages.md#response-servicereplyaccepted).
+**Recover uncertain ordinary and public group creation after restart.** Start with [ordinary creation](src/groups/group_creation.blood), [public creation](src/channels/public_group_creation.blood) and [staged invitations](src/groups/invitations/invitation_submissions.blood).
 
-1. Check the identity and shape of successful and failed replies for both in-memory and saved work. Preserve the distinction between a reduced result and a complete user.
-2. Test replay, late acceptance and conflicting responses on a new lease. Keep unpaired submissions unresolved and reject a userless sent notice from another receiver.
-3. Verify the saved review after reopening and interrupted publication. Keep independent requester receipt open while Stage 4 is on hold.
+1. Reserve a creation before submission. Bind its exact command, user, profile and registered group targets. Preserve incognito choice and relay order without saving a command or invitation.
+2. Reopen under the same user and require a fresh review. Recheck the paired result before registration. Keep missing or ambiguous results unresolved. Allow explicit abandonment without inferring permission to retry.
+3. Check both creation paths, duplicate and conflicting results, stale reviews, user removal, migration and interrupted publications. Keep membership, relay and signature claims separate.
 
 ### Later local work
 
@@ -41,7 +41,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | Order | Remaining local work | Demonstration |
 | --- | --- | --- |
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
-| 2 · Stage 6 | Reconcile uncertain service submissions after restart. | Recheck the submitted command, profile, receiver and late results. Keep independent receipt separate. |
+| 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Resolve uncertain ordinary and public group creation, related relay requests after an allowance, account-specific links, business profiles and alternate profile size encodings. Extend moderation, member details and later invitations on established contacts. | Check withheld fields, role and identity changes, failure events, missing confirmations and abandoned attempts. Keep relay and signing claims unverified. |
 | 4 · Stage 8 | Recover unresolved file submissions after restart. Cover group timers, restricted links, remaining live and channel media, redirects, inline transfers and per-recipient changes. | Exercise stale identities, unsupported metadata and retry. Check exclusive byte publication, path aliases and cleanup separately in private directories. |
 | 5 · Stage 9 | Expand the scoped raw allowlist as typed operations land. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
@@ -90,7 +90,7 @@ The [root package](package.blood) is a single `vena_core` library. A trusted cal
 | --- | --- | --- |
 | Requests and results | [Local command text](src/engine/history.blood), [bounded JSON projections](src/client/client_events.blood) and a [small raw executor](src/commands/raw_commands.blood) | More typed operations, complete error paths and helper return semantics |
 | State and recovery | [Profile and receiver ownership](src/engine/local_engine.blood), [history](src/engine/local_history.blood), [protected snapshots](src/engine/local_store.blood), [staged user changes](src/users/user_change.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [outgoing invitations](src/groups/invitations/invitation_submissions.blood) and [service reservations](src/client/service_recovery.blood) | Unresolved file submissions, provider evaluation, power loss and rollback protection |
-| Client behavior | [Polling](src/client/client_stream.blood), [dispatch](src/client/client_receive.blood), [waits](src/client/client_waits.blood), [subscribers](src/client/client_subscriptions.blood), [profile sync](src/client/client_profile.blood), [bot decisions](src/client/bot_profile.blood) and [group preflight](src/groups/group_roles.blood) | Uncertain submissions, live sources and independent confirmation of service receipt |
+| Client behavior | [Polling](src/client/client_stream.blood), [dispatch](src/client/client_receive.blood), [waits](src/client/client_waits.blood), [subscribers](src/client/client_subscriptions.blood), [profile sync](src/client/client_profile.blood), [bot decisions](src/client/bot_profile.blood) and [group preflight](src/groups/group_roles.blood) | Unpaired results, live sources and independent confirmation of service receipt |
 | Messaging agent | [Synthetic queue and acknowledgment transitions](docs/relay.md#queue-and-transaction-boundaries) | Authenticated transport, protected messages, delivery, reconnect and replay reconciliation |
 | Attachments | [Reviewed sends](src/files/outgoing_file.blood), [destination checks](src/files/file_actions.blood), [scoped events](src/files/file_events.blood) and [durable jobs](src/files/file_journal.blood) | Exclusive publication, protected bytes, XFTP, file cleanup and peer confirmation |
 
@@ -152,7 +152,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 [User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. [Complete results](src/profiles/complete_profile_tests.blood) check changed contacts, acknowledgements, confirmation rosters and diagnostics before saving changes. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Direct](docs/independent.md#preparing-direct-chat-shares) and [group share preparation](docs/independent.md#preparing-cards-for-groups), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [Complete prepared chat tests](src/connections/complete_preparation_tests.blood) cover sender identity, initial timers and restart. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
 
-[Utility results](src/client/utility_results_tests.blood) cover the [eleven pinned helpers](docs/sdk-7.1.3/client.md#utilities). [Callback comparisons](src/client/callback_order_tests.blood) follow a batch through four delivery paths. [Startup and shutdown](docs/independent.md#client-startup-and-profile-sync) use explicit profile reads, cancellation and close retry. [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. Uncertain submissions and independent requester receipt still need work.
+[Utility results](src/client/utility_results_tests.blood) cover the [eleven pinned helpers](docs/sdk-7.1.3/client.md#utilities). [Callback comparisons](src/client/callback_order_tests.blood) follow a batch through four delivery paths. [Startup and shutdown](docs/independent.md#client-startup-and-profile-sync) use explicit profile reads, cancellation and close retry. [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. [Service identity tests](src/client/service_identity_tests.blood) reject mismatched requests and incomplete acceptances when full checks are selected. Unpaired submissions and independent requester receipt remain open.
 
 ### 7. Groups and channels
 
@@ -410,7 +410,7 @@ The [direct text path](docs/independent.md#direct-text-batches) connects a typed
 
 [Network review](docs/independent.md#network-changes-and-server-lists) now checks a change and its reversal against separate configuration reads. [Server lists](src/commands/user_servers_tests.blood) retain operator order and separate reports by protocol. No host settings changed and no endpoint was contacted.
 
-[Service recovery](docs/independent.md#recovering-service-replies) preserves a reservation, the original profile binding and a fingerprint of the prepared command. A new receiver can record an independently paired acceptance. Only the original receiver can match the sent notice. [Forty interrupted writes](src/client/service_interruption_tests.blood) cover staging, acceptance, sent notices and abandonment. Independent receipt remains on hold.
+[Service recovery](docs/independent.md#recovering-service-replies) preserves a reservation, the original profile binding and a fingerprint of the prepared command. A new receiver can record an independently paired acceptance. Only the original receiver can match the sent notice. [Fifty interrupted writes](src/client/service_interruption_tests.blood) cover staging, reduced and complete acceptance, sent notices and abandonment. Independent receipt remains on hold.
 
 [System event checks](docs/independent.md#system-events-and-error-details) distinguish the SDK's subscription and controller variants, chat, store and agent diagnostics, and nested protocol errors. A malformed entry rejects the full batch before callbacks.
 

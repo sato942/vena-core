@@ -1,0 +1,134 @@
+namespace vena_core
+
+test "copied dispatchers cannot exchange requests with the same slot and a different body or signer" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let copy = client.clone()
+    let other = client.clone()
+    let frame = SERVICE_REQUEST.replace(r#""n":3"#, r#""n":9007199254740993"#)
+    let a = client.service_request(e, frame)?
+    assert a.data_json() == r#"{"n":9007199254740993}"#
+    let b = copy.service_request(e, frame.replace("9007199254740993", "9007199254740992"))?
+    let c = other.service_request(e, frame.replace(r#""requestData""#, r#""signerKey":"other","requestData""#))?
+    assert (try client.service_command(e, b, SERVICE_BODY)) is .Err(.StaleSession)
+    assert (try client.reconcile_service(e, c, SERVICE_ACCEPTED)) is .Err(.StaleSession)
+    assert (try copy.dismiss_service(a)) is .Err(.StaleSession)
+    assert client.service_command(e, a, SERVICE_BODY)?.starts_with("/_service_response 7 r1 ")
+    client.service_accepted(e, a, SERVICE_ACCEPTED)?
+    assert client.service_sent(e, client.receiver(), SERVICE_SENT)? == "r1"
+    let _ = client.finish(mut e)?
+}
+
+test "a service request made before binding the active identity cannot claim a later user result" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let req = client.service_request(e, SERVICE_REQUEST)?
+    let read = e.prepare_user_read()?
+    let _ = e.record_active_user(read, active_result(profile_user(SIMPLE_PROFILE)))?
+    assert (try client.service_command(e, req, SERVICE_BODY)) is .Err(.StaleSession)
+    assert (try client.reconcile_service(e, req, stored_acceptance("c1"))) is .Err(.StaleSession)
+    client.dismiss_service(req)?
+    let _ = client.finish(mut e)?
+}
+
+test "sent notices cannot switch from an unbound profile to a confirmed identity" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let req = client.service_request(e, SERVICE_REQUEST)?
+    client.service_accepted(e, req, SERVICE_ACCEPTED)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    let r = client.receiver()
+    assert (try client.service_sent(e, r, SERVICE_SENT)) is .Err(.StaleSession)
+    let calls: u64 = 0
+    client.register(Handler { id: 1, route: .Event("serviceReplySent") })?
+    let result = try client.receive(mut e, delivery_input(r, SERVICE_SENT, 5)) { _, _ =>
+        calls += 1
+        HandlerResult.Continue
+    }
+    assert result is .Err(.StaleSession) && calls == 0 && client.clock == 0
+    assert client.finish_report(mut e)?.services == [EndedService { request_id: "r1", connection_id: .Some("c1") }]
+}
+
+test "complete service results check the whole user and both diagnostic channels before accepting" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let req = client.service_request(e, SERVICE_REQUEST)?
+    let problem = store_problem(r#"{"type":"badChatItem","itemId":4}"#)
+    let refusal = connection_answer("chatCmdError", "\"chatError\":$problem")
+    let api = "{\"error\":$problem}"
+    let full = complete_link_user(SERVICE_ACCEPTED)
+    for bad in [SERVICE_ACCEPTED, stored_acceptance("c1"), full.replace("activeOrder", "other"),
+        refusal.replace("itemId", "other"), refusal.replace(complete_connection_user(), profile_user(SIMPLE_PROFILE)),
+        api.replace("itemId", "other"), MUTATION_API_ERROR] {
+        assert (try client.reconcile_service(e, req, bad, true)) is .Err(_)
+    }
+    for bad in [SERVICE_ACCEPTED.replace("true", "true,\"showNtfs\":2"),
+        refusal.replace("true", "true,\"showNtfs\":2")] {
+        assert (try client.reconcile_service(e, req, bad)) is .Err(_)
+    }
+    assert client.reconcile_service(e, req, refusal, true)? == .CommandError(.Store)
+    assert client.reconcile_service(e, req, api, true)? == .ApiError(.Store)
+    client.service_accepted(e, req, full, true)?
+    assert (try client.reconcile_service(e, req, SERVICE_ACCEPTED, true)) is .Err(.InvalidItem)
+    assert client.reconcile_service(e, req, full, true)? == .Replay
+    assert client.service_sent(e, client.receiver(), SERVICE_SENT)? == "r1"
+    let _ = client.finish(mut e)?
+}
+
+test "a late complete acceptance binds only the stored command and profile without adopting the prior receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-service-profile-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 671, key, .Create)?
+        let command = {
+            errdefer LocalStore.release(move first)
+            let client = first.transaction { mut e => try stored_service_client(mut e) }?
+            let copy = client.clone()
+            let frame = stored_service_request("r1")
+            let req = client.service_request(first.engine, frame)?
+            let other = copy.service_request(first.engine, frame.replace("synthetic-signer", "second-signer"))?
+            let bytes = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try first.stage_service_reply(mut client, other, SERVICE_BODY)) is .Err(.StaleSession)
+            assert bytes == std.sys.Fs.read("$dir/vena.snapshot")?
+            let (_, prepared) = first.stage_service_reply(mut client, req, SERVICE_BODY)?
+            assert first.finish_dispatch(mut client)?.services.len() == 1
+            prepared
+        }
+        close_clean(move first)?
+        let full = complete_link_user(stored_acceptance("c1"))
+        for pass in [false, true] {
+            let store = LocalStore.open(dir, 671, key, .Existing)?
+            {
+                errdefer LocalStore.release(move store)
+                let client = store.transaction { mut e => try stored_service_client(mut e) }?
+                let r = client.receiver()
+                let review = store.service_reply(r, "r1")?
+                assert !review.original_receiver() && review.matches_command(command)
+                assert review.phase() == if pass { ServicePhase.Accepted } else { ServicePhase.AwaitingResult }
+                let bytes = std.sys.Fs.read("$dir/vena.snapshot")?
+                for bad in [stored_acceptance("c1"), full.replace("agentUserId\":17", "agentUserId\":18"),
+                    full.replace("profileId\":37", "profileId\":38"), full.replace("showNtfs", "unrelated")] {
+                    assert (try store.reconcile_service_reply(mut client, review, command, bad, true)) is .Err(_)
+                }
+                let other = command.replace("9007199254740993", "9007199254740992")
+                assert (try store.reconcile_service_reply(mut client, review, other, full, true)) is .Err(.InvalidRequest)
+                assert bytes == std.sys.Fs.read("$dir/vena.snapshot")?
+                let result = store.reconcile_service_reply(mut client, review, command, full, true)?
+                if pass {
+                    assert result == .Replay && bytes == std.sys.Fs.read("$dir/vena.snapshot")?
+                } else { assert result == .Accepted }
+                let accepted = store.service_reply(r, "r1")?
+                assert accepted.matches_connection("c1") && !accepted.original_receiver()
+                let conflict = full.replace("c1", "c2")
+                assert (try store.reconcile_service_reply(mut client, accepted, command, conflict, true)) is .Err(.AlreadyExists)
+                assert (try store.receive_event(mut client, delivery_input(r, SERVICE_SENT, 2), normal_visit)) is .Err(.UnknownItem)
+                assert store.service_reply(r, "r1")?.phase() == .Accepted
+                assert store.finish_dispatch(mut client)?.services.is_empty()
+            }
+            close_clean(move store)?
+        }
+    }
+}

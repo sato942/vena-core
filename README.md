@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Client profile sync](docs/independent.md#client-startup-and-profile-sync) checks the active user and separates startup settings from an explicit update. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
+[Service recovery](docs/independent.md#recovering-service-replies) checks paired results across restart. Independent receipt remains open. Older stores require [explicit migration](docs/local-engine.md#conversion-to-schema-38).
 
-**Next up** · [Check uncertain service replies against the original request and active profile after restart](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Recover uncertain ordinary and public group creation after restart](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

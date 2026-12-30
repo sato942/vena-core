@@ -5,6 +5,7 @@ namespace vena_core
 priv struct ServiceSlot {
     serial: u64
     request: str
+    observation: str
     user: Option<UserIdentity>
     staged: bool = false
     connection: Option<str> = .None
@@ -14,9 +15,15 @@ pub struct ServiceRequest {
     priv owner: Receiver
     priv serial: u64
     priv request: str
+    priv observation: str
+    priv original_data: str
     pub data: std.json.Value
     pub signer: Option<str>
 }
+
+/// Preserve exact number tokens in the supplied requestData object. Like
+/// the signer field, these bytes describe an observation, not authentication.
+pub fn ServiceRequest.data_json(request: ServiceRequest) -> str { request.original_data.clone() }
 
 @derive(Copy, Eq)
 pub enum ServiceReplyResult {
@@ -61,17 +68,31 @@ pub fn ClientDispatch.service_request(mut client: ClientDispatch, engine: LocalE
     if client.services.len() >= 128 || client.services.len() + client.retired_connections.len() >= 4096 {
         fail .LimitExceeded
     }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data.raw_bytes())
+    let original_data = bytes.to_str() catch { _ => fail .InvalidItem }
+    // Two copies of a dispatcher can allocate the same serial for distinct
+    // observations. Include the original envelope, before JSON projection.
+    let observation = file_digest(text)
     client.serial = next_epoch(client.serial)?
     client.services.push(ServiceSlot {
-        serial: client.serial, request: id.clone(), user: bound_identity(engine, client.lease)
+        serial: client.serial, request: id.clone(), observation: observation.clone()
+        user: bound_identity(engine, client.lease)
     })
-    ServiceRequest { owner: client.lease, serial: client.serial, request: id, data: data.to_value(), signer }
+    ServiceRequest {
+        owner: client.lease, serial: client.serial, request: id, observation, original_data
+        data: data.to_value(), signer
+    }
 }
 
 priv fn service_slot(client: ClientDispatch, request: ServiceRequest) -> u64 fails { LocalError } {
     if request.owner != client.lease { fail .InvalidReceiver }
     for i in 0..client.services.len() {
-        if client.services[i].serial == request.serial && client.services[i].request == request.request { return i }
+        let slot = client.services[i]
+        if slot.serial == request.serial && slot.request == request.request {
+            if slot.observation != request.observation { fail .StaleSession }
+            return i
+        }
     }
     fail .UnknownItem
 }
@@ -79,6 +100,7 @@ priv fn service_slot(client: ClientDispatch, request: ServiceRequest) -> u64 fai
 // Another copy of the dispatch state may predate the reservation.
 priv fn transient_service_slot(client: ClientDispatch, engine: LocalEngine, request: ServiceRequest) -> u64 fails { LocalError } {
     let i = service_slot(client, request)?
+    if client.services[i].user != bound_identity(engine, client.lease) { fail .StaleSession }
     if client.services[i].staged || saved_service(engine.state, client.lease.session.user_id, request.request) is .Some(_) {
         fail .PendingWork
     }
@@ -98,8 +120,9 @@ pub fn ClientDispatch.service_command(client: ClientDispatch, engine: LocalEngin
 }
 
 /// Call only with the synchronous response for this submitted request.
-pub fn ClientDispatch.service_accepted(mut client: ClientDispatch, engine: LocalEngine, request: ServiceRequest, text: str) fails { LocalError } {
-    match client.reconcile_service(engine, request, text)? {
+pub fn ClientDispatch.service_accepted(mut client: ClientDispatch, engine: LocalEngine, request: ServiceRequest,
+    text: str, complete: bool = false) fails { LocalError } {
+    match client.reconcile_service(engine, request, text, complete)? {
         .Accepted => {}
         .Replay => fail .AlreadyExists
         _ => fail .InvalidItem
@@ -108,36 +131,46 @@ pub fn ClientDispatch.service_accepted(mut client: ClientDispatch, engine: Local
 
 /// Synchronous replies already in flight may arrive during a pause. An
 /// error cannot erase a confirmed connection or establish non-delivery.
-pub fn ClientDispatch.reconcile_service(mut client: ClientDispatch, engine: LocalEngine, request: ServiceRequest, text: str)
+pub fn ClientDispatch.reconcile_service(mut client: ClientDispatch, engine: LocalEngine, request: ServiceRequest,
+    text: str, complete: bool = false)
     -> ServiceReplyResult fails { LocalError } {
     check_dispatch(client, engine)?
     if !engine.options(client.lease.session)?.services { fail .Unsupported }
     let i = transient_service_slot(client, engine, request)?
     let before: Option<str> = .None
     if client.services[i].connection is .Some(id) { before = .Some(file_digest(id)) }
-    let (outcome, connection) = service_answer(client, engine, before, text)?
+    let (outcome, connection) = service_answer(client, engine, before, text, complete)?
     if connection is .Some(id) { client.services[i].connection = .Some(id.clone()) }
     outcome
 }
 
-priv fn service_answer(client: ClientDispatch, engine: LocalEngine, before: Option<str>, text: str)
+priv fn service_answer(client: ClientDispatch, engine: LocalEngine, before: Option<str>, text: str, complete: bool)
     -> (ServiceReplyResult, Option<str>) fails { LocalError } {
     let doc = direct_document(text)?
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = direct_result(doc.root(), client.lease.session, "serviceReplyAccepted") catch {
         DirectFailure.Command(kind) => {
             if before is .Some(_) { fail .AlreadyExists }
-            check_command_refusal(engine, client.lease.session, doc.root())?
+            connection_refusal(engine, client.lease.session, doc.root(), complete)?
+            if complete {
+                let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+                let .Some(error) = result.get("chatError") else { fail .InvalidItem }
+                event_error(error, true) catch { _ => fail .InvalidItem }
+            }
             return (.CommandError(kind), .None)
         }
         DirectFailure.Api(kind) => {
             if before is .Some(_) { fail .AlreadyExists }
+            if complete {
+                let .Some(error) = doc.root().get("error") else { fail .InvalidItem }
+                event_error(error, true) catch { _ => fail .InvalidItem }
+            }
             return (.ApiError(kind), .None)
         }
         _ => fail .InvalidItem
     }
     if result.len() != 3 { fail .InvalidItem }
-    metadata_user(engine, client.lease.session, result)?
+    connection_user(engine, client.lease.session, result, complete)?
     let id = service_id(result, "connectionId")?
     if before is .Some(old) {
         if file_digest(id) != old { fail .AlreadyExists }
@@ -176,6 +209,7 @@ priv fn sent_service_slot(client: ClientDispatch, engine: LocalEngine, source: R
         if client.services[i].connection is .Some(connection) {
             if connection == id {
                 let slot = client.services[i]
+                if slot.user != bound_identity(engine, source) { fail .StaleSession }
                 if !slot.staged && (service_connection_used(engine.state, file_digest(id)) ||
                     saved_service(engine.state, source.session.user_id, slot.request) is .Some(_)) { fail .PendingWork }
                 return i

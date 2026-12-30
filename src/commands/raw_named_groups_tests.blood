@@ -1,0 +1,151 @@
+namespace vena_core
+
+priv fn named_room(mut e: LocalEngine, name: str) -> LocalChat fails { LocalError } {
+    let room = roster_room(client_fixture(mut e)?)
+    invite_roster(mut e, room, named_info(invite_info(42), name), roster_row(17))?
+    room
+}
+
+priv fn named_departure(name: str) -> str {
+    let info = named_info(invite_info(42), name).replace("connected", "left")
+    connection_response("leftMemberUser", "\"groupInfo\":$info")
+}
+
+test "named roster and leave commands match numeric visibility, history and replay" {
+    for (name, token) in [("Room_2", "Room_2"), ("Room_2", "'Room_2'"), ("مجلس دبي", "'مجلس دبي'"),
+        ("Team,One", "'Team,One'"), ("O'Brien", "O'Brien")] {
+        let e = LocalEngine.new()
+        let room = named_room(mut e, name)?
+        let _ = e.append(room, local_row(1, .GroupReceived(17), true))?
+        let r = e.begin_receive(room.session)?
+        let raw = e.local_commands(r)?
+        let state = e.state.clone()
+        let .Members(rows) = raw.execute(mut e, "/_members #42")? else { fail LocalError.InvalidItem }
+        for cmd in ["/members #$token", "/ms #$token"] {
+            assert raw.review_members(e, room, cmd)? == rows
+            assert (try raw.execute(mut e, cmd)) is .Err(.Unsupported)
+        }
+        let typed = e.clone()
+        let numeric = raw.prepare_leave(typed, room, "/_leave #42")?
+        let result = named_departure(name)
+        assert typed.record_group_transition(numeric, result)? == .Applied
+        for cmd in ["/leave #$token", "/l #$token"] {
+            let current = e.clone()
+            let request = raw.review_named_leave(current, room, cmd)?
+            assert request.command(current)? == cmd && current.state == state
+            assert (try raw.execute(mut current, cmd)) is .Err(.Unsupported)
+            assert current.record_group_transition(request, result)? == .Applied
+            assert current.record_group_transition(request, result)? == .Replay
+            assert current.state == typed.state && current.item(room, 1)?.unread
+            assert (try raw.review_members(current, room, "/ms #$token")) is .Err(.StaleSession)
+        }
+        assert e.state == state
+        e.end_receive(r)?
+    }
+}
+
+test "a named group command rejects unquoted delimiters, ambiguous identities and a changed local name" {
+    let e = LocalEngine.new()
+    let room = named_room(mut e, "Study Hall")?
+    let s = room.session
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let leave = raw.review_named_leave(e, room, "/l #'Study Hall'")?
+    for bad in ["#Study Hall", "#'study hall'", "#'Study Hall' ", "#'Study Hall' mute", "#demo", "#42",
+        "#'Study Hall'\n/_leave #42", "#'Study Hall'(_support)"] {
+        assert (try raw.review_named_leave(e, room, "/leave $bad")) is .Err(.InvalidRequest)
+        assert (try raw.review_members(e, room, "/ms $bad")) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_members(e, private_thread(s), "/members #'Study Hall'")) is .Err(.Unauthorized)
+    assert (try raw.review_named_leave(e, private_thread(s), "/l #'Study Hall'")) is .Err(.Unauthorized)
+    let other = via_room(s)
+    e.register(other, .None)?
+    assert (try leave.command(e)) is .Err(.Unavailable)
+    invite_roster(mut e, other, named_info(invite_info(43), "Study Hall"), "")?
+    let before = e.state.clone()
+    assert (try raw.review_members(e, room, "/ms #'Study Hall'")) is .Err(.AlreadyExists)
+    assert (try leave.command(e)) is .Err(.AlreadyExists)
+    assert (try e.record_group_transition(leave, named_departure("Study Hall"))) is .Err(.AlreadyExists)
+    assert before == e.state
+    invite_roster(mut e, other, named_info(invite_info(43), "New"), "")?
+    assert raw.review_members(e, room, "/ms #'Study Hall'")? == e.saved_roster(room)?
+    invite_roster(mut e, room, named_info(invite_info(42), "Renamed"), roster_row(17))?
+    assert (try leave.command(e)) is .Err(.StaleSession)
+    assert (try e.record_group_transition(leave, named_departure("Study Hall"))) is .Err(.StaleSession)
+    assert (try raw.review_members(e, room, "/members #'Study Hall'")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "named group leave rejects new pending private work and receiver substitution" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let s = support_setup(mut e, info, with_summary(roster_row(17)))?
+    let room = roster_room(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let pending = raw.review_named_leave(e, room, "/leave #Room")?
+    let waiting = e.clone()
+    let _ = waiting.enqueue(private_thread(s), PendingItem { side: .Inbox, logical_id: 3, body: [1] })?
+    let saved = waiting.state.clone()
+    let after = operator_result("leftMemberUser", info.replace("connected", "left"))
+    assert (try pending.command(waiting)) is .Err(.PendingWork)
+    assert (try waiting.record_group_transition(pending, after)) is .Err(.PendingWork)
+    assert (try raw.review_named_leave(waiting, room, "/l #Room")) is .Err(.PendingWork)
+    assert waiting.state == saved
+    e.end_receive(r)?
+    let active = e.begin_receive(s)?
+    assert (try raw.review_members(e, room, "/ms #Room")) is .Err(.InvalidReceiver)
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.record_group_transition(pending, after)) is .Err(.InvalidReceiver)
+    let current = e.local_commands(active)?
+    let fresh = current.review_named_leave(e, room, "/l #Room")?
+    assert e.record_group_transition(fresh, NO_ACTIVE_USER)? is .ApiError(_)
+    assert (try current.review_members(e, room, "/members #Room")) is .Err(.StaleSession)
+    e.end_receive(active)?
+}
+
+test "a saved named departure preserves history across restart and cannot reuse an old receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-named-leave-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let name = "Study Hall"
+        let first = LocalStore.open(dir, 1121, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try named_room(mut e, name) }?
+            let _ = first.transaction { mut e => try e.append(room, local_row(3, .GroupReceived(17), true)) }?
+            let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+            let pending = first.engine.local_commands(r)?.review_named_leave(first.engine, room, "/leave #'Study Hall'")?
+            first.end_receive(r)?
+            pending
+        }
+        close_clean(move first)?
+        let next = LocalStore.open(dir, 1121, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let room = roster_room(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = next.engine.local_commands(r)?
+            let result = named_departure(name)
+            let original = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try next.record_group_transition(prior, result)) is .Err(.InvalidReceiver)
+            assert raw.review_members(next.engine, room, "/ms #'Study Hall'")? == next.engine.saved_roster(room)?
+            let pending = raw.review_named_leave(next.engine, room, "/l #'Study Hall'")?
+            assert original == std.sys.Fs.read("$dir/vena.snapshot")?
+            assert next.record_group_transition(pending, result)? == .Applied
+            let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert saved != original && next.record_group_transition(pending, result)? == .Replay
+            assert saved == std.sys.Fs.read("$dir/vena.snapshot")?
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+        let last = LocalStore.open(dir, 1121, key, .Existing)?
+        defer LocalStore.release(move last)
+        let room = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        assert last.engine.item(room, 3)?.unread
+        assert (try last.engine.saved_roster(room)) is .Err(.StaleSession)
+    }
+}

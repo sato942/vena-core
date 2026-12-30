@@ -85,9 +85,10 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 | 6922–6924 | Review | [Public creation](../src/channels/public_group_creation_tests.blood), [relay list](../src/channels/channel_queries_tests.blood) and [addition](../src/channels/relay_addition_tests.blood) require independent choices. |
 | 6925 | Gap | Named invitation with `/add` or `/a`. |
 | 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
-| 6927–6932 | Gap | Named acceptance, roles, blocking, removal and leaving. See numeric requests at 6827 and 6829–6832. |
+| 6927–6931 | Gap | Named acceptance, roles, blocking and removal. See numeric requests at 6827 and 6829–6831. |
+| 6932 | Review | [Leaving by name](independent.md#named-rosters-and-leaving) accepts `/leave` and `/l` after checking the group and pending work. |
 | 6933–6937 | Gap | Deleting and clearing a chat or folder by name. |
-| 6938 | Gap | Named `/members` or `/ms`. |
+| 6938 | Review | [Named roster](../src/commands/raw_named_groups_tests.blood) accepts `/members` and `/ms` for a separately selected group. Returns visible saved rows only. |
 | 6939 | Review | [Private thread list](../src/groups/support/support_receiver_tests.blood) checks the group name, original receiver and member scope. |
 | 6940 | Typed | [Group list](../src/chats/metadata_reads.blood) takes a user, optional contact and search. |
 | 6941 | Gap | Named `/groups` or `/gs`. |
@@ -144,6 +145,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare named group membership, roster and leave forms with the numeric paths. Keep the separately selected registered group and role authoritative.
+1. Compare named member actions and invitations with the numeric paths. Keep the independently selected group, targets and role authoritative.
 2. Check user list, active user and profile or address aliases against independently selected sessions. Keep names, credentials and confirmation decisions outside untrusted command text.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

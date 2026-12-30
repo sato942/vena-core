@@ -61,6 +61,8 @@ The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 [`prepare_group_item_info` and `prepare_forward_info`](../../src/commands/raw_forward.blood) check canonical `/_get item info` text and the active receiver. Supply the group for a sent item or both chats for a copy. The command names the copy only. A [copied link](../../src/messages/forwarding/forward_link_tests.blood) needs the full version of the copy and the current original. The [group result](../independent.md#ordinary-group-item-details) can include ordered member statuses. The local `execute` lookup remains a single stored row.
 
+[Named roster and leave commands](../independent.md#named-rosters-and-leaving) require a separately selected group. `/members` and `/ms` use the saved roster. `/leave` and `/l` prepare a departure for later confirmation.
+
 [Raw file actions](../independent.md#raw-file-receipt-and-cancellation) match `/freceive` and `/fr` against an independently approved destination, and `/fcancel` and `/fc` against the chosen transfer. They record the same requests as the typed API. [XFTP status reads](../independent.md#checking-xftp-file-status) accept `/fstatus` and `/fs` for an active job.
 
 Unrecorded tags or settings return `Unavailable`. See the [native Blood cases](../../src/commands/raw_commands_tests.blood) for the 25 typed and raw history comparisons, rejected syntax, rollback and reopen. [Member contact acceptance](../../src/groups/member_contacts/member_contact.blood) is a separate typed tracker and command builder. It has no raw execution route. Native administration, export, SQL, process control and extension hooks are unavailable.

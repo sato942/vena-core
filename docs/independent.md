@@ -2121,6 +2121,15 @@ A [typed preview](../src/groups/invitations/group_invitations.blood) or [raw `/_
 
 [Behavior](../src/groups/invitations/invitation_recovery_tests.blood), [restart and migration](../src/groups/invitations/invitation_recovery_store_tests.blood) and [interrupted writes](../src/groups/invitations/invitation_interruption_tests.blood) use synthetic inputs. This workflow is separate from [member contacts](#member-contacts).
 
+### Named rosters and leaving
+
+The [pinned handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3330-L3344) resolve the user's local group name before invoking the numeric operation. Vena also requires the registered group as an independent argument. A duplicate local name or a group with unknown metadata in the same account blocks lookup. Quote names containing spaces or commas. Use the local suffix when present.
+
+- [`review_members`](../src/commands/raw_groups.blood) accepts `/members #Room_2` and `/ms #Room_2`. It returns the same visible participants and revision as the numeric local roster read. It performs no refresh.
+- `review_named_leave` accepts `/leave #'Study Hall'` and `/l #'Study Hall'`. Review the exact text using `command` and pass a supplied reply to `record_group_transition`. Recheck the receiver, local name, group metadata and queued work in the public group and private threads before applying the departure.
+
+[Comparisons](../src/commands/raw_named_groups_tests.blood) cover quoted and unquoted names, changed groups, ambiguous names, pending work, errors and repeated results. A reopened store requires a fresh receiver. The departure retains local history and invalidates the old roster.
+
 ### Joining by local name
 
 [`prepare_named_join(chat, notifications)`](../src/groups/invitations/named_join.blood) uses the same invited membership and reviewed host as a numeric join. The [native aliases](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6926) resolve the [current user’s local display name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L2931-L2935) before [delegating to the numeric handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3318-L3320). Keep the approved group ID separate from the name. Vena checks for duplicate names among the user’s registered groups and refuses the lookup if another registered group has no metadata. This cannot establish uniqueness outside the supplied data.

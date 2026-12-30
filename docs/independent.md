@@ -633,6 +633,14 @@ The original JSON supplies each preview. A middleware replacement is visible onl
 
 [Behavior cases](../src/messages/links/received_group_link_tests.blood) and [schema 28 recovery](local-engine.md#conversion-to-schema-28) cover these boundaries. This path handles non-live, unedited items without quotes, signatures or prior reactions. [Received timers](#received-group-timers) require a reviewed original. [Outgoing links](#outgoing-group-link-previews) use a separately prepared request. [Sent link edits](#sent-group-link-edits) cover the local author. [Incoming updates](#received-group-link-edits) require the original author and shared ID. Use [group source review](#forwarding-rich-links-from-ordinary-groups) to forward a stored preview to a direct chat.
 
+### Web links in received edits
+
+An [update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2578-L2592) preserves the original `hasLink` flag. A replacement can add a URL to a message that still reports false. When the sending member cannot post connection links, supply [matching web segments](#web-links-in-forwards-and-public-posts) for the replacement body. Hidden connection targets remain restricted regardless of the flag.
+
+For [voice messages](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L620-L627), the current segments describe the caption. The [saved version](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2627-L2634) can include the duration in its display text. Supply each record's own segments. A delayed read checks newly supplied versions and matches the retained history separately. Recovery without an original checks the entire supplied sequence.
+
+[Edit and restart tests](../src/messages/links/group_web_edit_tests.blood) cover ordered and delayed updates, incomplete or conflicting formatting, four attachment types and an unread offer. A recovered file still requires current membership, approval and an unexpired timer where applicable. No URL is fetched.
+
 ### Received group edits
 
 The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2299-L2388) looks up the shared message ID under the sending member and verifies the original author. The [sender check](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L1732-L1741) is separate from the viewer's role. The [Python event](sdk-7.1.3/messages.md#event-chatitemupdated) supplies a user and an updated item. It has no edit sequence number.

@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [checking ordinary web links in received group edits and recovered captions](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [supporting live text in ordinary groups](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -116,7 +116,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Require a separate [receive decision](docs/independent.md#incoming-files), destination and [deadline check](src/files/file_timing_tests.blood).
 - [x] Reopen [transfer journals](src/files/file_store_tests.blood) and recover after [interrupted publication](src/files/file_interruption_tests.blood).
 - [ ] Recover uncertain submissions and handle group timers, redirects, inline transfers and per-recipient changes. [Outgoing submissions](src/files/submission_tests.blood) have [recovery](src/files/submission_store_tests.blood) and [interruption coverage](src/files/submission_interruption_tests.blood). [File status](src/files/file_status_tests.blood) can settle matching observations [after restart](src/files/file_status_store_tests.blood). Invitation resets alone remain ambiguous. [Timed group sends](src/messages/groups/group_timer_tests.blood) cover [expiry and restart](src/messages/groups/group_timer_store_tests.blood). [Received timers](src/messages/groups/received_timer_tests.blood) cover first reads, replay and [retirement after restart](src/messages/groups/received_timer_store_tests.blood). [Timed forwards](src/messages/forwarding/timed_group_forward_tests.blood) preserve the destination deadline. [Timed text](src/messages/groups/timed_group_text_tests.blood) includes explicit mentions, partial replies and edited history.
-- [ ] Complete restricted link detection and remaining live and channel media variants. [Formatted target tests](src/messages/links/restricted_link_tests.blood) cover hidden destinations, sender roles and replay. [Web link checks](src/messages/links/group_web_link_tests.blood) cover public posts, file captions and forwards. Received edits still have conservative limits.
+- [ ] Complete restricted link detection and remaining live and channel media variants. [Formatted target tests](src/messages/links/restricted_link_tests.blood) cover hidden destinations, sender roles and replay. [Web link checks](src/messages/links/group_web_link_tests.blood) cover public posts, file captions and forwards. [Received edits](src/messages/links/group_web_edit_tests.blood) cover delayed versions and recovered captions. Live group text and media remain open.
 - [ ] Verify safe byte publication, destination aliases and cleanup in disposable directories.
 - [ ] Protect, transfer and resume files through a relay.
 - [ ] Verify received bytes, cancellation and access independently at the other peer.

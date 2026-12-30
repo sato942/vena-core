@@ -1,0 +1,133 @@
+namespace vena_core
+
+priv fn web_change(entry: str, url: str = SAMPLE_URI) -> str {
+    let formatted = "{\"text\":${std.json.encode(url)},\"format\":{\"type\":\"uri\"}}"
+    entry.replace("\"mentions\":{}", "\"mentions\":{},\"formattedText\":[$formatted]")
+}
+
+priv fn web_version(id: i64, url: str, prefix: str = "") -> str {
+    let before = if prefix.is_empty() { "" } else { "{\"text\":${std.json.encode(prefix)}}," }
+    let formatted = "{\"text\":${std.json.encode(url)},\"format\":{\"type\":\"uri\"}}"
+    let base = version_entry(id, "$prefix$url", "2026-01-01T00:00:02Z")
+    base.replace("\"chatItemVersionId\":$id", "\"chatItemVersionId\":$id,\"formattedText\":[$before$formatted]")
+}
+
+test "group web edits require matching new formatting while keeping the original link flag" {
+    let e = LocalEngine.new()
+    let info = restricted_room("owner")?
+    let (group, r) = received_group_setup(mut e, info)?
+    let raw = received_edit_entry(info, SAMPLE_URI)
+    let entry = web_change(raw)
+    let before = e.state.clone()
+    for bad in [raw.clone(), web_change(raw, "https://example.invalid/elsewhere"),
+        entry.replace("hasLink\":false", "hasLink\":true"), entry.replace("/preview", "/c#demo"),
+        supplied_target(raw, "simplex:/"), entry.replace("demo-token-17", "other")] {
+        let event = e.decode_event(r, group_change(bad))?
+        assert (try e.record_group_edit(group, 7, event)) is .Err(_)
+        assert before == e.state
+    }
+    let event = e.decode_event(r, group_change(entry))?
+    let .Updated(item) = e.record_group_edit(group, 7, event)? else { fail LocalError.InvalidItem }
+    assert item.text == SAMPLE_URI && !item.has_link && item.edit_revision == 1
+    let back = e.decode_event(r, incoming_group_update(info, "again"))?
+    assert e.record_group_edit(group, 7, back)? is .Updated(_)
+    assert e.text_versions(group, 7)?[1].text == SAMPLE_URI
+    e.end_receive(r)?
+}
+
+test "group web edits verify displayed URI segments on a delayed middle revision" {
+    let e = LocalEngine.new()
+    let info = restricted_room("owner")?
+    let (group, r) = received_group_setup(mut e, info)?
+    let current = e.decode_event(r, incoming_group_update(info, "third"))?
+    assert e.record_group_edit(group, 7, current)? is .Updated(_)
+    let late = e.decode_event(r, group_change(web_change(received_edit_entry(info, SAMPLE_URI))))?
+    let pending = e.prepare_group_edit_check(group, 7, late)?
+    let head = version_entry(15, "third", "2026-01-01T00:00:02Z")
+    let middle = web_version(12, SAMPLE_URI)
+    let reply = edit_sequence(info, "third", "$head,$middle")
+    let before = e.state.clone()
+    for bad in [reply.replace(middle, version_entry(12, SAMPLE_URI, "2026-01-01T00:00:02Z")),
+        reply.replace("\"formattedText\":[{\"text\":\"$SAMPLE_URI\"", "\"formattedText\":[{\"text\":\"https://example.invalid/other\""),
+        reply.replace("/preview", "/invitation#demo")] {
+        assert bad != reply && (try e.record_group_edit_check(pending, bad)) is .Err(_)
+        assert before == e.state
+    }
+    assert e.record_group_edit_check(pending, reply)? is .Success(.Recovered(_))
+    let versions = e.text_versions(group, 7)?
+    assert versions[0].text == "third" && versions[1].text == SAMPLE_URI && versions[2].text == "theirs"
+    assert versions[1].stamp is .Some(VersionStamp { version_id: 12, .. })
+    e.end_receive(r)?
+}
+
+priv fn web_caption_detail(entry: str, voice: bool) -> str {
+    let prefix = if voice { "voice message (01:05); " } else { "" }
+    let old = version_entry(10, "${prefix}caption", "2026-01-01T00:00:00Z")
+    let current = web_version(15, SAMPLE_URI, prefix)
+    profile_observation(info_response(entry, "$current,$old"))
+}
+
+test "group web edits separate the current voice caption from the saved display and bind the invitation" {
+    let e = LocalEngine.new()
+    let info = restricted_room("owner")?
+    let (group, r) = missing_group_setup(mut e, info)?
+    for kind in [MsgContentTag.File, .Image, .Video, .Voice] {
+        let id = media_info_id(kind)
+        let plain = unseen_caption(info, kind, SAMPLE_URI, true)
+        let entry = web_change(plain)
+        let event = e.decode_event(r, group_change(entry))?
+        let review = e.prepare_missing_group_edit(group, id, event, .Some(FILE_LIMIT))?
+        let reply = web_caption_detail(entry, kind == .Voice)
+        let before = e.state.clone()
+        for bad in [reply.replace(entry, plain), reply.replace(entry, web_change(plain, "https://example.invalid/other")),
+            reply.replace(entry, entry.replace("demo.bin", "other.bin")), reply.replace("/preview", "/r/#demo"),
+            reply.replace(web_version(15, SAMPLE_URI, if kind == .Voice { "voice message (01:05); " } else { "" }),
+                version_entry(15, SAMPLE_URI, "2026-01-01T00:00:02Z"))] {
+            assert bad != reply && (try e.record_missing_group_edit(review, bad)) is .Err(_)
+            assert before == e.state
+        }
+        assert e.record_missing_group_edit(review, reply)? is .Success(.Inserted(_))
+        assert e.file_transfer(group, id)?.phase == .Offered
+        assert (try check_receipt(e, r, group, id, .Refuse)) is .Err(.Unauthorized)
+        let _ = check_receipt(e, r, group, id, .Approve)?
+        assert e.file_transfer(group, id)?.phase == .Offered
+    }
+    e.end_receive(r)?
+}
+
+test "group web edits keep recovered timed offers subject to roster refresh consent and expiry on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-web-caption-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = support_actor("owner", send_profile(r#""simplexLinks":{"enable":"on","role":"admin"},"timedMessages":{"enable":"on","ttl":30}"#))?
+        let first = LocalStore.open(dir, 895, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let entry = incoming_group_timer(web_change(unseen_caption(info, .File, SAMPLE_URI, true)))
+            let event = first.engine.decode_event(r, group_change(entry))?
+            let review = first.engine.prepare_missing_group_edit(chat, 11, event, .Some(FILE_LIMIT))?
+            assert first.record_missing_group_edit(review, web_caption_detail(entry, false))? is .Success(.Inserted(_))
+            first.end_receive(r)?
+            assert first.transaction { mut e => try e.mark_read_at(chat, [11], GROUP_EDIT_TIME) }? == 1
+        }
+        close_clean(move first)?
+        let store = LocalStore.open(dir, 895, key, .Existing)?
+        defer LocalStore.release(move store)
+        let chat = roster_room(store.transaction { mut e => try startup(mut e) }?)
+        let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+        assert store.engine.next_group_expiry(chat)? == .Some(GROUP_DUE)
+        assert (try check_receipt_time(store.engine, r, chat, 11, .Approve, .Some(GROUP_EDIT_TIME))) is .Err(.Unavailable)
+        let list = store.engine.prepare_roster(chat)?
+        let _ = store.transaction { mut e => try e.record_roster(list, peer_list(info, mention_roster("New"))) }?
+        let _ = check_receipt_time(store.engine, r, chat, 11, .Approve, .Some(GROUP_DUE - 1))?
+        assert (try check_receipt_time(store.engine, r, chat, 11, .Refuse, .Some(GROUP_EDIT_TIME))) is .Err(.Unauthorized)
+        assert (try check_receipt_time(store.engine, r, chat, 11, .Approve, .Some(GROUP_DUE))) is .Err(.Unauthorized)
+        assert (try store.expire_group(chat, GROUP_DUE)) is .Err(.PendingWork)
+        assert store.engine.file_transfer(chat, 11)?.phase == .Offered
+        store.end_receive(r)?
+    }
+}

@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [verified working tree](handover.md#what-was-verified) includes uncommitted changes on top of `91364ca`. The next task is [recovering outgoing group invitations after a missing reply](#remaining-work-independent-of-stage-4).
+**30 December 2026 · [49 of 83 milestones verified (59%)](PROGRESS.md) · Stage 4 live integration on hold.** The [schema 35 writer](docs/local-engine.md#conversion-to-schema-35) now saves [outgoing invitation reservations](docs/independent.md#recovering-outgoing-group-invitations). The next task is [direct chat card edits](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,176 | 1,176 |
-| Isolated SDK without relay code or sender/recipient state | 1,138 | 1,138 |
+| Offline SDK including relay files | 1,185 | 1,185 |
+| Isolated SDK without relay code or sender/recipient state | 1,147 | 1,147 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms, as did all five [guide examples](docs/guide.md#examples). Debian also passed the full SDK suite under AddressSanitizer. A disposable [schema 34 store](docs/local-engine.md#conversion-to-schema-34) survived [reopening across both platforms and Blood 0.0.26 → 0.0.27 → 0.0.26](handover.md#compiler-upgrade). These results cover local behavior with synthetic inputs. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 35 checks](src/groups/invitations/invitation_recovery_store_tests.blood) cover migration, late replies and restart. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Recover outgoing group invitations when the send reply is missing.** This is part of [Stage 7](#7-groups-and-channels). [Preparation](src/groups/invitations/group_invitations.blood) returns an in-memory `PendingGroupInvitation`. A [matched success](src/groups/invitations/invitation_results.blood) saves the invitation source and requires a fresh roster. An explicit command or API error also invalidates the roster because a reissue can change the role before the send fails. If the reply never arrives, the store has no record of a new submission. Existing [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) cover a different operation.
+**Check direct chat card edits against the pinned core.** This is the next rich-content case in [Stage 5](#5-direct-conversations). [Received cards](docs/independent.md#received-direct-chat-links), [prepared shares](docs/independent.md#sending-a-prepared-share) and [detail reads](docs/independent.md#direct-chat-card-details) already have local coverage. Editing remains open.
 
-1. Compare the [direct and via-group handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2840-L2903) with [typed invitations](docs/independent.md#group-invitations-and-membership) and [raw `/_add` preparation](src/commands/raw_groups.blood). Preserve the target, source identity, role, any shared group review and any prior invitation together.
-2. Prevent a repeat submission while the outcome is unknown, including after restart. Check what a fresh roster can establish from the direct contact and profile. A member number alone cannot recover a missing [via-group association](src/groups/invitations/invitation_routes.blood).
-3. Exercise first sends and reissues with lost or late replies, explicit errors, identity changes and interrupted writes. Compare typed and raw behavior through [member confirmation](src/groups/member_results.blood) and [reopen](src/groups/invitations/invitation_store_tests.blood). Record local acceptance, roster confirmation and delivery separately.
+1. Check the [pinned edit command](docs/sdk-7.1.3/commands.md#apiupdatechatitem) and native edit handlers for allowed changes to a shared chat card. Establish the expected error for each unsupported conversion.
+2. Compare those rules with [direct edits](src/messages/edits/text_edit.blood) and [received changes](src/messages/edits/received_change.blood). Preserve the reviewed profile, quote, owner evidence and prior versions. A displayed link cannot establish ownership.
+3. Exercise typed and raw decisions, malformed substitutions, stale receivers, replay and reopen with synthetic cards. Keep the supported subset and any reference differences explicit.
 
 ### Later local work
 
@@ -90,7 +90,7 @@ The [root package](package.blood) is a single `vena_core` library. A trusted cal
 | Boundary | Implemented | Remaining integration |
 | --- | --- | --- |
 | Requests and results | [Local command text](src/engine/history.blood), [bounded JSON projections](src/client/client_events.blood) and a [small raw executor](src/commands/raw_commands.blood) | More typed operations, complete error paths and helper return semantics |
-| State and recovery | [Profile and receiver ownership](src/engine/local_engine.blood), [history](src/engine/local_history.blood), [protected snapshots](src/engine/local_store.blood), [staged user changes](src/users/user_change.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions) and [service reservations](src/client/service_recovery.blood) | Missing group invitation replies, unresolved file submissions, provider evaluation, power loss and rollback protection |
+| State and recovery | [Profile and receiver ownership](src/engine/local_engine.blood), [history](src/engine/local_history.blood), [protected snapshots](src/engine/local_store.blood), [staged user changes](src/users/user_change.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [outgoing invitations](src/groups/invitations/invitation_submissions.blood) and [service reservations](src/client/service_recovery.blood) | Unresolved file submissions, provider evaluation, power loss and rollback protection |
 | Client behavior | [Polling](src/client/client_stream.blood), [dispatch](src/client/client_receive.blood), [waits](src/client/client_waits.blood), [subscribers](src/client/client_subscriptions.blood), [bot decisions](src/client/bot_profile.blood) and [group preflight](src/groups/group_roles.blood) | Remaining event payloads, callback ordering, live sources and independent confirmation of service receipt |
 | Messaging agent | [Synthetic queue and acknowledgment transitions](docs/relay.md#queue-and-transaction-boundaries) | Authenticated transport, protected messages, delivery, reconnect and replay reconciliation |
 | Attachments | [Reviewed sends](src/files/outgoing_file.blood), [destination checks](src/files/file_actions.blood), [scoped events](src/files/file_events.blood) and [durable jobs](src/files/file_journal.blood) | Exclusive publication, protected bytes, XFTP, file cleanup and peer confirmation |
@@ -113,7 +113,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 34](docs/local-engine.md#conversion-to-schema-34) retains individual event times when several reactions change together. Schemas 1–33 require explicit migration. Check the reader as well as the schema number. Earlier schema 34 builds can reject [newer member-contact states](handover.md#what-was-verified).
+[Schema 35](docs/local-engine.md#conversion-to-schema-35) adds outgoing invitation reservations to each stored roster. Schemas 1–34 require explicit migration. Existing invitation routes and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Earlier submissions without a saved reply cannot be reconstructed.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -159,7 +159,7 @@ Remaining cases include richer content, live edits and out-of-order changes. Inv
 
 **A current roster determines what a caller may do locally.** [Roster reads](src/groups/roster_reads.blood) and [member records](src/groups/group_members.blood) support [group actions](docs/independent.md#group-operations). [Sixteen notifications](src/client/event_groups.blood) invalidate a review. [Result checks](src/groups/member_results_tests.blood) distinguish partial batches and pending review from completed admission. [Creation](src/groups/group_creation.blood), [profile changes](src/groups/group_update.blood) and [group links](src/groups/links/group_links.blood) use supplied results.
 
-[Outgoing invitations](src/groups/invitations/invitation_results.blood) and [joining and leaving](src/groups/invitations/group_transition.blood) require matching responses and a roster refresh. [Named joins](docs/independent.md#joining-by-local-name) require an unambiguous name. Check requested notification settings after refreshing the roster. **[Missing outgoing invitation replies](#next-change) remain open.**
+[Outgoing invitation staging](src/groups/invitations/invitation_submissions.blood) blocks duplicate typed and raw requests across restart. [Recovery](docs/independent.md#recovering-outgoing-group-invitations) can establish a new direct invitation or a role change on a known invitee from a matching list. A first via-group association or a same-role reissue still needs a paired reply. [Joining and leaving](src/groups/invitations/group_transition.blood) require matching responses and a roster refresh. [Named joins](docs/independent.md#joining-by-local-name) require an unambiguous name. Check notification settings after refreshing the roster.
 
 [Member contacts](src/groups/member_contacts/member_chat.blood) have their own saved reservations for creation, sending and [acceptance](src/groups/member_contacts/member_acceptance.blood). [Crossed invitations](docs/independent.md#crossed-member-invitations) and [older contacts](docs/independent.md#older-member-invitations) require separate inspection.
 
@@ -245,7 +245,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-34) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-35) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

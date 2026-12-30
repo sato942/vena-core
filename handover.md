@@ -1,14 +1,14 @@
 # Vena Core handover
 
-30 December 2026 · Dubai · `main` at `91364ca29bbbf17dcee5bcfe5e04d1aaed3c1a96`
+30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**The Blood 0.0.27 upgrade is complete.** The verified working tree uses store schema 34. The next independent feature is [group invitations with missing replies](#next-independent-task). Stage 4 live integration remains on hold.
+**Outgoing group invitation recovery is implemented.** The store now writes [schema 35](docs/local-engine.md#conversion-to-schema-35). The next task is [direct chat card edits](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Preserve the working tree. After the upgrade, `git status -sb --untracked-files=all` showed 132 modified files and 132 untracked files, with nothing staged. The [source tree](docs/guide.md#project-layout) has 215 implementation files and 345 sibling test files. The results below include uncommitted changes. Checking out the commit alone will omit them.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 217 implementation files and 347 sibling test files. The invitation work follows the verified 0.0.27 baseline in `3edfe9f`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
-3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and invitation recovery still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
+3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
@@ -26,27 +26,29 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,176 | 1,176 |
-| Isolated SDK without relay code and sender or recipient state | 1,138 | 1,138 |
+| Full offline SDK including relay files | 1,185 | 1,185 |
+| Isolated SDK without relay code and sender or recipient state | 1,147 | 1,147 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Discovery matched across platforms. Check and lint passed with zero findings. The final runs had no failed, skipped or refused tests. All five [guide examples](docs/guide.md#examples) passed on each platform. Debian also passed the full SDK suite with AddressSanitizer. Two new tests and two extended cases exercise six previously uncalled public methods. These results establish local behavior with supplied data. Peer delivery and live interoperability remain unverified.
+Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
+
+- [Outgoing invitation recovery](docs/independent.md#recovering-outgoing-group-invitations) stages typed and raw requests before submission. Use `invitation_submissions` on reopen. A direct association or a changed role on a known invitation can be recovered from a matching fresh list. A same-role reissue or first via-group invitation needs the paired response. Abandonment keeps the source blocked.
 
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 34](docs/local-engine.md#conversion-to-schema-34) is the [current writer](src/engine/local_store.blood). Older schema 34 readers may reject the new `Checking` or `Unprepared` phase or a null direct connection ID. Use disposable copies for cross-version checks.
+- [Schema 35](docs/local-engine.md#conversion-to-schema-35) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–34 explicitly. Old stores cannot recover a submission that was never saved.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Recover outgoing group invitations when the send reply is missing.** This is the [next planned change](PLAN.md#remaining-work-independent-of-stage-4). The member-contact work above handles a different operation.
+**Check direct chat card edits against the pinned core.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-[Preparation](src/groups/invitations/group_invitations.blood) returns a transient `PendingGroupInvitation`. [Result handling](src/groups/invitations/invitation_results.blood) records the source association after a matched success. An explicit command or API error invalidates the roster. A missing reply leaves no durable record of a new submission. A reissue can change the stored role before the send fails.
+Start with the [edit command](docs/sdk-7.1.3/commands.md#apiupdatechatitem), [received chat links](docs/independent.md#received-direct-chat-links), [sent shares](docs/independent.md#sending-a-prepared-share) and [card details](docs/independent.md#direct-chat-card-details).
 
-1. Compare the [pinned handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2840-L2903) with the [typed workflow](docs/independent.md#group-invitations-and-membership) and [raw preparation](src/commands/raw_groups.blood). Keep the target, source, role and any previous invitation identity together.
-2. Prevent another submission while the outcome remains unknown, including after restart. Determine what a fresh list can prove using the direct contact and profile. A matching member number cannot reconstruct a missing [via-group association](src/groups/invitations/invitation_routes.blood).
-3. Exercise first sends, reissues, lost and late replies, changed identities, explicit errors and interruptions. Compare typed and raw behavior, [member confirmation](src/groups/member_results.blood) and [reopen](src/groups/invitations/invitation_store_tests.blood). Keep local acceptance, list confirmation and delivery separate.
+1. Establish supported content changes and explicit errors in the pinned handlers.
+2. Compare typed and raw reviews. Keep original quotes, profile, version and ownership evidence separate.
+3. Verify stale inputs, replay and reopen with synthetic results.
 
 ## Keep Stage 4 separate
 
@@ -57,7 +59,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records a completed se
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-34) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-35) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

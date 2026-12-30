@@ -1,0 +1,166 @@
+namespace vena_core
+
+priv fn submission_index(engine: LocalEngine, review: InvitationSubmission) -> u64 fails { LocalError } {
+    if review.entry.raw && review.receiver is .None { fail .InvalidReceiver }
+    if review.receiver is .Some(owner) { local_scope(engine, owner)? }
+    let _ = review.read.command(engine)?
+    let chat = review.read.read.chat
+    let i = locate_chat(engine, chat)?
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    if !roster.submissions.contains(review.entry) || roster.identity != roster_identity(engine.state, chat.session.user_id) {
+        fail .StaleSession
+    }
+    if review.abandoned() { fail .Unavailable }
+    i
+}
+
+/// End the wait without asserting failure or clearing the source reservation.
+/// This permits deliberate departure even if the source is no longer usable.
+pub fn LocalEngine.abandon_group_invitation(mut engine: LocalEngine, review: InvitationSubmission) fails { LocalError } {
+    let i = submission_index(engine, review)?
+    let .Some(old) = engine.state.chats[i].roster else { fail .Unavailable }
+    let roster = old.clone()
+    for entry in mut roster.submissions {
+        if entry.epoch == review.entry.epoch { entry.abandoned = true }
+    }
+    roster.revision = next_epoch(roster.revision)?
+    roster.metadata_revision = 0
+    engine.state.chats[i].roster = .Some(move roster)
+}
+
+pub fn LocalStore.abandon_group_invitation(mut store: LocalStore, review: InvitationSubmission)
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.abandon_group_invitation(review) }?
+}
+
+// Recheck the original permission path, including its revision. An
+// independent target list may have advanced since the command was staged.
+priv fn submission_plan(engine: LocalEngine, review: InvitationSubmission)
+    -> PendingGroupInvitation fails { LocalError } {
+    let _ = submission_index(engine, review)?
+    let entry = review.entry
+    let plan = invitation_plan(engine, review.read.read.chat, review.invitee(), entry.role, .Some(entry.epoch))?
+    let .Some(target) = plan.target.read.reviewed else { fail .Unavailable }
+    let .Some(origin) = plan.origin.reviewed else { fail .Unavailable }
+    if target.revision != entry.target_revision || plan.source != entry.source ||
+        origin.revision != entry.origin_revision || plan.origin.roster_epoch != entry.origin_epoch { fail .StaleSession }
+    if entry.shared is .Some(group) {
+        let .Some(shared) = plan.shared else { fail .StaleSession }
+        let .Some(data) = shared.read.reviewed else { fail .Unavailable }
+        if data.revision != group.revision || shared.read.roster_epoch != group.epoch { fail .StaleSession }
+    }
+    if entry.prior is .Some(old) {
+        if plan.prior != .Some(old.member_id) { fail .StaleSession }
+        check_invited_row(old, engine.saved_member(review.read.read.chat, old.member_id)?)?
+    }
+    plan
+}
+
+pub fn InvitationSubmission.confirmation_command(review: InvitationSubmission, engine: LocalEngine)
+    -> str fails { LocalError } {
+    let _ = submission_plan(engine, review)?
+    review.read.command(engine)?
+}
+
+/// The caller must pair this reply with the original submission. A malformed
+/// or unrelated envelope leaves the reservation intact. Even an explicit error
+/// consumes the old roster because a reissue can write the role before failing.
+pub fn LocalEngine.reconcile_group_invitation(mut engine: LocalEngine, review: InvitationSubmission,
+    submitted: str, envelope: str) -> ConnectionResult<MemberReport> fails { LocalError } {
+    let plan = submission_plan(engine, review)?
+    if plan.command(engine)? != submitted { fail .InvalidRequest }
+    let i = locate_chat(engine, review.read.read.chat)?
+    let outcome = engine.record_group_invitation(plan, envelope)?
+    if engine.state.chats[i].roster is .Some(saved) {
+        let roster = saved.clone()
+        roster.submissions.retain { entry => entry.epoch != review.entry.epoch }
+        engine.state.chats[i].roster = .Some(move roster)
+    }
+    outcome
+}
+
+pub fn LocalStore.reconcile_group_invitation(mut store: LocalStore, review: InvitationSubmission,
+    submitted: str, envelope: str) -> ConnectionResult<MemberReport> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.reconcile_group_invitation(review, submitted, envelope) }?
+}
+
+// A list can show a new direct invitation or a changed role on a known
+// invitation. It cannot distinguish two sends with the same role. A first
+// via-group association exists only in a matched send result.
+priv fn observed_invitation(entry: StoredInvitation, roster: StoredRoster, actor: GroupMetadata, envelope: str)
+    -> Option<SentInvite> fails { LocalError } {
+    if entry.prior_role == .Some(entry.role) { return .None }
+    if entry.source is .Via { .. } && entry.prior is .None { return .None }
+    let found: Option<SentInvite> = .None
+    for row in roster.members {
+        if removed_member(row.status) { continue }
+        match entry.source {
+            .Contact { contact_id, profile_id } => {
+                if row.contact_id != .Some(contact_id) { continue }
+                if row.profile_id != profile_id { fail .Unauthorized }
+            }
+            .Via { .. } => {
+                let .Some(prior) = entry.prior else { fail .Unavailable }
+                if row.member_id != prior.member_id { continue }
+                if row.contact_id is .Some(_) { fail .Unauthorized }
+            }
+        }
+        if entry.prior is .Some(old) { check_invited_row(old, row)? }
+        if found is .Some(_) { fail .AlreadyExists }
+        if row.status != "invited" || row.category != "invitee" || row.blocked || row.role != entry.role {
+            fail .StaleSession
+        }
+        found = .Some(submitted_route(entry.source, row))
+    }
+    let .Some(link) = found else { return .None }
+    // The stored projection deliberately omits inviter information. Verify
+    // it on the very same input as the complete, sorted member list.
+    let doc = direct_document(envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(group) = result.get("group") else { fail .InvalidItem }
+    let .Some(rows) = group.get("members") else { fail .InvalidItem }
+    let nodes = rows.elems()
+    while nodes.next(rows) is .Some(node) {
+        if contact_id_field(node, "groupMemberId")? != link.member_id { continue }
+        check_inviter(node, actor.member_id)?
+        if entry.source is .Contact { profile_id, .. } &&
+            contact_id_field(node, "memberContactProfileId")? != profile_id { fail .Unauthorized }
+        return found
+    }
+    fail .InvalidItem
+}
+
+/// Success(Some(id)) records a roster observation only. Success(None)
+/// leaves the original reservation in place and never authorizes a retry.
+pub fn LocalEngine.resolve_group_invitation(mut engine: LocalEngine, review: InvitationSubmission, envelope: str)
+    -> ConnectionResult<Option<i64>> fails { LocalError } {
+    let _ = submission_plan(engine, review)?
+    let chat = review.read.read.chat
+    let i = locate_chat(engine, chat)?
+    let .Some(old) = engine.state.chats[i].roster else { fail .Unavailable }
+    let (data, roster, support, names) = match read_members(engine, review.read, envelope)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(pair) => pair
+    }
+    if data.revision != review.entry.target_revision { fail .StaleSession }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    reconcile_members(mut roster, old)?
+    validate_roster(chat.session.user_id, chat.target, .Some(data.clone()), roster)?
+    let .Some(link) = observed_invitation(review.entry, roster, actor, envelope)? else { return .Success(.None) }
+    let id = link.member_id
+    roster.submissions.retain { entry => entry.epoch != review.entry.epoch }
+    roster.sent.retain { route => route.member_id != id }
+    roster.sent.push(move link)
+    validate_invitation_routes(roster, .Some(data.clone()))?
+    engine.state.chats[i].metadata = .Some(move data)
+    engine.state.chats[i].roster = .Some(move roster)
+    install_support(mut engine, chat, move support)
+    install_public_names(mut engine, chat, move names)
+    .Success(.Some(id))
+}
+
+pub fn LocalStore.resolve_group_invitation(mut store: LocalStore, review: InvitationSubmission, envelope: str)
+    -> ConnectionResult<Option<i64>> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.resolve_group_invitation(review, envelope) }?
+}

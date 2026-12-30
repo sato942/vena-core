@@ -41,6 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-**Next up** · [Reconcile group invitations with missing replies](PLAN.md#remaining-work-independent-of-stage-4).
+[Outgoing group invitations](docs/independent.md#recovering-outgoing-group-invitations) now support recovery after a missing reply. Existing disposable stores need [migration to schema 35](docs/local-engine.md#conversion-to-schema-35).
+
+**Next up** · [Check direct chat card edits against the pinned core](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

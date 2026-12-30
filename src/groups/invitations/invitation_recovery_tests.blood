@@ -1,0 +1,177 @@
+namespace vena_core
+
+priv fn invitation_source(s: HistorySession, direct: bool) -> GroupInvitee {
+    if direct { .Contact(text_chat(s)) } else { .Via { chat: via_room(s), member_id: 17 } }
+}
+
+priv fn changed_invitee(direct: bool) -> str {
+    sent_invitee(direct).replace("memberRole\":\"member", "memberRole\":\"moderator")
+}
+
+test "a lost direct invitation reserves every command path until an independently matched roster" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let room = roster_room(s)
+    let lease = e.begin_receive(s)?
+    let raw = e.local_commands(lease)?
+    let source = invitation_source(s, true)
+    let preview = e.prepare_group_invitation(room, source, .Member)?
+    let old = e.saved_roster(room)?
+    let action = old.prepare(e, .Invite(.Member), [42])?
+    let (review, text) = e.stage_group_invitation(preview)?
+    assert text == "/_add #42 42 member" && review.confirmation_command(e)? == "/_members #42"
+    assert review.invitee() == source && review.role() == .Member && review.reissue() is .None
+    assert (try preview.command(e)) is .Err(.StaleSession)
+    assert (try action.command(e, old)) is .Err(_)
+    assert (try e.stage_group_invitation(preview)) is .Err(.StaleSession)
+    assert (try e.saved_roster(room)?.prepare(e, .Invite(.Member), [42])) is .Err(.PendingWork)
+    assert (try raw.prepare_group_invitation(e, room, source, text)) is .Err(.PendingWork)
+    assert (try e.prepare_group_invitation(room, source, .Moderator)) is .Err(.PendingWork)
+    assert (try e.prepare_leave(room)) is .Err(.PendingWork)
+    let state = e.state.clone()
+    let row = sent_invitee(true)
+    let frame = roster_frame(invite_info(42), row)
+    assert e.resolve_group_invitation(review, roster_frame(invite_info(42), ""))? is .Success(.None)
+    assert e.resolve_group_invitation(review, NO_ACTIVE_USER)? is .ApiError(_)
+    let second = row.replace("51", "52")
+    for bad in [frame.replace("profileId\":5", "profileId\":9"), frame.replace("memberContactProfileId\":5", "memberContactProfileId\":8"),
+        frame.replace("invitedByGroupMemberId\":3", "invitedByGroupMemberId\":7"), frame.replace("type\":\"user", "type\":\"unknown"),
+        frame.replace("groupId\":42", "groupId\":43"), frame.replace("userId\":7", "userId\":9"),
+        roster_frame(invite_info(42), "$row,$second"), roster_frame(invite_info(42), changed_invitee(true))] {
+        assert bad != frame
+        assert (try e.resolve_group_invitation(review, bad)) is .Err(_)
+        assert state == e.state
+    }
+    assert e.resolve_group_invitation(review, frame)? is .Success(.Some(51))
+    assert e.invitation_submissions(room)?.is_empty()
+    assert e.saved_member(room, 51)?.status == "invited"
+    assert (try e.resolve_group_invitation(review, frame)) is .Err(.StaleSession)
+    assert (try e.reconcile_group_invitation(review, text, sent_frame(true, row))) is .Err(.StaleSession)
+    assert e.prepare_group_invitation(room, source, .Moderator)?.reissue() == .Some(51)
+    e.end_receive(lease)?
+}
+
+test "first via invitation ignores plausible rows and requires the paired late result then confirmation" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let room = roster_room(s)
+    let source = invitation_source(s, false)
+    let plan = e.prepare_group_invitation(room, source, .Member)?
+    let (review, text) = e.stage_group_invitation(plan)?
+    let row = sent_invitee(false)
+    let frame = sent_frame(false, row)
+    let before = e.state.clone()
+    for guess in [row.clone(), row.replace("51", "17"), ""] {
+        assert e.resolve_group_invitation(review, roster_frame(invite_info(42), guess))? is .Success(.None)
+    }
+    assert (try e.reconcile_group_invitation(review, "/_add #42 42 member", frame)) is .Err(.InvalidRequest)
+    for bad in [sent_frame(true, sent_invitee(true)), frame.replace("demo-token-17", "other"),
+        frame.replace("groupId\":43", "groupId\":45"), frame.replace("groupMemberId\":51", "groupMemberId\":17")] {
+        assert (try e.reconcile_group_invitation(review, text, bad)) is .Err(_)
+    }
+    assert before == e.state
+    assert (try e.prepare_group_invitation(room, source, .Member)) is .Err(.PendingWork)
+    let .Success(report) = e.reconcile_group_invitation(review, text, frame)? else { fail LocalError.InvalidItem }
+    assert report.reported == [51] && e.invitation_submissions(room)?.is_empty()
+    assert (try e.saved_roster(room)) is .Err(.StaleSession)
+    assert (try e.confirm_member_result(report, roster_frame(invite_info(42), ""))) is .Err(.StaleSession)
+    assert e.confirm_member_result(report, roster_frame(invite_info(42), row))? == .Applied
+    assert e.prepare_group_invitation(room, source, .Member)?.reissue() == .Some(51)
+}
+
+test "lost reissues require the original identity and a changed role or a paired reply" {
+    for direct in [true, false] {
+        let e = LocalEngine.new()
+        let s = invite_setup(mut e)?
+        let room = roster_room(s)
+        let source = invitation_source(s, direct)
+        let row = sent_invitee(direct)
+        let first = e.prepare_group_invitation(room, source, .Member)?
+        let .Success(report) = e.record_group_invitation(first, sent_frame(direct, row))? else { fail LocalError.InvalidItem }
+        let info = invite_info(42)
+        let _ = e.confirm_member_result(report, roster_frame(info, row))?
+        let same = e.prepare_group_invitation(room, source, .Member)?
+        let (again, command) = e.stage_group_invitation(same)?
+        assert again.reissue() == .Some(51)
+        assert e.resolve_group_invitation(again, roster_frame(info, row))? is .Success(.None)
+        let .Success(accepted) = e.reconcile_group_invitation(again, command, sent_frame(direct, row))? else { fail LocalError.InvalidItem }
+        let _ = e.confirm_member_result(accepted, roster_frame(info, row))?
+        let upgrade = e.prepare_group_invitation(room, source, .Moderator)?
+        let (lost, _) = e.stage_group_invitation(upgrade)?
+        let changed = changed_invitee(direct)
+        assert (try e.resolve_group_invitation(lost, roster_frame(info, row))) is .Err(.StaleSession)
+        let swapped = changed.replace("demo-token-51", "changed")
+        assert (try e.resolve_group_invitation(lost, roster_frame(info, swapped))) is .Err(_)
+        assert e.resolve_group_invitation(lost, roster_frame(info, changed))? is .Success(.Some(51))
+        assert e.saved_member(room, 51)?.role == .Moderator
+        assert e.prepare_group_invitation(room, source, .Member)?.reissue() == .Some(51)
+    }
+}
+
+test "a raw invitation loses its lease and explicit errors force a fresh list on either route" {
+    let error = r#"{"result":{"type":"chatCmdError","chatError":{"type":"error","errorType":{"type":"noActiveUser"}}}}"#
+    for direct in [true, false] {
+        let e = LocalEngine.new()
+        let s = invite_setup(mut e)?
+        let room = roster_room(s)
+        let source = invitation_source(s, direct)
+        let lease = e.begin_receive(s)?
+        let raw = e.local_commands(lease)?
+        let text = e.prepare_group_invitation(room, source, .Member)?.command(e)?
+        let plan = raw.prepare_group_invitation(e, room, source, text)?
+        let (review, command) = e.stage_group_invitation(plan)?
+        assert command == text
+        e.end_receive(lease)?
+        assert (try plan.command(e)) is .Err(.InvalidReceiver)
+        let next = e.begin_receive(s)?
+        assert (try e.reconcile_group_invitation(review, text, error)) is .Err(.InvalidReceiver)
+        let unbound = e.invitation_submissions(room)?
+        assert (try unbound[0].confirmation_command(e)) is .Err(.InvalidReceiver)
+        let fresh = e.invitation_submissions(room, .Some(next))?
+        assert fresh.len() == 1 && fresh[0].invitee() == source
+        let frame = sent_frame(direct, sent_invitee(direct))
+        let .Success(report) = e.reconcile_group_invitation(fresh[0], text, frame)? else { fail LocalError.InvalidItem }
+        let info = invite_info(42)
+        let _ = e.confirm_member_result(report, roster_frame(info, sent_invitee(direct)))?
+        let again = e.prepare_group_invitation(room, source, .Moderator)?
+        let (reissued, retry) = e.stage_group_invitation(again)?
+        let reply = if direct { error } else { NO_ACTIVE_USER }
+        let result = e.reconcile_group_invitation(reissued, retry, reply)?
+        if direct { assert result is .CommandError(_) } else { assert result is .ApiError(_) }
+        assert e.invitation_submissions(room)?.is_empty()
+        assert (try e.saved_roster(room)) is .Err(.StaleSession)
+        invite_roster(mut e, room, info, changed_invitee(direct))?
+        assert e.saved_member(room, 51)?.role == .Moderator
+        e.end_receive(next)?
+    }
+}
+
+test "a changed shared permission or source connection cannot approve a late invitation" {
+    for shared in [true, false] {
+        let e = LocalEngine.new()
+        let s = invite_setup(mut e)?
+        let room = roster_room(s)
+        let via = via_room(s)
+        let contact = text_chat(s)
+        let person = if shared { invite_person().replace("connLevel\":0", "connLevel\":1") } else { invite_person() }
+        let row = via_row().replace("\"profileId\":19", "\"profileId\":5").replace("\"groupId\":43", "\"groupId\":43,\"memberContactId\":42")
+            .replace("groupMemberId\":17", "groupMemberId\":18").replace("entityId\":17", "entityId\":18").replace("demo-token-17", "demo-token-18")
+        if shared {
+            record_initial(mut e, contact, direct_info_frame(person))?
+            invite_roster(mut e, via, invite_info(43), row)?
+        }
+        let source = if shared { GroupInvitee.SharedContact { chat: contact, shared_group: via } } else { GroupInvitee.Contact(contact) }
+        let plan = e.prepare_group_invitation(room, source, .Member)?
+        let (review, command) = e.stage_group_invitation(plan)?
+        assert review.invitee() == source
+        if shared {
+            invite_roster(mut e, via, invite_info(43).replace("\"author\"", "\"admin\""), row)?
+        } else {
+            record_initial(mut e, contact, direct_info_frame(person.replace("connId\":11", "connId\":13")))?
+        }
+        let frame = sent_frame(true, sent_invitee(true)).replace(invite_person(), person)
+        assert (try e.reconcile_group_invitation(review, command, frame)) is .Err(_)
+        assert (try e.resolve_group_invitation(review, roster_frame(invite_info(42), sent_invitee(true)))) is .Err(_)
+        assert e.invitation_submissions(room)?.len() == 1
+    }
+}

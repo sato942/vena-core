@@ -57,3 +57,76 @@ test "invitation interruption saves a via-group association and revokes prior au
         assert uncertain > 0 && committed > 0 && committed < 10
     }
 }
+
+test "forty interrupted invitation writes recover the whole reservation, response, error or list" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for operation in ["stage", "reply", "error", "list"] {
+            let published: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 943, key, .Create)?
+                    let (old, expected) = {
+                        errdefer LocalStore.release(move store)
+                        let s = store.transaction { mut e => try invite_setup(mut e) }?
+                        let room = roster_room(s)
+                        let direct = operation != "reply"
+                        let plan = store.engine.prepare_group_invitation(room, invitation_source(s, direct), .Member)?
+                        let text = plan.command(store.engine)?
+                        if operation != "stage" { let _ = store.stage_group_invitation(plan)? }
+                        let entries = store.invitation_submissions(room)?
+                        let prior = store.engine.state.clone()
+                        let next = store.engine.clone()
+                        let row = sent_invitee(direct)
+                        let list = roster_frame(invite_info(42), row)
+                        let response = if operation == "error" { NO_ACTIVE_USER } else { sent_frame(direct, row) }
+                        if operation == "stage" { let _ = next.stage_group_invitation(plan)? }
+                        else if operation == "list" { let _ = next.resolve_group_invitation(entries[0], list)? }
+                        else { let _ = next.reconcile_group_invitation(entries[0], text, response)? }
+                        assert prior != next.state
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if operation == "stage" {
+                            let .Err(reason) = try store.stage_group_invitation(plan) else { fail LocalError.InvalidStore }
+                            reason
+                        } else if operation == "list" {
+                            let .Err(reason) = try store.resolve_group_invitation(entries[0], list) else { fail LocalError.InvalidStore }
+                            reason
+                        } else {
+                            let .Err(reason) = try store.reconcile_group_invitation(entries[0], text, response) else { fail LocalError.InvalidStore }
+                            reason
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        if failure == .CommitUncertain {
+                            uncertain += 1
+                            assert (try store.invitation_submissions(room)) is .Err(.CommitUncertain)
+                        } else { assert failure == .StoreFailure }
+                        (prior.chats.clone(), next.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 943, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let s = restored.transaction { mut e => try startup(mut e) }?
+                    let room = roster_room(s)
+                    let committed = restored.engine.state.chats == expected
+                    if committed { published += 1 } else { assert restored.engine.state.chats == old }
+                    let pending = restored.invitation_submissions(room)?
+                    if committed == (operation == "stage") {
+                        assert pending.len() == 1
+                        let source = invitation_source(s, operation != "reply")
+                        assert (try restored.engine.prepare_group_invitation(room, source, .Member)) is .Err(.PendingWork)
+                    } else {
+                        assert pending.is_empty()
+                        if committed && operation == "list" { assert restored.engine.saved_member(room, 51)?.role == .Member }
+                        if committed && operation != "list" { assert (try restored.engine.saved_roster(room)) is .Err(.StaleSession) }
+                    }
+                }
+            }
+            assert published > 0 && published < 10 && uncertain > 0
+        }
+    }
+}

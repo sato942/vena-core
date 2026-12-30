@@ -1,0 +1,177 @@
+namespace vena_core
+
+// The group and profile come from the containing roster. The source key is
+// deliberately independent of the requested role and the permission path.
+@derive(Eq, std.Json)
+priv struct StoredInvitation {
+    user_id: i64
+    group_id: i64
+    actor: str
+    epoch: u64
+    target_revision: u64
+    source: InvitationSource
+    origin_revision: u64
+    origin_epoch: u64
+    shared: Option<SharedInvitationGroup>
+    role: GroupRole
+    prior: Option<SentInvite>
+    prior_role: Option<GroupRole>
+    raw: bool
+    abandoned: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct SharedInvitationGroup {
+    group_id: i64
+    revision: u64
+    epoch: u64
+}
+
+priv fn validate_submissions(roster: StoredRoster, metadata: Option<ChatMetadata>) fails { LocalError } {
+    if roster.submissions.is_empty() { return }
+    if roster.submissions.len() > MAX_GROUP_MEMBERS { fail .LimitExceeded }
+    let .Some(data) = metadata else { fail .InvalidItem }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let positions = member_positions(roster)
+    let sources: Map<str, bool> = Map.new()
+    let prior_ids: Map<i64, bool> = Map.new()
+    let epoch: u64 = 0
+    for entry in roster.submissions {
+        let key = source_key(entry.source, roster.group_id)?
+        let _ = entry.role.argument()?
+        if entry.user_id != roster.user_id || entry.group_id != roster.group_id || actor.use_relays ||
+            entry.actor != actor.member_fingerprint || entry.epoch <= epoch || entry.epoch > roster.revision ||
+            entry.target_revision == 0 || entry.target_revision > data.revision || entry.origin_revision == 0 ||
+            sources.contains(key) { fail .InvalidItem }
+        epoch = entry.epoch
+        sources.insert(key, true)
+        if entry.shared is .Some(group) {
+            if group.group_id < 0 || group.group_id == roster.group_id || group.revision == 0 || group.epoch == 0 ||
+                !(entry.source is .Contact { .. }) { fail .InvalidItem }
+        }
+        if (entry.source is .Via { .. }) != (entry.origin_epoch != 0) { fail .InvalidItem }
+        if (entry.prior is .Some(_)) != (entry.prior_role is .Some(_)) { fail .InvalidItem }
+        if entry.prior is .Some(prior) {
+            if prior.source != entry.source || prior.member_id < 0 || prior.member_id == actor.member_id ||
+                prior.profile_id < 0 || !valid_digest(prior.fingerprint) || prior.fingerprint == entry.actor ||
+                prior_ids.contains(prior.member_id) { fail .InvalidItem }
+            if entry.source is .Contact { profile_id, .. } && prior.profile_id != profile_id { fail .InvalidItem }
+            if entry.source is .Via { member_id, .. } && prior.member_id == member_id { fail .InvalidItem }
+            if positions.lookup(prior.member_id) is .Some(i) {
+                let row = roster.members[i]
+                check_invited_row(prior, row)?
+                if entry.epoch == roster.revision && (entry.prior_role != .Some(row.role) ||
+                    row.status != "invited" || row.category != "invitee") { fail .InvalidItem }
+            } else if entry.epoch == roster.revision { fail .InvalidItem }
+            prior_ids.insert(prior.member_id, true)
+        }
+    }
+}
+
+priv fn awaiting_invitation(roster: StoredRoster) -> bool {
+    for entry in roster.submissions { if !entry.abandoned { return true } }
+    false
+}
+
+/// A review authorizes checking a reply or list. It cannot issue another add.
+pub struct InvitationSubmission {
+    priv read: RosterRead
+    priv entry: StoredInvitation
+    priv receiver: Option<Receiver>
+}
+
+pub fn InvitationSubmission.role(review: InvitationSubmission) -> GroupRole { review.entry.role }
+
+pub fn InvitationSubmission.abandoned(review: InvitationSubmission) -> bool { review.entry.abandoned }
+
+pub fn InvitationSubmission.reissue(review: InvitationSubmission) -> Option<i64> {
+    if review.entry.prior is .Some(old) { .Some(old.member_id) } else { .None }
+}
+
+pub fn InvitationSubmission.invitee(review: InvitationSubmission) -> GroupInvitee {
+    let session = review.read.read.chat.session
+    match review.entry.source {
+        .Contact { contact_id, .. } => {
+            let chat = LocalChat { session, target: .Direct(contact_id) }
+            if review.entry.shared is .Some(shared) {
+                .SharedContact { chat, shared_group: LocalChat { session, target: .Group(shared.group_id) } }
+            } else { .Contact(chat) }
+        }
+        .Via { group_id, member_id, .. } => .Via { chat: LocalChat { session, target: .Group(group_id) }, member_id }
+    }
+}
+
+priv fn submitted_route(source: InvitationSource, row: MemberRecord) -> SentInvite {
+    SentInvite { source: source.clone(), member_id: row.member_id, profile_id: row.profile_id,
+        fingerprint: row.fingerprint.clone(), created_at: row.created_at }
+}
+
+/// Persist before handing the command to the caller. Advancing the roster
+/// epoch invalidates every preview made before the reservation, including raw ones.
+pub fn LocalEngine.stage_group_invitation(mut engine: LocalEngine, pending: PendingGroupInvitation)
+    -> (InvitationSubmission, str) fails { LocalError } {
+    let text = pending.command(engine)?
+    let read = pending.target.clone()
+    let chat = read.read.chat
+    let i = require_roster(engine, chat)?
+    let .Some(saved) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(target) = read.read.reviewed else { fail .Unavailable }
+    let .Group(actor) = target.subject else { fail .Unauthorized }
+    let .Some(origin) = pending.origin.reviewed else { fail .Unavailable }
+    let shared: Option<SharedInvitationGroup> = .None
+    if pending.shared is .Some(group) {
+        let .Group(id) = group.read.chat.target else { fail .InvalidRequest }
+        let .Some(data) = group.read.reviewed else { fail .Unavailable }
+        shared = .Some(SharedInvitationGroup { group_id: id, revision: data.revision, epoch: group.read.roster_epoch })
+    }
+    let prior: Option<SentInvite> = .None
+    let prior_role: Option<GroupRole> = .None
+    if pending.prior is .Some(id) {
+        let row = engine.saved_member(chat, id)?
+        prior = .Some(submitted_route(pending.source, row))
+        prior_role = .Some(row.role)
+    }
+    let roster = saved.clone()
+    roster.revision = next_epoch(saved.revision)?
+    let entry = StoredInvitation {
+        user_id: chat.session.user_id, group_id: roster.group_id, actor: actor.member_fingerprint.clone(),
+        epoch: roster.revision, target_revision: target.revision, source: pending.source.clone(),
+        origin_revision: origin.revision, origin_epoch: pending.origin.roster_epoch, shared, role: pending.role,
+        prior: move prior, prior_role, raw: pending.receiver is .Some(_)
+    }
+    roster.submissions.push(entry.clone())
+    validate_submissions(roster, read.read.reviewed)?
+    read.read.roster_epoch = roster.revision
+    engine.state.chats[i].roster = .Some(move roster)
+    (InvitationSubmission { read: move read, entry: move entry, receiver: pending.receiver }, move text)
+}
+
+pub fn LocalStore.stage_group_invitation(mut store: LocalStore, pending: PendingGroupInvitation)
+    -> (InvitationSubmission, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.stage_group_invitation(pending) }?
+}
+
+/// Rebind reviews to the current session. A raw submission also requires a
+/// current receiver. No command, response body or receiver token is persisted.
+pub fn LocalEngine.invitation_submissions(engine: LocalEngine, chat: LocalChat, receiver: Option<Receiver> = .None)
+    -> Vec<InvitationSubmission> fails { LocalError } {
+    let read = engine.prepare_roster(chat)?
+    let i = locate_chat(engine, chat)?
+    let reviews: Vec<InvitationSubmission> = []
+    if receiver is .Some(owner) {
+        local_scope(engine, owner)?
+        if owner.session != chat.session { fail .StaleSession }
+    }
+    let .Some(roster) = engine.state.chats[i].roster else { return reviews }
+    for entry in roster.submissions {
+        let lease: Option<Receiver> = if entry.raw { receiver } else { .None }
+        reviews.push(InvitationSubmission { read: read.clone(), entry: entry.clone(), receiver: lease })
+    }
+    reviews
+}
+
+pub fn LocalStore.invitation_submissions(store: LocalStore, chat: LocalChat, receiver: Option<Receiver> = .None)
+    -> Vec<InvitationSubmission> fails { LocalError } {
+    if store.uncertain { fail .CommitUncertain }
+    store.engine.invitation_submissions(chat, receiver)?
+}

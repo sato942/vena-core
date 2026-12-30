@@ -1237,6 +1237,15 @@ The [item decoder](../src/engine/history.blood) checks each supplied record befo
 | [Shared cards](#chat-cards-in-history-and-events) | Inline and quoted card records |
 | [Reactions](#reaction-counts-in-history-and-events) | Declared variants, distinct emoji, flags and positive totals |
 | [Mentions](#mentions-in-history-and-events) | Group scope, token and optional member reference |
+| [Files](#file-records-in-history-and-events) | File fields, protocol, optional restrictions and source, status and error details |
+
+### File records in history and events
+
+The [file reader](../src/engine/item_file.blood) checks the [declared fields](sdk-7.1.3/records.md#cifile) before returning a page or event. IDs and sizes must fit the nonnegative signed 64-bit range. An optional source requires a path and any supplied encryption arguments require both strings. The decoder checks an expiry timestamp and the size limit and optional badge status on a prohibition. Source data stays private. Vena neither opens the path nor uses the supplied credentials.
+
+The [core’s 15 file statuses](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L737-L752) belong to one direction each. Only sent items can carry `invalid`. Transfers need both counters, a positive total and progress within that total. Warnings and errors require a matching nested file error, including the declared relay or blocking details where applicable. A full progress counter alone cannot establish completion.
+
+[File record tests](../src/engine/item_file_tests.blood) cover every status in both directions, malformed later records, the three protocols and all five reported badge statuses. [Transient tracker tests](../src/files/incoming_file_tests.blood) separate malformed prohibitions from a well-formed prohibition that prevents acceptance. A start without progress or a warning without the item error now fails before any phase change.
 
 ### Item directions and page structure
 

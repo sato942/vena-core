@@ -1,0 +1,101 @@
+namespace vena_core
+
+priv fn observed_file_item(status: str, incoming: bool, extra: str = "") -> str {
+    let item = if incoming { RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#) }
+        else { SENDING.replace("DIRECTION", r#"{"type":"directSnd"}"#) }
+    let file = r#"{"fileId":9007199254740993,"fileName":"demo","fileSize":33,"fileStatus":STATUS,"fileProtocol":"XFTP"EXTRA}"#
+        .replace("STATUS", status).replace("EXTRA", extra)
+    item.replace("\"mentions\":{}", "\"file\":$file,\"mentions\":{}")
+}
+
+test "file records check every status against the item direction in history and events" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let req = request(.Direct(42))
+    let cases = [
+        r#"{"type":"sndStored"}"#, r#"{"type":"sndCancelled"}"#, r#"{"type":"sndComplete"}"#,
+        r#"{"type":"sndTransfer","sndProgress":1,"sndTotal":1}"#, r#"{"type":"invalid","text":"unsupported"}"#,
+        r#"{"type":"sndWarning","sndFileError":{"type":"auth"}}"#,
+        r#"{"type":"sndError","sndFileError":{"type":"relay","srvError":{"type":"host"}}}"#,
+        r#"{"type":"rcvInvitation"}"#, r#"{"type":"rcvAccepted"}"#, r#"{"type":"rcvAborted"}"#,
+        r#"{"type":"rcvComplete"}"#, r#"{"type":"rcvCancelled"}"#, r#"{"type":"rcvTransfer","rcvProgress":0,"rcvTotal":33}"#,
+        r#"{"type":"rcvError","rcvFileError":{"type":"noFile"}}"#,
+        r#"{"type":"rcvWarning","rcvFileError":{"type":"blocked","server":"demo.invalid","blockInfo":{"reason":"spam","notice":{"ttl":60}}}}"#
+    ]
+    for state in cases {
+        let incoming = state.contains("\"rcv")
+        let raw = observed_file_item(state, incoming)
+        assert req.decode(test_session(), api_chat(DIRECT, "[$raw]", STATS, ""))? is .Page(_)
+        assert e.decode_event(r, item_batch(item_entry(DIRECT, raw)))?.items.len() == 1
+        let other = observed_file_item(state, !incoming)
+        assert (try req.decode(test_session(), api_chat(DIRECT, "[$other]", STATS, ""))) is .Err(.Malformed)
+        assert (try e.decode_event(r, item_batch(item_entry(DIRECT, other)))) is .Err(.Malformed)
+        assert e.state == before
+    }
+    e.end_receive(r)?
+}
+
+test "file record reads check sources expiry and reported limits without opening a path or authorizing receipt" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let extra = r#","fileSource":{"filePath":"synthetic/not-present","cryptoArgs":{"fileKey":"demo","fileNonce":"demo"}},"fileExpires":"2026-05-01T00:00:00Z","fileProhibited":{"maxSize":8,"badgeStatus":"active"}"#
+    let item = observed_file_item(r#"{"type":"rcvInvitation"}"#, true, extra)
+    for badge in ["active", "expired", "expiredOld", "failed", "unknownKey"] {
+        for protocol in ["SMP", "LOCAL", "XFTP"] {
+            let raw = item.replace("active", badge).replace("XFTP", protocol)
+            let event = e.decode_event(r, item_batch(item_entry(DIRECT, raw)))?
+            assert (try event.file_offer(e, 0)) is .Err(.Unauthorized)
+        }
+    }
+    for bad in [item.replace("fileId", "other"), item.replace("9007199254740993", "-1"), item.replace("demo\"", "\""),
+        item.replace(":33", ":3.5"), item.replace("XFTP", "ftp"), item.replace("filePath", "path"),
+        item.replace("fileNonce", "missing"), item.replace("fileKey", "missing"), item.replace("2026-05", "2026-13"),
+        item.replace("maxSize", "missing"), item.replace(":8,", ":-1,"), item.replace("active", "unlisted"),
+        item.replace("fileId", "extra\":true,\"fileId")] {
+        assert bad != item
+        assert (try e.decode_event(r, item_batch(item_entry(DIRECT, bad)))) is .Err(.Malformed)
+        assert e.state == before
+    }
+    e.end_receive(r)?
+}
+
+priv fn unrelated_file(item: str, incoming: bool) -> str {
+    let kind = if incoming { "rcvInvitation" } else { "sndStored" }
+    let record = r#"{"fileId":98,"fileName":"demo","fileSize":33,"fileStatus":{"type":"STATUS"},"fileProtocol":"XFTP"}"#
+    let file = record.replace("STATUS", kind)
+    item.replace("\"mentions\":", "\"file\":$file,\"mentions\":")
+}
+
+test "file records reject malformed progress and provider errors in a later item before any intake" {
+    let e = LocalEngine.new()
+    let session = client_fixture(mut e)?
+    let r = e.begin_receive(session)?
+    let before = e.state.clone()
+    let raw = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let first = item_entry(DIRECT, raw)
+    let req = request(.Direct(42))
+    for failure in [r#"{"type":"relay","srvError":{"type":"version"}}"#, r#"{"type":"other","fileError":"sample"}"#,
+        r#"{"type":"relay","srvError":{"type":"other","srvError":"sample"}}"#] {
+        let record = observed_file_item("{\"type\":\"rcvError\",\"rcvFileError\":$failure}", true)
+        assert req.decode(test_session(), api_chat(DIRECT, "[$record]", STATS, ""))? is .Page(_)
+    }
+    for bad in [r#"{"type":"rcvTransfer"}"#, r#"{"type":"rcvTransfer","rcvProgress":1,"rcvTotal":0}"#,
+        r#"{"type":"rcvTransfer","rcvProgress":5,"rcvTotal":4}"#, r#"{"type":"rcvTransfer","rcvProgress":-1,"rcvTotal":4}"#,
+        r#"{"type":"rcvTransfer","sndProgress":0,"sndTotal":4}"#, r#"{"type":"rcvAccepted","rcvTotal":1}"#,
+        r#"{"type":"rcvOther"}"#, r#"{"type":"rcvWarning","rcvFileError":{"type":"auth","extra":1}}"#,
+        r#"{"type":"rcvError","rcvFileError":{"type":"other"}}"#, r#"{"type":"rcvError","sndFileError":{"type":"auth"}}"#,
+        r#"{"type":"rcvError","rcvFileError":{"type":"relay","srvError":{}}}"#,
+        r#"{"type":"rcvWarning","rcvFileError":{"type":"blocked","server":"demo.invalid","blockInfo":{"reason":"bad"}}}"#] {
+        let row = observed_file_item(bad, true).replace("itemId\":71", "itemId\":72")
+        let frame = api_chat(DIRECT, "[$raw,$row]", STATS, "")
+        let entry = item_entry(DIRECT, row)
+        assert (try req.decode(test_session(), frame)) is .Err(.Malformed)
+        assert (try e.decode_event(r, item_batch("$first,$entry"))) is .Err(.Malformed)
+        assert e.state == before
+    }
+    e.end_receive(r)?
+}

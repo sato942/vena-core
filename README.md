@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[History pages](docs/independent.md#item-directions-and-page-structure) now reject repeated item IDs and preserve the controller’s order. Events can still be replayed. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
+[File records](docs/independent.md#file-records-in-history-and-events) now require a status that matches the message direction. Reading a file offer leaves consent and transfer state unchanged. Existing disposable stores need [migration to schema 36](docs/local-engine.md#conversion-to-schema-36).
 
-**Next up** · [Check file records in history and events](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Check inline and quoted message content in history and events](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

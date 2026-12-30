@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**History pages check item identity, directions and navigation.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [file records](#next-independent-task). Stage 4 live integration remains on hold.
+**History and events now check file records and all 15 file status variants.** The store writes [schema 36](docs/local-engine.md#conversion-to-schema-36). The next task is [inline and quoted message content](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 222 implementation files and 360 sibling test files. Page validation follows mention checks in `4ec9624`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 223 implementation files and 361 sibling test files. File validation follows page checks in `cc6f293`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **49/83 (59%)**. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,218 | 1,218 |
-| Isolated SDK without relay code and sender or recipient state | 1,180 | 1,180 |
+| Full offline SDK including relay files | 1,221 | 1,221 |
+| Isolated SDK without relay code and sender or recipient state | 1,183 | 1,183 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [File record tests](src/engine/item_file_tests.blood) cover direction, progress, nested errors, optional sources, expiry and restrictions. [Transient trackers](src/files/incoming_file_tests.blood) reject incomplete starts and warnings before changing phase.
 - [Page structure tests](src/engine/item_structure_tests.blood) cover all seven directions, page order, repeated IDs, extra fields and inconsistent navigation counts. Event replay remains separate.
 - [Mention tests](src/engine/item_mentions_tests.blood) exercise all seven roles, old names and unresolved tokens. The [shared reader](src/engine/item_mentions.blood) checks the fields before the local group reader verifies membership.
 - [Deletion and forwarding tests](src/engine/item_markers_tests.blood) cover chat type, moderator scope, optional origin IDs and mixed batches. A reported group link grants no local lookup.
@@ -52,13 +53,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Check file records in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check inline and quoted message content in history and events.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Compare [file fields](docs/sdk-7.1.3/records.md#cifile) and [statuses](docs/sdk-7.1.3/variants.md#cifilestatus) with the [file observer](src/files/file_events.blood).
+Compare [message fields](docs/sdk-7.1.3/variants.md#msgcontent), the [shared decoder](src/engine/history.blood) and [quote capture](src/messages/links/quoted_link.blood).
 
-1. Validate supplied files and any source, expiry or restrictions.
-2. Check status, progress and error fields against the message direction.
-3. Exercise mixed batches without opening a path or granting consent.
+1. Check the fields on ordinary and quoted messages.
+2. Preserve exact preview identity and distinguish malformed fields from local restrictions.
+3. Exercise both directions, detached snapshots and mixed batches.
 
 ## Keep Stage 4 separate
 

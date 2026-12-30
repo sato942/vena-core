@@ -43,6 +43,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Schema 39](docs/local-engine.md#conversion-to-schema-39) supports [group creation recovery](docs/independent.md#recovering-group-creation) after restart. Older stores require explicit migration.
 
-**Next up** · [Review channel links owned by an active relay account](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Preserve business and customer identities across group profile refreshes](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -646,7 +646,7 @@ The [short forms](https://github.com/simplex-chat/simplexmq/blob/71179c4d4e96893
 
 The original JSON supplies each preview. A middleware replacement is visible only to callbacks. Unknown preview kinds retain a fingerprint that ignores object order and preserves array order and number tokens. The image must fit `limits.max_preview_bytes`. A preview creates no file job. Each link keeps its sender and [mention bindings](#forwarding-group-mentions), even on a forwarded observation or one without a shared ID. The latter two have no edit authority. A conflicting replay rejects the whole batch.
 
-[Behavior cases](../src/messages/links/received_group_link_tests.blood) and [schema 28 recovery](local-engine.md#conversion-to-schema-28) cover these boundaries. This path handles non-live, unedited items without quotes, signatures or prior reactions. [Received timers](#received-group-timers) require a reviewed original. [Outgoing links](#outgoing-group-link-previews) use a separately prepared request. [Sent link edits](#sent-group-link-edits) cover the local author. [Incoming updates](#received-group-link-edits) require the original author and shared ID. Use [group source review](#forwarding-rich-links-from-ordinary-groups) to forward a stored preview to a direct chat.
+[Behavior cases](../src/messages/links/received_group_link_tests.blood) and [schema 28 recovery](local-engine.md#conversion-to-schema-28) cover these boundaries. Mixed batches accept unedited previews without quotes, signatures or prior reactions. Record a [live preview](#receiving-live-group-previews) separately. [Received timers](#received-group-timers) require a reviewed original. [Outgoing links](#outgoing-group-link-previews) use a separately prepared request. [Sent link edits](#sent-group-link-edits) cover the local author. [Incoming updates](#received-group-link-edits) require the original author and shared ID. Use [group source review](#forwarding-rich-links-from-ordinary-groups) to forward a stored preview to a direct chat.
 
 ### Web links in received edits
 
@@ -674,6 +674,14 @@ The [pinned subscriber](https://github.com/simplex-chat/simplex-chat/blob/976469
 4. A change to text, a preview or a caption appends exactly one earlier body. `text_versions` lists the local revisions newest first. A matching repeat returns `Replay`. Competing changes decoded at the same revision cannot both replace the item. A changed read marker, lease, roster revision or transfer requires fresh review. Local removal also invalidates the event and any pending read, even after reinsertion of the same item. An invitation remains an invitation. Receipt, progress and cancellation use the [file APIs](#incoming-files).
 
 Use this operation for ordered input. A return to an earlier body or an edited event matching an unedited original fails with `PendingWork`. Keep the event and [check its history](#checking-delayed-group-edits). A previously unseen late body is indistinguishable from a new change on its own. Use the history check first when events can arrive out of order. For text, links or captions without an original, use [a separate recovery read](#group-edits-without-a-local-original). Changed self-mention or link flags, inconsistent mention maps, signing, live media, private support and public posts remain outside this path. See the [text and caption cases](../src/messages/edits/received_group_edit_tests.blood).
+
+### Receiving live group previews
+
+Use [`record_group_messages`](../src/messages/groups/incoming_group_messages.blood) with a single live preview and explicit attachment limits. This local restriction follows the [single live send](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L5074-L5082). The original must identify the current author and shared message. A preview creates no transfer.
+
+Apply [ordered updates](#received-group-link-edits) under the current receiver. Changing only the member references rebinds them without adding a body version. The original link flag survives conversion to or from text. Finalization preserves a running [read timer](#received-group-timers).
+
+For a delayed update, use `prepare_group_edit_check` and `record_group_edit_check`. A separate current item can finish the message while supplying a missed version. Known previews survive matching displays. A display alone cannot identify a delayed preview. [Tests](../src/messages/links/received_live_group_link_tests.blood) cover exact numeric tokens, stale senders and receivers, later edits, reopening and ten interruptions while publishing the final item with its history.
 
 ### Received group link edits
 

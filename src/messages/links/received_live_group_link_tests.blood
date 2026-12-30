@@ -1,0 +1,272 @@
+namespace vena_core
+
+priv fn peer_draft_preview(info: str, title: str, active: bool, kind: str = SAMPLE_VIDEO) -> str {
+    draft_from_edit(revised_preview(info, title, kind), active)
+}
+
+priv fn receive_draft_preview(mut e: LocalEngine, info: str, timed: bool = false) -> (LocalChat, Receiver) fails { LocalError } {
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let first = peer_draft_preview(info, "Title", true)
+    let envelope = support_batch(if timed { incoming_group_timer(first) } else { first })
+    let event = e.decode_event(r, envelope) catch { _ => fail .InvalidItem }
+    let outcome = e.record_group_messages(chat, event, FILE_LIMIT)?
+    if outcome.inserted != [10] { fail .InvalidItem }
+    (chat, r)
+}
+
+test "received live group previews require one scoped original and preserve unknown number tokens" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let draft = peer_draft_preview(info, "Title", true, GROUP_UNKNOWN_PREVIEW)
+    let event = e.decode_event(r, support_batch(draft))?
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("Other"))?
+    assert (try e.record_group_messages(chat, event, FILE_LIMIT)) is .Err(.StaleSession)
+    let before = e.state.clone()
+    let other = origin_text(info, false)
+    assert (try e.decode_event(r, support_batch(draft.replace("fake-10", "")))) is .Err(_)
+    for bad in ["$other,$draft", draft.replace("demo-token-17", "changed"), draft.replace("itemSharedMsgId", "absent"),
+        draft.replace("itemEdited\":false", "itemEdited\":true"), draft.replace("hasLink\":true", "hasLink\":false")] {
+        let invalid = e.decode_event(r, support_batch(bad))?
+        assert bad != draft && (try e.record_group_messages(chat, invalid, FILE_LIMIT)) is .Err(_)
+        assert before == e.state
+    }
+    let fresh = e.decode_event(r, support_batch(draft))?
+    let small = AttachmentLimits { max_bytes: 33, max_preview_bytes: PREVIEW.len() - 1 }
+    assert (try e.record_group_messages(chat, fresh, small)) is .Err(.LimitExceeded)
+    assert e.record_group_messages(chat, fresh, FILE_LIMIT)?.inserted == [10]
+    assert e.record_group_messages(chat, fresh, FILE_LIMIT)?.replayed == [10]
+    let saved = e.item(chat, 10)?
+    assert saved.is_live() && saved.direction == .GroupReceived(17) && saved.unread && !saved.editable
+    let frame = group_change(draft.replace("9007199254740993", "9007199254740992"))
+    let changed = e.decode_event(r, frame)?
+    let finish = e.decode_event(r, group_change(draft.replace("itemLive\":true", "itemLive\":false")))?
+    let .Updated(next) = e.record_group_edit(chat, 10, changed)? else { fail LocalError.InvalidItem }
+    assert next.link_preview != saved.link_preview && next.text == saved.text && next.is_live() && next.edit_revision == 1
+    assert e.record_group_edit(chat, 10, changed)? is .Replay(_)
+    assert (try e.record_group_edit(chat, 10, finish)) is .Err(_)
+    assert e.file_jobs(chat)?.is_empty() && !std.json.encode(e.state).contains("private-extension")
+    e.end_receive(r)?
+    assert (try e.record_group_edit(chat, 10, changed)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "received live group previews can change to text and back without rewriting the original link filter" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = receive_draft_preview(mut e, info)?
+    let text = e.decode_event(r, group_change(draft_from_edit(received_plain(info), true)))?
+    let .Updated(plain) = e.record_group_edit(chat, 10, text)? else { fail LocalError.InvalidItem }
+    assert plain.is_live() && plain.has_link && plain.link_preview is .None && plain.content == .Some(.Text)
+    let finish = e.decode_event(r, group_change(peer_draft_preview(info, "Final", false)))?
+    let .Updated(final) = e.record_group_edit(chat, 10, finish)? else { fail LocalError.InvalidItem }
+    assert final.live_text == .Some(.Finalized(2)) && !final.item_edited() && final.link_preview is .Some(_)
+    assert e.record_group_edit(chat, 10, finish)? is .Replay(_)
+    assert (try e.record_group_edit(chat, 10, text)) is .Err(_)
+    let later = e.decode_event(r, group_change(live_entry(revised_preview(info, "Edited"), false)))?
+    let .Updated(updated) = e.record_group_edit(chat, 10, later)? else { fail LocalError.InvalidItem }
+    assert updated.item_edited() && updated.edit_revision == 3 && updated.live_text == .Some(.Finalized(2))
+    let another = e.decode_event(r, support_batch(peer_live_entry(info, "theirs", true)))?
+    let _ = e.record_group_messages(chat, another, FILE_LIMIT)?
+    let convert = e.decode_event(r, group_change(draft_from_edit(converted_preview(info), true)))?
+    let .Updated(link) = e.record_group_edit(chat, 7, convert)? else { fail LocalError.InvalidItem }
+    assert link.is_live() && !link.has_link && link.link_preview is .Some(_)
+    let filter = read_page(chat, .Last(20))
+    filter.content = .Some(.Link)
+    assert ids(e.history(filter)?) == [10]
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received live group previews rebind same name mentions at the original and later revisions" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let first = live_entry(addressed_preview(info), true)
+    let second = first.replace(mention_key("Old", 18, "New"), mention_key("Old", 19, "New"))
+    let message = e.decode_event(r, support_batch(first))?
+    let _ = e.record_group_messages(chat, message, FILE_LIMIT)?
+    let original = e.item(chat, 10)?
+    let stale = e.decode_event(r, group_change(first.replace("itemLive\":true", "itemLive\":false")))?
+    let event = e.decode_event(r, group_change(second))?
+    let .Updated(other) = e.record_group_edit(chat, 10, event)? else { fail LocalError.InvalidItem }
+    assert other.forward_mentions != original.forward_mentions && other.edit_revision == 0
+    assert (try e.record_group_edit(chat, 10, stale)) is .Err(_)
+    validate_state(e.state)?
+    let next = e.decode_event(r, group_change(second.replace("Title", "Changed")))?
+    assert e.record_group_edit(chat, 10, next)? is .Updated(_)
+    let finish = e.decode_event(r, group_change(first.replace("Title", "Changed").replace("itemLive\":true", "itemLive\":false")))?
+    let .Updated(row) = e.record_group_edit(chat, 10, finish)? else { fail LocalError.InvalidItem }
+    assert row.forward_mentions == original.forward_mentions && row.live_text == .Some(.Finalized(1))
+    assert e.text_versions(chat, 10)?.len() == 2
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+priv fn peer_draft_read(info: str) -> str {
+    let a = link_version(12, "Title")
+    let b = link_version(14, "Middle", GROUP_UNKNOWN_PREVIEW)
+    let c = link_version(18, "Latest")
+    profile_observation(info_response(peer_draft_preview(info, "Latest", false), "$c,$b,$a"))
+}
+
+test "received live group previews pair an exact delayed version with an independently finalized head" {
+    for gap in [true, false] {
+        let e = LocalEngine.new()
+        let info = restricted_room("owner")?
+        let (chat, r) = receive_draft_preview(mut e, info)?
+        if gap {
+            let latest = e.decode_event(r, group_change(peer_draft_preview(info, "Latest", true)))?
+            assert e.record_group_edit(chat, 10, latest)? is .Updated(_)
+        }
+        let candidate = peer_draft_preview(info, "Middle", true, GROUP_UNKNOWN_PREVIEW)
+        let event = e.decode_event(r, group_change(candidate))?
+        let raw = e.local_commands(r)?
+        let pending = raw.prepare_group_edit_check(e, chat, event, "/_get item info #42 10")?
+        let reply = peer_draft_read(info)
+        let middle = link_version(14, "Middle", GROUP_UNKNOWN_PREVIEW)
+        let before = e.state.clone()
+        for bad in [reply.replace("demo-token-17", "other"), reply.replace("fake-10", "changed"),
+            reply.replace("9007199254740993", "9007199254740992"), reply.replace("1.2500", "1.25"),
+            reply.replace(middle, displayed_version(14)), reply.replace("VersionId\":14", "VersionId\":19"),
+            reply.replace("itemEdited\":false", "itemEdited\":true"), reply.replace("Title", "Other")] {
+            assert bad != reply && (try e.record_group_edit_check(pending, bad)) is .Err(_)
+            assert before == e.state
+        }
+        let .Success(.Recovered(row)) = e.record_group_edit_check(pending, reply)? else { fail LocalError.InvalidItem }
+        assert row.unread && row.live_text == .Some(.Finalized(2)) && !row.item_edited()
+        let versions = e.text_versions(chat, 10)?
+        assert versions.len() == 3 && versions[1].stamp is .Some(VersionStamp { version_id: 14, .. })
+        let .Some(known) = versions[1].link_preview else { fail LocalError.InvalidItem }
+        assert known.content is .Some(.Unknown { .. }) && known.title == "Middle"
+        assert (try e.record_group_edit_check(pending, reply)) is .Err(_)
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "received live group previews distinguish unknown projections from earlier matched previews" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = receive_draft_preview(mut e, info)?
+    let head = peer_draft_preview(info, "Changed", true)
+    let current = e.decode_event(r, group_change(head))?
+    let pending = e.prepare_group_edit_check(chat, 10, current)?
+    let read = preview_sequence(head, displayed_version(14, "gap"))
+    assert e.record_group_edit_check(pending, read)? is .Success(.Updated(_))
+    let versions = e.text_versions(chat, 10)?
+    assert versions.len() == 3 && versions[1].display_only && versions[2].link_preview is .Some(_)
+    let old = e.decode_event(r, group_change(peer_draft_preview(info, "Title", true)))?
+    let check = e.prepare_group_edit_check(chat, 10, old)?
+    assert e.record_group_edit_check(check, read)? is .Success(.Superseded(_))
+    let finish = head.replace("itemLive\":true", "itemLive\":false")
+    let event = e.decode_event(r, group_change(finish))?
+    let last = e.prepare_group_edit_check(chat, 10, event)?
+    let detail = preview_sequence(finish, displayed_version(14, "gap"))
+    let .Success(.Updated(row)) = e.record_group_edit_check(last, detail)? else { fail LocalError.InvalidItem }
+    assert row.live_text == .Some(.Finalized(2)) && versions == e.text_versions(chat, 10)?
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "received live group previews retain first read expiry through a restart and unchanged finalization" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-live-peer-preview-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let frame = group_change(already_read_timer(peer_draft_preview(info, "Title", false)))
+        let first = LocalStore.open(dir, 901, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try receive_draft_preview(mut e, info, true) }?
+            assert first.transaction { mut e => try e.mark_read_at(chat, [10], LIVE_NOW) }? == 1
+            let event = first.engine.decode_event(r, frame)?
+            first.end_receive(r)?
+            event
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 901, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            let _ = second.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+            let r = second.transaction { mut e => try e.begin_receive(chat.session) }?
+            assert (try second.record_group_edit(chat, 10, old)) is .Err(.InvalidReceiver)
+            let drift = second.engine.decode_event(r, frame.replace("00:00:30Z", "00:00:31Z"))?
+            assert (try second.record_group_edit(chat, 10, drift)) is .Err(_)
+            let event = second.engine.decode_event(r, frame)?
+            let .Updated(row) = second.record_group_edit(chat, 10, event)? else { fail LocalError.InvalidItem }
+            assert row.viewed && !row.unread && row.live_text == .Some(.Finalized(0))
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 901, key, .Existing)?
+        defer LocalStore.release(move last)
+        let chat = roster_room(last.transaction { mut e => try startup(mut e) }?)
+        let _ = last.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+        assert last.engine.text_versions(chat, 10)?.len() == 1
+        assert last.engine.next_group_expiry(chat)? == .Some(GROUP_DUE)
+        assert last.expire_group(chat, GROUP_DUE)? == [10]
+    }
+}
+
+test "received live group previews recover the exact delayed version and final phase atomically after interruptions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let late = group_change(peer_draft_preview(info, "Middle", true, GROUP_UNKNOWN_PREVIEW))
+        let reply = peer_draft_read(info)
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 902, key, .Create)?
+                {
+                    errdefer LocalStore.release(move store)
+                    let (chat, r) = store.transaction { mut e => try receive_draft_preview(mut e, info) }?
+                    let event = store.engine.decode_event(r, late)?
+                    let pending = store.engine.prepare_group_edit_check(chat, 10, event)?
+                    let prior = store.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try store.record_group_edit_check(pending, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && prior == store.engine.state
+                    match outcome {
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.record_group_edit_check(pending, reply)) is .Err(.CommitUncertain)
+                        }
+                        .Err(.StoreFailure) => {}
+                        _ => fail LocalError.InvalidStore
+                    }
+                    store.end_receive(r)?
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 902, key, .Existing)?
+                defer LocalStore.release(move next)
+                let chat = roster_room(next.transaction { mut e => try startup(mut e) }?)
+                let _ = next.transaction { mut e => try refresh_support(mut e, chat.session, info, mention_roster("New")) }?
+                let row = next.engine.item(chat, 10)?
+                let history = next.engine.text_versions(chat, 10)?
+                let .Some(head) = row.link_preview else { fail LocalError.InvalidItem }
+                assert row.unread && !row.item_edited()
+                if row.is_live() {
+                    assert row.edit_revision == 0 && head.title == "Title" && history.len() == 1
+                } else {
+                    advanced += 1
+                    assert row.live_text == .Some(.Finalized(2)) && head.title == "Latest" && history.len() == 3
+                    assert history[1].stamp is .Some(VersionStamp { version_id: 14, .. })
+                    let .Some(middle) = history[1].link_preview else { fail LocalError.InvalidItem }
+                    assert middle.title == "Middle" && middle.content is .Some(.Unknown { .. })
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

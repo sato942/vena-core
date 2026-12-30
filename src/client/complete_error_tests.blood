@@ -1,0 +1,193 @@
+namespace vena_core
+
+priv fn error_connection(kind: str, id: i64) -> str {
+    let fields = r#""connId":77,"agentConnId":"demo","connChatVersion":12,"connLevel":0,"viaGroupLink":false,"contactConnInitiated":true,"localAlias":"","pqSupport":true,"pqEncryption":false,"authErrCounter":0,"quotaErrCounter":0,"createdAt":"2026-01-01T00:00:00Z","connStatus":{"type":"ready"}"#
+    "{$fields,\"connType\":\"$kind\",\"entityId\":$id,\"peerChatVRange\":$COMPLETE_RANGE}"
+}
+
+priv fn diagnostic_receiver(mut engine: LocalEngine) -> Receiver fails { LocalError } {
+    let s = engine.create_profile(7)?
+    let _ = engine.start(s, StartOptions {})?
+    engine.begin_receive(s, true)?
+}
+
+priv fn connection_issue(tag: str, conn: str, extra: str) -> str {
+    let entity = "{\"type\":\"$tag\",\"entityConnection\":$conn$extra}"
+    agent_problem(r#"{"type":"INACTIVE"}"#, entity)
+}
+
+test "complete errors require full contacts and disabled connections without selecting a chat or a user" {
+    let e = LocalEngine.new()
+    let r = diagnostic_receiver(mut e)?
+    let contact = read_contact_example()?
+    let before = e.state.clone()
+    for tag in ["contactNotReady", "contactNotActive", "contactDisabled", "directMessagesProhibited"] {
+        let field = if tag == "directMessagesProhibited" { ",\"direction\":\"snd\"" } else { "" }
+        let frame = error_frame(chat_problem("{\"type\":\"$tag\",\"contact\":$contact$field}"))
+        let event = e.decode_event(r, frame)?
+        assert event.targets().is_empty() && !event.has_user() && event.envelope() == frame
+        for bad in [frame.replace(contact, contact_entry(42)), frame.replace(r#""contactUsed":true,"#, ""),
+            frame.replace(r#""quotaErrCounter":0,"#, ""), frame.replace(r#""userPreferences":{},"#, "")] {
+            assert bad != frame && (try e.decode_event(r, bad)) is .Err(.Malformed)
+        }
+    }
+    let link = error_connection("member", 17)
+    let disabled = error_frame(chat_problem("{\"type\":\"connectionDisabled\",\"connection\":$link}"))
+    assert !e.decode_event(r, disabled)?.has_user()
+    assert (try e.decode_event(r, disabled.replace(r#""connLevel":0,"#, ""))) is .Err(.Malformed)
+    assert (try e.decode_event(r, disabled.replace("\"result\":{", "\"result\":{\"user\":$LINK_USER,"))) is .Err(.Malformed)
+    assert e.state.chats.is_empty() && e.state == before
+}
+
+test "complete group and store diagnostics check optional actors independently of local registration" {
+    let e = LocalEngine.new()
+    let r = diagnostic_receiver(mut e)?
+    let group = full_page_group()?
+    let peer = full_page_peer()
+    let member = chat_problem("{\"type\":\"cantBlockMemberForSelf\",\"groupInfo\":$group,\"member\":$peer,\"setShowMessages\":true}")
+    let role = chat_problem("{\"type\":\"groupUserRole\",\"groupInfo\":$group,\"requiredRole\":\"admin\"}")
+    let missing = store_problem("{\"type\":\"groupLinkNotFound\",\"groupInfo\":$group}")
+    let duplicate = store_problem("{\"type\":\"duplicateGroupLink\",\"groupInfo\":$group}")
+    for problem in [member.clone(), role, missing, duplicate] {
+        let frame = error_frame(problem)
+        assert e.decode_event(r, frame)?.targets().is_empty()
+        let reduced = frame.replace(group, r#"{"groupId":42}"#)
+        assert (try e.decode_event(r, reduced)) is .Err(.Malformed)
+        assert (try e.decode_event(r, frame.replace(r#""indexInGroup":1,"#, ""))) is .Err(.Malformed)
+    }
+    assert (try e.decode_event(r, error_frame(member.replace(peer, roster_row(17))))) is .Err(.Malformed)
+    let foreign = peer.replace("groupId\":42", "groupId\":43")
+    assert (try e.decode_event(r, error_frame(member.replace(peer, foreign)))) is .Err(.WrongTarget)
+    assert e.state.chats.is_empty()
+}
+
+test "agent error entities match the particular connection kind and optional owner even on projected receivers" {
+    let e = LocalEngine.new()
+    let r = diagnostic_receiver(mut e)?
+    let contact = read_contact_example()?
+    let group = full_page_group()?
+    let peer = full_page_peer()
+    let examples: Vec<(str, str, i64, str)> = [
+        ("rcvDirectMsgConnection", "contact", 42, ",\"contact\":$contact"),
+        ("rcvGroupMsgConnection", "member", 17, ",\"groupInfo\":$group,\"groupMember\":$peer"),
+        ("userContactConnection", "user_contact", 8, r#","userContact":{"userContactLinkId":8,"connReqContact":"sample","groupId":42}"#)
+    ]
+    for (tag, kind, id, extra) in examples {
+        let conn = error_connection(kind, id)
+        let frame = error_frame(connection_issue(tag, conn, extra))
+        assert e.decode_event(r, frame)?.targets().is_empty()
+        let no_owner = conn.replace("\"entityId\":$id,", "")
+        assert no_owner != conn && e.decode_event(r, frame.replace(conn, no_owner))?.tag() == "chatError"
+        let other = if kind == "contact" { "member" } else { "contact" }
+        for bad in [frame.replace(conn, error_connection(kind, 99)), frame.replace(conn, error_connection(other, id)),
+            frame.replace(conn, conn.replace("demo", "other"))] {
+            assert (try e.decode_event(r, bad)) is .Err(.WrongTarget)
+        }
+        assert (try e.decode_event(r, frame.replace(conn, conn.replace(r#""pqSupport":true,"#, "")))) is .Err(.Malformed)
+    }
+    let direct = connection_issue("rcvDirectMsgConnection", error_connection("contact", 42), "")
+    assert e.decode_event(r, error_frame(direct))?.targets().is_empty()
+    e.end_receive(r)?
+    let reduced = e.begin_receive(r.session)?
+    let wrong = r#"{"connId":77,"agentConnId":"demo","entityId":9}"#
+    let problem = connection_issue("rcvDirectMsgConnection", wrong, r#","contact":{"contactId":42}"#)
+    assert (try e.decode_event(reduced, error_frame(problem))) is .Err(.WrongTarget)
+    assert !e.decode_event(reduced, error_frame(problem.replace("entityId\":9", "entityId\":42")))?.has_user()
+}
+
+test "complete agent errors validate nested contacts and both group members even on a previous connection" {
+    let e = LocalEngine.new()
+    let r = diagnostic_receiver(mut e)?
+    let contact = read_contact_example()?
+    let group = full_page_group()?
+    let peer = full_page_peer()
+    let direct = error_frame(connection_issue("rcvDirectMsgConnection", error_connection("contact", 42), ",\"contact\":$contact"))
+    let fields = ",\"groupInfo\":$group,\"groupMember\":$peer"
+    let member = error_frame(connection_issue("rcvGroupMsgConnection", error_connection("member", 17), fields))
+    // The diagnostic connection can precede the current active connection.
+    assert e.decode_event(r, direct)?.envelope() == direct
+    assert e.decode_event(r, member)?.envelope() == member
+    for bad in [direct.replace(contact, contact_entry(42)), member.replace(peer, roster_row(17)),
+        member.replace(group, r#"{"groupId":42}"#), member.replace(r#""indexInGroup":1,"#, ""),
+        member.replace(r#""indexInGroup":2,"#, "")] {
+        assert (try e.decode_event(r, bad)) is .Err(.Malformed)
+    }
+    assert e.state.chats.is_empty()
+}
+
+test "a partial controller failure cannot advance a complete review or stop it through another engine copy" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    let other = e.clone()
+    let r = e.begin_receive(s, true)?
+    let projected = other.begin_receive(s)?
+    let (attempt, _) = e.begin_remote_pairing(r, "example-only", 1, 10)?
+    let _ = other.begin_remote_pairing(projected, "example-only", 1, 10)?
+    let contact = read_contact_example()?
+    let problem = chat_problem("{\"type\":\"contactDisabled\",\"contact\":$contact}")
+    let start = r#"{"type":"starting"}"#
+    let frame = stopped_frame(start, "{\"type\":\"connectionFailed\",\"chatError\":$problem}")
+    let thin = frame.replace(contact, contact_entry(42))
+    assert (try e.decode_event(r, thin)) is .Err(.Malformed)
+    let old = other.decode_event(projected, thin)?
+    assert (try e.apply_remote_event(attempt, old, 15)) is .Err(.InvalidItem)
+    assert e.remote_status(attempt, 2)?.phase == .Starting
+    let good = e.decode_event(r, frame)?
+    assert !good.has_user() && e.apply_remote_event(attempt, good, 3)?.phase == .Stopped
+}
+
+test "an incomplete late error cannot advance waits, callbacks, roster state or storage on a complete receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-error-batch-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 825, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try client_fixture(mut e) }?
+            let copy = store.engine.clone()
+            let projected = copy.begin_receive(s)?
+            let client = store.transaction { mut e => try e.start_dispatch(s, true) }?
+            let r = client.receiver()
+            let ticket = client.wait_for(store.engine, .Connection, 5)?
+            client.accepted(store.engine, ticket, 1)?
+            let reader = client.subscribe(store.engine, .Some("chatErrors"), 1)?
+            client.register(Handler { id: 1, route: .Event("chatErrors") })?
+            let group = full_page_group()?
+            let peer = full_page_peer()
+            let a = chat_problem(r#"{"type":"chatNotStarted"}"#)
+            let b = store_problem("{\"type\":\"duplicateGroupLink\",\"groupInfo\":$group}")
+            let c = connection_issue("rcvGroupMsgConnection", error_connection("member", 17),
+                ",\"groupInfo\":$group,\"groupMember\":$peer")
+            let batch = lease_frame("chatErrors", "\"chatErrors\":[$a,$b,$c]")
+            let thin = batch.replace(peer, roster_row(17))
+            let earlier = copy.decode_event(projected, thin)?
+            let calls: u64 = 0
+            let saved = std.sys.Fs.read(path)?
+            let before = store.engine.state.clone()
+            assert (try client.dispatch(store.engine, earlier, 20, normal_visit)) is .Err(.InvalidItem)
+            let input = delivery_input(r, thin, 20)
+            let bad = try store.receive_event(mut client, input) { _, _ =>
+                calls += 1
+                .Continue
+            }
+            assert bad is .Err(.InvalidItem) && calls == 0 && client.clock == 1
+            assert client.next_delivery(store.engine, reader)? is .None
+            assert std.sys.Fs.read(path)? == saved && store.engine.state == before
+            let done = store.receive_event(mut client, delivery_input(r, batch, 7)) { _, _ =>
+                calls += 1
+                .Continue
+            }?
+            assert done.report.expired == [EndedWait { ticket, accepted: true }] && calls == 1
+            let .Some(observed) = client.next_delivery(store.engine, reader)? else { fail LocalError.InvalidItem }
+            assert !observed.has_user() && observed.targets().is_empty() && observed.envelope() == batch
+            assert std.sys.Fs.read(path)? == saved && store.engine.state == before
+            let _ = store.finish_dispatch(mut client)?
+        }
+        close_clean(move store)?
+    }
+}

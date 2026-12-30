@@ -2,11 +2,11 @@
 
 30 December 2026 · Dubai · `main` · Blood 0.0.27 baseline `3edfe9f`
 
-**[Message filter comparisons](docs/independent.md#message-pattern-search) cover mixed end assertions, word classes, Unicode command separators and fallback.** The next task covers [embedded error records](#next-independent-task). Stage 4 live integration remains on hold.
+**[Error events](docs/independent.md#system-events-and-error-details) check embedded records before dispatch and controller review.** The next task covers [group events](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 238 implementation files and 399 sibling test files. Filter comparisons follow transfer validation in `6c70cf6`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 238 implementation files and 400 sibling test files. Diagnostic checks follow filter comparisons in `06f0d27`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **51/83 (61%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 7 remains **7/11** because moderation and later invitations on established contacts still have open cases. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -26,12 +26,13 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,388 | 1,388 |
-| Isolated SDK without relay code and sender or recipient state | 1,350 | 1,350 |
+| Full offline SDK including relay files | 1,394 | 1,394 |
+| Isolated SDK without relay code and sender or recipient state | 1,356 | 1,356 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
 Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) and the Debian AddressSanitizer run belong to the schema 34 baseline. Peer delivery and live interoperability remain unverified.
 
+- [Error records](src/client/complete_error_tests.blood) cover unregistered contacts and groups, disabled connections and three connection entity types. A partial controller failure decoded elsewhere cannot stop the current attempt. A bad final error leaves waits, handlers, subscribers and store bytes unchanged.
 - [Filter tests](src/client/message_pattern_tests.blood) compare standalone matches and registered routes. Terminal dollars can share a pattern with strict ends. Whitespace and word classes follow the pinned rules in the tested cases. Unicode boundaries, case folding and some compound assertions still differ. The source and translated forms each have a 4,096-byte limit.
 - [Complete transfer tests](src/files/transfer_records_tests.blood) cover temporary and journaled offers, send and receive reports, agent errors, descriptor changes and replay. After reopen a changed destination or description left stored bytes and callbacks untouched. Matching progress survived a second reopen without creating the destination file.
 - [Complete event records](src/client/event_complete_tests.blood) exercise mixed messages, private support, reactions, both sides of deletions, contact requests, group updates and service requests. The stream can resume after a rejected status. A rejected membership leaves the protected snapshot and subscriber queue unchanged.
@@ -86,13 +87,13 @@ Discovery matched across platforms. Check and lint passed with zero findings. Al
 
 ## Next independent task
 
-**Validate embedded records in error events before dispatch.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Check group event identities, role changes and relay lists before roster refresh.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Start with [error dispatch](src/client/event_errors.blood), [agent diagnostics](src/client/event_agent_errors.blood) and the [SDK event descriptions](docs/sdk-7.1.3/events.md#transport-services-remote-control-and-errors).
+Start with [group events](src/client/event_groups.blood), [relay records](src/channels/channel_relays.blood) and the [SDK event list](docs/sdk-7.1.3/events.md#membership-roles-and-relays).
 
-1. Trace chat, store and agent error records through single errors, batches and controller stop events. Keep all three envelopes userless as declared by the pinned SDK.
-2. On complete receivers, check supplied contacts, connections, groups and members in their diagnostic context. Keep reduced observations available and avoid granting chat access from an error.
-3. Check malformed late records, unrelated identities and unknown scopes. Confirm rejection leaves handler calls, queues, waits, rosters and saved state unchanged.
+1. Compare group, member, role and relay events with the pinned subscriber. Separate simultaneous records from observations captured before a change.
+2. Check stable group and membership identities, returned roles, supplied member contacts and repeated relay IDs before invalidating a roster. Keep signature and relay claims unverified.
+3. Exercise substitutions, valid transitions, out-of-date rosters and malformed later records on direct and stored receivers. Check the remaining nested event and filter milestone against the results.
 
 ## Keep Stage 4 separate
 

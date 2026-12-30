@@ -41,8 +41,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Contact decisions](docs/independent.md#contact-observations-and-decisions) check request previews and recovery lists. Registration still needs a separate connected event and explicit approval.
+[Schema 38](docs/local-engine.md#conversion-to-schema-38) preserves the connection profile when recovering contact decisions. Use `.Migrate` on disposable copies of older stores.
 
-**Next up** · [Preserve the accepted connection’s custom profile ID through recovery](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Prepare and reconcile user domain changes from supplied profile results](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

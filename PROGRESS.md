@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preserving the accepted connection’s custom profile ID through recovery](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [preparing and reconciling user domain changes from supplied profile results](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -43,7 +43,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-37) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-38) and reject damaged or incorrectly scoped stores.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
 - [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
 - [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).
@@ -65,7 +65,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **82% · 9/11** · [Scope](PLAN.md#5-direct-conversations) · [First peer demonstration](PLAN.md#first-peer-demonstration)
 
-- [x] Prepare [connections](docs/independent.md#connection-plans) with optional [first messages](src/connections/connection_message_tests.blood), check [supplied replies](src/connections/connection_results_tests.blood), [prepared starts](src/connections/prepared_connection_tests.blood) and [contact details](src/contacts/complete_contact_reads_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions) with [complete request and recovery checks](src/contacts/complete_decision_tests.blood).
+- [x] Prepare [connections](docs/independent.md#connection-plans) with optional [first messages](src/connections/connection_message_tests.blood), check [supplied replies](src/connections/connection_results_tests.blood), [prepared starts](src/connections/prepared_connection_tests.blood) and [contact details](src/contacts/complete_contact_reads_tests.blood), and reconcile [contact decisions](docs/independent.md#recovering-direct-contact-decisions) with [complete request and recovery checks](src/contacts/complete_decision_tests.blood) and [profile binding](src/contacts/decision_profile_tests.blood).
 - [x] Apply [text batches and replies](docs/independent.md#direct-text-batches) with collision and replay checks.
 - [x] Record [incoming batches](docs/independent.md#receiving-direct-batches) and reconcile [partial outcomes](docs/independent.md#partial-direct-results).
 - [x] Preserve [edit history](docs/independent.md#retained-edit-history) and check [delayed changes](docs/independent.md#checking-delayed-direct-edits).

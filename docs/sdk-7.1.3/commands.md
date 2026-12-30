@@ -557,7 +557,7 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 ## APIAcceptContact
 
-**Vena** binds [acceptance and rejection](../../src/contacts/contact_requests.blood) to a reviewed direct request. A separate matching connected event is required for explicit registration. [Business acceptance](../independent.md#incoming-business-requests) arrives through a different event with no request ID. [Complete reads](../../src/contacts/complete_decision_tests.blood) check request previews, supplied contacts and the incognito profile on the connected event.
+**Vena** binds [acceptance and rejection](../../src/contacts/contact_requests.blood) to a reviewed direct request. A separate matching connected event is required for explicit registration. [Business acceptance](../independent.md#incoming-business-requests) arrives through a different event with no request ID. [Complete reads](../../src/contacts/complete_decision_tests.blood) check request previews, supplied contacts and the incognito profile on the connected event. A [prior incognito connection](../../src/contacts/decision_profile_tests.blood) retains its profile ID across recovery.
 
 [L658](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L658) · Network usage interactive · `contactReqId: int` (int64)
 

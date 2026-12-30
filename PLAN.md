@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Contact decisions](docs/independent.md#contact-observations-and-decisions) check request previews and full recovery lists. The next task covers [incognito identity across restart](#next-change).
+**30 December 2026 · [51 of 83 milestones verified (61%)](PROGRESS.md) · Stage 4 live integration on hold.** [Schema 38](docs/local-engine.md#conversion-to-schema-38) retains the connection profile for direct decisions. The next task covers [user domain changes](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.27. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.27`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
@@ -18,21 +18,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,340 | 1,340 |
-| Isolated SDK without relay code or sender/recipient state | 1,302 | 1,302 |
+| Offline SDK including relay files | 1,344 | 1,344 |
+| Isolated SDK without relay code or sender/recipient state | 1,306 | 1,306 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. The [0.0.27 baseline](handover.md#compiler-upgrade) also covered the five guide examples, a Debian AddressSanitizer run and schema 34 recovery across compiler versions. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Preserve the accepted connection’s custom profile ID through recovery.** Start with [decision records](src/contacts/contact_decision_state.blood) and [recovery](src/contacts/contact_recovery.blood).
+**Prepare and reconcile user domain changes from supplied profile results.** Compare [APISetUserDomain](docs/sdk-7.1.3/commands.md#apisetuserdomain) with [profile commands](src/profiles/profile_commands.blood) and [results](src/profiles/profile_results.blood).
 
-1. Bind the first reported connection to its ordinary or incognito profile. Reject changed or missing IDs in repeated replies, subsequent lists and connected events.
-2. Preserve that association across restart without saving a custom profile, command or invitation. Handle older decisions without guessing which profile was used.
-3. Check migration, malformed snapshots, stale reviews, repeated registration and interrupted writes. Keep approval separate from observing a ready contact.
+1. Match the pinned set and clear commands. Check the current address, short link and profile revision before using a supplied domain result.
+2. Distinguish a changed profile, no change, partial notification failures and errors. Keep the reported domain separate from proof of ownership or a live name lookup.
+3. Compare typed and raw review, reject mismatched profiles and stale commands, and check restart and interrupted writes.
 
 ### Later local work
 
@@ -112,7 +112,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 **The [local engine](docs/local-engine.md) owns profiles, targets and one exclusive receive lease.** [History queries](src/engine/local_history_tests.blood) cover five targets and five page modes. The [store](src/engine/local_store.blood) publishes history, read markers, support attention and both pending queues in one [protected snapshot](docs/local-engine.md#protected-recovery) of at most 16 MiB. The full build also includes experimental relay records.
 
-[Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–36 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
+[Schema 38](docs/local-engine.md#conversion-to-schema-38) records which local profile an accepted connection uses. [Schema 37](docs/local-engine.md#conversion-to-schema-37) distinguishes newly composed preview extensions from received or forwarded copies. [Schema 36](docs/local-engine.md#conversion-to-schema-36) keeps observed cards in prior versions. Schemas 1–37 require explicit migration. Existing [invitation reservations](docs/local-engine.md#conversion-to-schema-35) and [batched reaction times](docs/local-engine.md#conversion-to-schema-34) survive migration. Older displays cannot establish a card identity.
 
 [User changes](src/users/user_change_store_tests.blood), [contact decisions](docs/independent.md#recovering-direct-contact-decisions), [member-contact reservations](src/groups/member_contacts/member_chat_store_tests.blood) and [service replies](docs/independent.md#recovering-service-replies) have separate recovery paths. Reopen requires a new review. The dispatcher, its lease and outstanding command handles expire.
 
@@ -244,7 +244,7 @@ Track protocol interoperability, feature coverage, security review and performan
 
 ## Implementation history
 
-These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-37) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
+These notes record earlier changes in sequence. Each schema number, test count and limitation describes that step. Use the [build order](#build-order) for current coverage, the [storage guide](docs/local-engine.md#conversion-to-schema-38) for migration and the [audit](docs/compatibility.md#implementation-audit) for verification results.
 
 <details>
 <summary>History, profiles, groups, channels and private support</summary>

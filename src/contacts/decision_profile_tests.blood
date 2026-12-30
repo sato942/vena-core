@@ -1,0 +1,168 @@
+namespace vena_core
+
+priv fn private_decision_contact(id: i64) -> str {
+    decision_contact().replace("\"connId\":11", "\"connId\":11,\"customUserProfileId\":$id")
+}
+
+test "an accepted connection cannot change its profile on repeated acceptance, registration or replay" {
+    for incognito in [false, true] {
+        let e = LocalEngine.new()
+        let p = new_decision(mut e, .Accept, true)?
+        let lease = p.review.receiver
+        let contact = if incognito { private_decision_contact(19) } else { decision_contact() }
+        let expected: ContactConnectionProfile = if incognito { .Incognito(19) } else { .Ordinary }
+        let other = if incognito { decision_contact() } else { private_decision_contact(19) }
+        assert e.contact_decision(lease, 33)?.connection_profile() == .NoConnection
+        let result = decision_receipt("acceptingContactRequest", contact)
+        assert e.apply_contact_decision(p, result)? is .Success(.Accepting { .. })
+        assert e.contact_decision(lease, 33)?.connection_profile() == expected
+        let before = e.state.clone()
+        for wrong in [other.clone(), private_decision_contact(20)] {
+            assert (try e.apply_contact_decision(p, decision_receipt("acceptingContactRequest", wrong))) is .Err(.InvalidItem)
+            assert (try e.register_accepted_contact(p, decision_receipt("contactConnected", wrong))) is .Err(.InvalidItem)
+        }
+        assert e.state == before && e.state.chats.is_empty()
+        let event = decision_receipt("contactConnected", contact)
+        assert e.register_accepted_contact(p, event)?
+        assert !e.register_accepted_contact(p, event)?
+        assert (try e.register_accepted_contact(p, decision_receipt("contactConnected", other))) is .Err(.InvalidItem)
+        assert e.contact_decision(lease, 33)?.connection_profile() == expected
+        e.end_receive(lease)?
+    }
+}
+
+test "an unlinked request cannot claim an existing incognito connection in the SDK accept path" {
+    let e = LocalEngine.new()
+    let p = new_decision(mut e, .Accept, false)?
+    let row = private_decision_contact(19)
+    let before = e.state.clone()
+    assert (try e.apply_contact_decision(p, decision_receipt("acceptingContactRequest", row))) is .Err(.InvalidItem)
+    let review = recover_after_release(mut e, p.review.receiver)?
+    assert (try e.reconcile_contact_decision(review, recovery_list(row))) is .Err(.InvalidItem)
+    assert before == e.state
+    assert e.reconcile_contact_decision(review, recovery_list(decision_contact()))? is .Success(.Ready { .. })
+    let current = e.contact_decision(review.receiver, 33)?
+    assert current.connection_profile() == .Ordinary
+    e.abandon_contact_decision(current)?
+    let abandoned = e.contact_decision(review.receiver, 33)?
+    assert abandoned.status() is .AbandonedConnection { .. } && abandoned.connection_profile() == .Ordinary
+    e.end_receive(review.receiver)?
+}
+
+test "the accepted or first ready profile survives restart and must match both new observations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for accepted in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("vena-contact-identity-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let row = private_decision_contact(19)
+            let list = recovery_list(row)
+            let connected = decision_receipt("contactConnected", row)
+            let first = LocalStore.open(dir, 1021, key, .Create)?
+            {
+                errdefer LocalStore.release(move first)
+                let p = first.transaction { mut e => try new_decision(mut e, .Accept, true) }?
+                if accepted {
+                    let result = decision_receipt("acceptingContactRequest", row)
+                    assert first.apply_contact_decision(p, result)? is .Success(.Accepting { .. })
+                } else {
+                    let recover = first.transaction { mut e => try recover_after_release(mut e, p.review.receiver) }?
+                    assert first.reconcile_contact_decision(recover, list)? is .Success(.Ready { .. })
+                }
+            }
+            first.release()
+            let next = LocalStore.open(dir, 1021, key, .Existing)?
+            {
+                errdefer LocalStore.release(move next)
+                let s = next.transaction { mut e => try startup(mut e) }?
+                let lease = next.transaction { mut e => try e.begin_receive(s) }?
+                let current = next.engine.contact_decision(lease, 33)?
+                assert current.connection_profile() == .Incognito(19)
+                let before = std.sys.Fs.read(path)?
+                for bad in [decision_contact(), private_decision_contact(20)] {
+                    assert (try next.reconcile_contact_decision(current, recovery_list(bad))) is .Err(.InvalidItem)
+                }
+                assert std.sys.Fs.read(path)? == before
+                let .Success(.Ready { chat, .. }) = next.reconcile_contact_decision(current, list)? else { fail LocalError.InvalidItem }
+                let ready = next.engine.contact_decision(lease, 33)?
+                let after = std.sys.Fs.read(path)?
+                let other = private_decision_contact(20)
+                let event = decision_receipt("contactConnected", other)
+                assert (try next.register_reconciled_contact(ready, chat, list, event)) is .Err(.InvalidItem)
+                assert (try next.register_reconciled_contact(ready, chat, recovery_list(other), event)) is .Err(.InvalidItem)
+                assert next.engine.state.chats.is_empty() && after == std.sys.Fs.read(path)?
+                assert next.register_reconciled_contact(ready, chat, list, connected)?
+                assert next.engine.contact_decision(lease, 33)?.connection_profile() == .Incognito(19)
+                check_decision_privacy(next.engine.state)?
+                next.end_receive(lease)?
+            }
+            close_clean(move next)?
+        }
+    }
+}
+
+test "schema 37 keeps legacy readiness without guessing a profile and schema 38 checks required evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-legacy-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(1022)
+        let pending = new_decision(mut e, .Accept, true)?
+        let recover = recover_after_release(mut e, pending.review.receiver)?
+        let row = private_decision_contact(19)
+        let list = recovery_list(row)
+        assert e.reconcile_contact_decision(recover, list)? is .Success(.Ready { .. })
+        let writer = e.state.clone()
+        writer.version = 37
+        let current = std.json.encode(writer)
+        let profile = std.json.encode(writer.contact_decisions[0].connection_profile)
+        let old = current.replace(",\"connection_profile\":$profile", "")
+        assert old != current
+        publish_snapshot(path, 1022, key.expose_bytes(), old)?
+        let original = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 1022, key, .Existing)? == LocalError.MigrationRequired
+        assert original == std.sys.Fs.read(path)?
+        let migrated = LocalStore.open(dir, 1022, key, .Migrate)?
+        let state = {
+            errdefer LocalStore.release(move migrated)
+            let s = migrated.transaction { mut engine => try startup(mut engine) }?
+            let r = migrated.transaction { mut engine => try engine.begin_receive(s) }?
+            let prior = migrated.engine.contact_decision(r, 33)?
+            assert prior.status() is .Ready { .. } && prior.connection_profile() == .Legacy
+            let chat = LocalChat { session: s, target: .Direct(49) }
+            let before = std.sys.Fs.read(path)?
+            let wrong = decision_receipt("contactConnected", private_decision_contact(20))
+            assert (try migrated.register_reconciled_contact(prior, chat, list, wrong)) is .Err(.InvalidItem)
+            assert migrated.engine.state.chats.is_empty() && std.sys.Fs.read(path)? == before
+            assert migrated.reconcile_contact_decision(prior, list)? is .Success(.Ready { .. })
+            assert (try migrated.reconcile_contact_decision(prior, list)) is .Err(.StaleSession)
+            assert migrated.engine.contact_decision(r, 33)?.connection_profile() == .Incognito(19)
+            migrated.end_receive(r)?
+            migrated.engine.state.clone()
+        }
+        close_clean(move migrated)?
+        let invalid = state.clone()
+        invalid.contact_decisions[0].connection_profile = .Incognito(-1)
+        let missing = state.clone()
+        missing.contact_decisions[0].connection_profile = .NoConnection
+        let waiting = state.clone()
+        waiting.contact_decisions[0].status = .AwaitingResult
+        let unlinked = state.clone()
+        unlinked.contact_decisions[0].request.contact_id = .None
+        let encoded = std.json.encode(state)
+        for bad in [current, encoded.replace(",\"connection_profile\":$profile", ""), std.json.encode(invalid),
+            std.json.encode(missing), std.json.encode(waiting), std.json.encode(unlinked)] {
+            assert bad != encoded
+            publish_snapshot(path, 1022, key.expose_bytes(), bad)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 1022, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == prior
+        }
+    }
+}

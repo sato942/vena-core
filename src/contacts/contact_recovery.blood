@@ -12,6 +12,9 @@ pub fn ContactRecovery.profile_id(review: ContactRecovery) -> i64 { review.entry
 pub fn ContactRecovery.original_contact_id(review: ContactRecovery) -> Option<i64> { review.entry.request.contact_id }
 pub fn ContactRecovery.decision(review: ContactRecovery) -> ContactDecision { review.entry.decision }
 pub fn ContactRecovery.status(review: ContactRecovery) -> ContactDecisionStatus { review.entry.status }
+pub fn ContactRecovery.connection_profile(review: ContactRecovery) -> ContactConnectionProfile {
+    review.entry.connection_profile
+}
 
 pub fn LocalEngine.contact_decisions(engine: LocalEngine, receiver: Receiver) -> Vec<ContactRecovery> fails { LocalError } {
     local_scope(engine, receiver)?
@@ -45,6 +48,7 @@ priv fn recovery_index(engine: LocalEngine, review: ContactRecovery, abandoning:
     let .Some(i) = stored_decision_index(engine.state, key.user_id, key.request_id) else { fail .UnknownItem }
     let saved = engine.state.contact_decisions[i]
     if saved.request != key || saved.decision != review.entry.decision { fail .StaleSession }
+    if saved.connection_profile != review.entry.connection_profile { fail .StaleSession }
     if saved.status != review.entry.status {
         if saved.status is .Registered { .. } && review.entry.status is .Ready { .. } &&
             decision_binding(saved.status) == decision_binding(review.entry.status) { return i }
@@ -64,7 +68,7 @@ pub fn ContactRecovery.contacts_command(review: ContactRecovery, engine: LocalEn
 /// A recorded accepting response binds the exact contact and connection.
 /// Otherwise the contact must explicitly refer to the reviewed request.
 priv fn ready_contact(engine: LocalEngine, review: ContactRecovery, result: std.json.DocNode, complete: bool)
-    -> Option<ContactRecord> fails { LocalError } {
+    -> Option<(ContactRecord, ContactConnectionProfile)> fails { LocalError } {
     only_fields(result, ["type", "user", "contacts"])?
     let .Some(rows) = result.get("contacts") else { fail .InvalidItem }
     if !rows.is_array() { fail .InvalidItem }
@@ -80,7 +84,7 @@ priv fn ready_contact(engine: LocalEngine, review: ContactRecovery, result: std.
     let ids: Map<i64, bool> = Map.new()
     let connections: Map<i64, bool> = Map.new()
     let matched = false
-    let ready: Option<ContactRecord> = .None
+    let ready: Option<(ContactRecord, ContactConnectionProfile)> = .None
     let contacts = rows.elems()
     while contacts.next(rows) is .Some(node) {
         let row = read_observed_contact(review.receiver.session, node, complete)?
@@ -99,13 +103,15 @@ priv fn ready_contact(engine: LocalEngine, review: ContactRecovery, result: std.
         verify_request_contact(key, row)?
         if connection is .Some(_) && row.connection_id != connection { fail .InvalidItem }
         if !linked && connection is .None { continue }
+        if row.connection_id is .None { continue }
+        let profile = decision_connection_profile(review.entry, node)?
         if row.status != .Active || row.chat_deleted || row.connection_status != .Some(.Ready) { continue }
         let .Some(active) = node.get("activeConn") else { fail .InvalidItem }
         if contact_id_field(active, "entityId")? != id || node.get("preparedContact") is .Some(_) ||
             node.get("contactGroupMemberId") is .Some(_) || node.get("groupDirectInv") is .Some(_) { fail .InvalidItem }
         let .Some(conn) = row.connection_id else { fail .InvalidItem }
         check_decision_binding(engine.state, key, .Ready { contact_id: id, connection_id: conn })?
-        ready = .Some(move row)
+        ready = .Some((move row, profile))
     }
     ready
 }
@@ -147,10 +153,12 @@ pub fn LocalEngine.reconcile_contact_decision(mut engine: LocalEngine, review: C
         engine.state.contact_decisions[i].status = .Rejected
         return .Success(.Rejected)
     }
-    let .Some(row) = ready_contact(engine, review, result, complete)? else { return .Success(.Unresolved) }
+    let .Some(pair) = ready_contact(engine, review, result, complete)? else { return .Success(.Unresolved) }
+    let (row, profile) = pair
     let .Direct(contact_id) = row.chat.target else { fail .InvalidItem }
     let .Some(connection_id) = row.connection_id else { fail .InvalidItem }
     engine.state.contact_decisions[i].status = .Ready { contact_id, connection_id }
+    engine.state.contact_decisions[i].connection_profile = profile
     .Success(.Ready { chat: row.chat, connection_id })
 }
 
@@ -164,9 +172,10 @@ pub fn LocalEngine.register_reconciled_contact(mut engine: LocalEngine, review: 
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = scoped_result(doc.root(), review.receiver.session, "contactsList")?
     connection_user(engine, review.receiver.session, result, complete)?
-    let .Some(row) = ready_contact(engine, review, result, complete)? else { fail .PendingWork }
+    let .Some(pair) = ready_contact(engine, review, result, complete)? else { fail .PendingWork }
+    let (row, profile) = pair
     if row.chat != approved { fail .Unauthorized }
-    register_decided_contact(mut engine, i, review.receiver, connected, complete)?
+    register_decided_contact(mut engine, i, review.receiver, connected, complete, profile)?
 }
 
 /// End local tracking of an ambiguous attempt. This keeps the reservation

@@ -2,13 +2,13 @@
 
 1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 44
 
-**Windows and Debian passed all 1,855 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 1,875 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Blood 0.0.30](docs/blood-adoption.md#blood-0030) is verified on both x64 hosts.** The upgrade keeps the public SDK API and schema 44 unchanged. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
+**[Message shortcuts](docs/independent.md#message-shortcuts) now check independent selections on Blood 0.0.30.** The new APIs leave schema 44 unchanged. Next, implement [ordinary group quotations](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 285 implementation files and 484 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 289 implementation files and 488 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,855 | 1,855 |
-| Isolated SDK without relay code and sender or recipient state | 1,817 | 1,817 |
+| Full offline SDK including relay files | 1,875 | 1,875 |
+| Isolated SDK without relay code and sender or recipient state | 1,837 | 1,837 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery matched all 1,855 SDK tests in `6f9f1d0`, including the [image regressions](src/files/image_resize_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 1,855 cases from `6001503` and added 20 shortcut tests. The extra cases cover [direct replies](src/commands/raw_named_reply_tests.blood), [message changes](src/commands/raw_named_changes_tests.blood), [forwarding](src/commands/raw_named_forward_tests.blood) and [group operations and sharing](src/commands/raw_named_group_items_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 **[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian reproduced all 120 saved results from the pinned Linux x86_64 core on Blood 0.0.30. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
@@ -168,13 +168,13 @@ Discovery matched all 1,855 SDK tests in `6f9f1d0`, including the [image regress
 
 ## Next independent task
 
-**Match direct reply shortcuts to independently selected source items.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support quoted text replies in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-Use the [parser map](docs/raw-coverage.md), [named sends](src/commands/raw_named_text.blood) and [direct replies](src/messages/direct/text_quote.blood).
+The [reviewed direct shortcuts](src/commands/raw_named_items.blood) bind a separately selected message and direction. The controller takes the highest matching ID. Vena rejects competing prefixes. Typed direct quotes now also bind the [local removal revision](src/messages/direct/direct_quotes.blood), so removing and reinserting an identical source cannot revive a request. The accepted quote and reply deadline survived restart. The old review expired.
 
-1. Compare the pinned received and sent reply forms with the selected contact, message direction, source ID and reply text.
-2. Check how the controller matches text prefixes and chooses among items. Refuse ambiguous matches and unsupported patterns. Issue only the reviewed numeric reply.
-3. Recheck the receiver, destination and original before applying a result. Compare typed and reviewed outcomes for changed or removed items, replay and restart.
+1. Trace the [group reply parser](docs/raw-coverage.md#groups-service-settings-and-identity), the group author and the projected quote. The existing [typed group send](src/messages/groups/group_send.blood) rejects quoted items.
+2. Implement the typed text path with exact membership, source, mentions, timing and replay checks. Preserve the quoted version through edits, removal and restart.
+3. Compare both named group forms against that typed operation. Keep private support outside public prefix searches. [Forwarding](src/commands/raw_named_forward.blood) and [moderation](src/commands/raw_named_changes.blood) share the member lookup. Do not infer identity from a displayed name alone.
 
 ## Keep Stage 4 separate
 

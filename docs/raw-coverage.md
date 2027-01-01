@@ -122,12 +122,16 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 
 | Parser lines | Route | Evidence and limits |
 | --- | --- | --- |
-| 6982–6985 | Gap | Interactive forwarding to a contact, group or notes. The reviewed forward requires explicit item IDs. |
-| 6986–6987 | Gap | Named sharing. See the reviewed numeric forms at 6777–6778. |
+| 6982–6985 | Review | [Named forwards](../src/commands/raw_named_forward_tests.blood) check one independently selected item from a contact, group or notes. An explicit group author requires the matching member ID and roster. File approval remains separate. |
+| 6986–6987 | Review | [Named shares](../src/commands/raw_named_share.blood) check an address or public group against the selected destination. Only the content request is prepared. Sending a group card remains open. |
 | 6988 | Review | [Named text](../src/commands/raw_named_text_tests.blood) for a known direct contact, group, private support thread or unique note folder. No fallback to member contact creation. |
 | 6989–6990 | Gap | Member contact shortcuts and interactive acceptance. |
 | 6991 | Review | [Live text](independent.md#named-text-sends) starts with nonempty direct or group text. Empty drafts and live support sends are unsupported. |
-| 6992–6997 | Gap | Quote, edit, deletion and reaction shortcuts. Matching by text or recency is outside the numeric reviews. |
+| 6992–6993 | Review | [Received and sent replies](../src/commands/raw_named_reply_tests.blood) require an exact direction, independent source ID, literal prefix and approved body. |
+| 6994 | Review | [Direct broadcast deletion](../src/commands/raw_named_changes_tests.blood) checks one sent message and the deletion window. Note removal and group deletion use separate rules. |
+| 6995 | Review | [Moderation](../src/commands/raw_named_group_items_tests.blood) checks a selected ordinary group author with an explicit `@` and a current roster. |
+| 6996 | Review | [Text edits](../src/commands/raw_named_changes.blood) cover sent direct, group and note text with an explicit source prefix. No implicit last item. Group mentions require reviewed names. |
+| 6997 | Review | [Direct reactions](independent.md#message-shortcuts) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. |
 | 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
 | 7006–7010 | Gap | File and image shortcuts, forwarding by file ID and file descriptions. [Reviewed attachments](../src/files/outgoing_file.blood) require a supplied file input. |
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
@@ -158,6 +162,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Match direct reply shortcuts to independently selected source items. Check direction, prefix ambiguity and changes to the original before applying a result.
-2. Compare group quotes and named forwards with the pinned selection rules. Keep unsupported scopes and ambiguous text matches separate from numeric review.
+1. Support quoted text replies in ordinary groups. Compare the [two group forms](sdk-7.1.3/core-index.md#commands) with a typed send, including member identity, mentions, replay and recovery.
+2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group card publication, group deletion and group reactions open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

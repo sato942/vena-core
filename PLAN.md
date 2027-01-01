@@ -10,7 +10,7 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**1 January 2027 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [input and storage checks](docs/compatibility.md#supplied-keys-and-duplicate-batches) use ordered indexes for supplied strings and IDs. They preserve request order and reject repeated identities before writing. Next, check [direct reply shortcuts](#next-change).
+**1 January 2027 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [new shortcut reviews](docs/independent.md#message-shortcuts) compare direct replies, forwards, edits, deletion, reactions, moderation and shares with independent choices. Next, implement [quoted group text](#next-change).
 
 The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.30. The [lockfile](package.lock) pins Blood’s `image` and `regex`, both 0.1.0 from `v0.0.30`. Production capability grants are empty. The [0.0.30 adoption review](docs/blood-adoption.md#blood-0030) covers the compiler changes, package scope and remaining verification limits.
 
@@ -20,21 +20,21 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records r
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,855 | 1,855 |
-| Isolated SDK without relay code or sender/recipient state | 1,817 | 1,817 |
+| Offline SDK including relay files | 1,875 | 1,875 |
+| Isolated SDK without relay code or sender/recipient state | 1,837 | 1,837 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. All six [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.29 and 0.0.30. Debian also passed all 1,855 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. All six [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.29 and 0.0.30. Debian also passed all 1,875 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
 ### Next change
 
-**Match direct reply shortcuts to independently selected source items.** Use the [parser map](docs/raw-coverage.md), [named sends](src/commands/raw_named_text.blood) and [direct replies](src/messages/direct/text_quote.blood).
+**Support quoted text replies in ordinary groups.** Start with the [pinned group reply forms](docs/sdk-7.1.3/core-index.md#commands), [group sends](src/messages/groups/group_send.blood) and [direct quote snapshots](src/messages/direct/text_quote.blood).
 
-1. Compare the pinned received and sent reply forms with the selected contact, message direction, source ID and reply text.
-2. Check how the controller matches text prefixes and chooses among items. Refuse ambiguous matches and unsupported patterns. Issue only the reviewed numeric reply.
-3. Recheck the receiver, destination and original before applying a result. Compare typed and reviewed outcomes for changed or removed items, replay and restart.
+1. Trace the controller’s group quotation, author and mention rules. Compare the selected sent or received source with current membership and the supplied quote. Keep private support and channel identities separate.
+2. Add typed preparation, application and recovery for ordinary group text replies. Preserve the quoted version after a later edit or removal. Refuse stale and ambiguous sources.
+3. Compare the two [interactive group forms](docs/raw-coverage.md#groups-service-settings-and-identity) with the numeric operation. Check changed rosters, source revisions, duplicate prefixes, replay, interrupted publication and restart.
 
 ### Later local work
 
@@ -189,6 +189,8 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 **The [raw allowlist](docs/independent.md#local-raw-operations) distinguishes local execution from preparing a command.** [Local operations](src/commands/raw_commands.blood) cover history, item lookup, read markers, saved rosters, tags and network configuration snapshots.
 
 [Mixed sends and notes](src/commands/raw_messages.blood) require independently reviewed file inputs. [Item-info preparation](src/commands/raw_forward.blood) checks the chosen group or both scopes of a forward. [Raw edits](src/commands/raw_edit.blood) for direct messages, ordinary groups and notes, [deletion requests](src/commands/raw_direct.blood), [plain notes](src/messages/notes/local_notes.blood) and [forwards](src/commands/raw_forward.blood) bind the current receiver. A [public source](src/messages/forwarding/group_source.blood) needs the same independent review as the typed operation. [Public destinations](docs/independent.md#posting-to-public-groups-and-channels) require a separate sender decision. [Standalone upload preparation](src/files/standalone_upload.blood) compares `/_upload` against the separately chosen source, size and user. [File receipt and cancellation](docs/independent.md#raw-file-receipt-and-cancellation) accept the long and short verbs, check the exact selected file and preserve pending requests through reopen. [Named text and live sends](src/commands/raw_named_text.blood) require a separate destination and body. Group mentions and member support names require a matching roster response.
+
+[Message shortcuts](docs/independent.md#message-shortcuts) now require one literal source prefix for each selected item. Direct replies distinguish sent and received items. Named forwards bind both chats, member-scoped requests require a fresh roster, and files still need approval. [Named sharing](src/commands/raw_named_share.blood) separates preparation of the card from any subsequent send. Group quotes and sending group cards remain open.
 
 [User commands](docs/independent.md#raw-user-commands) use a current read or directory. Selection and removal require an idle receiver. Only an independently approved removal can reach the survivor check. [List queries](docs/independent.md#raw-contact-and-group-lists) preserve the caller’s contact argument and search. The pinned query ignores the contact ID, so a returned group cannot prove shared membership. [Metadata changes](docs/independent.md#raw-metadata-commands) bind the original receiver to the contact or group and the independently selected values. [Connection commands](docs/independent.md#raw-connection-commands) check the selected route, link, incognito setting and any signature before preparation.
 

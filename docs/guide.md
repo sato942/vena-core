@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,855 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,817-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,875 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,837-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -160,6 +160,10 @@ test "apply a supplied direct text response once" {
 For durable history, prepare the request in a store transaction. Use `LocalStore.apply_text` for [batches](independent.md#direct-text-batches) and [quoted replies](independent.md#quoted-direct-replies). Use `LocalStore.apply_edit` for [text edits](independent.md#direct-text-edits). In this example only the original message is applied. Applying the edit would invalidate the pending quote. See the [quote tests](../src/messages/direct/text_quote_tests.blood) and [edit tests](../src/messages/edits/text_edit_tests.blood) for complete examples using supplied responses.
 
 For [named text sends](independent.md#named-text-sends), call `commands.review_named_text(engine, chat, message, live, text, post, roster_envelope)` with a current receiver, a separately selected `LocalChat` and an approved `DirectText`. For example, compare `@local hello` with the selected contact and `DirectText { text: "hello" }`. Set `live` for `/live @local hello`. The two optional arguments supply a public sender decision and a `groupMembers` result for member names. Issue the returned batch’s `command(engine)` and use `apply_text` for the supplied result. See the [comparison tests](../src/commands/raw_named_text_tests.blood).
+
+To [review a direct reply](independent.md#message-shortcuts), select the contact and original row first. For a received message with ID 7 beginning with `source`, use `commands.review_named_reply(engine, chat, 7, .DirectReceived, "Yes", ">@local (sour) Yes")`. A sent original uses `.DirectSent` and `>>`. Format the returned batch with `command(engine)` and apply a supplied result with `apply_text`. A competing prefix or removed original requires a new review.
+
+The same [shortcut guide](independent.md#message-shortcuts) covers `review_named_forward`, `review_named_edit`, `review_named_broadcast_delete`, `review_named_moderation`, `review_named_reaction` and `review_named_share`. The caller supplies the intended IDs, action and permissions. Only the reviewed numeric command can leave the SDK.
 
 For [live direct links](independent.md#live-direct-links), send one `DirectLink` with `prepare_live_link(access, message, limits, ttl)` and `apply_messages`. Use `prepare_live_link_edit` to continue with a preview and `prepare_link_edit` to finish with one. Both accept the complete preview before the clock. To switch to plain text, use the corresponding live text method. Receive previews with `record_direct_messages` and review the current item kind before each update. Use `prepare_missing_live_link` for an active link without a local original.
 

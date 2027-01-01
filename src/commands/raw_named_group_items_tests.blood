@@ -1,0 +1,113 @@
+namespace vena_core
+
+test "named edits of group messages bind explicit mention IDs and reject a stale roster" {
+    let e = LocalEngine.new()
+    let info = mention_info()?.replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"first\",")
+    let room = group_edit_setup(mut e, info)?
+    let one = named_peer(18, "New").replace("\"memberProfile\":", "\"localDisplayName\":\"New\",\"memberProfile\":")
+    let two = named_peer(19, "New").replace("\"memberProfile\":", "\"localDisplayName\":\"New_1\",\"memberProfile\":")
+    let rows = "${named_member_row(17, "Peer")},$one,$two"
+    let list = peer_list(info, rows)
+    let raw = e.local_commands(e.begin_receive(room.session)?)?
+    let line = "!#Room (mi) Hi @New!"
+    let msg = "Hi @New!"
+    let now = GROUP_EDIT_TIME
+    assert (try raw.review_named_edit(e, room, 8, msg, line, now)) is .Err(.InvalidRequest)
+    assert (try raw.review_named_edit(e, room, 8, msg, line, now, [pick_mention("New", 19)], .Some(list.clone()))) is .Err(.Unauthorized)
+    let p = raw.review_named_edit(e, room, 8, msg, line, now, [pick_mention("New", 18)], .Some(list))?
+    let typed = e.prepare_group_edit(room, 8, msg, [pick_mention("New", 18)], now)?
+    assert p.command_at(e, now)? == typed.command_at(e, now)?
+    let frame = group_change(editable_group_entry(addressed_entry(info, 8, 18), true))
+    let a = e.clone()
+    let b = e.clone()
+    assert a.apply_edit_at(p, now, frame)? == b.apply_edit_at(typed, now, frame)?
+    assert a.state == b.state
+    let _ = refresh_support(mut e, room.session, info, "${roster_row(17)},$one")?
+    assert (try e.apply_edit_at(p, now, frame)) is .Err(.StaleSession)
+}
+
+test "moderation shortcuts match the reviewed group author and handle mark, redaction and replay" {
+    for redact in [false, true] {
+        let e = LocalEngine.new()
+        let info = moderation_info(redact)?.replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"first\",")
+        let room = group_origin_setup(mut e, info)?
+        let roster = e.saved_roster(room)?
+        let list = peer_list(info, named_member_row(17, "Peer"))
+        let r = e.begin_receive(room.session)?
+        let raw = e.local_commands(r)?
+        let p = raw.review_named_moderation(e, room, 7, 17, "\\\\ #Room @Peer TH", list)?
+        let typed = roster.prepare(e, .Moderate, [7])?
+        assert p.command(e, roster)? == typed.command(e, roster)?
+        assert (try raw.review_named_moderation(e, room, 7, 3, "\\\\#Room @first th", list)) is .Err(.Unauthorized)
+        assert (try raw.review_named_moderation(e, room, 7, 17, "\\\\#Room @Peer t%", list)) is .Err(.Unsupported)
+        let frame = moderation_response(moderation_text_pair(info, false, redact)?)
+        let a = e.clone()
+        let b = e.clone()
+        assert a.apply_moderation(p, frame)? is .Success(ModerationApplication { replay: false, .. })
+        assert b.apply_moderation(typed, frame)? is .Success(ModerationApplication { replay: false, .. })
+        assert a.state == b.state
+        assert a.apply_moderation(p, frame)? is .Success(ModerationApplication { replay: true, .. })
+        a.end_receive(r)?
+        let _ = a.begin_receive(room.session)?
+        assert (try a.apply_moderation(p, frame)) is .Err(.InvalidReceiver)
+    }
+}
+
+test "named group and address shares preserve both names through direct content and numeric send" {
+    let e = LocalEngine.new()
+    let info = channel_info("owner")?
+    let group = share_setup(mut e, info)?
+    let chat = text_chat(group.session)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    for source in [ChatShareSource.MyAddress, .PublicGroup(group)] {
+        let address = source == .MyAddress
+        let line = if address { "/share address @local" } else { "/share chat #'Room' @'local'" }
+        let reply = if address { address_reply() } else { channel_share_reply(info)? }
+        let token = if address { "sample-short" } else { "demo-channel-link" }
+        let p = raw.review_named_share(e, source, chat, line, FILE_LIMIT)?
+        let typed = e.prepare_chat_share(r, source, chat, FILE_LIMIT)?
+        assert p.command(e)? == typed.command(e)?
+        let .Success(card) = e.decode_chat_share(p, reply)? else { fail LocalError.InvalidItem }
+        let .Success(other) = e.decode_chat_share(typed, reply)? else { fail LocalError.InvalidItem }
+        let body = card.content(e, chat)?
+        assert body == other.content(e, chat)?
+        let send = e.prepare_share_send(chat, card)?
+        assert send.command(e)? == e.prepare_share_send(chat, other)?.command(e)?
+        let result = share_receipt(14, token, body)
+        let a = e.clone()
+        assert a.apply_share_send(send, result)? is .Accepted(_)
+        let b = e.clone()
+        b.register(LocalChat { session: group.session, target: .Direct(44) }, .None)?
+        assert (try b.decode_chat_share(p, reply)) is .Err(.Unavailable)
+        assert (try b.apply_share_send(send, result)) is .Err(.Unavailable)
+        assert (try raw.review_named_share(e, source, chat, "$line ", FILE_LIMIT)) is .Err(.InvalidRequest)
+        if !address {
+            let c = e.clone()
+            c.register(LocalChat { session: group.session, target: .Group(43) }, .None)?
+            assert (try card.content(c, chat)) is .Err(.Unavailable)
+        }
+    }
+    assert e.history(read_page(chat, .Last(1)))?.items.is_empty()
+}
+
+test "named shares cannot infer a private route or promote the caller to a public sender" {
+    let e = LocalEngine.new()
+    let group = share_setup(mut e, channel_info("owner")?)?
+    let raw = e.local_commands(e.begin_receive(group.session)?)?
+    let line = "/share address #Room"
+    let p = raw.review_named_share(e, .MyAddress, group, line, FILE_LIMIT, .Some(.Group))?
+    assert p.command(e)? == "/_share address #42(as_group=on)"
+    assert (try raw.review_named_share(e, .MyAddress, group, line, FILE_LIMIT, .Some(.Member))) is .Err(.Unauthorized)
+    assert (try raw.review_named_share(e, .MyAddress, group, line, FILE_LIMIT)) is .Err(.Unsupported)
+    assert (try raw.review_named_share(e, .MyAddress, own_thread(group.session), line, FILE_LIMIT)) is .Err(.Unsupported)
+    let ordinary = LocalEngine.new()
+    let room = peer_setup(mut ordinary, support_actor("admin", GROUP_SIMPLE)?, roster_row(17))?
+    default_address(mut ordinary, room.session)?
+    let local = ordinary.local_commands(ordinary.begin_receive(room.session)?)?
+    let request = local.review_named_share(ordinary, .MyAddress, room, line, FILE_LIMIT)?
+    assert request.command(ordinary)? == "/_share address #42"
+    let .Success(card) = ordinary.decode_chat_share(request, address_reply())? else { fail LocalError.InvalidItem }
+    assert card.content(ordinary, room)?.contains("sample-short")
+    assert (try ordinary.prepare_share_send(room, card)) is .Err(.Unsupported)
+}

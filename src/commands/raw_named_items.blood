@@ -1,0 +1,106 @@
+namespace vena_core
+
+// The controller searches item_text LIKE prefix || '%' in descending ID
+// order. A local review never guesses between two possible originals.
+@derive(Eq)
+priv struct NamedSource {
+    item_id: i64
+    direction: Option<HistoryDirection>
+    prefix: str
+    history: u64
+    metadata: u64
+}
+
+priv fn literal_item_prefix(prefix: str) fails { LocalError } {
+    if prefix.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if prefix.is_empty() || prefix.trim() != prefix { fail .InvalidRequest }
+    if prefix.contains("%") || prefix.contains("_") || prefix.contains("\\") { fail .Unsupported }
+    for c in prefix.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+}
+
+priv fn matches_item_prefix(body: str, prefix: str) -> bool {
+    let n = prefix.len()
+    n <= body.len() && body.is_char_boundary(n) && std.text.eq_ignore_ascii_case(body[0..n], prefix)
+}
+
+// Count every competing row, even one the requested action could not use.
+// A paired replay may already have inserted the result in this same chat.
+// The normal collision check must still compare the whole returned item.
+priv fn check_named_alternatives(engine: LocalEngine, chat: LocalChat, source: NamedSource,
+    result_id: Option<i64> = .None) fails { LocalError } {
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let budget: u64 = 16777216
+    for row in stored.rows {
+        if row.item_id == source.item_id || result_id == .Some(row.item_id) { continue }
+        if source.direction is .Some(dir) && row.direction != dir { continue }
+        if row.text.len() < source.prefix.len() { continue }
+        if source.prefix.len() > budget { fail .LimitExceeded }
+        budget -= source.prefix.len()
+        if matches_item_prefix(row.text, source.prefix) { fail .AlreadyExists }
+    }
+}
+
+priv fn review_named_source(engine: LocalEngine, chat: LocalChat, id: i64, direction: Option<HistoryDirection>,
+    prefix: str) -> NamedSource fails { LocalError } {
+    literal_item_prefix(prefix)?
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let row = stored.rows[find_row(stored, id)?]
+    if direction is .Some(dir) && row.direction != dir { fail .Unauthorized }
+    if !matches_item_prefix(row.text, prefix) { fail .InvalidRequest }
+    let source = NamedSource { item_id: id, direction, prefix: prefix.clone(), history: history_change(engine, chat),
+        metadata: metadata_revision(stored) }
+    check_named_alternatives(engine, chat, source)?
+    source
+}
+
+priv fn check_named_source(engine: LocalEngine, chat: LocalChat, source: NamedSource) fails { LocalError } {
+    check_named_destination(engine, chat)?
+    let i = locate_chat(engine, chat)?
+    if source.history != history_change(engine, chat) || source.metadata != metadata_revision(engine.state.chats[i]) {
+        fail .StaleSession
+    }
+}
+
+// chatNameP consumes only '*' for the unique local note folder.
+priv fn named_operand(engine: LocalEngine, chat: LocalChat, input: str) -> str fails { LocalError } {
+    check_named_destination(engine, chat)?
+    if chat.target is .Local(_) { return input.strip_prefix("* ") catch { _ => fail .InvalidRequest } }
+    if !(chat.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    let (target, _) = named_text_prefix(engine, chat, false, input, .None)?
+    input.strip_prefix("$target ") catch { _ => fail .InvalidRequest }
+}
+
+priv fn quoted_item_prefix(input: str, body: str) -> str fails { LocalError } {
+    if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if body.is_empty() { fail .InvalidRequest }
+    let rest = input.strip_prefix("(") catch { _ => fail .InvalidRequest }
+    let parts = rest.split_once(")") catch { _ => fail .InvalidRequest }
+    let reply = parts.after.strip_prefix(" ") ?? parts.after
+    if reply != std.json.encode(body) {
+        if body.trim() != body || body.starts_with("\"") || reply != body { fail .InvalidRequest }
+        for c in body.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    }
+    parts.before.clone()
+}
+
+/// Compare an interactive reply with a separately chosen direct source and
+/// body. The only command returned to the caller uses the reviewed item ID.
+pub fn LocalCommands.review_named_reply(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, direction: HistoryDirection, reply: str, text: str) -> PendingTextBatch fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let marker = match direction {
+        .DirectReceived => ">"
+        .DirectSent => ">>"
+        _ => fail .Unsupported
+    }
+    let args = text.strip_prefix(marker) catch { _ => fail .InvalidRequest }
+    let operand = args.strip_prefix(" ") ?? args
+    let prefix = quoted_item_prefix(named_operand(engine, chat, operand)?, reply)?
+    let source = review_named_source(engine, chat, item_id, .Some(direction), prefix)?
+    let batch = engine.prepare_reply(chat, item_id, reply)?
+    batch.named = true
+    batch.named_source = .Some(move source)
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}

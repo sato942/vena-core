@@ -17,7 +17,7 @@ The table pairs each official release with its migration sheet, counts from the 
 
 All eight migration and diff files matched their published SHA-256 values. SDK and probe pins matched each release at the corresponding snapshot. The [current lock](../package.lock) selects first-party `image` and `regex` 0.1.0 at the same 0.0.30 commit. Neither brings in a runtime dependency. The [probes](../probes/package.blood) have no package dependencies. Production grants remain empty.
 
-The [earlier results](compatibility.md#earlier-results) record the original migrations. On the updated tree, [native verification](compatibility.md#implementation-audit) passed 1,855 SDK tests, 1,817 isolated tests, six examples and five probes in each mode on each platform. Debian also passed the full suite under AddressSanitizer. The [earlier Windows refusals](compatibility.md#windows-test-runner) did not recur. A [fresh store](../handover.md#compiler-upgrade) passed from the previous Windows build to the current Debian build and back. All data was synthetic.
+The [earlier results](compatibility.md#earlier-results) record the original migrations. On the updated tree, [native verification](compatibility.md#implementation-audit) passed 1,875 SDK tests, 1,837 isolated tests, six examples and five probes in each mode on each platform. Debian also passed the full suite under AddressSanitizer. The [earlier Windows refusals](compatibility.md#windows-test-runner) did not recur. A [fresh store](../handover.md#compiler-upgrade) passed from the previous Windows build to the current Debian build and back. All data was synthetic.
 
 ## Changes since the original migrations
 
@@ -144,7 +144,7 @@ The path comparison passed on 0.0.27 through 0.0.29. The query, decoding and reg
 
 ## Work in order
 
-1. Keep [direct reply shortcuts](../PLAN.md#next-change) next in the independent parser queue. Live relay work remains on hold.
+1. Support quoted text replies in ordinary groups in the [independent queue](../PLAN.md#next-change). Keep the [message shortcut comparisons](independent.md#message-shortcuts) in the next compiler run. Live relay work remains on hold.
 2. For [Stage 8](../PLAN.md#8-files-and-media), repeat the [core comparison](#comparison-with-the-official-core) when a codec or core pin changes. Extend coverage to large reduced-resolution JPEG decodes and unusual colour profiles.
 3. Keep the [full SDK comparison](../PROGRESS.md#10-release-assessment) open until the remaining operations have independent evidence. The image comparison covers the sampled inputs only.
 4. At the next release, [repeat the adoption review](../AGENTS.md#adopt-every-applicable-blood-capability) for all intervening versions. Carry forward these comparison limits and check the [Windows result](compatibility.md#windows-test-runner) on the new compiler.

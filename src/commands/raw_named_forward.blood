@@ -1,0 +1,74 @@
+namespace vena_core
+
+// The group query filters by group ID but has no support scope predicate.
+// Do not search the contents of a private thread for a public shortcut.
+priv fn check_shortcut_group_scope(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    if !(chat.target is .Group(_)) { return }
+    for stored in engine.state.chats {
+        if stored.user_id != chat.session.user_id || !is_support(stored.target) || stored.rows.is_empty() { continue }
+        if named_destination(LocalChat { session: chat.session, target: stored.target }) == chat { fail .Unsupported }
+    }
+}
+
+priv fn forward_item_prefix(value: str) -> str fails { LocalError } {
+    if !value.starts_with("\"") { return value.clone() }
+    let doc = client_document(value) catch { _ => fail .InvalidRequest }
+    let .Some(prefix) = doc.root().as_str() else { fail .InvalidRequest }
+    if std.json.encode(prefix) != value { fail .InvalidRequest }
+    prefix.clone()
+}
+
+// The controller interprets the active user's name as the sent direction.
+// An explicit peer name must therefore identify a different roster entry.
+priv fn named_author_suffix(engine: LocalEngine, chat: LocalChat, member_id: i64, roster: str, args: str)
+    -> (HistoryDirection, str) fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unsupported }
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.use_relays || data.public_group is .Some(_) { fail .Unsupported }
+    let .Some(profile) = engine.profile_snapshot(chat.session)? else { fail .InvalidProfile }
+    let names = member_command_names(engine, chat, roster)?
+    let .Some(name) = names.get_cloned(member_id) else { fail .Unauthorized }
+    let own = member_id == actor.member_id
+    let local = profile.user.local_display_name
+    if !own && name == local { fail .AlreadyExists }
+    let token = command_name_token(if own { local } else { name }, args.starts_with("@'"))?
+    let rest = args.strip_prefix("@$token ") catch { _ => fail .InvalidRequest }
+    let direction: HistoryDirection = if own { .GroupSent } else { .GroupReceived(member_id) }
+    (direction, rest.clone())
+}
+
+priv fn named_forward_policy(engine: LocalEngine, access: ForwardAccess) fails { LocalError } {
+    if access.group is .Some(policy) && policy.post is .Some(choice) {
+        let .Some(data) = engine.chat_metadata(access.destination)? else { fail .Unavailable }
+        let .Group(actor) = data.subject else { fail .Unauthorized }
+        if !actor.use_relays || choice.sign || (choice.sender == .Group) != (actor.role == .Owner) { fail .InvalidRequest }
+    }
+}
+
+/// Compare one interactive forward with an authorized source, destination
+/// and ID. A file plan still requires explicit approval before forwarding.
+pub fn LocalCommands.review_named_forward(commands: LocalCommands, engine: LocalEngine, access: ForwardAccess,
+    item_id: i64, text: str, now_us: i64, member_id: Option<i64> = .None, roster_envelope: Option<str> = .None)
+    -> PendingForward fails { LocalError } {
+    raw_session_scope(commands, engine, access.destination.session, text)?
+    let _ = forward_pair(engine, access)?
+    named_forward_policy(engine, access)?
+    let args = named_operand(engine, access.destination, text)?
+    let from = args.strip_prefix("<- ") catch { _ => fail .InvalidRequest }
+    let original = named_operand(engine, access.source, from)?
+    check_shortcut_group_scope(engine, access.source)?
+    let selection = if member_id is .Some(member) {
+        let .Some(list) = roster_envelope else { fail .Unavailable }
+        let (direction, prefix) = named_author_suffix(engine, access.source, member, list, original)?
+        review_named_source(engine, access.source, item_id, .Some(direction), forward_item_prefix(prefix)?)?
+    } else {
+        if roster_envelope is .Some(_) { fail .InvalidRequest }
+        if access.source.target is .Group(_) && original.starts_with("@") { fail .InvalidRequest }
+        review_named_source(engine, access.source, item_id, .None, forward_item_prefix(original)?)?
+    }
+    let pending = engine.prepare_forward(access, [item_id], .None, now_us)?
+    pending.raw_owner = .Some(commands.owner)
+    pending.named_source = .Some(move selection)
+    pending
+}

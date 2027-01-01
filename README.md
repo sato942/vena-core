@@ -26,7 +26,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 ## Project progress
 
-**70% overall · 58 of 83 milestones verified** · 30 December 2026
+**70% overall · 58 of 83 milestones verified** · 1 January 2027
 
 | Area | Verified | Progress |
 | --- | ---: | ---: |
@@ -45,6 +45,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired group messages from returning after restart. Older stores require explicit migration.
 
-**Next up** · [Match direct reply shortcuts to independently selected source items](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support quoted text replies in ordinary groups](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

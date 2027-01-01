@@ -1,0 +1,178 @@
+namespace vena_core
+
+priv fn named_item_chat(mut e: LocalEngine) -> LocalChat fails { LocalError } {
+    let chat = edit_fixture(mut e)?
+    record_initial(mut e, chat, direct_info_frame(invite_person()))?
+    let _ = e.append(chat, received_source())?
+    chat
+}
+
+priv const NAMED_SENT_QUOTE: str = r#"{"itemId":8,"chatDir":{"type":"directSnd"},"content":{"type":"text","text":"before"},"sharedMsgId":"sent-ref","sentAt":"2026-01-01T00:00:00Z"}"#
+
+test "received reply shortcuts issue the numeric command and preserve the original through read and replay" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let numeric = e.prepare_reply(chat, 7, "Yes")?
+    let frame = timed_entry(item_batch(reply_entry(11, "Yes", SOURCE_QUOTE)))
+    for line in [">@local (Sour)Yes", "> @'local' (source) Yes", "> @local (S) \"Yes\""] {
+        let p = raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", line)?
+        assert p.command(e)? == numeric.command(e)?
+        let a = e.clone()
+        let b = e.clone()
+        assert a.mark_read(chat, [7])? == 1 && b.mark_read(chat, [7])? == 1
+        assert a.apply_text(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert (try a.apply_text(p, frame.replace("source", "changed"))) is .Err(.InvalidItem)
+        assert a.state == b.state
+        assert a.apply_text(p, frame)? == .Accepted([11])
+        assert b.apply_text(numeric, frame)? == .Accepted([11])
+        assert a.apply_text(p, frame)? == .Replay([11]) && a.state == b.state
+    }
+}
+
+test "sent shortcuts recheck the reviewed item and replay a reply matching its own prefix" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let body = "before\nagain"
+    let numeric = e.prepare_reply(chat, 8, body)?
+    let result = timed_entry(item_batch(reply_entry(12, body, NAMED_SENT_QUOTE)))
+    for line in [">>@local (be) ${std.json.encode(body)}", ">> @'local' (BEF)${std.json.encode(body)}"] {
+        let p = raw.review_named_reply(e, chat, 8, .DirectSent, body, line)?
+        assert p.command(e)? == numeric.command(e)?
+        let a = e.clone()
+        let b = e.clone()
+        assert a.apply_text(p, result)? == .Accepted([12])
+        assert b.apply_text(numeric, result)? == .Accepted([12])
+        assert a.apply_text(p, result)? == .Replay([12]) && a.state == b.state
+        assert (try p.command(a)) is .Err(.AlreadyExists)
+        assert (try a.apply_text(p, result.replace(":12,", ":13,"))) is .Err(.AlreadyExists)
+        let changed = e.clone()
+        let edit = changed.prepare_edit(chat, 8, "before more")?
+        assert changed.apply_edit(edit, edit_response("before more"))? is .Updated(_)
+        assert (try changed.apply_text(p, result)) is .Err(.InvalidItem)
+        assert (try changed.apply_text(numeric, result)) is .Err(.InvalidItem)
+    }
+}
+
+test "shortcut review rejects ambiguous patterns and mismatched lines without selecting by recency" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let line = ">@local (s) Yes"
+    let before = e.state.clone()
+    for bad in [">@alias (s) Yes", ">@42 (s) Yes", ">>@local (s) Yes", ">@local (s) no",
+        ">@local () Yes", ">@local (s%) Yes", ">@local (s_) Yes", ">@local (s\\) Yes",
+        ">@local (s ) Yes", ">@local (s\n) Yes", ">@local (our) Yes", ">@local (s) Yes\n/run",
+        ">@local (s)  Yes", ">@local (s) \"Yes\" extra", ">@local (s)Yes ", ">@local (s Yes"] {
+        assert (try raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", bad)) is .Err(_)
+    }
+    assert (try raw.review_named_reply(e, chat, 8, .DirectReceived, "Yes", line)) is .Err(.Unauthorized)
+    assert (try raw.review_named_reply(e, chat, 99, .DirectReceived, "Yes", line)) is .Err(.UnknownItem)
+    assert (try raw.review_named_reply(e, roster_room(chat.session), 7, .DirectReceived, "Yes", line)) is .Err(.Unsupported)
+    assert e.state == before
+    let other = received_source()
+    other.item_id = 55
+    other.shared_msg_id = .Some("other")
+    other.direction = .DirectSent
+    other.unread = false
+    assert e.append(chat, other)?
+    let p = raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", line)?
+    other.direction = .DirectReceived
+    other.shared_msg_id = .Some("third")
+    other.item_id = 3
+    other.text = "Second"
+    assert e.append(chat, other)?
+    assert (try raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", line)) is .Err(.AlreadyExists)
+    assert (try p.command(e)) is .Err(.AlreadyExists)
+    let result = timed_entry(item_batch(reply_entry(12, "Yes", SOURCE_QUOTE)))
+    assert (try e.apply_text(p, result)) is .Err(.AlreadyExists)
+    assert (try e.item(chat, 12)) is .Err(.UnknownItem)
+}
+
+test "reply selectors respect UTF8 boundaries and fold ASCII only" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let row = received_source()
+    row.item_id = 9007199254740993
+    row.shared_msg_id = .Some("emoji")
+    row.text = "Öb💬 ok"
+    assert e.append(chat, row)?
+    let p = raw.review_named_reply(e, chat, row.item_id, .DirectReceived, "ok", ">@local (ÖB💬) ok")?
+    assert p.command(e)?.ends_with(r#""quotedItemId": 9007199254740993}]"#)
+    for token in ["öb", "O", "Öba", "Öbפ"] {
+        assert (try raw.review_named_reply(e, chat, row.item_id, .DirectReceived, "ok", ">@local ($token) ok")) is .Err(.InvalidRequest)
+    }
+}
+
+test "identical reinsertion cannot revive a typed or named quote and receiver changes cancel raw authority" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let typed = e.prepare_reply(chat, 7, "Yes")?
+    let p = raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", ">@local (s) Yes")?
+    let result = timed_entry(item_batch(reply_entry(11, "Yes", SOURCE_QUOTE)))
+    let copy = e.clone()
+    copy.end_receive(r)?
+    let _ = copy.begin_receive(chat.session)?
+    assert (try p.command(copy)) is .Err(.InvalidReceiver)
+    assert (try copy.apply_text(p, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+    assert copy.apply_text(typed, result)? == .Accepted([11])
+    let collision = e.clone()
+    let duplicate = LocalChat { session: chat.session, target: .Direct(44) }
+    collision.register(duplicate, .None)?
+    record_initial(mut collision, duplicate, direct_info_frame(duplicate_named_contact()))?
+    assert (try collision.apply_text(p, result)) is .Err(.AlreadyExists)
+    e.delete_item(chat, 7)?
+    for batch in [p.clone(), typed.clone()] {
+        assert (try batch.command(e)) is .Err(.UnknownItem)
+        assert (try e.apply_text(batch, result)) is .Err(.UnknownItem)
+    }
+    assert e.append(chat, received_source())?
+    for batch in [p.clone(), typed.clone()] {
+        assert (try batch.command(e)) is .Err(.InvalidItem)
+        assert (try e.apply_text(batch, result)) is .Err(.InvalidItem)
+    }
+    let fresh = raw.review_named_reply(e, chat, 7, .DirectReceived, "Yes", ">@local (s) Yes")?
+    assert e.apply_text(fresh, result)? == .Accepted([11])
+}
+
+test "named reply restart preserves the quote and requires a fresh receiver and source review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-named-reply-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let result = timed_entry(item_batch(reply_entry(11, "Yes", SOURCE_QUOTE)))
+        let store = LocalStore.open(dir, 1180, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let chat = store.transaction { mut e => try named_item_chat(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(chat.session) }?
+            let raw = store.engine.local_commands(r)?
+            let p = raw.review_named_reply(store.engine, chat, 7, .DirectReceived, "Yes", ">@local (s) Yes")?
+            assert store.apply_text(p, result)? == .Accepted([11])
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 1180, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let chat = text_chat(next.transaction { mut e => try startup(mut e) }?)
+            let r = next.transaction { mut e => try e.begin_receive(chat.session) }?
+            let raw = next.engine.local_commands(r)?
+            let saved = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try next.apply_text(old, result)) is .Err(.StaleSession)
+            let fresh = raw.review_named_reply(next.engine, chat, 7, .DirectReceived, "Yes", "> @'local' (source) Yes")?
+            assert next.apply_text(fresh, result)? == .Replay([11])
+            assert next.engine.item(chat, 11)?.quote is .Some(TextQuote { item_id: 7, text: "source", .. })
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == saved
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+    }
+}

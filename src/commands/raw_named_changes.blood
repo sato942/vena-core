@@ -1,0 +1,108 @@
+namespace vena_core
+
+priv fn check_named_change(engine: LocalEngine, chat: LocalChat, selection: Option<NamedSource>) fails { LocalError } {
+    if selection is .Some(source) {
+        check_named_source(engine, chat, source)?
+        check_shortcut_group_scope(engine, chat)?
+        check_named_alternatives(engine, chat, source)?
+    }
+}
+
+priv fn change_operand(engine: LocalEngine, chat: LocalChat, marker: str, text: str) -> str fails { LocalError } {
+    let line = text.strip_prefix(marker) catch { _ => fail .InvalidRequest }
+    named_operand(engine, chat, line.strip_prefix(" ") ?? line)?
+}
+
+/// An omitted selector edits the most recent sent item upstream. Require
+/// an explicit, independently matched source before preparing a change.
+pub fn LocalCommands.review_named_edit(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, replacement: str, text: str, now_us: i64, mentions: Vec<GroupMention> = [],
+    roster_envelope: Option<str> = .None) -> PendingTextEdit fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    let direction: HistoryDirection = match chat.target {
+        .Direct(_) => .DirectSent
+        .Local(_) => .LocalSent
+        .Group(_) => .GroupSent
+        _ => fail .Unsupported
+    }
+    let prefix = quoted_item_prefix(change_operand(engine, chat, "!", text)?, replacement)?
+    check_shortcut_group_scope(engine, chat)?
+    let source = review_named_source(engine, chat, item_id, .Some(direction), prefix)?
+    let edit = if chat.target is .Group(_) {
+        if mentions.len() > MAX_SEND_MENTIONS { fail .LimitExceeded }
+        named_send_mentions(engine, chat, DirectText { text: replacement.clone(), mentions: mentions.clone() }, roster_envelope)?
+        engine.prepare_group_edit(chat, item_id, replacement, mentions, now_us)?
+    } else {
+        if !mentions.is_empty() || roster_envelope is .Some(_) { fail .InvalidRequest }
+        engine.prepare_edit_at(chat, item_id, replacement, now_us)?
+    }
+    edit.raw_owner = .Some(commands.owner)
+    edit.named_source = .Some(move source)
+    edit
+}
+
+/// Moderation uses a member-scoped text lookup, then the same saved
+/// roster authority and item review as the numeric command.
+pub fn LocalCommands.review_named_moderation(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, member_id: i64, text: str, roster_envelope: str) -> GroupAction fails { LocalError } {
+    raw_group_scope(commands, engine, chat, text)?
+    check_shortcut_group_scope(engine, chat)?
+    let args = change_operand(engine, chat, "\\\\", text)?
+    let (dir, prefix) = named_author_suffix(engine, chat, member_id, roster_envelope, args)?
+    let source = review_named_source(engine, chat, item_id, .Some(dir), prefix)?
+    let roster = engine.saved_roster(chat)?
+    let action = roster.prepare(engine, .Moderate, [item_id])?
+    action.receiver = .Some(commands.owner)
+    action.named = true
+    action.named_source = .Some(move source)
+    action
+}
+
+/// The single backslash is broadcast deletion of one sent message.
+/// Note removal and group moderation require their own explicit requests.
+pub fn LocalCommands.review_named_broadcast_delete(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, text: str, now_us: i64) -> PendingDelete fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    if !(chat.target is .Direct(_)) { fail .Unsupported }
+    let prefix = change_operand(engine, chat, "\\", text)?
+    let source = review_named_source(engine, chat, item_id, .Some(.DirectSent), prefix)?
+    let pending = engine.prepare_delete(chat, [item_id], .Broadcast, now_us)?
+    pending.raw_owner = .Some(commands.owner)
+    pending.named_source = .Some(move source)
+    pending
+}
+
+// reactionP consumes a single byte. The numeric JSON API also supports
+// emoji scalars with no one-byte shortcut.
+priv fn shortcut_reaction(token: str) -> DirectReaction fails { LocalError } {
+    match token {
+        "1" | "+" => .ThumbsUp
+        "-" => .ThumbsDown
+        ")" => .Smile
+        "," => .Sad
+        "*" => .Heart
+        "^" => .Rocket
+        _ => fail .Unsupported
+    }
+}
+
+/// The reaction prefix searches both directions. The caller supplies
+/// the reaction, add/remove choice, item ID and current permission.
+pub fn LocalCommands.review_named_reaction(commands: LocalCommands, engine: LocalEngine, access: ReactionAccess,
+    item_id: i64, reaction: DirectReaction, add: bool, text: str, now_us: i64) -> PendingReaction fails { LocalError } {
+    raw_session_scope(commands, engine, access.chat.session, text)?
+    if !(access.chat.target is .Direct(_)) { fail .Unsupported }
+    let sign = if add { "+" } else { "-" }
+    let body = text.strip_prefix(sign) catch { _ => fail .InvalidRequest }
+    let parts = body.split_once(" ") catch { _ => fail .InvalidRequest }
+    if shortcut_reaction(parts.before)? != reaction { fail .InvalidRequest }
+    let name = parts.after
+    if name.starts_with("#") || name.starts_with("*") || name.starts_with(":") { fail .Unauthorized }
+    let operand = if name.starts_with("@") { name.clone() } else { "@$name" }
+    let prefix = named_operand(engine, access.chat, operand)?
+    let source = review_named_source(engine, access.chat, item_id, .None, prefix)?
+    let pending = engine.prepare_reaction_at(access, item_id, reaction, add, now_us)?
+    pending.raw_owner = .Some(commands.owner)
+    pending.named_source = .Some(move source)
+    pending
+}

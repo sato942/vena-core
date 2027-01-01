@@ -1,0 +1,122 @@
+namespace vena_core
+
+test "explicit named edits match typed changes and enforce the original edit window" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let end = e.item(chat, 8)?.item_ts + 86400000000
+    let typed = e.prepare_edit_at(chat, 8, "after", end - 1)?
+    for line in ["!@local (BE) after", "! @'local' (before)\"after\""] {
+        let p = raw.review_named_edit(e, chat, 8, "after", line, end - 1)?
+        assert p.command_at(e, end - 1)? == typed.command_at(e, end - 1)?
+        assert (try p.command_at(e, end)) is .Err(.Unauthorized)
+        let a = e.clone()
+        let b = e.clone()
+        let frame = edit_response("after")
+        assert a.apply_edit_at(p, end - 1, frame)? == b.apply_edit_at(typed, end - 1, frame)?
+        assert a.apply_edit_at(p, end - 1, frame)? is .Replay(_) && a.state == b.state
+    }
+    for bad in ["!@local after", "!@local () after", "!@local (b%) after", "!@local (before) wrong"] {
+        assert (try raw.review_named_edit(e, chat, 8, "after", bad, 0)) is .Err(_)
+    }
+    assert (try raw.review_named_edit(e, chat, 7, "no", "!@local (s) no", 0)) is .Err(.Unauthorized)
+}
+
+test "note selectors require one folder and reject duplicate text and identical reinsertion" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let raw = e.local_commands(e.begin_receive(folder.session)?)?
+    assert (try raw.review_named_edit(e, folder, 11, "new", "!* (same) new", 0)) is .Err(.AlreadyExists)
+    let p = raw.review_named_edit(e, folder, 12, "new", "! * (Diff)new", 0)?
+    assert p.command_at(e, 0)? == e.prepare_edit(folder, 12, "new")?.command(e)?
+    let copy = e.clone()
+    assert copy.apply_edit_at(p, 0, note_update(12, "new"))? is .Updated(_)
+    let old = e.item(folder, 12)?
+    e.delete_item(folder, 12)?
+    assert e.append(folder, old)?
+    assert (try e.apply_edit_at(p, 0, note_update(12, "new"))) is .Err(.StaleSession)
+    assert (try raw.review_named_broadcast_delete(e, folder, 12, "\\* diff", 0)) is .Err(.Unsupported)
+}
+
+test "named broadcast deletion can only select one sent message and retains both result policies" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let typed = e.prepare_delete(chat, [8], .Broadcast, 0)?
+    for line in ["\\@local before", "\\ @'local' BE"] {
+        let p = raw.review_named_broadcast_delete(e, chat, 8, line, 0)?
+        assert p.command(e, 0)? == typed.command(e, 0)?
+        for entry in [mark_entry(old_entry()), remove_entry(old_entry())] {
+            let frame = deletion_response(entry)
+            let a = e.clone()
+            let b = e.clone()
+            assert a.apply_delete(p, frame)? == b.apply_delete(typed, frame)?
+            assert a.apply_delete(p, frame)? is .Replay { .. } && a.state == b.state
+        }
+    }
+    assert (try raw.review_named_broadcast_delete(e, chat, 7, "\\@local source", 0)) is .Err(.Unauthorized)
+    for bad in ["\\\\@local before", "\\@local ", "\\@local b_", "\\@local \"before\"", "\\#local before"] {
+        assert (try raw.review_named_broadcast_delete(e, chat, 8, bad, 0)) is .Err(_)
+    }
+}
+
+test "named reactions translate single byte choices and keep independent authority for removal" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let access = ReactionAccess { chat, enabled: true }
+    for (code, emoji) in [("1", "👍"), ("+", "👍"), ("-", "👎"), (")", "😀"), (",", "😢"), ("*", "❤"), ("^", "🚀")] {
+        let kind = DirectReaction.parse(emoji)?
+        let typed = e.prepare_reaction_at(access, 8, kind, true, 0)?
+        let p = raw.review_named_reaction(e, access, 8, kind, true, "+$code local BE", 0)?
+        assert p.command_at(e, access, 0)? == typed.command_at(e, access, 0)?
+        let a = e.clone()
+        let b = e.clone()
+        let frame = reaction_response(old_entry(), emoji, true, reaction_count(emoji, true, 1))
+        assert a.apply_reaction(access, p, frame)? == b.apply_reaction(access, typed, frame)?
+        assert a.apply_reaction(access, p, frame)? is .Replay { .. } && a.state == b.state
+        let remove = raw.review_named_reaction(a, access, 8, kind, false, "-$code @'local' before", 0)?
+        assert a.apply_reaction(access, remove, reaction_response(old_entry(), emoji, false, ""))? is .Applied { .. }
+    }
+    for line in ["+1 #local before", "+1 :local before", "+1 *local before", "+👍 local before", "-1 local before", "+^ local before"] {
+        assert (try raw.review_named_reaction(e, access, 8, .ThumbsUp, true, line, 0)) is .Err(_)
+    }
+    let blocked = ReactionAccess { chat, enabled: false }
+    assert (try raw.review_named_reaction(e, blocked, 7, .ThumbsUp, true, "+1 @local source", 0)) is .Err(.Unauthorized)
+    let incoming = raw.review_named_reaction(e, access, 7, .ThumbsUp, true, "+1 @local source", 0)?
+    assert incoming.command_at(e, access, 0)? == e.prepare_reaction(access, 7, .ThumbsUp, true)?.command(e, access)?
+}
+
+test "item changes reject late names, ambiguous prefixes, replaced receivers and removed originals" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let access = ReactionAccess { chat, enabled: true }
+    let edit = raw.review_named_edit(e, chat, 8, "after", "!@local (b) after", 0)?
+    let remove = raw.review_named_broadcast_delete(e, chat, 8, "\\@local b", 0)?
+    let add = raw.review_named_reaction(e, access, 8, .Heart, true, "+* local b", 0)?
+    for action in 0..4 {
+        let a = e.clone()
+        if action == 0 {
+            a.end_receive(r)?
+            let _ = a.begin_receive(chat.session)?
+        } else if action == 1 {
+            a.register(LocalChat { session: chat.session, target: .Direct(44) }, .None)?
+        } else if action == 2 {
+            let item = a.item(chat, 8)?
+            a.delete_item(chat, 8)?
+            assert a.append(chat, item)?
+        } else {
+            let item = a.item(chat, 8)?
+            item.item_id = 12
+            item.shared_msg_id = .Some("duplicate")
+            assert a.append(chat, item)?
+        }
+        let before = a.state.clone()
+        assert (try edit.command_at(a, 0)) is .Err(_)
+        assert (try a.apply_delete(remove, deletion_response(remove_entry(old_entry())))) is .Err(_)
+        assert (try a.apply_reaction(access, add, MUTATION_API_ERROR)) is .Err(_)
+        assert a.state == before
+    }
+}

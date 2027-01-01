@@ -2648,6 +2648,22 @@ The [controller](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7
 
 [Contact requests](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1137-L1182) and explicitly requested [pending connections](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1184-L1216) are supplied observations only. They carry empty statistics and no items. A list cannot register a chat, approve a connection or authorize a contact decision. Local reads with pending connections enabled are unavailable. See the [nine command cases](../src/commands/raw_chat_list_tests.blood) and [seven decoder and restart cases](../src/engine/chat_list_tests.blood).
 
+## Item lookup by ID
+
+To inspect one stored message, call [`engine.prepare_show_item(receiver, chat, item_id)`](../src/commands/raw_show_item.blood). For raw text, use `commands.review_show_item(engine, chat, item_id, "/show 20")` with an independently selected chat and ID 20. The review accepts the canonical decimal spelling of a nonnegative signed 64-bit ID. The [parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7003-L7004) treats bare `/show` and its on/off forms as display settings. They cannot select a message.
+
+The [native lookup](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3338-L3365) reads only the contact and group IDs. It omits note folders and reconstructs a group without its private scope. The [group query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3149-L3153) uses the group ID and item ID without a thread filter. Vena therefore requires an existing row in a registered direct chat or an ordinary group. For a group, refresh the roster and check the reader and author first. Use [scoped history](#scoped-history-shortcuts) for notes and a separately authorized private history read for support.
+
+| Call on `ShowItemRead` | Result |
+| --- | --- |
+| `command(engine)` | The canonical `/show 20` text for the approved ID. The SDK does not submit it. |
+| `read(engine)` | A copy of the local item. Its unread state and any support attention stay unchanged. |
+| `decode(engine, envelope)` | A [paired response](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3537-L3541) containing the active user and exactly one item in `chatItems`, or a separate API or command error. Pass `true` as the last argument to require complete records. |
+
+The [reply checks](../src/engine/cross_history_reply.blood) match the chat, item ID, direction, author, UTC instant and any saved shared message ID. Group replies must also identify the current membership and sender. A changed body or status is an observation only. A supplied item cannot create a local row.
+
+The [tests](../src/commands/raw_show_item_tests.blood) cover a missing item in the selected chat, repeated IDs elsewhere under the active user, disabled chats, both private scopes, restored access, receiver replacement and restart. A new review is required after a local row change or removal, even if the same row is reinserted. An unrelated duplicate ID or another profile’s history cannot change the selection.
+
 ## Cross-chat history
 
 Use [`CrossHistoryRequest`](../src/engine/cross_history.blood) for a page across the active user’s chats. Set the session, page and optional search. Call `engine.prepare_cross_history(receiver, request, approved)` with the full list of independently approved chats. The [native command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L752-L754) carries no list of targets. Omitting a private thread from the approval list cannot restrict the command to the public group.
@@ -2673,7 +2689,7 @@ The [store query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca
 
 A [result row](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L2016-L2031) can identify a note or either support thread. The [anchor lookup](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3338-L3365) reads only the contact and group columns. Vena returns `.Unsupported` for a note anchor, including an initial page centered on an unread note. It preserves the exact support scope for group anchors. A missing local anchor gives `.UnknownItem`. Two rows with the same ID across the approved chats give `.InvalidItem`, even if one would fall outside the page.
 
-[Decode](../src/engine/cross_history_reply.blood) a supplied `chatItems` reply with the original review. The [response](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L834-L836) must carry the current user and omit `chatName_`. Each entry carries its chat and item. Known IDs must agree on scope, direction, timestamp and any saved shared message ID. Order, count, cursor and search checks apply to the whole page. Set `complete` to require complete SDK records. Neither an unseen row nor a valid page can register a chat, update history, clear unread state or change member attention.
+[Decode](../src/engine/cross_history_reply.blood) a supplied `chatItems` reply with the original review. The [response](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L834-L836) must carry the current user and omit `chatName_`. Each entry carries its chat and item. Known IDs must agree on scope, direction, timestamp and any saved shared message ID. For a group sender, any supplied token, profile ID and creation time must match the saved member identity where known. A retired member retains only the token fingerprint. These checks also apply if a private reply correctly identifies the support peer. Order, count, cursor and search checks apply to the whole page. Set `complete` to require complete SDK records. Neither an unseen row nor a valid page can register a chat, update history, clear unread state or change member attention.
 
 For the numeric last-ID request, `decode` checks the full page before selecting its first ID. For the shortcut’s [tagged positional reply](https://github.com/simplex-chat/simplexmq/blob/71179c4d4e96893fbddc25770d279a0f52fc41f7/src/Simplex/Messaging/Parsers.hs#L110-L135), `compare_id` checks `chatItemId` with `data` containing the user and an ID or null. The result reports agreement with the local selection. That ID alone cannot establish the chat or authorize a lookup.
 
@@ -2714,7 +2730,7 @@ For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.
 
 [Stage 9](../PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native parser](sdk-7.1.3/raw.md) · [Profile command review](#address-auto-replies)
 
-[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Cross-chat history](#cross-chat-history), [chat content types](#chat-content-types), [chat lists](#chat-lists-and-shortcuts) and [scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
+[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Item lookup by ID](#item-lookup-by-id), [cross-chat history](#cross-chat-history), [chat content types](#chat-content-types), [chat lists](#chat-lists-and-shortcuts) and [scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
 
 | Input | Local behavior |
 | --- | --- |
@@ -2836,7 +2852,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,019 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,030 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

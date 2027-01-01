@@ -1,0 +1,95 @@
+namespace vena_core
+
+/// The controller takes only an ID. The caller must also approve the
+/// conversation, and only a stored row can establish that association.
+pub struct ShowItemRead {
+    priv owner: Receiver
+    priv scope: HistoryScope
+    priv reviewed: LocalItem
+}
+
+// Check the selected row first. Only compare IDs elsewhere, including
+// disabled chats and private threads. No other chat grants read access.
+priv fn show_position(engine: LocalEngine, scope: HistoryScope, id: i64) -> (u64, u64) fails { LocalError } {
+    let chat = scope.chat
+    let i = check_history_scope(engine, scope)?
+    if chat.target is .Group(_) { let _ = ordinary_actor(engine, chat, .Observer)? }
+    let j = find_row(engine.state.chats[i], id)?
+    if chat.target is .Group(_) {
+        let _ = group_author(engine, chat, engine.state.chats[i].rows[j])?
+    }
+    let remaining = MAX_CHAT_ROWS - engine.state.chats[i].rows.len()
+    let retired = MAX_CHAT_ROWS
+    for k in 0..engine.state.chats.len() {
+        let stored = engine.state.chats[k]
+        if k == i || stored.user_id != chat.session.user_id { continue }
+        if stored.rows.len() > remaining || stored.retired_ids.len() > retired { fail .LimitExceeded }
+        remaining -= stored.rows.len()
+        retired -= stored.retired_ids.len()
+        if stored.retired_ids.contains(id) { fail .InvalidItem }
+        for row in stored.rows { if row.item_id == id { fail .InvalidItem } }
+    }
+    (i, j)
+}
+
+pub fn LocalEngine.prepare_show_item(engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64)
+    -> ShowItemRead fails { LocalError } {
+    local_scope(engine, owner)?
+    if item_id < 0 { fail .InvalidRequest }
+    // getChatRefViaItemId omits note folders and loses the support scope.
+    if !(chat.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    let scope = bind_history_scope(engine, owner.session, chat)?
+    let (i, j) = show_position(engine, scope, item_id)?
+    ShowItemRead { owner, scope: move scope, reviewed: engine.state.chats[i].rows[j].clone() }
+}
+
+pub fn LocalCommands.review_show_item(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, text: str) -> ShowItemRead fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    if text != "/show $item_id" { fail .InvalidRequest }
+    engine.prepare_show_item(commands.owner, chat, item_id)?
+}
+
+priv fn check_show_item(engine: LocalEngine, read: ShowItemRead) fails { LocalError } {
+    local_scope(engine, read.owner)?
+    let (i, j) = show_position(engine, read.scope, read.reviewed.item_id)?
+    if engine.state.chats[i].rows[j] != read.reviewed { fail .StaleSession }
+}
+
+pub fn ShowItemRead.command(read: ShowItemRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_show_item(engine, read)?
+    "/show ${read.reviewed.item_id}"
+}
+
+pub fn ShowItemRead.read(read: ShowItemRead, engine: LocalEngine) -> LocalItem fails { LocalError } {
+    check_show_item(engine, read)?
+    read.reviewed.clone()
+}
+
+/// A paired observation may include updated message text or status. It
+/// cannot replace the approved row, mark it read or change permissions.
+pub fn ShowItemRead.decode(read: ShowItemRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<ClientItem> fails { LocalError } {
+    check_show_item(engine, read)?
+    let chat = read.scope.chat
+    let doc = direct_document(envelope)?
+    let (user, list) = match chat_items_reply(engine, chat.session, doc.root(), complete)? {
+        .ApiError(kind) => return .ApiError(kind)
+        .CommandError(kind) => return .CommandError(kind)
+        .Success(pair) => pair
+    }
+    if list.len() != 1 { fail .InvalidItem }
+    let nodes = list.elems()
+    let .Some(entry) = nodes.next(list) else { fail .InvalidItem }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let target = decode_target(info, chat.session.user_id) catch { _ => fail .InvalidItem }
+    if target != chat.target { fail .Unauthorized }
+    let item = cross_reply_item(engine, chat.session, user, entry, complete)?
+    check_stored_item_identity(read.reviewed, item.item, text_micros(item.item.timestamp)?)?
+    if target is .Group(_) {
+        group_source_info(engine, chat, info)?
+        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+        let _ = observed_group_author(engine, chat, read.reviewed, record)?
+    }
+    .Success(move item)
+}

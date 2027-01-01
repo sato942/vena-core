@@ -35,6 +35,34 @@ priv fn check_cross_reply_window(items: Vec<ClientItem>, page: ChatPagination) f
     }
 }
 
+// The sender and the subject of a support thread are separate members.
+// A projection can omit fields, but cannot contradict a known identity.
+priv fn check_history_sender(engine: LocalEngine, chat: LocalChat, id: i64, record: std.json.DocNode)
+    fails { LocalError } {
+    let group = named_destination(chat)
+    let .Some(roster) = engine.state.chats[locate_chat(engine, group)?].roster else { return }
+    let .Some(dir) = record.get("chatDir") else { fail .InvalidItem }
+    let .Some(member) = dir.get("groupMember") else { fail .InvalidItem }
+    for saved in roster.members {
+        if saved.member_id != id { continue }
+        if member.get("memberId") is .Some(_) && file_digest(contact_string(member, "memberId")?) != saved.fingerprint {
+            fail .InvalidItem
+        }
+        if member.get("memberProfile") is .Some(profile) && contact_id_field(profile, "profileId")? != saved.profile_id {
+            fail .InvalidItem
+        }
+        if member.get("createdAt") is .Some(_) && text_micros(contact_string(member, "createdAt")?)? != saved.created_at {
+            fail .InvalidItem
+        }
+        return
+    }
+    if member.get("memberId") is .Some(_) {
+        for old in roster.retired {
+            if old.member_id == id && file_digest(contact_string(member, "memberId")?) != old.fingerprint { fail .InvalidItem }
+        }
+    }
+}
+
 priv fn cross_reply_item(engine: LocalEngine, session: HistorySession, user: std.json.DocNode,
     entry: std.json.DocNode, complete: bool) -> ClientItem fails { LocalError } {
     if entry.len() != 2 { fail .InvalidItem }
@@ -43,13 +71,22 @@ priv fn cross_reply_item(engine: LocalEngine, session: HistorySession, user: std
         _ => fail .InvalidItem
     }
     let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
     if item.chat.target is .Direct(_) | .Group(_) { list_identity(engine, item.chat, info)? }
+    if item.item.direction is .GroupReceived(id) { check_history_sender(engine, item.chat, id, record)? }
     if complete {
-        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
         complete_history_chat(user, info, item.chat.target) catch { _ => fail .InvalidItem }
         complete_history_item(record) catch { _ => fail .InvalidItem }
     }
     item
+}
+
+priv fn check_stored_item_identity(row: LocalItem, item: HistoryItem, stamp: i64) fails { LocalError } {
+    if row.item_id != item.item_id || row.item_ts != stamp || row.direction != item.direction { fail .InvalidItem }
+    if row.shared_msg_id is .Some(_) {
+        let .Some(meta) = item.record.get_view("meta") else { fail .InvalidItem }
+        if shared_id(meta, "itemSharedMsgId")? != row.shared_msg_id { fail .InvalidItem }
+    }
 }
 
 // Check the immutable local identity when available. A previously unseen
@@ -60,14 +97,8 @@ priv fn check_cross_position(engine: LocalEngine, index: CrossIndex, page: ChatP
     if index.positions.get_cloned(id) is .Some(i) {
         let known = index.rows[i]
         let stored = engine.state.chats[known.chat]
-        let row = stored.rows[known.row]
-        if stored.target != item.chat.target || stamp != known.time || row.direction != item.item.direction {
-            fail .InvalidItem
-        }
-        if row.shared_msg_id is .Some(_) {
-            let .Some(meta) = item.item.record.get_view("meta") else { fail .InvalidItem }
-            if shared_id(meta, "itemSharedMsgId")? != row.shared_msg_id { fail .InvalidItem }
-        }
+        if stored.target != item.chat.target { fail .InvalidItem }
+        check_stored_item_identity(stored.rows[known.row], item.item, stamp)?
     }
     match page {
         .Before { item_id, .. } => {
@@ -82,14 +113,9 @@ priv fn check_cross_position(engine: LocalEngine, index: CrossIndex, page: ChatP
     }
 }
 
-/// Decode a paired chatItems response. A named result, a repeated global
-/// ID, or one malformed or inaccessible row rejects the whole page.
-pub fn CrossHistoryRead.decode(read: CrossHistoryRead, engine: LocalEngine, envelope: str, complete: bool = false)
-    -> ConnectionResult<Vec<ClientItem>> fails { LocalError } {
-    check_cross_access(engine, read)?
-    let session = read.owner.session
-    let doc = direct_document(envelope)?
-    let root = doc.root()
+// Both the global history command and /show return CRChatItems without a chat name.
+priv fn chat_items_reply(engine: LocalEngine, session: HistorySession, root: std.json.DocNode, complete: bool)
+    -> ConnectionResult<(std.json.DocNode, std.json.DocNode)> from { root } fails { LocalError } {
     if root.len() != 1 { fail .InvalidItem }
     let result = direct_result(root, session, "chatItems") catch {
         DirectFailure.Command(kind) => {
@@ -102,8 +128,24 @@ pub fn CrossHistoryRead.decode(read: CrossHistoryRead, engine: LocalEngine, enve
     connection_user(engine, session, result, complete)?
     let .Some(user) = result.get("user") else { fail .InvalidItem }
     let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    if result.len() != 3 || !list.is_array() { fail .InvalidItem }
+    .Success((user, list))
+}
+
+/// Decode a paired chatItems response. A named result, a repeated global
+/// ID, or one malformed or inaccessible row rejects the whole page.
+pub fn CrossHistoryRead.decode(read: CrossHistoryRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<Vec<ClientItem>> fails { LocalError } {
+    check_cross_access(engine, read)?
+    let session = read.owner.session
+    let doc = direct_document(envelope)?
+    let (user, list) = match chat_items_reply(engine, session, doc.root(), complete)? {
+        .ApiError(kind) => return .ApiError(kind)
+        .CommandError(kind) => return .CommandError(kind)
+        .Success(pair) => pair
+    }
     let page = read.request.page
-    if result.len() != 3 || !list.is_array() || list.len() > cross_reply_limit(page) { fail .InvalidItem }
+    if list.len() > cross_reply_limit(page) { fail .InvalidItem }
     let index = cross_index(engine, read)?
     let _ = cross_window(engine, index, page)?
     let pattern = cross_query(read.request)

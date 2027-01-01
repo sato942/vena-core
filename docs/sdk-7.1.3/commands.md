@@ -801,7 +801,7 @@ Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProf
 
 ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 
-**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts. The [display shortcuts](../independent.md#profile-and-image-reads) cannot apply a profile change.
+**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts. The [display shortcuts](../independent.md#profile-and-image-reads) cannot apply a profile change. The native [bot menu shortcuts](../independent.md#bot-command-shortcuts) prepare this explicit update after checking the selected menu and bot type.
 
 ## APISetContactPrefs
 

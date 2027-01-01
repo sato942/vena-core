@@ -1,0 +1,294 @@
+namespace vena_core
+
+priv const MENU_GO: str = r#"{"type":"command","keyword":"go","label":"Go"}"#
+priv const MENU_LINE: str = "/set bot commands 'More: a,b':{Go:/go,Find:/'search one, two: }'},Help:help"
+priv const MENU_TREE: str = r#"{"label":"More: a,b","type":"menu","commands":[{"type":"command","keyword":"go","label":"Go"},{"type":"command","label":"Find","keyword":"search","params":"one, two: }"}]},{"type":"command","label":"Help","keyword":"help"}"#
+priv const MENU_DELETE: str = "/delete bot commands"
+
+priv fn menu_profile(entries: str) -> str {
+    "{\"displayName\":\"first\",\"fullName\":\"\",\"peerType\":\"bot\",\"preferences\":{\"commands\":[$entries]}}"
+}
+
+test "bot menus compare quoted labels and values and keep ordered nested commands" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let after = menu_profile(MENU_TREE)
+    let frame = changed_frame(SIMPLE_PROFILE, after, contact_entry(42))
+    for line in [MENU_LINE, MENU_LINE.replace("Go:/go", "'Go':'go'").replace("Help:help", "Help:/help"),
+        MENU_LINE.replace("search one, two: }", "  search\tone,   two:　}  ")] {
+        implicit_case(e, r, .Update(after.clone()), line, frame)?
+    }
+    let raw = e.local_commands(r)?
+    let plan = raw.review_implicit_profile(e, s, .Update(after.clone()), MENU_LINE)?
+    let original = e.state.clone()
+    let contact = read_contact_example()?
+    let full = expand_profile_reply(changed_frame(SIMPLE_PROFILE, after, contact), after)
+    let defaults = user_defaults(direct_document(after)?.root())?
+    let response = full.replace(SHARE_PREFS, defaults)
+    assert e.apply_profile(plan, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    for bad in [frame, full, response.replace("two:", "three:"), response.replace("profileId\":37", "profileId\":38")] {
+        assert (try e.apply_profile(plan, bad, true)) is .Err(_)
+        assert e.state == original
+    }
+    let .Applied(.Some(summary)) = e.apply_profile(plan, response, true)? else { fail LocalError.InvalidItem }
+    assert summary.successes == 1 && summary.failures == 2 && summary.changed_contacts[0].chat == text_chat(s)
+    assert profile_data(e, s)?.full_preferences == .Some(defaults)
+    assert e.apply_profile(plan, response, true)? == .Replay(.Some(summary))
+    e.end_receive(r)?
+}
+
+test "set and delete bot commands require the explicit bot type and exactly one preference change" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for (line, entries) in [("/set bot commands Go:go", MENU_GO), (MENU_DELETE, "")] {
+        let after = menu_profile(entries)
+        implicit_case(e, r, .Update(after.clone()), line, changed_frame(SIMPLE_PROFILE, after, ""))?
+        for bad in [SIMPLE_PROFILE, after.replace("bot", "human"), after.replace("bot", "business"),
+            after.replace("\"peerType\":\"bot\",", ""), after.replace("first", "other"),
+            after.replace("\"commands\":", "\"calls\":{\"allow\":\"yes\"},\"commands\":"),
+            after.replace("\"commands\":[$entries]", ""), after.replace("\"fullName\":\"\"", "\"fullName\":\"new\"")] {
+            assert (try raw.review_implicit_profile(e, s, .Update(bad.clone()), line)) is .Err(.InvalidRequest)
+        }
+    }
+    let empty = ProfileAction.Update(menu_profile(""))
+    for bad in ["/set bot commands", "/set bot commands ", "/set bot commands {}", "/set bot commands Go:go",
+        "/delete bot commands ", "/delete bot commands 7", "/delete bot commands\n/user"] {
+        assert (try raw.review_implicit_profile(e, s, empty, bad)) is .Err(.InvalidRequest)
+    }
+    let other = HistorySession { user_id: 8, generation: s.generation }
+    assert (try raw.review_implicit_profile(e, other, empty, MENU_DELETE)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "bot commands preserve names, timers and permissions through replacement and deletion" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let initial = RICH_PROFILE.replace("bot", "human")
+    let plan = e.prepare_profile(s, .Update(initial.clone()))?
+    let _ = e.apply_profile(plan, changed_frame(SIMPLE_PROFILE, initial, ""))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let next = RICH_PROFILE.replace("more", "actions")
+    let line = "/set bot commands actions:{Go:/go}"
+    let old = r#"{"type":"menu","label":"more","commands":[{"type":"command","keyword":"go","label":"Go"}]}"#
+    let empty = RICH_PROFILE.replace(old, "")
+    assert empty != RICH_PROFILE
+    let stale = raw.review_implicit_profile(e, s, .Update(empty.clone()), MENU_DELETE)?
+    for bad in [next.replace("30", "60"), next.replace("no", "yes"), next.replace("é", ""), next.replace("demo", "new"),
+        next.replace(r#""files":{"allow":"no"},"#, ""), next.replace("actions", "more")] {
+        assert (try raw.review_implicit_profile(e, s, .Update(bad.clone()), line)) is .Err(.InvalidRequest)
+    }
+    let set = raw.review_implicit_profile(e, s, .Update(next.clone()), line)?
+    let _ = e.apply_profile(set, changed_frame(initial, next, ""))?
+    assert (try stale.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_profile(stale, changed_frame(initial, empty, ""))) is .Err(.StaleSession)
+    assert (try e.apply_profile(stale, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    implicit_case(e, r, .Update(next.clone()), line, profile_frame("userProfileNoChange", next, ""))?
+    let remove = raw.review_implicit_profile(e, s, .Update(empty.clone()), MENU_DELETE)?
+    assert e.apply_profile(remove, changed_frame(next, empty, ""))? is .Applied(.Some(_))
+    assert equal_settings(profile_data(e, s)?.profile, empty)?
+    implicit_case(e, r, .Update(empty.clone()), MENU_DELETE, profile_frame("userProfileNoChange", empty, ""))?
+    e.end_receive(r)?
+}
+
+test "bot menu edits keep the saved domain and link even when the caller omits the domain" {
+    let e = LocalEngine.new()
+    let s = domain_setup(mut e)?
+    let set = e.prepare_profile(s, domain_action())?
+    let _ = e.apply_profile(set, domain_receipt())?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let next = menu_profile(MENU_GO).replace("\"peerType\"", "\"contactLink\":\"sample-short\",\"peerType\"")
+    let saved = next.replace("\"peerType\"", "\"contactDomain\":{\"domain\":\"shop.invalid\"},\"peerType\"")
+    let line = "/set bot commands Go:go"
+    assert (try raw.review_implicit_profile(e, s, .Update(menu_profile(MENU_GO)), line)) is .Err(.InvalidRequest)
+    let plan = raw.review_implicit_profile(e, s, .Update(next.clone()), line)?
+    assert (try e.apply_profile(plan, changed_frame(DOMAIN_SET, next, ""))) is .Err(_)
+    let _ = e.apply_profile(plan, changed_frame(DOMAIN_SET, saved, ""))?
+    assert equal_settings(profile_data(e, s)?.profile, saved)?
+    e.end_receive(r)?
+}
+
+test "bot menu parsing rejects extra entries, ambiguous delimiters, empty words and trailing input" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let action = ProfileAction.Update(menu_profile(MENU_GO))
+    let original = e.state.clone()
+    for body in ["Go:", ":go", "'':go", "Go:'", "Go:/", "Go:''", "Go:/''", "Go:'  \t '", "Go://go", "Go:'go'x",
+        "Go:go,", "Go:go}", "Go:go:other", "Go:go,arg:x", "Go:go extra", "Go:'go extra'", "Go:{go}", "Go:go ",
+        "Go:go\t", "Go:go ", "Go:\ngo", "Go:\rgo", "go:go", " Go:go", "Go:'go", "'Go:go", "Go:go\n/user"] {
+        assert (try raw.review_implicit_profile(e, s, action, "/set bot commands $body")) is .Err(.InvalidRequest)
+    }
+    for line in [MENU_LINE.replace("Go:/go,", ""), MENU_LINE.replace("Go:/go", "Go:/go,Go:/go"),
+        MENU_LINE.replace("'},Help", "',Help"), MENU_LINE.replace("More: a,b", "More: a"), MENU_LINE.replace("two:", "two"),
+        MENU_LINE.replace("Go:/go", "Go:{Go:go}"), MENU_LINE.replace("Help:help", "Help:/help extra")] {
+        assert (try raw.review_implicit_profile(e, s, .Update(menu_profile(MENU_TREE)), line)) is .Err(.InvalidRequest)
+    }
+    let empty = MENU_GO.replace("\"type\"", "\"params\":\"\",\"type\"")
+    let combined = MENU_GO.replace("go", "go more")
+    assert (try raw.review_implicit_profile(e, s, .Update(menu_profile(empty)), "/set bot commands Go:go")) is .Err(.InvalidRequest)
+    assert (try raw.review_implicit_profile(e, s, .Update(menu_profile(combined)), "/set bot commands Go:go more")) is .Err(.InvalidRequest)
+    assert e.state == original
+    e.end_receive(r)?
+}
+
+test "bot labels can include commas and command words preserve literal slashes and Unicode" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let literal = MENU_GO.replace("Go", "A,B").replace("go", "/go")
+    let action = ProfileAction.Update(menu_profile(literal))
+    for body in ["A,B://go", "'A,B':'/go'", "A,B: /go"] {
+        let _ = raw.review_implicit_profile(e, s, action, "/set bot commands $body")?
+    }
+    let leaf = r#"{"type":"command","label":"دليل","keyword":"ابحث","params":"أ ب"}"#
+    let _ = raw.review_implicit_profile(e, s, .Update(menu_profile(leaf)), "/set bot commands دليل:/ابحث  أ\tب")?
+    let empty = r#"{"type":"menu","label":"Empty","commands":[]}"#
+    let _ = raw.review_implicit_profile(e, s, .Update(menu_profile(empty)), "/set bot commands Empty:{}")?
+    let uncertain = ProfileAction.Update(menu_profile("$empty,$MENU_GO"))
+    assert (try raw.review_implicit_profile(e, s, uncertain, "/set bot commands Empty:{},Go:go")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "bot shortcuts enforce shared depth, entry, field and command limits" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let tree = MENU_GO.clone()
+    let line = "Go:go"
+    for _ in 0..7 {
+        tree = "{\"type\":\"menu\",\"label\":\"M\",\"commands\":[$tree]}"
+        line = "M:{$line}"
+    }
+    let _ = raw.review_implicit_profile(e, s, .Update(menu_profile(tree)), "/set bot commands $line")?
+    let deeper = "{\"type\":\"menu\",\"label\":\"M\",\"commands\":[$tree]}"
+    let deep = ProfileAction.Update(menu_profile(deeper))
+    assert (try raw.review_implicit_profile(e, s, deep, "/set bot commands M:{$line}")) is .Err(.LimitExceeded)
+    let many = "$MENU_GO,".repeat(127)
+    many.push(MENU_GO)
+    let prefix = "Go:go,".repeat(127)
+    let multiple = "/set bot commands ${prefix}Go:go"
+    let _ = raw.review_implicit_profile(e, s, .Update(menu_profile(many)), multiple)?
+    for bad in ["$many,$MENU_GO", MENU_GO.replace("Go", "a".repeat(1025)), MENU_GO.replace("go", "a".repeat(257))] {
+        assert (try raw.review_implicit_profile(e, s, .Update(menu_profile(bad)), multiple)) is .Err(.LimitExceeded)
+    }
+    let one = ProfileAction.Update(menu_profile(MENU_GO))
+    let extra = " ".repeat(MAX_TEXT_COMMAND_BYTES)
+    assert (try raw.review_implicit_profile(e, s, one, "/set bot commands Go:$extra/GO")) is .Err(.LimitExceeded)
+    let nested = "Go:{".repeat(10000)
+    assert (try raw.review_implicit_profile(e, s, one, "/set bot commands $nested")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "a protected store keeps the bot menu and an explicit deletion across restarts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-bot-menu-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let menu = menu_profile(MENU_TREE)
+        let empty = menu_profile("")
+        let store = LocalStore.open(dir, 724, key, .Create)?
+        let reply = changed_frame(SIMPLE_PROFILE, menu, "")
+        let pending = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try profile_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let raw = store.engine.local_commands(r)?
+            let p = raw.review_implicit_profile(store.engine, s, .Update(menu.clone()), MENU_LINE)?
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_profile(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert (try store.apply_profile(p, reply.replace("search", "other"))) is .Err(_)
+            assert before == std.sys.Fs.read(path)?
+            assert store.apply_profile(p, reply)? is .Applied(.Some(_))
+            let saved = std.sys.Fs.read(path)?
+            assert store.apply_profile(p, reply)? is .Replay(.Some(_))
+            assert saved == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 724, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.apply_profile(pending, reply)) is .Err(.InvalidReceiver)
+            assert equal_settings(profile_data(second.engine, s)?.profile, menu)?
+            let raw = second.engine.local_commands(r)?
+            let remove = raw.review_implicit_profile(second.engine, s, .Update(empty.clone()), MENU_DELETE)?
+            assert second.apply_profile(remove, changed_frame(menu, empty, ""))? is .Applied(.Some(_))
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let last = LocalStore.open(dir, 724, key, .Existing)?
+        defer LocalStore.release(move last)
+        let s = last.transaction { mut e => try startup(mut e) }?
+        let saved = profile_data(last.engine, s)?
+        assert saved.revision == 3 && equal_settings(saved.profile, empty)?
+    }
+}
+
+test "interrupted bot command changes recover the entire old or new profile and invalidate the old receiver" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let menu = menu_profile(MENU_TREE)
+        let ack = changed_frame(SIMPLE_PROFILE, menu, "")
+        let published: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 725, key, .Create)?
+                let (old, next, p) = {
+                    errdefer LocalStore.release(move store)
+                    let s = store.transaction { mut e => try profile_setup(mut e) }?
+                    let r = store.transaction { mut e => try e.begin_receive(s) }?
+                    let raw = store.engine.local_commands(r)?
+                    let change = raw.review_implicit_profile(store.engine, s, .Update(menu.clone()), MENU_LINE)?
+                    let prior = profile_data(store.engine, s)?
+                    let copy = store.engine.clone()
+                    let _ = copy.apply_profile(change, ack)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_profile(change, ack)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && profile_data(store.engine, s)? == prior
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try store.apply_profile(change, ack)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (prior, profile_data(copy, s)?, change)
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let reopened = LocalStore.open(".", 725, key, .Existing)?
+                defer LocalStore.release(move reopened)
+                let s = reopened.transaction { mut e => try startup(mut e) }?
+                let r = reopened.transaction { mut e => try e.begin_receive(s) }?
+                assert (try reopened.apply_profile(p, ack)) is .Err(.InvalidReceiver)
+                let saved = profile_data(reopened.engine, s)?
+                if saved == next { published += 1 } else { assert saved == old }
+                let raw = reopened.engine.local_commands(r)?
+                let fresh = raw.review_implicit_profile(reopened.engine, s, .Update(menu.clone()), MENU_LINE)?
+                if saved == old { assert reopened.apply_profile(fresh, ack)? is .Applied(.Some(_)) }
+                else { assert reopened.apply_profile(fresh, profile_frame("userProfileNoChange", menu, ""))? == .Unchanged(.None) }
+                assert profile_data(reopened.engine, s)? == next
+            }
+        }
+        assert published > 0 && published < 10 && uncertain > 0
+    }
+}

@@ -128,8 +128,19 @@ Use [`review_implicit_profile`](../src/commands/raw_implicit_profile.blood) with
 | `/auto_accept` | Match the ratchet option, acceptance flag, business or incognito choice, layout and optional text or canonical JSON reply. The [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2560-L2562) preserves an omitted layout. Use `layout=default` to clear it. Unknown preview extensions require separate approval. |
 | `/profile` or `/p` followed by a name | The [update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3671-L3676) replaces the display name and short description and clears the full name. Keep all other fields. |
 | `/set profile image` or `/delete profile image` | Only the image may change. Use an inline PNG or JPG data URI with valid Base64 and matching file signature, up to 12,500 bytes. No file read occurs. |
+| `/set bot commands` or `/delete bot commands` | Compare the [ordered menu](#bot-command-shortcuts) and bot type with the independently selected profile. |
 
 A rename allocates a [new local display name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Profiles.hs#L352-L367). The [allocation rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Shared.hs#L600-L622) accepts the new display name or that name followed by an underscore and a positive decimal suffix. [Result tests](../src/profiles/profile_results_tests.blood) check typed, numeric and implicit requests, an unchanged snapshot on rejection and the accepted suffix after reopening. [Alias tests](../src/commands/raw_implicit_profile_tests.blood) check preserved fields, exact options, errors, replay and receiver replacement.
+
+### Bot command shortcuts
+
+Use `review_implicit_profile(engine, session, .Update(profile), text)` with a separately prepared replacement profile. The [two shortcuts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7040-L7041) share the [profile handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3666-L3670). Both set `peerType` to `bot`. Keep the current name, image, link, domain and every other preference. If preferences were absent, add only `commands`. The [review](../src/commands/raw_bot_commands.blood) returns the explicit [profile update](sdk-7.1.3/commands.md#apiupdateprofile) for the active account.
+
+For example, `/set bot commands 'Orders: help':{Track:/lookup order number,FAQ:help}` describes a menu labelled `Orders: help`. Its first [command](sdk-7.1.3/records.md#chatbotcommand_command) has label `Track`, keyword `lookup` and params `order number`. The second has label `FAQ`, keyword `help` and no params. Order matters. The [grammar](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7169-L7183) consumes one optional slash before the command value, splits words on whitespace and joins parameters with single spaces. Single quotes enclose a whole label or value. A comma in an unquoted label is part of that label.
+
+Use `/delete bot commands` with an explicit empty `preferences.commands` list. Omitting that field, omitting the bot type or supplying an empty set command fails review. The [profile reader](../src/profiles/profile_fields.blood) allows up to 128 entries across eight list levels. The shortcut accepts a single line and rejects incomplete quotes, trailing spaces or tabs, and a final UTF-8 byte of `0xa0` that the [native byte trim](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L468-L469) would remove. A final empty submenu such as `Empty:{}` is accepted. A later colon makes the closing brace ambiguous, so the review refuses that form.
+
+Apply the supplied result with the same receiver. An unchanged profile has no summary. Partial contact notification failures can accompany a saved update. [Nine tests](../src/commands/raw_bot_commands_tests.blood) compare the explicit and shortcut requests, full and reduced replies, stale reviews, protected reopen and ten interrupted writes. This operation describes a menu. It never runs a bot command.
 
 ### User domain changes
 
@@ -2764,6 +2775,8 @@ Use `review_named_group_item_info` with [group details](#ordinary-group-item-det
 
 For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
 
+For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type.
+
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
 For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.review_member_inspection`](../src/commands/raw_member_chat.blood) compares `/_info @42` with the event review and the separately approved direct chat. Use `LocalCommands.review_member_acceptance` for an in-memory engine or `LocalStore.review_member_acceptance` for durable reservation. Both require the same receiver as the dispatcher and compare `/_accept member contact @42` with the independently selected contact before reserving it. Use the actual decimal contact ID. Apply the reply through `apply_member_acceptance` on that engine or store.
@@ -2892,7 +2905,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,055 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,064 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

@@ -563,7 +563,7 @@ ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-meth
 
 ## APIAcceptContact
 
-**Vena** binds [acceptance and rejection](../../src/contacts/contact_requests.blood) to a reviewed direct request. A separate matching connected event is required for explicit registration. [Business acceptance](../independent.md#incoming-business-requests) arrives through a different event with no request ID. [Complete reads](../../src/contacts/complete_decision_tests.blood) check request previews, supplied contacts and the incognito profile on the connected event. A [prior incognito connection](../../src/contacts/decision_profile_tests.blood) retains its profile ID across recovery.
+**Vena** binds [acceptance and rejection](../../src/contacts/contact_requests.blood) to a reviewed direct request. [Review by name](../independent.md#contact-requests-by-name) also resolves to the selected numeric ID. New contacts must retain the reviewed profile name and any known local name. A separate matching connected event is required for explicit registration. [Business acceptance](../independent.md#incoming-business-requests) arrives through a different event with no request ID. [Complete reads](../../src/contacts/complete_decision_tests.blood) check request previews, supplied contacts and the incognito profile on the connected event. A [prior incognito connection](../../src/contacts/decision_profile_tests.blood) retains its profile ID across recovery.
 
 [L658](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L658) · Network usage interactive · `contactReqId: int` (int64)
 
@@ -575,7 +575,7 @@ ChatApi · [`api_accept_contact_request`](helpers.md#connections)
 
 ## APIRejectContact
 
-**Vena** checks the rejection receipt against the [saved reservation](../../src/contacts/contact_decision_state.blood). The generated command omits `notify`. A missing contact in a later list cannot confirm rejection.
+**Vena** checks the rejection receipt against the [saved reservation](../../src/contacts/contact_decision_state.blood). A [named rejection](../independent.md#contact-requests-by-name) also checks the local name on the original lease. The generated command omits `notify`. A missing contact in a later list cannot confirm rejection.
 
 [L670](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L670) · Network usage no · `contactReqId: int` (int64) · `notify: bool`
 

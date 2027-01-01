@@ -1,0 +1,69 @@
+namespace vena_core
+
+priv fn contact_decision_text(decision: ContactDecision, id: i64) -> str {
+    if decision == .Accept { "/_accept $id" } else { "/_reject $id" }
+}
+
+// The store looks up the request's local name within the active user.
+// Another outstanding request with a missing name prevents a unique
+// match. Only the caller's independently reviewed ID can be emitted.
+priv fn unique_request_name(engine: LocalEngine, review: ContactRequestReview) -> str fails { LocalError } {
+    let .Some(name) = review.local_name else { fail .Unavailable }
+    for other in engine.contact_requests {
+        if other.review.request_id == review.request_id { continue }
+        if other.review.local_name is .Some(value) && value != name { continue }
+        if stored_decision_index(engine.state, review.receiver.session.user_id, other.review.request_id) is .Some(i) {
+            let status = engine.state.contact_decisions[i].status
+            if status is .Rejected | .Accepting { .. } | .Ready { .. } | .Registered { .. } { continue }
+        }
+        if other.review.local_name is .None { fail .Unavailable }
+        fail .InvalidRequest
+    }
+    name.clone()
+}
+
+priv fn named_contact_decision(engine: LocalEngine, review: ContactRequestReview, decision: ContactDecision,
+    text: str) fails { LocalError } {
+    let args = text.split_once(" ") catch { _ => fail .InvalidRequest }
+    if decision == .Accept {
+        if args.before != "/accept" && args.before != "/ac" { fail .InvalidRequest }
+        if args.after.starts_with("incognito ") || args.after.starts_with("i ") { fail .Unsupported }
+        // incognitoP consumes even a leading 'i' before parsing the name.
+        // Use the optional @ or single quotes for such names.
+        if args.after.starts_with("i") { fail .InvalidRequest }
+    } else if args.before != "/reject" && args.before != "/rc" { fail .InvalidRequest }
+    let name = unique_request_name(engine, review)?
+    let token = named_person_token(name, args.after)?
+    if decision == .Reject && args.after == "$token notify" { fail .Unsupported }
+    if args.after != token { fail .InvalidRequest }
+}
+
+/// Compare either spelling before the typed operation reserves the decision.
+/// Both SDK commands use default options, even when the input spells out off.
+pub fn LocalCommands.review_contact_decision(commands: LocalCommands, mut engine: LocalEngine,
+    review: ContactRequestReview, decision: ContactDecision, text: str) -> PendingContactDecision fails { LocalError } {
+    raw_session_scope(commands, engine, review.receiver.session, text)?
+    if review.receiver != commands.owner { fail .InvalidReceiver }
+    let _ = request_index(engine, review)?
+    let id = review.request_id
+    let numeric = contact_decision_text(decision, id)
+    let named = text != numeric
+    if decision == .Accept {
+        if text == "/_accept incognito=on $id" { fail .Unsupported }
+        if text == "/_accept incognito=off $id" { named = false }
+    } else {
+        if text == "/_reject $id notify=on" { fail .Unsupported }
+        if text == "/_reject $id notify=off" { named = false }
+    }
+    if named { named_contact_decision(engine, review, decision, text)? }
+    let pending = engine.decide_contact(review, decision)?
+    pending.named = named
+    pending
+}
+
+/// Return a pending handle only after the local reservation is durable.
+pub fn LocalStore.review_contact_decision(mut store: LocalStore, commands: LocalCommands,
+    review: ContactRequestReview, decision: ContactDecision, text: str)
+    -> PendingContactDecision needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try commands.review_contact_decision(mut engine, review, decision, text) }?
+}

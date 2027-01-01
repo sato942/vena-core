@@ -1,0 +1,426 @@
+namespace vena_core
+
+priv fn named_decision_event(name: str, linked: bool = true) -> str {
+    decision_event(linked).replace("\"contactRequestId\":33", "\"localDisplayName\":${std.json.encode(name)},\"contactRequestId\":33")
+}
+
+priv fn named_decision_rejection(name: str, linked: bool = true) -> str {
+    let frame = named_decision_event(name, linked).replace("receivedContactRequest", "contactRequestRejected")
+    if !linked { return frame }
+    frame.replace("\"contactRequest\":", "\"contact_\":${decision_contact()},\"contactRequest\":")
+}
+
+priv fn other_request(event: str) -> str {
+    event.replace("\"contactRequestId\":33", "\"contactRequestId\":34").replace("synthetic", "second")
+        .replace("\"contactId_\":49", "\"contactId_\":50")
+}
+
+test "contact decision aliases use the request local name and match the typed reservation and receipt" {
+    for decision in [ContactDecision.Accept, .Reject] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let raw = e.local_commands(r)?
+        let review = e.review_contact_request(r, named_decision_event("Peer_1"))?
+        assert review.display_name == "test" && review.local_name == .Some("Peer_1")
+        let typed = e.clone()
+        let p = typed.decide_contact(review, decision)?
+        let reserved = typed.state.clone()
+        let accepting = decision_receipt("acceptingContactRequest", decision_contact())
+        let reply = if decision == .Accept { accepting.clone() } else { named_decision_rejection("Peer_1") }
+        let expected = p.command(typed)?
+        let _ = typed.apply_contact_decision(p, reply)?
+        let verbs: Vec<str> = if decision == .Accept { ["/ac", "/accept"] } else { ["/rc", "/reject"] }
+        for verb in verbs {
+            for token in ["Peer_1", "@Peer_1", "'Peer_1'", "@'Peer_1'"] {
+                let copy = e.clone()
+                let text = "$verb $token"
+                assert (try raw.execute(mut copy, text)) is .Err(_)
+                let pending = raw.review_contact_decision(mut copy, review, decision, text)?
+                assert pending.command(copy)? == expected && copy.state == reserved
+                assert (try raw.review_contact_decision(mut copy, review, decision, text)) is .Err(.AlreadyExists)
+                assert copy.apply_contact_decision(pending, reply)? is .Success(_)
+                assert (try pending.command(copy)) is .Err(.AlreadyExists)
+                assert copy.apply_contact_decision(pending, reply)? is .Success(_)
+                assert copy.state == typed.state && copy.state.chats.is_empty()
+                if decision == .Accept {
+                    let connected = decision_receipt("contactConnected", decision_contact())
+                    assert copy.register_accepted_contact(pending, connected)?
+                    assert !copy.register_accepted_contact(pending, connected)?
+                }
+            }
+        }
+    }
+}
+
+test "numeric request commands require the selected ID and normalize only explicit off" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let req = e.review_contact_request(r, decision_event(true))?
+    assert req.local_name is .None
+    for choice in [ContactDecision.Accept, .Reject] {
+        let accept = choice == .Accept
+        let base = if accept { "/_accept 33" } else { "/_reject 33" }
+        let off = if accept { "/_accept incognito=off 33" } else { "/_reject 33 notify=off" }
+        let on = if accept { "/_accept incognito=on 33" } else { "/_reject 33 notify=on" }
+        let named = if accept { "/ac @test" } else { "/reject test" }
+        assert (try raw.review_contact_decision(mut e, req, choice, named)) is .Err(.Unavailable)
+        assert (try raw.review_contact_decision(mut e, req, choice, on)) is .Err(.Unsupported)
+        for bad in [base.replace("33", "34"), base.replace("33", "033"), "$base ", "$off\n", "$base notify",
+            "/_accept member contact @33", "/_reject +33", "/_accept 33 incognito=off"] {
+            assert (try raw.review_contact_decision(mut e, req, choice, bad)) is .Err(_)
+        }
+        for text in [base.clone(), off] {
+            let copy = e.clone()
+            let pending = raw.review_contact_decision(mut copy, req, choice, text)?
+            assert pending.command(copy)? == base
+        }
+    }
+    assert e.state.contact_decisions.is_empty()
+}
+
+test "named request review preserves quoted names and never turns part of a name into an option" {
+    let cases: Vec<(str, str)> = [("Peer Name", "'Peer Name'"), ("Ada,B", "'Ada,B'"),
+        ("Peer notify", "'Peer notify'"), ("i", "@i"), ("incognito", "'incognito'"),
+        ("iris", "@iris"), ("Sam's", "Sam's"), ("أمل", "@أمل")]
+    for (name, token) in cases {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let raw = e.local_commands(r)?
+        let req = e.review_contact_request(r, named_decision_event(name))?
+        if name.starts_with("i") {
+            assert (try raw.review_contact_decision(mut e, req, .Accept, "/ac $name")) is .Err(.InvalidRequest)
+            let copy = e.clone()
+            assert raw.review_contact_decision(mut copy, req, .Reject, "/rc $name")?.command(copy)? == "/_reject 33"
+        }
+        if name.contains(" ") || name.contains(",") {
+            assert (try raw.review_contact_decision(mut e, req, .Reject, "/rc @$name")) is .Err(_)
+        }
+        let copy = e.clone()
+        assert raw.review_contact_decision(mut copy, req, .Accept, "/ac $token")?.command(copy)? == "/_accept 33"
+        assert raw.review_contact_decision(mut e, req, .Reject, "/rc $token")?.command(e)? == "/_reject 33"
+    }
+}
+
+test "request review rejects the wrong action, names, IDs, options and changed approvals before reservation" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let req = e.review_contact_request(r, named_decision_event("Peer_1"))?
+    let prior = e.state.clone()
+    for wrong in ["/rc Peer_1", "/reject @Peer_1", "/_reject 33", "/accept @test", "/ac @peer_1", "/ac @Peer",
+        "/ac @Peer_1 ", "/ac  @Peer_1", "/ac #Peer_1", "/accept @Peer_1\n/reject @Peer_1",
+        "/ac @@Peer_1", "/ac @Peer_1 notify", "/accept incognito=off @Peer_1", "/a Peer_1"] {
+        assert (try raw.review_contact_decision(mut e, req, .Accept, wrong)) is .Err(_)
+    }
+    for wrong in ["/ac @Peer_1", "/_accept 33", "/rc @test", "/reject Peer_1 notify=off", "/reject  @Peer_1"] {
+        assert (try raw.review_contact_decision(mut e, req, .Reject, wrong)) is .Err(_)
+    }
+    for wrong in ["/ac i @Peer_1", "/accept incognito Peer_1", "/_accept incognito=on 33"] {
+        assert (try raw.review_contact_decision(mut e, req, .Accept, wrong)) is .Err(.Unsupported)
+    }
+    for wrong in ["/rc Peer_1 notify", "/reject @'Peer_1' notify", "/_reject 33 notify=on"] {
+        assert (try raw.review_contact_decision(mut e, req, .Reject, wrong)) is .Err(.Unsupported)
+    }
+    let forged = req.clone()
+    forged.local_name = .Some("test")
+    assert (try raw.review_contact_decision(mut e, forged, .Reject, "/rc test")) is .Err(.InvalidItem)
+    assert (try raw.review_contact_decision(mut e, forged, .Reject, "/_reject 33")) is .Err(.InvalidItem)
+    assert e.state == prior && e.contact_requests[0].decision is .None
+    assert raw.review_contact_decision(mut e, req, .Accept, "/ac @Peer_1")?.command(e)? == "/_accept 33"
+}
+
+test "only a current request name can authorize a decision after a projected event or rename" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let first = e.review_contact_request(r, decision_event(true))?
+    let old = named_decision_event("Peer_1")
+    let req = e.review_contact_request(r, old)?
+    assert (try e.decide_contact(first, .Accept)) is .Err(.InvalidItem)
+    let renamed = named_decision_event("New Name").replace("\"test\"", "\"New Name\"")
+    assert (try e.review_contact_request(r, renamed)) is .Err(.InvalidItem)
+    let later = renamed.replace("00:00:01Z", "00:00:02Z")
+    for bad in [later.replace("synthetic", "other"), later.replace("profileId\":5", "profileId\":6"),
+        later.replace("contactId_\":49", "contactId_\":50"), later.replace("agentUserId\":17", "agentUserId\":19")] {
+        assert bad != later && (try e.review_contact_request(r, bad)) is .Err(_)
+    }
+    let updated = e.review_contact_request(r, later)?
+    assert updated == e.review_contact_request(r, later)? && e.contact_requests.len() == 1
+    assert (try e.review_contact_request(r, old)) is .Err(.InvalidItem)
+    assert (try raw.review_contact_decision(mut e, req, .Accept, "/ac @Peer_1")) is .Err(.InvalidItem)
+    assert (try raw.review_contact_decision(mut e, updated, .Accept, "/ac @Peer_1")) is .Err(.InvalidRequest)
+    assert (try e.decide_contact(req, .Reject)) is .Err(.InvalidItem)
+    assert e.state.contact_decisions.is_empty()
+    let pending = raw.review_contact_decision(mut e, updated, .Accept, "/ac @'New Name'")?
+    assert pending.command(e)? == "/_accept 33"
+    assert (try e.review_contact_request(r, old.replace("00:00:01Z", "00:00:03Z"))) is .Err(.InvalidItem)
+    assert e.contact_decision(r, 33)?.status() == .AwaitingResult
+}
+
+test "a duplicate or unresolved name blocks selection and command rendering but cannot consume a paired receipt" {
+    for missing in [false, true] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let raw = e.local_commands(r)?
+        let event = named_decision_event("Peer")
+        let req = e.review_contact_request(r, event)?
+        let late = e.clone()
+        let pending = raw.review_contact_decision(mut late, req, .Reject, "/reject @Peer")?
+        let other = other_request(if missing { decision_event(true) } else { event.clone() })
+        let _ = late.review_contact_request(r, other)?
+        assert (try pending.command(late)) is .Err(_)
+        assert late.apply_contact_decision(pending, named_decision_rejection("Peer"))? is .Success(.Rejected)
+        let second = e.review_contact_request(r, other)?
+        assert (try raw.review_contact_decision(mut e, req, .Accept, "/accept Peer")) is .Err(_)
+        assert (try raw.review_contact_decision(mut e, second, .Reject, "/rc Peer")) is .Err(_)
+        assert e.state.contact_decisions.is_empty()
+        let numeric = raw.review_contact_decision(mut e, req, .Reject, "/_reject 33")?
+        assert numeric.command(e)? == "/_reject 33"
+        assert e.apply_contact_decision(numeric, named_decision_rejection("Peer"))? is .Success(.Rejected)
+        if !missing {
+            let selected = raw.review_contact_decision(mut e, second, .Accept, "/ac Peer")?
+            assert selected.command(e)? == "/_accept 34"
+        }
+    }
+}
+
+test "a named rejection requires its original local name and identity on the paired result" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let req = e.review_contact_request(r, named_decision_event("Peer_1"))?
+    let pending = raw.review_contact_decision(mut e, req, .Reject, "/rc @Peer_1")?
+    let saved = e.state.clone()
+    let result = named_decision_rejection("Peer_1")
+    for bad in [named_decision_rejection("test"), rejection_receipt(true), named_decision_rejection("Peer_1", false),
+        result.replace("synthetic", "other"), result.replace("agentUserId\":17", "agentUserId\":18"),
+        result.replace("contactRequestId\":33", "contactRequestId\":34"), result.replace("profileId\":5", "profileId\":6"),
+        result.replace("00:00:01Z", "00:00:02Z"), result.replace("contactId\":49", "contactId\":50"),
+        decision_receipt("acceptingContactRequest", decision_contact())] {
+        assert bad != result && (try e.apply_contact_decision(pending, bad)) is .Err(_)
+    }
+    assert e.apply_contact_decision(pending, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.apply_contact_decision(pending, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try raw.review_contact_decision(mut e, req, .Accept, "/accept Peer_1")) is .Err(.AlreadyExists)
+    assert saved == e.state && e.state.chats.is_empty()
+    assert e.apply_contact_decision(pending, result)? is .Success(.Rejected)
+    assert (try e.apply_contact_decision(pending, MUTATION_COMMAND_ERROR)) is .Err(.InvalidItem)
+}
+
+test "the dispatcher and raw contact choice share the original receive lease and selected profile" {
+    let e = LocalEngine.new()
+    let client = routed_fixture(mut e)?
+    let r = client.receiver()
+    let raw = e.local_commands(r)?
+    let event = connection_response("receivedContactRequest",
+        REQUEST_FIELDS.replace("\"contactRequestId\":33", "\"localDisplayName\":\"Peer\",\"contactRequestId\":33"))
+    let delivered = deliver_sample(mut client, mut e, delivery_input(r, event, 1))?
+    let .ContactRequest(req) = delivered.event.effect() else { fail LocalError.InvalidItem }
+    let copy = e.clone()
+    let p = raw.review_contact_decision(mut copy, req, .Accept, "/accept @Peer")?
+    let _ = copy.record_active_user(copy.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    assert (try p.command(copy)) is .Err(.InvalidProfile)
+    assert (try copy.apply_contact_decision(p, contact_response("acceptingContactRequest", 49))) is .Err(.InvalidProfile)
+    let _ = client.finish(mut e)?
+    let next = e.begin_receive(r.session)?
+    let fresh = e.local_commands(next)?
+    let again = e.review_contact_request(next, event)?
+    assert (try raw.review_contact_decision(mut e, again, .Accept, "/ac Peer")) is .Err(.InvalidReceiver)
+    assert (try fresh.review_contact_decision(mut e, req, .Reject, "/reject Peer")) is .Err(.InvalidReceiver)
+    assert e.state.contact_decisions.is_empty()
+    let pending = fresh.review_contact_decision(mut e, again, .Accept, "/ac Peer")?
+    assert pending.command(e)? == "/_accept 33"
+    e.end_receive(next)?
+    let _ = e.begin_receive(r.session)?
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_contact_decision(pending, contact_response("acceptingContactRequest", 49))) is .Err(.InvalidReceiver)
+}
+
+test "a complete contact request can be rejected by its local name without authorizing a chat" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s, true)?
+    let fields = detailed_request().replace("\"localDisplayName\":\"test\"", "\"localDisplayName\":\"Peer_1\"")
+    let req = e.review_contact_request(r, connection_answer("receivedContactRequest", fields))?
+    assert req.local_name == .Some("Peer_1") && req.display_name == "test" && req.rejection_supported == .Some(true)
+    let raw = e.local_commands(r)?
+    assert (try raw.review_contact_decision(mut e, req, .Reject, "/rc @Peer_1 notify")) is .Err(.Unsupported)
+    let p = raw.review_contact_decision(mut e, req, .Reject, "/reject @Peer_1")?
+    let reply = connection_answer("contactRequestRejected", "$fields,\"contact_\":${decision_row()?}")
+    let partial = reply.replace("\"pqSupport\":true,", "")
+    assert partial != reply && (try e.apply_contact_decision(p, partial, true)) is .Err(_)
+    assert e.apply_contact_decision(p, reply, true)? is .Success(.Rejected)
+    assert e.state.chats.is_empty()
+}
+
+test "unsafe, empty or oversized local names cannot authorize a decision" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let large = "a".repeat(4097)
+    assert (try e.review_contact_request(r, named_decision_event(large))) is .Err(.LimitExceeded)
+    assert e.contact_requests.is_empty()
+    for name in ["", " Peer", "@Peer", "#Peer", "'Peer", "Peer\nTwo", "Two O'Names"] {
+        let copy = e.clone()
+        let req = copy.review_contact_request(r, named_decision_event(name))?
+        assert (try raw.review_contact_decision(mut copy, req, .Accept, "/ac @$name")) is .Err(_)
+        assert (try raw.review_contact_decision(mut copy, req, .Reject, "/rc @'$name'")) is .Err(_)
+        assert (try raw.review_contact_decision(mut copy, req, .Reject, "a".repeat(MAX_TEXT_COMMAND_BYTES + 1))) is .Err(.LimitExceeded)
+        assert copy.state.contact_decisions.is_empty() && copy.contact_requests[0].decision is .None
+    }
+}
+
+test "the store only persists the numeric decision and reconciles a missing result under a fresh receiver" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for choice in [ContactDecision.Accept, .Reject] {
+            let temp = std.r#test.TempDir.with_prefix("vena-request-name-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let event = named_decision_event("Local Nick", false)
+            let text = if choice == .Accept { "/ac @'Local Nick'" } else { "/rc 'Local Nick'" }
+            let store = LocalStore.open(dir, 1097, key, .Create)?
+            let old = {
+                errdefer LocalStore.release(move store)
+                let s = store.transaction { mut e => try profile_setup(mut e) }?
+                let r = store.transaction { mut e => try e.begin_receive(s) }?
+                let raw = store.engine.local_commands(r)?
+                let req = store.transaction { mut e => try e.review_contact_request(r, event) }?
+                let before = std.sys.Fs.read(path)?
+                assert (try store.review_contact_decision(raw, req, choice, text.replace("Local Nick", "test"))) is .Err(_)
+                assert std.sys.Fs.read(path)? == before && store.engine.state.contact_decisions.is_empty()
+                let pending = store.review_contact_decision(raw, req, choice, text)?
+                assert pending.command(store.engine)? == contact_decision_text(choice, 33)
+                assert std.sys.Fs.read(path)? != before
+                assert !std.json.encode(store.engine.state).contains("Local Nick")
+                check_decision_privacy(store.engine.state)?
+                pending
+            }
+            store.release()
+            let reopened = LocalStore.open(dir, 1097, key, .Existing)?
+            {
+                errdefer LocalStore.release(move reopened)
+                let s = reopened.transaction { mut e => try startup(mut e) }?
+                let r = reopened.transaction { mut e => try e.begin_receive(s) }?
+                let raw = reopened.engine.local_commands(r)?
+                let before = std.sys.Fs.read(path)?
+                assert (try old.command(reopened.engine)) is .Err(.InvalidReceiver)
+                assert (try reopened.apply_contact_decision(old, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+                let again = reopened.transaction { mut e => try e.review_contact_request(r, event) }?
+                assert (try reopened.review_contact_decision(raw, again, choice, text)) is .Err(.AlreadyExists)
+                let read = reopened.engine.contact_decision(r, 33)?
+                assert read.status() == .AwaitingResult && read.decision() == choice
+                let list = recovery_list(decision_contact())
+                if choice == .Accept {
+                    assert reopened.reconcile_contact_decision(read, recovery_list(""))? is .Success(.Unresolved)
+                    assert before == std.sys.Fs.read(path)?
+                    assert reopened.reconcile_contact_decision(read, list)? is .Success(.Ready { .. })
+                    let ready = reopened.engine.contact_decision(r, 33)?
+                    let chat = LocalChat { session: s, target: .Direct(49) }
+                    let connected = decision_receipt("contactConnected", decision_contact())
+                    assert reopened.register_reconciled_contact(ready, chat, list, connected)?
+                } else {
+                    let receipt = named_decision_rejection("Local Nick", false)
+                    assert (try reopened.reconcile_contact_decision(read, list)) is .Err(_)
+                    assert (try reopened.reconcile_contact_decision(read, receipt.replace("synthetic", "changed"))) is .Err(_)
+                    assert before == std.sys.Fs.read(path)?
+                    assert reopened.reconcile_contact_decision(read, receipt)? is .Success(.Rejected)
+                    assert reopened.engine.state.chats.is_empty()
+                }
+                check_decision_privacy(reopened.engine.state)?
+                reopened.end_receive(r)?
+            }
+            close_clean(move reopened)?
+        }
+    }
+}
+
+test "interrupted named reservations never return a handle and persist only a complete numeric choice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let event = named_decision_event("Peer_1")
+        for decision in [ContactDecision.Accept, .Reject] {
+            let text = if decision == .Accept { "/accept @Peer_1" } else { "/reject Peer_1" }
+            let saved: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 1098, key, .Create)?
+                    {
+                        errdefer LocalStore.release(move store)
+                        let s = store.transaction { mut e => try profile_setup(mut e) }?
+                        let r = store.transaction { mut e => try e.begin_receive(s) }?
+                        let raw = store.engine.local_commands(r)?
+                        let req = store.transaction { mut e => try e.review_contact_request(r, event) }?
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try store.review_contact_decision(raw, req, decision, text)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state.contact_decisions.is_empty()
+                        assert store.engine.contact_requests[0].decision is .None
+                        match result {
+                            .Err(.StoreFailure) => {}
+                            .Err(.CommitUncertain) => {
+                                uncertain += 1
+                                assert (try store.review_contact_decision(raw, req, decision, text)) is .Err(.CommitUncertain)
+                            }
+                            _ => fail LocalError.InvalidStore
+                        }
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let restored = LocalStore.open(".", 1098, key, .Existing)?
+                    defer LocalStore.release(move restored)
+                    let s = restored.transaction { mut e => try startup(mut e) }?
+                    let r = restored.transaction { mut e => try e.begin_receive(s) }?
+                    let entries = restored.engine.contact_decisions(r)?
+                    assert restored.engine.state.chats.is_empty()
+                    check_decision_privacy(restored.engine.state)?
+                    if entries.is_empty() { continue }
+                    saved += 1
+                    assert entries.len() == 1 && entries[0].request_id() == 33
+                    assert entries[0].status() == .AwaitingResult && entries[0].decision() == decision
+                    let req = restored.transaction { mut e => try e.review_contact_request(r, event) }?
+                    let raw = restored.engine.local_commands(r)?
+                    assert (try restored.review_contact_decision(raw, req, decision, text)) is .Err(.AlreadyExists)
+                }
+            }
+            assert saved > 0 && saved < 10 && uncertain > 0
+        }
+    }
+}
+
+test "a newly created contact without a request reference must carry the reviewed local and profile names" {
+    for named in [true, false] {
+        let e = LocalEngine.new()
+        let s = profile_setup(mut e)?
+        let r = e.begin_receive(s)?
+        let review = e.review_contact_request(r, named_decision_event("Peer_1", false))?
+        let raw = e.local_commands(r)?
+        let p = if named { raw.review_contact_decision(mut e, review, .Accept, "/accept @Peer_1")? }
+            else { e.decide_contact(review, .Accept)? }
+        let before = e.state.clone()
+        let contact = contact_entry(49).replace("\"local\"", "\"Peer_1\"")
+        let good = decision_receipt("acceptingContactRequest", contact)
+        for wrong in [good.replace("Peer_1", "Peer_2"), good.replace("\"test\"", "\"other\""),
+            good.replace("contactId\":49", "contactRequestId\":34,\"contactId\":49")] {
+            assert wrong != good && (try e.apply_contact_decision(p, wrong)) is .Err(.InvalidItem)
+        }
+        assert before == e.state && e.state.chats.is_empty()
+        assert e.apply_contact_decision(p, good)? is .Success(.Accepting { .. })
+        assert e.state.chats.is_empty()
+        assert e.register_accepted_contact(p, decision_receipt("contactConnected", contact))?
+    }
+}

@@ -12,6 +12,9 @@ pub struct ContactRequestReview {
     pub contact_id: Option<i64>
     pub profile_id: i64
     pub display_name: str
+    /// The per-user name allocated to the request. A partial event may
+    /// provide only the peer's profile name, which cannot select a request.
+    pub local_name: Option<str>
     pub updated_at: i64
     pub rejection_supported: Option<bool>
 }
@@ -30,6 +33,7 @@ priv struct RequestTracker {
 pub struct PendingContactDecision {
     priv review: ContactRequestReview
     priv decision: ContactDecision
+    priv named: bool = false
 }
 
 priv fn request_fields(engine: LocalEngine, receiver: Receiver, node: std.json.DocNode, complete: bool) -> ContactRequestReview fails { LocalError } {
@@ -42,8 +46,14 @@ priv fn request_fields(engine: LocalEngine, receiver: Receiver, node: std.json.D
     if invitation.is_empty() || invitation.len() > 1024 { fail .InvalidItem }
     let display_name = contact_string(profile, "displayName")?
     if display_name.len() > 4096 { fail .LimitExceeded }
+    let local_name: Option<str> = .None
+    if node.get("localDisplayName") is .Some(_) {
+        let name = contact_string(node, "localDisplayName")?
+        if name.len() > 4096 { fail .LimitExceeded }
+        local_name = .Some(move name)
+    }
     ContactRequestReview {
-        receiver, identity: bound_identity(engine, receiver), invitation, profile_id, display_name
+        receiver, identity: bound_identity(engine, receiver), invitation, profile_id, display_name, local_name
         request_id: contact_id_field(node, "contactRequestId")?
         contact_id: optional_contact_id(node, "contactId_")?
         updated_at: text_micros(contact_string(node, "updatedAt")?)?
@@ -64,8 +74,19 @@ priv fn request_index(engine: LocalEngine, review: ContactRequestReview) -> u64 
     fail .InvalidRequest
 }
 
+// A later rename can replace an undecided review on the same invitation.
+// A more complete copy of the same event may supply a missing local name.
+priv fn refresh_request_name(old: ContactRequestReview, next: ContactRequestReview) -> bool {
+    if next.local_name is .None || old.local_name == next.local_name { return false }
+    if old.receiver != next.receiver || old.identity != next.identity || old.invitation != next.invitation ||
+        old.profile_id != next.profile_id || old.contact_id != next.contact_id ||
+        old.rejection_supported != next.rejection_supported { return false }
+    next.updated_at > old.updated_at || (old.local_name is .None && next.updated_at == old.updated_at &&
+        next.display_name == old.display_name)
+}
+
 /// Track at most 256 requests, including terminal decisions, per receive lease.
-/// Reusing an ID with changed identity or review fields requires reconciliation.
+/// An invitation or contact replacement requires a fresh review on a new lease.
 pub fn LocalEngine.review_contact_request(mut engine: LocalEngine, receiver: Receiver, event: str, complete: bool = false)
     -> ContactRequestReview fails { LocalError } {
     local_scope(engine, receiver)?
@@ -81,9 +102,11 @@ pub fn LocalEngine.review_contact_request(mut engine: LocalEngine, receiver: Rec
     if result.get("chat_") is .Some(chat) {
         check_request_preview(review, request, chat, full)?
     }
-    for tracker in engine.contact_requests {
+    for tracker in mut engine.contact_requests {
         if tracker.review.request_id == review.request_id {
-            if tracker.review != review { fail .InvalidItem }
+            if tracker.review == review { return review }
+            if tracker.decision is .Some(_) || !refresh_request_name(tracker.review, review) { fail .InvalidItem }
+            tracker.review = review.clone()
             return review
         }
         if tracker.review.invitation == review.invitation { fail .InvalidItem }
@@ -118,8 +141,8 @@ priv fn decision_index(engine: LocalEngine, pending: PendingContactDecision) -> 
 pub fn PendingContactDecision.command(pending: PendingContactDecision, engine: LocalEngine) -> str fails { LocalError } {
     let i = decision_index(engine, pending)?
     if engine.state.contact_decisions[i].status != .AwaitingResult { fail .AlreadyExists }
-    let id = pending.review.request_id
-    if pending.decision == .Accept { "/_accept $id" } else { "/_reject $id" }
+    if pending.named { let _ = unique_request_name(engine, pending.review)? }
+    contact_decision_text(pending.decision, pending.review.request_id)
 }
 
 priv fn verify_request_contact(review: StoredContactRequest, contact: ContactRecord) fails { LocalError } {
@@ -132,11 +155,14 @@ priv fn verify_request_contact(review: StoredContactRequest, contact: ContactRec
     }
 }
 
-priv fn match_contact_rejection(engine: LocalEngine, receiver: Receiver, key: StoredContactRequest, result: std.json.DocNode, complete: bool)
+priv fn match_contact_rejection(engine: LocalEngine, receiver: Receiver, key: StoredContactRequest, result: std.json.DocNode,
+    complete: bool, expected_name: Option<str> = .None)
     fails { LocalError } {
     only_fields(result, ["type", "user", "contactRequest", "contact_"])?
     let .Some(value) = result.get("contactRequest") else { fail .InvalidItem }
-    if contact_reservation(request_fields(engine, receiver, value, complete)?) != key { fail .InvalidItem }
+    let observed = request_fields(engine, receiver, value, complete)?
+    if contact_reservation(observed) != key { fail .InvalidItem }
+    if expected_name is .Some(_) && observed.local_name != expected_name { fail .InvalidItem }
     if result.get("contact_") is .Some(node) {
         if key.contact_id is .None { fail .InvalidItem }
         verify_request_contact(key, read_observed_contact(receiver.session, node, complete)?)?
@@ -173,6 +199,12 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
         let .Some(value) = result.get("contact") else { fail .InvalidItem }
         let contact = read_observed_contact(session, value, complete)?
         verify_request_contact(key, contact)?
+        // createContactFromRequest copies the request name and profile but
+        // can omit the request ID. A linked contact already has its own ID.
+        if review.contact_id is .None {
+            if review.local_name is .Some(name) && contact.local_name != name { fail .InvalidItem }
+            if review.display_name != contact.display_name { fail .InvalidItem }
+        }
         if contact.status != .Active || contact.chat_deleted { fail .InvalidItem }
         let .Some(connection_id) = contact.connection_id else { fail .InvalidItem }
         let profile = decision_connection_profile(engine.state.contact_decisions[i], value)?
@@ -186,7 +218,8 @@ pub fn LocalEngine.apply_contact_decision(mut engine: LocalEngine, pending: Pend
         } else if previous != next && previous != (.Registered { contact_id, connection_id }) { fail .InvalidItem }
         return .Success(.Accepting { chat: contact.chat, connection_id })
     }
-    match_contact_rejection(engine, review.receiver, key, result, complete)?
+    let expected_name: Option<str> = if pending.named { review.local_name.clone() } else { .None }
+    match_contact_rejection(engine, review.receiver, key, result, complete, expected_name)?
     if previous != .AwaitingResult && previous != .Rejected { fail .InvalidItem }
     engine.state.contact_decisions[i].status = .Rejected
     .Success(.Rejected)

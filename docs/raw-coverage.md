@@ -45,7 +45,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6781 | Review | [Private support](../src/groups/support/support_receiver_tests.blood) only. A generic group result cannot confirm a private read. |
 | 6782 | Local | [Selected items](../src/commands/raw_commands_tests.blood) use scoped local IDs. Timed items require a clock. |
 | 6783–6785 | Gap | Mark unread, delete or clear an entire chat. |
-| 6786–6787 | Typed | [Contact decisions](../src/contacts/contact_requests.blood) and [recovery](../src/contacts/contact_recovery.blood) require an actual reviewed event. |
+| 6786–6787 | Review | [Numeric acceptance and rejection](../src/commands/raw_contact_decision.blood) check an independently reviewed request and decision. Explicit `incognito=off` and `notify=off` match the SDK defaults. Enabled options are unsupported. |
 | 6788–6796 | Gap | Service requests and badge operations. |
 | 6797 | Typed | [Service replies](../src/client/client_services.blood) use a saved request and [submission recovery](../src/client/service_recovery.blood). |
 | 6798–6806 | Gap | Call signaling and call lists. |
@@ -151,7 +151,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 7017–7022 | Review | [Address commands](independent.md#implicit-profile-commands) cover create, delete and show, including `/ad`, `/da` and `/sa`. The extra link argument on numeric creation is unsupported. |
 | 7023–7024 | Gap | Short address and key rotation. |
 | 7025–7028 | Review | [Profile address and settings](independent.md#implicit-profile-commands) include `/pa` and `/auto_accept`, an optional layout and exact reviewed replies. |
-| 7029–7030 | Gap | Contact acceptance or rejection by name, including `/ac` and `/rc`. |
+| 7029–7030 | Review | [Contact requests by name](independent.md#contact-requests-by-name) cover `/accept`, `/ac`, `/reject` and `/rc` with an optional `@`. [Tests](../src/commands/raw_contact_decision_tests.blood) check names, receiver changes, paired responses and restart. Incognito and notification options remain unsupported. |
 | 7031–7032 | Outside | Interactive Markdown and welcome display. |
 | 7033 | Outside | Reading a profile image from a host path. |
 | 7034–7035 | Review | [Inline image and deletion](../src/commands/raw_implicit_profile_tests.blood) preserve other profile fields. |
@@ -171,6 +171,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [contact requests by name](../PLAN.md#next-change) at [branches 7029–7030](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7029-L7030) with the [numeric commands](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6786-L6787) and [decision tracker](../src/contacts/contact_requests.blood). Keep unsupported flags explicit.
+1. Compare [profile and image reads](../PLAN.md#next-change) at [branches 7036 and 7038](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7036-L7038) with the active profile. Check both response tags and separate the read forms from profile updates.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

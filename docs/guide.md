@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,030 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,992-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,043 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,005-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -424,6 +424,8 @@ Call `engine.decode_complete_connection_start(pending, envelope)` for the full [
 Use `engine.decode_complete_contacts(session, envelope)` for a supplied contact list and `engine.decode_complete_contact_info(chat, envelope)` for a registered direct chat. The [complete reads](independent.md#contact-observations-and-decisions) check the user and contact records. Detail reads also check the associated connection statistics and incognito profile. `decode_contacts` and `decode_contact_info` accept reduced records. With a saved profile, supply its user identity in either mode.
 
 For [direct decisions](independent.md#contact-observations-and-decisions), pass `true` as the last argument on each supplied read. This option applies to `review_contact_request`, `apply_contact_decision`, `register_accepted_contact`, `reconcile_contact_decision` and `register_reconciled_contact`. The default permits reduced records. `review.rejection_supported` reports an optional flag. The SDK command still omits a notification argument.
+
+For a request whose `review.local_name` is `Peer_1`, use `commands.review_contact_decision(mut engine, review, .Accept, "/ac @Peer_1")` to check the [named shortcut](independent.md#contact-requests-by-name). For durable rejection use `store.review_contact_decision(commands, review, .Reject, "/rc @Peer_1")`. Choose one action per request. Read `pending.command(engine)` on the same receiver to get the numeric SDK text. Supply the result separately. A missing local name still permits review by request ID.
 
 For [complete profile results](independent.md#complete-profile-results), pass `true` as the final argument to `apply_profile` or `decode_chat_share`. For auto-accept, also pass it to `pending.confirmation_command` and `confirm_auto_accept`. The default allows partial observations. A confirmed change requires the fresh user list in either mode.
 

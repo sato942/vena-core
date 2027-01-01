@@ -357,9 +357,9 @@ The schema 21 conversion retains existing rows, recorded versions, retired item 
 
 Schema 20 introduced the direct contact decision journal. Snapshots from schemas 1–19 start with an empty `contact_decisions` array. They never recorded decisions, so migration cannot recover earlier attempts. Conversion also applies the [schema 19 changes](#conversion-to-schema-19) where needed.
 
-The [decision journal](../src/contacts/contact_decision_state.blood) holds at most 4,096 decisions across the store. Each record identifies the user, any observed SDK identity, request, original profile, optional contact, update time, decision and status. It stores fingerprints of the invitation and name. The raw invitation, name, command text and response body stay out of this journal. Treat fingerprints and identifiers as sensitive. A later SDK profile observation cannot grant a previously unbound decision the authority of the new profile.
+The [decision journal](../src/contacts/contact_decision_state.blood) holds at most 4,096 decisions across the store. Each record identifies the user, any observed SDK identity, request, original profile, optional contact, update time, decision and status. It stores fingerprints of the invitation and peer profile display name. The [request’s local name](independent.md#contact-requests-by-name) belongs only to the receiver’s review. After reopen, recovery uses the saved numeric request and original fingerprints. The raw invitation, name, command text and response body stay out of this journal. Treat fingerprints and identifiers as sensitive. A later SDK profile observation cannot grant a previously unbound decision the authority of the new profile.
 
-Opening checks the exact journal layout, user scope, identifier collisions, status and decision combinations, and the presence of a direct chat for each registration. [Migration and reopen tests](../src/contacts/contact_recovery_store_tests.blood) cover missing fields, unexpected data, duplicate reservations and fabricated registrations. [Sixty simulated interruptions](../src/contacts/contact_decision_interruption_tests.blood) cover reservation, acceptance, rejection, ready observation, registration and abandonment. A registered chat and the corresponding journal change publish together. Terminal entries guard against replay until explicit removal of their user. A full journal refuses further decisions.
+Opening checks the exact journal layout, user scope, identifier collisions, status and decision combinations, and the presence of a direct chat for each registration. [Migration and reopen tests](../src/contacts/contact_recovery_store_tests.blood) cover missing fields, unexpected data, duplicate reservations and fabricated registrations. [Ninety simulated interruptions](../src/contacts/contact_decision_interruption_tests.blood) cover reservation, acceptance, rejection, ready observation, registration and abandonment. [Twenty additional interruptions](../src/commands/raw_contact_decision_tests.blood) cover named acceptance and rejection before and after each reservation write. A registered chat and the corresponding journal change publish together. Terminal entries guard against replay until explicit removal of their user. A full journal refuses further decisions.
 
 ### Conversion to schema 19
 
@@ -486,7 +486,7 @@ On a marked direct attachment, [`StoppedByDeletion`](../src/files/file_journal.b
 | Text or work body | 65,536 bytes per value |
 | Page count, preview count or read-marker batch | 1,000 |
 | Preview errors | 64 queued events |
-| Contact request reviews | 256 per receiver lease, including terminal decisions |
+| [Contact request reviews](independent.md#contact-requests-by-name) | 256 per receiver lease, including terminal decisions. A supplied request local name and profile display name have separate 4,096-byte limits. |
 | [Saved contact decisions](#conversion-to-schema-20) | 4,096 across all profiles, including completed and abandoned attempts |
 
 The snapshot size limit applies independently. A valid in-memory dataset can exceed it. The [100,000-row measurements](independent.md#local-load-evidence) bypass insertion and disk.

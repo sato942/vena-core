@@ -1,0 +1,136 @@
+namespace vena_core
+
+priv fn sample_pixels(alpha: u8) -> image.Image {
+    image.Image { w: 2, h: 1, pixels: [240,20,10,alpha, 9,60,210,255] }
+}
+
+priv fn preview_bytes(uri: str) -> Vec<u8> fails { ResizeError } {
+    let pair = uri.split_once(",") catch { _ => fail .ResizeFailed }
+    std.enc.base64_decode_vec_with(pair.after, .Standard, .Strict) catch { _ => fail .ResizeFailed }
+}
+
+test "image helpers match automatic format, explicit format and all three output contracts" {
+    let opaque = image.png_encode(sample_pixels(255))?
+    let transparent = image.png_encode(sample_pixels(40))?
+    let .Bytes(jpeg) = resize_image(opaque, .Image)? else { fail ResizeError.ResizeFailed }
+    assert jpeg.len() <= 261120 && jpeg[0] == 255 && jpeg[1] == 216
+    let .Bytes(png) = resize_image(transparent, .Image)? else { fail ResizeError.ResizeFailed }
+    assert png.len() <= 261120 && png[0] == 137
+    let decoded = image.decode(png, image.Caps { max_pixels: 2 })?
+    assert decoded.pixels == sample_pixels(40).pixels
+    let forced = chat_resize_image(transparent, 2400, .Jpeg)?
+    assert forced[0] == 255
+    let back = chat_resize_image(forced, 2400, .Png)?
+    assert back[0] == 137
+    let .Uri(profile) = resize_image(opaque, .ProfilePreview)? else { fail ResizeError.ResizeFailed }
+    let .Uri(message) = resize_image(transparent, .MessagePreview)? else { fail ResizeError.ResizeFailed }
+    assert profile.starts_with("data:image/jpg;base64,") && profile.len() <= 12500
+    assert message.starts_with("data:image/png;base64,") && message.len() <= 14000
+    let _ = check_profile_image(profile)?
+    let _ = preview_digest(message, AttachmentLimits { max_bytes: 14000, max_preview_bytes: 14000 })?
+    assert preview_bytes(message)? == png
+}
+
+test "resizing respects exact byte and data URI limits including padding" {
+    let tiny = image.Image { w: 1, h: 1, pixels: [1,2,3,128] }
+    let data = image.png_encode(tiny)?
+    let png = chat_resize_image(data, 1000, .Png)?
+    let size = png.len().to_i64()
+    assert chat_resize_image(data, size, .Png)? == png
+    assert (try chat_resize_image(data, size - 1, .Png)) is .Err(.ResizeFailed)
+    let uri = chat_resize_image_uri(data, 1000)?
+    assert uri.len() == 22 + std.enc.base64_encoded_len(png.len(), .Standard)
+    assert chat_resize_image_uri(data, uri.len().to_i64())? == uri
+    assert (try chat_resize_image_uri(data, uri.len().to_i64() - 1)) is .Err(.ResizeFailed)
+    for limit in [-2147483649i64, 2147483648] {
+        assert (try chat_resize_image_uri(data, limit)) is .Err(.InvalidLength)
+    }
+    for limit in [-2147483648i64, -1, 0, 1, 22] {
+        assert (try chat_resize_image_uri(data, limit)) is .Err(.ResizeFailed)
+    }
+}
+
+test "resizing rejects foreign formats, incomplete images and dimensions before allocating pixels" {
+    let foreign = image.gif_encode(sample_pixels(255))?
+    assert (try resize_image(foreign, .Image)) is .Err(.ResizeFailed)
+    let data = image.png_encode(sample_pixels(255))?
+    assert (try resize_image(data[0..33], .Image)) is .Err(.ResizeFailed)
+    assert (try resize_image([255,216,255,225,0,3,0], .Image)) is .Err(.ResizeFailed)
+    assert (try resize_image([], .Image)) is .Err(.ResizeFailed)
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes(data[0..8])
+    png_chunk(mut bad, "IHDR", [0,0,64,1, 0,0,0,1, 8,6,0,0,0])
+    bad.push_bytes(data[33..data.len()])
+    assert (try resize_image(bad.view_of(), .Image)) is .Err(.ResizeFailed)
+    assert display_bounds(4321, 2163)? == RasterSize { w: 2160, h: 1082 }
+    assert (try display_bounds(4321, 1)) is .Err(.ResizeFailed)
+}
+
+test "a large noisy portrait fits both previews and the full image without cropping or upscaling" {
+    let pixels: Vec<u8> = []
+    let value: u64 = 7
+    for _ in 0..(240 * 360) {
+        for _ in 0..3 {
+            value = (value * 48271) % 2147483647
+            pixels.push((value % 256).to_u8())
+        }
+        pixels.push(128)
+    }
+    let frame = image.Image { w: 240, h: 360, pixels: move pixels }
+    let original = image.png_encode(frame)?
+    assert original.len() > 261120
+    for choice in [ImageSize.Image, ImageSize.ProfilePreview, ImageSize.MessagePreview] {
+        let bytes = match resize_image(original, choice)? {
+            .Bytes(data) => {
+                assert choice == .Image && data.len() <= 261120
+                move data
+            }
+            .Uri(uri) => {
+                assert uri.len() <= (if choice == .ProfilePreview { 12500 } else { 14000 })
+                preview_bytes(uri)?
+            }
+        }
+        let scaled = image.decode(bytes, image.Caps.default())?
+        assert scaled.w < 240 && scaled.w > 1 && scaled.h == (scaled.w * 3 + 1) / 2
+        assert scaled.pixels[3] == 128
+    }
+    let compressed = chat_resize_image(original, 4000, .Jpeg)?
+    assert compressed.len() <= 4000 && image.decode(compressed, image.Caps.default())?.w < 240
+}
+
+test "all JPEG EXIF orientations are applied before fitting and invalid offsets stay bounded" {
+    let original = image.jpeg_encode(sample_pixels(255), 90)?
+    let source = image.jpeg_decode(original, image.Caps.default(), 8)?
+    for direction in 1..9 {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes([255,216,255,225])
+        bytes.push_u16_be(32)
+        bytes.push_str("Exif\u{0}\u{0}II")
+        bytes.push_bytes([42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,direction.to_u8(),0,0,0,0,0])
+        bytes.push_bytes(original[2..original.len()])
+        let result = chat_resize_image(bytes.view_of(), 1024, .Png)?
+        let decoded = image.decode(result, image.Caps.default())?
+        assert decoded.w == (if direction >= 5 { 1 } else { 2 })
+        assert decoded.h == (if direction >= 5 { 2 } else { 1 })
+        let first: u64 = if direction == 2 || direction == 3 || direction >= 7 { 4 } else { 0 }
+        assert decoded.pixels[0] == source.pixels[first]
+    }
+    assert exif_orientation([77,77,0,42,255,255,255,255]) == 1
+    assert exif_orientation([77,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,6,0,0]) == 6
+}
+
+test "recognized Display P3 is canonicalized within budget and unrelated metadata is dropped" {
+    let data = add_image_profile(image.png_encode(sample_pixels(40))?, .Png)?
+    assert png_profile(data)
+    let jpeg = chat_resize_image(data, 4800, .Jpeg)?
+    assert jpeg_metadata(jpeg).p3
+    let png = chat_resize_image(jpeg, 4800, .Png)?
+    assert png_profile(png)
+    let _ = image.decode(png, image.Caps.default())?
+    assert !png_profile(chat_resize_image(data, 4799, .Png)?)
+    assert !png_profile(preview_bytes(chat_resize_image_uri(data, 6399)?)?)
+    assert png_profile(preview_bytes(chat_resize_image_uri(data, 6400)?)?)
+    let invalid = std.enc.base64_decode_vec_with(DISPLAY_P3_PROFILE, .Standard, .Strict)?
+    invalid[16] = 0
+    assert !display_p3(invalid)
+}

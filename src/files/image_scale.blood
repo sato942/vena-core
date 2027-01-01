@@ -1,0 +1,129 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+priv struct RasterSize { w: u64, h: u64 }
+
+priv fn display_bounds(w: u64, h: u64) -> RasterSize fails { ResizeError } {
+    let size = RasterSize { w, h }
+    if w == 0 || h == 0 { fail .ResizeFailed }
+    while size.w > 4320 || size.h > 4320 {
+        if size.w < 2 || size.h < 2 { fail .ResizeFailed }
+        size.w = std.f64.round_ties_even(size.w.to_f64() / 2.0).to_u64()
+        size.h = std.f64.round_ties_even(size.h.to_f64() / 2.0).to_u64()
+    }
+    size
+}
+
+priv fn orient_raster(move src: image.Image, orientation: u64) -> image.Image {
+    if orientation < 2 || orientation > 8 { return move src }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let width = if orientation >= 5 { h } else { w }
+    let height = if orientation >= 5 { w } else { h }
+    let pixels: Vec<u8> = Vec.filled(src.pixels.len(), 0)
+    for y in 0..height {
+        for x in 0..width {
+            let u = if orientation >= 5 { y } else { x }
+            let v = if orientation >= 5 { x } else { y }
+            let sx = if orientation == 2 || orientation == 3 || orientation >= 7 { w - 1 - u } else { u }
+            let sy = if orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7 { h - 1 - v } else { v }
+            pixels.copy_from_slice(4 * (y * width + x), src.pixels, 4 * (sy * w + sx), 4)
+        }
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}
+
+priv fn decode_resize_input(data: [u8]) -> (image.Image, ImageMetadata) fails { ResizeError } {
+    let jpeg = data.len >= 2 && data[0] == 255 && data[1] == 216
+    if !jpeg && (data.len < 8 || !std.slice.eq(data[0..8], [137, 80, 78, 71, 13, 10, 26, 10])) {
+        fail .ResizeFailed
+    }
+    // Bound the decompressed buffer before allocating. Blood enforces its
+    // internal per-codec limits in addition to this per-image pixel ceiling.
+    let caps = image.Caps { max_pixels: if jpeg { 268435456 } else { 67108864 } }
+    let header = image.inspect(data, caps) catch { _ => fail .ResizeFailed }
+    let w = header.w.to_u64()
+    let h = header.h.to_u64()
+    if !jpeg && (w > 16384 || h > 16384) { fail .ResizeFailed }
+    let largest = display_bounds(w, h)?
+    if !jpeg {
+        let frame = image.decode(data, caps) catch { _ => fail .ResizeFailed }
+        return (move frame, ImageMetadata { p3: png_profile(data) })
+    }
+    let meta = jpeg_metadata(data)
+    let scale: u32 = 8
+    let side = std.num.max(w, h)
+    while side > 4320 && scale > 1 {
+        side = std.f64.round_ties_even(side.to_f64() / 2.0).to_u64()
+        scale = scale / 2
+    }
+    let frame = image.jpeg_decode(data, caps, scale) catch { _ => fail .ResizeFailed }
+    if frame.w.to_u64() != largest.w || frame.h.to_u64() != largest.h {
+        frame = image.resample(frame, largest.w.to_u32(), largest.h.to_u32(), .Bicubic) catch { _ => fail .ResizeFailed }
+    }
+    (orient_raster(move frame, meta.orientation), meta)
+}
+
+priv fn scale_alpha(mut pixels: Vec<u8>, restore: bool) {
+    for pixel in 0..(pixels.len() / 4) {
+        let base = 4 * pixel
+        let a = pixels[base + 3].to_u64()
+        if a == 255 { continue }
+        for c in 0..3 {
+            let v = pixels[base + c].to_u64()
+            pixels[base + c] = if !restore { ((v * a + 127) / 255).to_u8() }
+                else if a == 0 { 0 }
+                else { std.num.min(255, (v * 255 + a / 2) / a).to_u8() }
+        }
+    }
+}
+
+// Separable five-tap Gaussian with clamped edges, sigma 0.6, unsharp
+// amount 0.5. Keep only the five horizontal rows needed by this scanline.
+priv fn sharpen_raster(mut frame: image.Image, format: ImageFormat) {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    let stride = w * 4
+    let rows: Vec<f32> = Vec.filled(5 * stride, 0.0)
+    let near = std.f64.exp(-1.0 / 0.72)
+    let far = std.f64.exp(-4.0 / 0.72)
+    let weight = 1.0 + 2.0 * (near + far)
+    let kernel = [far / weight, near / weight, 1.0 / weight, near / weight, far / weight]
+    if format == .Png { scale_alpha(mut frame.pixels, false) }
+    let next: u64 = 0
+    for y in 0..h {
+        while next < h && next <= y + 2 {
+            for x in 0..w {
+                for c in 0..4 {
+                    let sum: f64 = 0.0
+                    for k in 0..5 {
+                        let sx = std.num.min(w - 1, std.num.max(x + k, 2) - 2)
+                        sum += kernel[k] * frame.pixels[next * stride + 4 * sx + c].to_f64()
+                    }
+                    rows[(next % 5) * stride + 4 * x + c] = sum.to_f32()
+                }
+            }
+            next += 1
+        }
+        for i in 0..stride {
+            let sum: f64 = 0.0
+            for k in 0..5 {
+                let sy = std.num.min(h - 1, std.num.max(y + k, 2) - 2)
+                sum += kernel[k] * rows[(sy % 5) * stride + i].to_f64()
+            }
+            let v = frame.pixels[y * stride + i].to_f64()
+            let rounded = v + 0.5 * (v - sum.to_f32().to_f64()) + 0.5
+            frame.pixels[y * stride + i] = if rounded < 0.0 { 0 } else if rounded >= 255.0 { 255 }
+                else { std.f64.floor(rounded).to_u8() }
+        }
+    }
+    if format == .Png { scale_alpha(mut frame.pixels, true) }
+}
+
+priv fn scaled_raster(src: image.Image, size: RasterSize, format: ImageFormat) -> image.Image fails { ResizeError } {
+    // The SDK fits the entire image. It never crops the edges of a portrait.
+    let area = image.Rect { x: 0, y: 0, w: src.w, h: src.h }
+    let result = image.resample_region(src, area, size.w.to_u32(), size.h.to_u32(), .Bicubic) catch { _ => fail .ResizeFailed }
+    sharpen_raster(mut result, format)
+    move result
+}

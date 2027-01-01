@@ -106,6 +106,8 @@ In Python, a nonpositive timeout raises `ValueError` before the operation. Missi
 | `contact_id` | Requires a direct conversation and matching contact ID, scalar or collection. Combining this with `group_id` cannot match. |
 | `when` | Final synchronous predicate on the message. |
 
+In [Vena filters](../independent.md#message-pattern-search), use `text` for equality or `text_pattern` for search. `max_pattern_ops` is a Blood-specific compilation limit for `text_pattern`. It leaves the pinned option list above unchanged.
+
 ## Utilities
 
 All eleven [utility signatures](signatures.md#util) are synchronous. [Vena's comparison](../independent.md#client-utilities) uses [synthetic records](../../src/client/utility_results_tests.blood). The Blood functions accept original JSON for chat info, direction and item extraction. They reject duplicate keys and inconsistent private scopes.

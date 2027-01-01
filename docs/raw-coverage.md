@@ -6,6 +6,8 @@ The numbers below are starting lines in the [pinned command parser](https://gith
 
 **Local** means the [executor](../src/commands/raw_commands.blood) can run a scoped command against local state. **Review** means a specific API accepts exact command text with independently supplied choices. Some reviews reserve work. None forwards text to a native controller. **Typed** means there is related SDK behavior, with no general parser for that spelling. **Gap** marks unsupported forms. **Outside** covers host, process and database administration, client presentation and extensions. **Held** requires an external provider or peer. Each row describes only the stated subset, including its limitations.
 
+For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical decimal IDs. The byte parser accepts more spellings than the SDK. Vena requires the value to fit a nonnegative signed 64-bit integer and round-trip to the same text, so `@01` and `@+1` fail. The selected operation still checks the target and session.
+
 ## Users, storage and messages
 
 | Parser lines | Route | Evidence and limits |

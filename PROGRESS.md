@@ -29,7 +29,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **67% · 4/6** · [Scope](PLAN.md#2-blood-dependencies) · [Probe results](docs/feasibility.md#stage-2-results)
 
-- [x] Verify the [locked regex dependency](docs/feasibility.md#message-filter-dependency) and its permissions on both target platforms.
+- [x] Verify the locked [image](docs/blood-adoption.md#image-resizing) and [regex](docs/feasibility.md#message-filter-dependency) packages and their permissions on both target platforms.
 - [x] Demonstrate [loopback reuse and task cancellation](probes/transport_tests.blood) on Windows and Debian.
 - [x] Exercise [exclusive locks, protected replacement and explicit migration](probes/storage_tests.blood) with synthetic data.
 - [x] Recover a complete old or new snapshot across the [176 simulated storage outcomes](docs/feasibility.md#stage-2-results).
@@ -110,6 +110,8 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 ## 8. Files and media
 
 **78% · 7/9** · [Scope](PLAN.md#8-files-and-media) · [Incoming transfers](docs/independent.md#incoming-files)
+
+[Image tests](src/files/image_resize_tests.blood) cover full images and bounded profile and message previews. [Reference codec comparisons](docs/blood-adoption.md#image-resizing) remain part of the [full SDK assessment](#10-release-assessment). Resizing alone cannot demonstrate protected transfer or receipt.
 
 - [x] Match [file, image, video and voice records](docs/independent.md#outgoing-attachments) and explicitly paired partial results.
 - [x] Bind [captions](docs/independent.md#direct-attachment-captions) and [forward approvals](docs/independent.md#direct-attachment-forwarding) to reviewed media.

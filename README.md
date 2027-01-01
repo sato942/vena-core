@@ -1,6 +1,6 @@
 # Vena Core
 
-An independent SimpleX Chat client SDK written in [Blood](https://github.com/anomalyco/blood). Prepare commands, query local history and dispatch supplied events without installing Python or running a SimpleX client.
+An independent SimpleX Chat client SDK written in [Blood](https://github.com/anomalyco/blood). Prepare commands, resize images, query local history and dispatch supplied events without installing Python or running a SimpleX client.
 
 **Offline preview.** Use disposable profiles and synthetic data. Live relay integration is on hold. Peer messaging and file transfers are unavailable.
 
@@ -8,19 +8,21 @@ An independent SimpleX Chat client SDK written in [Blood](https://github.com/ano
 
 ## Build and test
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and a native toolchain with Clang. Then clone the repository and run the offline suite.
+Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and a native toolchain with Clang. Then clone the repository and run the offline suite.
 
 ```text
 git clone https://github.com/sato942/vena-core.git
 cd vena-core
 blood version
 blood pkg fetch
+blood load .
 blood test --engine native
+blood test --engine native --release
 blood check
 blood lint
 ```
 
-For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use.
+For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. Existing callers should check [three renamed variants](docs/guide.md#compatibility-notes-for-existing-callers) before upgrading.
 
 ## Project progress
 
@@ -41,7 +43,7 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired [received group messages](docs/independent.md#received-group-timers) from returning after restart. Older stores require explicit migration. [Named text and live sends](docs/independent.md#named-text-sends) check the destination and message against your choices before preparing a numeric command.
+[Resize PNG and JPEG images](docs/guide.md#resize-an-image) in memory and generate profile or message previews. [Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired group messages from returning after restart. Older stores require explicit migration.
 
 **Next up** · [Match direct reply shortcuts to independently selected source items](PLAN.md#remaining-work-independent-of-stage-4).
 

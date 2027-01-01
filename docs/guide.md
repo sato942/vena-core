@@ -6,9 +6,9 @@ Use this guide with the offline `vena_core` package and disposable profiles. The
 
 ## Setup notes
 
-Follow the [build commands](../README.md#build-and-test) with the version in [package.blood](../package.blood). The first `blood pkg fetch` verifies the [locked Blood regex dependency](../package.lock). Once it is cached, the root tests run offline.
+Follow the [build commands](../README.md#build-and-test) with the version in [package.blood](../package.blood). The first `blood pkg fetch` verifies the [locked Blood image and regex packages](../package.lock). Once cached, the root tests run offline. When upgrading to 0.0.29, run `blood load .` in each package to rebuild the local compiler stores. The SDK snapshot format stays at schema 44.
 
-On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.28\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.28-linux-x86_64/blood`.
+On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.29\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.29-linux-x86_64/blood`.
 
 For a first example, run `blood test --engine native src/engine/chat_ref_tests.blood`. The [three tests](../src/engine/chat_ref_tests.blood) show why a contact, group and private support thread with the same number have distinct identities.
 
@@ -21,10 +21,11 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Contacts](independent.md#connection-plans) | Inspect connection plans and supplied contact requests. Registration requires explicit approval and a matching observation. |
 | [Groups and channels](#groups-and-channels) | Check membership, mentions, private support scope and public post attribution. |
 | [Events](#dispatch-a-supplied-event) | Route supplied events across 54 SDK tags, match waits and buffer subscriber deliveries. Use [a receive loop or iterator](independent.md#polling-a-supplied-source) with an application source and clock. |
+| [Image resizing](#resize-an-image) | Convert in-memory PNG or JPEG bytes, create a profile or message preview, or request an explicit output format. |
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-The [verification record](compatibility.md#implementation-audit) reports **1,840 passing tests** on Blood 0.0.28 in native development and release on Windows x64 and Debian x64 under WSL. A separate build without the relay implementation passed 1,802 tests per configuration. The five separate [storage, scheduling and loopback probes](feasibility.md#run-the-probes) passed in each configuration. Contributors should follow the [latest-release upgrade and test instructions](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.29, all **1,850 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,812-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -37,6 +38,7 @@ Each Blood block is a self-contained test within the `vena_core` package. To try
 | [Query local history](#execute-a-local-history-query) | A local query reads registered rows without a controller. |
 | [Apply a direct message twice](#prepare-and-apply-direct-text) | The first response returns `Accepted`. The second returns `Replay` and leaves one item in history. |
 | [Dispatch an event](#dispatch-a-supplied-event) | A waiter and a subscriber can both observe the same event. |
+| [Resize an image](#resize-an-image) | Size limits apply to the final encoded bytes or complete preview URI. |
 
 For more operations, see [profiles](#read-and-switch-profiles), [group administration](#groups-and-channels), [files](#receive-text-and-track-attachments), [snapshot recovery](#reopen-disposable-data) and the [full client guide](independent.md).
 
@@ -51,7 +53,7 @@ The SDK is one Blood package, `vena_core`. Start in [src](../src) and look besid
 | Relationships | [Connection plans and links](../src/connections) · [Contacts and business requests](../src/contacts) |
 | Client | [Dispatch, events and bot helpers](../src/client) · [Raw commands and settings](../src/commands) |
 | Messages | [Shared batches](../src/messages) · [Direct chats](../src/messages/direct) · [Group messages](../src/messages/groups) · [Notes](../src/messages/notes) |
-| Message content | [Edits and history](../src/messages/edits) · [Rich links](../src/messages/links) · [Mentions](../src/messages/mentions) · [Forwarding](../src/messages/forwarding) · [Attachments and transfers](../src/files) |
+| Message content | [Edits and history](../src/messages/edits) · [Rich links](../src/messages/links) · [Mentions](../src/messages/mentions) · [Forwarding](../src/messages/forwarding) · [Attachments, image resizing and transfers](../src/files) |
 | Group administration | [Profiles and rosters](../src/groups) · [Join links](../src/groups/links) · [Invitations](../src/groups/invitations) · [Member contacts](../src/groups/member_contacts) · [Private support](../src/groups/support) |
 | Public conversations | [Channels, public posts and channel relay management](../src/channels) |
 | Transport | [Offline SMP and invitation parsing](../src/relay) · [Separate opt-in probes](../probes) |
@@ -217,6 +219,47 @@ For [message patterns](independent.md#message-pattern-search), use `text_pattern
 For [service replies](independent.md#recovering-service-replies), call `LocalStore.stage_service_reply` before submitting and retain the exact command for reconciliation. A later receiver can inspect the saved status and record a paired acceptance. Only the original receiver can match a sent notice. Check [system event details](independent.md#system-events-and-error-details) for malformed error batches and controller state validation. Use `request.data_json()` for exact request numbers. The optional final `complete` flag on service result methods requires full user and error records independently of the event setting.
 
 For [asynchronous polling](independent.md#polling-a-supplied-source), use `client.serve` in a caller-owned task or acquire a cursor with `client.events(engine)` and call `cursor.next`. The source receives the lease, a maximum wait in microseconds and a cancellation token. The iterator yields after dispatch. Use `store.serve_events` or `cursor.next_store` for persistence. Use `client.serve_shared` with a store mutex when other workers also write. [Cancel and join workers](../src/engine/worker_shutdown_tests.blood) before closing the store.
+
+### Compatibility notes for existing callers
+
+`MessageFilter.max_pattern_ops` optionally tightens the default bounded compiler budget. Set it only with `text_pattern`. Registration fails with `InvalidRequest` when the pattern exceeds it. Omitting the limit keeps the existing behavior. See [registration tests](../src/client/client_pattern_search_tests.blood).
+
+| Previous Blood variant | Current variant | Meaning |
+| --- | --- | --- |
+| `GroupNotifications.None` | `GroupNotifications.Muted` | [Join with notifications muted](independent.md#joining-by-local-name). Stored JSON keeps `"None"` and the controller value remains `"none"`. |
+| `MemberMessage.None` | `MemberMessage.NoMessage` | [Invite a member](independent.md#member-contacts) without including message content. |
+| `HistoryErrorKind.Other` | `HistoryErrorKind.UnrecognizedTag` | The [history decoder](../src/engine/history.blood) found an unfamiliar error discriminator. |
+
+Obtain `Receiver`, `ClientEvent` and `PendingTextBatch` through SDK operations. These types are sealed. External callers cannot construct, update or destructure them directly. See the [consumer checks](compatibility.md#implementation-audit).
+
+## Resize an image
+
+The [resize helpers](../src/files/image_resize.blood) accept PNG or JPEG bytes in memory. They do not read files or start transfers. Automatic format selects JPEG for opaque pixels and PNG for transparency. JPEG orientation is applied before fitting. [Six tests](../src/files/image_resize_tests.blood) cover output limits, orientation, malformed inputs and Display P3 handling.
+
+| Call | Result |
+| --- | --- |
+| `resize_image(input, .Image)` | `.Bytes` up to 261,120 bytes |
+| `resize_image(input, .ProfilePreview)` | `.Uri` up to 12,500 bytes |
+| `resize_image(input, .MessagePreview)` | `.Uri` up to 14,000 bytes |
+| `chat_resize_image(input, limit, .Jpeg)` or `.Png` | Raw bytes in the requested format. Forced JPEG discards transparency. |
+| `chat_resize_image_uri(input, limit)` | An automatic-format data URI, including prefix and Base64 padding in the limit |
+
+```blood
+namespace vena_core
+
+test "resize supplied PNG bytes into a message preview" {
+    let pixel = image.Image { w: 1, h: 1, pixels: [10, 20, 30, 128] }
+    let input = image.png_encode(pixel)?
+    let .Uri(preview) = resize_image(input, .MessagePreview)? else { fail ResizeError.ResizeFailed }
+    assert preview.starts_with("data:image/png;base64,") && preview.len() <= 14000
+    let jpeg = chat_resize_image(input, 4096, .Jpeg)?
+    assert jpeg.len() <= 4096 && jpeg[0] == 255 && jpeg[1] == 216
+}
+```
+
+`ResizeError.InvalidLength` means an input length or limit is outside the signed 32-bit range. `ResizeFailed` covers decode and codec failures, resource limits or no fitting output. Compare the [codec and resource limits](blood-adoption.md#image-resizing) before relying on identical output across implementations.
+
+Use `.ProfilePreview` for profile fields and `.MessagePreview` for [outgoing attachments](independent.md#outgoing-attachments). These presets bound the URI itself. The surrounding record and any stricter caller limits are checked separately.
 
 ## Receive text and track attachments
 

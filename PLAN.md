@@ -10,19 +10,21 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 ## Current position
 
-**31 December 2026 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [input and storage checks](docs/compatibility.md#supplied-keys-and-duplicate-batches) use ordered indexes for supplied strings and IDs. They preserve request order and reject repeated identities before writing. Next, check [direct reply shortcuts](#next-change).
+**1 January 2027 · [58 of 83 milestones verified (70%)](PROGRESS.md) · Stage 4 live integration on hold.** The [input and storage checks](docs/compatibility.md#supplied-keys-and-duplicate-batches) use ordered indexes for supplied strings and IDs. They preserve request order and reject repeated identities before writing. Next, check [direct reply shortcuts](#next-change).
 
-The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.28. The [lockfile](package.lock) contains only Blood’s `regex` 0.1.0 from `v0.0.28`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
+The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.29. The [lockfile](package.lock) pins Blood’s `image` and `regex`, both 0.1.0 from `v0.0.29`. Production capability grants are empty. Follow the [compiler checks](AGENTS.md#start-every-development-cycle-with-blood) when resuming development.
 
-The [implementation audit](docs/compatibility.md#implementation-audit) records these passing counts **per platform** on Windows x64 and Debian x64 under WSL.
+The [0.0.27 through 0.0.29 review](docs/blood-adoption.md) now includes implemented image conversion, named options, filter budgets and [verified package boundaries](docs/blood-adoption.md#other-release-decisions). Compare encoded image output against the pinned core when matching reference samples are available.
+
+The [implementation audit](docs/compatibility.md#implementation-audit) records results for Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 1,840 | 1,840 |
-| Isolated SDK without relay code or sender/recipient state | 1,802 | 1,802 |
+| Offline SDK including relay files | 1,850 | 1,850 |
+| Isolated SDK without relay code or sender/recipient state | 1,812 | 1,812 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. All five [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.27 and 0.0.28. Debian also passed all 1,840 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
+Check and lint passed on both platforms. All six [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.28 and 0.0.29. Debian also passed all 1,850 SDK tests with AddressSanitizer. The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) cover migration from schema 35, interrupted card edits and restart. [Schema 37 checks](src/messages/links/preview_extension_store_tests.blood) preserve received and forwarded previews when migrating from schema 36. [Schema 38 checks](src/contacts/decision_profile_tests.blood) cover connection profile changes and earlier decisions with no recorded profile. [Schema 39](docs/local-engine.md#conversion-to-schema-39) preserves earlier rosters and service reservations. [Schema 40 checks](src/groups/business_profile_store_tests.blood) cover both participants and older unclassified groups. [Schema 41 checks](src/groups/moderation_store_tests.blood) cover partial moderation and interrupted saves. [Schema 42 checks](src/groups/member_contacts/later_invitation_store_tests.blood) preserve the previous connection through unresolved invitations. [Schema 43 checks](src/files/submission_store_tests.blood) cover attachment reservations and interrupted batches. [Schema 44 checks](src/messages/groups/received_timer_store_tests.blood) cover first reads and expired group messages. Delivery to an official peer remains unverified.
 
 ## Remaining work independent of Stage 4
 
@@ -43,7 +45,7 @@ Use synthetic inputs and disposable stores. The [build order](#build-order) desc
 | 1 · Stages 3 and 6 | Keep open the [verified domain option](docs/independent.md#contact-domain-claims), non-relayed public share profiles and uncertain contact operations. | Require independent evidence before asserting verification. Separate a prepared public preview from a saved roster and reconcile uncertain submissions without automatic retries. |
 | 2 · Stage 6 | Keep [unpaired service submissions](docs/independent.md#recovering-service-replies) unresolved. | A late acceptance requires a paired response. Independent receipt needs a requester and remains on hold. |
 | 3 · Stage 7 | Keep sender identity, domain verification, signing and peer-visible permissions open. | Require independent observations. A [local member lookup](docs/independent.md#group-member-details) cannot establish what another account sees. |
-| 4 · Stage 8 | Keep [local publication](docs/independent.md#publishing-received-bytes) separate from protected transfer. | A caller-supplied digest and a private directory cover local bytes. Transfer, resume and independent recipient evidence remain on hold. |
+| 4 · Stage 8 | Compare [image resizing](docs/blood-adoption.md#image-resizing) with the pinned core. Keep [local publication](docs/independent.md#publishing-received-bytes) separate from protected transfer. | Compare the same synthetic inputs for dimensions, decoded pixels, encoded size and errors. [Local tests](src/files/image_resize_tests.blood) cover limits, format and orientation. Transfer, resume and independent recipient evidence remain on hold. |
 | 5 · Stage 9 | Check [outstanding raw command comparisons](docs/raw-coverage.md#what-still-needs-comparison) and extend the scoped allowlist. | Compare raw and typed results, errors and stored effects. Keep host changes, SQL and process execution inaccessible. Track platform and backend support only where independently exercised. |
 | 6 · Stages 2, 3 and 10 | Evaluate providers, power-loss recovery and rollback protection. Measure the [remaining local workloads](#performance) and review dependencies, licensing and packaging. | Compare identical fixtures and durability. Separate the 16 MiB snapshot limit from the 100,000-row memory run. Repeat clean builds and recovery at the intended release revision, including a build without relay files. |
 
@@ -55,7 +57,7 @@ As each family lands, update the [capability map](docs/compatibility.md#capabili
 
 **Live integration remains on hold.** The first three threads cover complementary parts of relay authentication. One Blood API could satisfy several of them. A closed issue or merged PR alone cannot unlock the stage. Use the [live prerequisites](docs/relay.md#live-prerequisites) and [provider decisions](docs/feasibility.md#provider-decisions) to assess any candidate.
 
-**Last attempt (Asia/Dubai)** 2026-12-30 · complete, seven threads checked. No new replies or linked changes affected the requirements. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) was current at the time of that check. The later [compiler upgrades through 0.0.28](docs/compatibility.md#implementation-audit) did not repeat the issue review.
+**Last attempt (Asia/Dubai)** 2026-12-31 · complete. All seven issues remain open. New [MySQL verification feedback](https://github.com/anomalyco/blood/issues/9193#issuecomment-8214251217) and a [leaf pinning request](https://github.com/anomalyco/blood/issues/5896#issuecomment-8235226022) require no response. No linked PR or [Blood 0.0.28 release change](https://github.com/anomalyco/blood/releases/tag/v0.0.28) satisfies a tracked requirement. The AWS-LC backend uses native libraries.
 
 | Blood issue and contribution | Status | Required for | Evidence needed in Blood |
 | --- | --- | --- | --- |
@@ -106,7 +108,7 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 2. Blood dependencies
 
-**Five opt-in probes passed on both platforms.** [Transport tests](probes/transport_tests.blood) cover cancellation and loopback reuse. [Storage tests](probes/storage_tests.blood) cover exclusive handles, protected replacement, migration and [176 simulated outcomes](docs/feasibility.md#stage-2-results). The [locked regex package](docs/feasibility.md#message-filter-dependency) requires no host capabilities. Storage backends and the missing transport, agent and file protection [providers](docs/feasibility.md#provider-decisions) still need independent verification.
+**Five opt-in probes passed on both platforms.** [Transport tests](probes/transport_tests.blood) cover cancellation and loopback reuse. [Storage tests](probes/storage_tests.blood) cover exclusive handles, protected replacement, migration and [176 simulated outcomes](docs/feasibility.md#stage-2-results). Both locked packages, [image](docs/blood-adoption.md#image-resizing) and [regex](docs/feasibility.md#message-filter-dependency), run without production host permissions. Storage backends and the missing transport, agent and file protection [providers](docs/feasibility.md#provider-decisions) still need independent verification.
 
 ### 3. Local engine and recovery
 
@@ -172,6 +174,8 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 
 ### 8. Files and media
 
+[Image resizing](docs/guide.md#resize-an-image) accepts supplied PNG and JPEG bytes, applies orientation, chooses a format and fits the requested byte or URI budget. [Local tests](src/files/image_resize_tests.blood) exercise all three presets. Compare native pixels, encoded sizes and errors separately from file transfer.
+
 **Local transfer tracking implemented.** [Outgoing attachments](docs/independent.md#outgoing-attachments) match returned file, image, video and voice records. [Partial sends](src/files/attachment_partial.blood) require explicit error pairing. [File forwards](src/messages/forwarding/forward_plan.blood) require a reviewed plan. [Timed group forwards](docs/independent.md#timed-group-forwards) use the destination’s settings and keep the approved override through partial replies and restart. [Mixed sends](src/messages/message_batch.blood) share the direct timer and attachment checks. Direct attachments can carry [a quote](src/messages/message_quote_tests.blood). [Caption changes](src/messages/edits/direct_caption.blood) preserve the reviewed media and transfer state. [Direct deletion](docs/independent.md#direct-deletion) can stop or retire a local job. [Reactions](docs/independent.md#direct-reactions) verify the job without changing it. Direct sends, [timed group text](docs/independent.md#timed-group-text) and [ordinary group batches](docs/independent.md#timed-ordinary-group-sends) can use a default or requested TTL. [Staging](docs/independent.md#recovering-attachment-submissions) binds the reviewed inputs before returning the command. A matching complete or explicitly paired partial result can resolve it after restart.
 
 [Ordinary groups](src/messages/groups/group_send_tests.blood) and [public destinations](docs/independent.md#posting-to-public-groups-and-channels) check file and voice permissions independently. [Group captions](docs/independent.md#forwarding-group-mentions) support reviewed mentions on [new sends](docs/independent.md#composing-group-mentions), full copies, previews and text fallbacks. [Note files](src/messages/notes/note_media_tests.blood) stay stored locally and reject network actions. [Live group previews](docs/independent.md#sending-live-group-previews), [live group captions](docs/independent.md#sending-live-group-captions) and [live public media](docs/independent.md#sending-live-public-media) preserve the reviewed sender and the original file association across finalization.
@@ -196,11 +200,11 @@ The [parser map](docs/raw-coverage.md) covers each alternative in the pinned ind
 
 ### 10. Release assessment
 
-**Release assessment remains open.** The [reference inventory](docs/compatibility.md#reference-contract) and [Blood 0.0.28 builds](docs/compatibility.md#implementation-audit) cover the pinned contracts and the current working tree. The [earlier clean builds](docs/independent.md#verification-on-2026-12-28) and [load figures](docs/independent.md#local-load-evidence) apply to their recorded revisions. Repeat clean builds and recovery for the intended release revision and complete the [interoperability, security, licensing, packaging and performance reviews](#what-counts-as-complete).
+**Release assessment remains open.** The [reference inventory](docs/compatibility.md#reference-contract) and [Blood 0.0.29 builds](docs/compatibility.md#implementation-audit) cover the pinned contracts and the current working tree. The [earlier clean builds](docs/independent.md#verification-on-2026-12-28) and [load figures](docs/independent.md#local-load-evidence) apply to their recorded revisions. Repeat clean builds and recovery for the intended release revision and complete the [interoperability, security, licensing, packaging and performance reviews](#what-counts-as-complete).
 
 ## Feasibility checks
 
-Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.28) remains a production blocker.
+Repeat the affected [probe or measurement](docs/feasibility.md) when a compiler, dependency, platform or storage boundary changes. Inspect direct and transitive dependencies for foreign source, callbacks and native build steps. Keep synthetic test fixtures independent of the official engine. Verify provider capabilities with published vectors and a separate peer exercise where applicable. The [Blood security warning](https://github.com/anomalyco/blood/releases/tag/v0.0.29) remains a production blocker.
 
 ## First peer demonstration
 
@@ -216,7 +220,7 @@ Record sender acceptance, recipient observation and post-restart history separat
 
 ## Performance
 
-The [Windows release measurements](docs/independent.md#local-load-evidence) cover query time and allocations for the five direct-history page modes. The [compiler comparison](docs/independent.md#compiler-comparison-on-2026-12-30) used `80268a8` with Blood 0.0.25 and 0.0.26. It gives no timing for the current 0.0.28 tree. The [in-memory workload](src/engine/history_load_tests.blood) excludes insertion, persistence and network work. Measure filtered queries, queue pressure and shutdown separately. Record the CPU, OS, compiler flags, data shape, security settings, durability, relay placement and sample count for each comparison.
+The [Windows release measurements](docs/independent.md#local-load-evidence) cover query time and allocations for the five direct-history page modes. The [compiler comparison](docs/independent.md#compiler-comparison-on-2026-12-30) used `80268a8` with Blood 0.0.25 and 0.0.26. It gives no timing for the current 0.0.29 tree. The [in-memory workload](src/engine/history_load_tests.blood) excludes insertion, persistence and network work. Measure filtered queries, queue pressure and shutdown separately. Record the CPU, OS, compiler flags, data shape, security settings, durability, relay placement and sample count for each comparison.
 
 | Workload | Measure | Correctness check |
 | --- | --- | --- |

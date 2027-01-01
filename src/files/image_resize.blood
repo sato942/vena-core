@@ -1,0 +1,226 @@
+namespace vena_core
+
+@derive(Copy, Eq, Show)
+pub enum ImageSize { Image, ProfilePreview, MessagePreview }
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat { Jpeg, Png }
+
+@derive(Eq)
+pub enum ResizedImage { Bytes { data: Vec<u8> }, Uri { data: str } }
+
+@derive(Copy, Eq, Show)
+pub enum ResizeError { InvalidLength, ResizeFailed }
+
+@derive(Copy, Eq)
+priv enum ImageOutput { Bytes, Uri }
+
+@derive(Copy)
+priv struct ImageFit {
+    format: ImageFormat
+    output: ImageOutput
+    limit: u64
+    largest: RasterSize
+    p3: bool
+}
+
+/// Encode supplied PNG or JPEG bytes in the requested format.
+pub fn chat_resize_image(data: [u8], max_size: i64, image_format: ImageFormat) -> Vec<u8> fails { ResizeError } {
+    let (_, bytes) = fit_image(data, max_size, .Bytes, .Some(image_format))?
+    move bytes
+}
+
+/// The limit includes the complete MIME prefix and padded Base64.
+pub fn chat_resize_image_uri(data: [u8], max_size: i64) -> str fails { ResizeError } {
+    let (format, bytes) = fit_image(data, max_size, .Uri, .None)?
+    let uri = image_uri_prefix(format)
+    std.enc.push_base64(mut uri, bytes, bytes.len(), .Standard)
+    if uri.len() > max_size.to_u64() { fail .ResizeFailed }
+    uri
+}
+
+/// Automatic format uses PNG only when a pixel is nonopaque.
+pub fn resize_image(data: [u8], size: ImageSize) -> ResizedImage fails { ResizeError } {
+    match size {
+        .Image => {
+            let (_, bytes) = fit_image(data, 261120, .Bytes, .None)?
+            .Bytes(move bytes)
+        }
+        .ProfilePreview => .Uri(chat_resize_image_uri(data, 12500)?)
+        .MessagePreview => .Uri(chat_resize_image_uri(data, 14000)?)
+    }
+}
+
+priv fn image_uri_prefix(format: ImageFormat) -> str {
+    if format == .Jpeg { "data:image/jpg;base64," } else { "data:image/png;base64," }
+}
+
+priv fn image_output_size(fit: ImageFit, bytes: u64) -> u64 {
+    if fit.output == .Bytes { bytes }
+    else { image_uri_prefix(fit.format).len() + std.enc.base64_encoded_len(bytes, .Standard) }
+}
+
+priv fn raster_format(src: image.Image) -> ImageFormat {
+    for i in 0..(src.pixels.len() / 4) {
+        if src.pixels[i * 4 + 3] != 255 { return .Png }
+    }
+    .Jpeg
+}
+
+priv fn fit_image(data: [u8], max_size: i64, output: ImageOutput, requested: Option<ImageFormat>)
+    -> (ImageFormat, Vec<u8>) fails { ResizeError } {
+    if data.len > 2147483647 || max_size < -2147483648 || max_size > 2147483647 { fail .InvalidLength }
+    if max_size <= 0 { fail .ResizeFailed }
+    let limit = max_size.to_u64()
+    let (src, meta) = decode_resize_input(data)?
+    let format = if requested is .Some(choice) { choice } else { raster_format(src) }
+    // The forced JPEG path drops alpha before filtering.
+    if format == .Jpeg && requested is .Some(_) {
+        for i in 0..(src.pixels.len() / 4) { src.pixels[4 * i + 3] = 255 }
+    }
+    let largest = display_bounds(src.w.to_u64(), src.h.to_u64())?
+    let profile_cost: u64 = if output == .Uri { 640 } else { 480 }
+    let fit = ImageFit { format, output, limit, largest, p3: meta.p3 && profile_cost <= limit / 10 }
+    let bytes = search_image_size(src, fit)?
+    if bytes.is_empty() || image_output_size(fit, bytes.len()) > limit { fail .ResizeFailed }
+    (format, move bytes)
+}
+
+// A filter-zero pass can be smaller for noisy transparent images. Compare
+// with the image package's adaptive encoder before measuring the result.
+priv fn unfiltered_png(frame: image.Image) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(frame.w)
+    header.push_u32_be(frame.h)
+    header.push_bytes([8, 6, 0, 0, 0])
+    let rows = std.bytes.Bytes.new()
+    let stride = 4 * frame.w.to_u64()
+    for y in 0..frame.h.to_u64() {
+        rows.push_byte(0)
+        rows.push_bytes(frame.pixels[y * stride..(y + 1) * stride])
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    png_chunk(mut out, "IHDR", header.view_of())
+    png_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(rows.view_of(), 9))
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+priv fn encode_raster(frame: image.Image, fit: ImageFit, quality: u32) -> Vec<u8> fails { ResizeError } {
+    let encoded = if fit.format == .Jpeg {
+        image.jpeg_encode_420(frame, quality) catch { _ => fail .ResizeFailed }
+    } else {
+        let filtered = image.png_encode(frame) catch { _ => fail .ResizeFailed }
+        let plain = unfiltered_png(frame)
+        if plain.len() <= filtered.len() { move plain } else { move filtered }
+    }
+    if fit.p3 { add_image_profile(move encoded, fit.format)? } else { move encoded }
+}
+
+priv fn raster_at(largest: RasterSize, w: u64) -> RasterSize {
+    let h = (2 * w * largest.h + largest.w) / (2 * largest.w)
+    RasterSize { w, h: std.num.max(1, h) }
+}
+
+priv fn width_for_pixels(largest: RasterSize, pixels: f64) -> u64 {
+    let w = std.f64.sqrt(pixels * largest.w.to_f64() / largest.h.to_f64())
+    if w >= largest.w.to_f64() { return largest.w }
+    std.num.max(1, std.f64.round_ties_even(w).to_u64())
+}
+
+priv fn first_width(fit: ImageFit, target: f64) -> u64 {
+    if fit.output == .Bytes {
+        if fit.format == .Png { return fit.largest.w }
+        return width_for_pixels(fit.largest, 8.0 * target / 0.9)
+    }
+    let remaining = target - image_uri_prefix(fit.format).len().to_f64()
+    if remaining <= 0.0 { return 1 }
+    let bits = if fit.format == .Png { 8.0 } else { 0.35 }
+    width_for_pixels(fit.largest, 6.0 * remaining / bits)
+}
+
+priv fn improve_jpeg(frame: image.Image, fit: ImageFit, quality: u32, move best: Vec<u8>)
+    -> Vec<u8> fails { ResizeError } {
+    let lo = quality
+    let hi: u32 = 96
+    while hi - lo > 1 {
+        let q = (lo + hi) / 2
+        let next = encode_raster(frame, fit, q)?
+        let bytes = image_output_size(fit, next.len())
+        if bytes > fit.limit { hi = q }
+        else {
+            best = move next
+            if bytes == fit.limit { break }
+            lo = q
+        }
+    }
+    move best
+}
+
+priv fn encode_width(src: image.Image, fit: ImageFit, width: u64, quality: u32) -> Vec<u8> fails { ResizeError } {
+    let size = raster_at(fit.largest, width)
+    if size.w == src.w.to_u64() && size.h == src.h.to_u64() {
+        return encode_raster(src, fit, quality)?
+    }
+    let frame = scaled_raster(src, size, fit.format)?
+    encode_raster(frame, fit, quality)?
+}
+
+// Estimate encoded size from the last two attempts. Keep only the largest
+// fitting buffer. A width can never be retried during the bounded search.
+priv fn search_image_size(src: image.Image, fit: ImageFit) -> Vec<u8> fails { ResizeError } {
+    let quality: u32 = if fit.output == .Uri { 20 } else { 65 }
+    let target = std.f64.sqrt(0.97) * fit.limit.to_f64()
+    let w = first_width(fit, target)
+    let tried: Vec<u64> = []
+    let best: Vec<u8> = []
+    let lo: u64 = 0
+    let smallest = w
+    let prior_pixels: f64 = 0.0
+    let prior_len: f64 = 0.0
+    for _ in 0..8 {
+        let bytes = encode_width(src, fit, w, quality)?
+        let len = image_output_size(fit, bytes.len())
+        let size = raster_at(fit.largest, w)
+        let pixels = (size.w * size.h).to_f64()
+        tried.push(w)
+        smallest = std.num.min(smallest, w)
+        if len <= fit.limit {
+            if len * 100 >= fit.limit * 97 { return move bytes }
+            if w == fit.largest.w {
+                if fit.format == .Png { return move bytes }
+                if size.w == src.w.to_u64() && size.h == src.h.to_u64() {
+                    return improve_jpeg(src, fit, quality, move bytes)?
+                }
+                let frame = scaled_raster(src, size, fit.format)?
+                return improve_jpeg(frame, fit, quality, move bytes)?
+            }
+            if w > lo {
+                best = move bytes
+                lo = w
+            }
+        }
+        let slope: f64 = 0.85
+        if prior_pixels > 0.0 && prior_pixels != pixels && prior_len != len.to_f64() {
+            let ratio = std.f64.ln(len.to_f64() / prior_len) / std.f64.ln(pixels / prior_pixels)
+            if ratio >= 0.4 && ratio <= 1.3 { slope = ratio }
+        }
+        prior_pixels = pixels
+        prior_len = len.to_f64()
+        w = width_for_pixels(fit.largest, pixels * std.f64.pow(target / prior_len, 1.0 / slope))
+        if tried.contains(w) {
+            let hi = fit.largest.w + 1
+            for past in tried { if past > lo && past < hi { hi = past } }
+            if hi - lo <= 1 { break }
+            w = (lo + hi) / 2
+        }
+    }
+    if lo > 0 { return move best }
+    while smallest > 1 {
+        smallest = smallest / 2
+        let bytes = encode_width(src, fit, smallest, quality)?
+        if image_output_size(fit, bytes.len()) <= fit.limit { return move bytes }
+    }
+    fail .ResizeFailed
+}

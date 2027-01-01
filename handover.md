@@ -1,38 +1,45 @@
 # Vena Core handover
 
-31 December 2026 · Dubai · `main` · Blood 0.0.28 · storage schema 44
+1 January 2027 · Dubai · `main` · Blood 0.0.29 · storage schema 44
+
+**Windows and Debian passed all 1,850 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
 **[Supplied keys and duplicate batches](docs/compatibility.md#supplied-keys-and-duplicate-batches) now use ordered indexes.** The shared storage helpers reject duplicate IDs and unmatched file jobs before changing history. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 276 implementation files and 482 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 279 implementation files and 484 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
 ## Compiler upgrade
 
-The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) was published on 30 December at 09:29 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `905363dd` and Debian WSL build `de7e0ab5` without overrides. The [lockfile](package.lock) contains only first-party `regex` 0.1.0 from tag `v0.0.28`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
+The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) was published on 31 December 2026 at 20:45 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `1d5852f2` and Debian WSL build `60aab0c7` without overrides. The [lockfile](package.lock) contains first-party `image` and `regex`, both 0.1.0 from tag `v0.0.29`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
 
-The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives, migration sheet and API diff remain in `.tools/blood-0.0.28-assets/`. All five SHA-256 values matched the published release. The migration required no SDK implementation changes.
+The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives, migration sheet and API diff remain in `.tools/blood-0.0.29-assets/`. All five SHA-256 values matched the published release. The compiler rewrite changed only the two pins. The subsequent implementation and test changes are documented below.
 
-A disposable schema 44 store written on Windows 0.0.27 reopened in sequence on Debian 0.0.28, Windows 0.0.28 and Debian 0.0.27. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
+**[Blood adoption](docs/blood-adoption.md) now covers 0.0.27 through 0.0.29.** The SDK resizes supplied JPEG and PNG bytes and returns bounded previews. All 24 original advisories were resolved. Review the [caller migrations](docs/guide.md#compatibility-notes-for-existing-callers) and [codec differences](docs/blood-adoption.md#image-resizing). Live relay work remains on hold.
+
+A disposable schema 44 store written on Windows 0.0.28 reopened in sequence on Debian 0.0.29, Windows 0.0.29 and Debian 0.0.28. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
+
+With the new SDK implementation, Windows at `23dd5a7` using 0.0.28 wrote a fresh disposable store. Debian using the updated SDK on 0.0.29 read it and advanced the outbox. The original Windows build reopened it, checked both queues, the private rows and attention, and advanced the outbox again.
 
 At the next development cycle, recheck [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) and follow the [required checks](AGENTS.md#start-every-development-cycle-with-blood).
 
 ## What was verified
 
-The [implementation audit](docs/compatibility.md#implementation-audit) records the last complete **Blood 0.0.28** run on Windows x64 and Debian x64 under WSL. Each cell shows the number passed on each platform.
+The [implementation audit](docs/compatibility.md#implementation-audit) records the **Blood 0.0.29** results on Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,840 | 1,840 |
-| Isolated SDK without relay code and sender or recipient state | 1,802 | 1,802 |
+| Full offline SDK including relay files | 1,850 | 1,850 |
+| Isolated SDK without relay code and sender or recipient state | 1,812 | 1,812 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
+| [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery matched across platforms. Check and lint passed with zero findings. All five [guide examples](docs/guide.md#examples) ran on both platforms. Debian also passed the full suite with AddressSanitizer. Peer delivery and live interoperability remain unverified.
+Discovery retained all 1,840 earlier test names and added ten tests. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer. No official peer or reference codec comparison was run.
 
-- [Five new cases](docs/compatibility.md#supplied-keys-and-duplicate-batches) check late duplicates in reaction and owner lists, row insertion, retirement and file replay. The last three reproduced failures in the internal helpers at `2543ae8`. Keep untrusted keys out of unseeded hash tables and keep result order independent of the index.
+- [Five regression cases](docs/compatibility.md#supplied-keys-and-duplicate-batches) check late duplicates in reaction and owner lists, row insertion, retirement and file replay. The last three reproduced failures in the internal helpers at `2543ae8`. Keep untrusted keys out of unseeded hash tables and keep result order independent of the index.
 - [Named text and live send tests](src/commands/raw_named_text_tests.blood) compare typed commands and supplied responses for contacts, groups, channels, private support and notes. The review checks visible mentions and rejects ambiguous routing. Reopening preserves accepted text and its deadline and requires a new review.
 - [Named group profile tests](src/commands/raw_named_profiles_tests.blood) cover ordinary and public creation, restart, rename, welcome text and deletion. Channel and business updates preserve settings and cannot substitute access claims.
 - [Group prefix tests](src/commands/raw_group_prefix_tests.blood) cover mixed member lists, quoted names and mandatory markers. A duplicate group name invalidates earlier named link, public access and relay allowance reviews while leaving numeric requests independent.

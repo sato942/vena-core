@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,918 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,880-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,923 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,885-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -312,6 +312,8 @@ For [sent group text](independent.md#deleting-sent-group-text), use `prepare_del
 For [direct reactions](independent.md#direct-reactions), pass the current permission in `ReactionAccess`. Use `prepare_reaction_at` and `command_at` when the message has a running expiry timer. Apply the paired response with `apply_reaction`. For an incoming change use `review_received_reaction` with the active receiver, then `apply_received_reaction`. An event alone never changes history. For [sent or received links](../src/messages/links/direct_link_reaction_tests.blood), both paths require the complete message and its saved preview. Reactions leave the link unopened.
 
 For [ordinary group text](independent.md#reactions-to-ordinary-group-text), use the same `ReactionAccess`, `prepare_reaction`, `command` and `apply_reaction` methods with a reviewed group. The timer variants also apply. For an ordered member event, call `review_received_group_reaction(receiver, chat, item_id, member_id, now_us)` with the member who reacted. Pass the review, current time and envelope to `apply_received_group_reaction`. The original author can be someone else. A returned total alone cannot identify any other member.
+
+To [check who reacted](independent.md#group-reaction-member-lists), call `prepare_group_reaction_members(chat, item_id, reaction, now_us)` on the engine. Use `command(engine, now_us)` on the review, then `decode_group_reaction_members(review, now_us, envelope)` on the engine with its paired response. Success returns member IDs and reaction times in supplied order. The list is read-only. Refresh the group and history if they have changed.
 
 For a [delayed peer reaction](independent.md#checking-delayed-direct-reactions), pass the review, current UTC microseconds and supplied event to `prepare_received_reaction_check`. Request the current item with `command_at`, then call `record_received_reaction_check` on the engine or store with the request, clock and separate result. Only `Updated` changes one choice. `Confirmed` and `NotCurrent` both preserve the row.
 

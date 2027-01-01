@@ -1369,6 +1369,16 @@ The [group command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0f
 
 A new received text can carry peer totals before individual events arrive. No member is inferred and the unread timer stays idle. [Schema 46](local-engine.md#conversion-to-schema-46) keeps the last observed decisions through restart. This path excludes public and private scopes, forwards, other group content, missing originals and delayed reconciliation. A supplied result cannot establish delivery or the complete list of members who reacted.
 
+### Group reaction member lists
+
+The pinned core has a [raw member request](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6774) outside the generated Python commands. Its [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1054-L1058) reads the selected item's shared ID. The [member query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L3535-L3551) uses the group, shared ID and emoji. It omits the author and can omit members it cannot load. The response carries the user and [member records with reaction times](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L653-L657). It does not echo the selected item or emoji.
+
+- Select an ordinary group text item and emoji independently. [Prepare the read](../src/messages/groups/group_reaction_members.blood) with `prepare_group_reaction_members` or compare the exact raw command with `review_group_reaction_members` on a current receiver. Vena refuses another saved author sharing that ID, a competing nonempty support thread, a deleted item or an expired timer.
+- Pair only the answer to this request. `decode_group_reaction_members` checks the active account, roster and original again. The count must match exactly, including the local flag and each known addition or removal. If the last change added this emoji, the corresponding timestamp must match. A shorter list requires reconciliation even if the core omitted a member.
+- Success exposes only member IDs and timestamps in the supplied order. The [five comparison cases](../src/messages/groups/group_reaction_members_tests.blood) cover empty and duplicate lists, substitution, actor changes, distinct authors, timer boundaries, stale selections and restart. Reading remains possible with new reactions disabled. It never grants permission or updates history.
+
+A paired answer can be consistent with more than one request. These checks catch conflicts with saved information. They cannot prove the sender of the response, reconstruct absent history or establish peer visibility.
+
 ### Direct reactions
 
 [`ReactionAccess`](../src/messages/direct/direct_reaction.blood) pairs the chat with a current permission provided by the application. Use `prepare_reaction(access, id, reaction, add)`, `pending.command(engine, access)` and `apply_reaction(access, pending, envelope)` on the engine or store. The [core command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L999-L1018) requires [undeleted content](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L388-L390) with a shared ID. Vena supports sent and received direct text, web links, shared chat cards, files, images, voice, video and forwarded copies, including preview-only images. The actor in the supplied result must be the local sender. Marked items and disabled access are rejected.
@@ -2672,7 +2682,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,918 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,923 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

@@ -1,0 +1,138 @@
+namespace vena_core
+
+/// An observation in the supplied order. No member tokens, profiles,
+/// addresses, or connections are exposed by this read.
+@derive(Copy, Eq)
+pub struct GroupReactionMember {
+    pub member_id: i64
+    pub reaction_ts: i64
+}
+
+pub struct PendingGroupReactionMembers {
+    priv read: MetadataRead
+    priv original: LocalItem
+    priv reaction: DirectReaction
+    priv history_revision: u64
+}
+
+pub fn LocalEngine.prepare_group_reaction_members(engine: LocalEngine, chat: LocalChat, item_id: i64,
+    reaction: DirectReaction, now_us: i64) -> PendingGroupReactionMembers fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unsupported }
+    let pending = PendingGroupReactionMembers {
+        read: engine.prepare_metadata(chat)?, original: engine.item(chat, item_id)?
+        reaction, history_revision: history_change(engine, chat)
+    }
+    let _ = reaction_members_scope(engine, pending, now_us)?
+    pending
+}
+
+pub fn LocalCommands.review_group_reaction_members(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    item_id: i64, reaction: DirectReaction, text: str, now_us: i64) -> PendingGroupReactionMembers fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    let pending = engine.prepare_group_reaction_members(chat, item_id, reaction, now_us)?
+    pending.read.raw_owner = .Some(commands.owner)
+    if pending.command(engine, now_us)? != text { fail .InvalidRequest }
+    pending
+}
+
+// The core member query omits the author and the response does not echo
+// the item or emoji. Never select a message using the supplied list.
+priv fn reaction_members_scope(engine: LocalEngine, pending: PendingGroupReactionMembers, now_us: i64)
+    -> u64 fails { LocalError } {
+    let chat = pending.read.chat
+    let i = metadata_index(engine, pending.read, true)?
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    check_shortcut_group_scope(engine, chat)?
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    check_group_identity(data, .Some(group_writer(engine, chat.session)?))?
+    let row = pending.original
+    if pending.history_revision != history_change(engine, chat) || engine.item(chat, row.item_id)? != row {
+        fail .StaleSession
+    }
+    check_group_reaction_original(engine, chat, row, .Some(now_us))?
+    for other in engine.state.chats[i].rows {
+        if other.item_id != row.item_id && other.shared_msg_id == row.shared_msg_id { fail .AlreadyExists }
+    }
+    i
+}
+
+pub fn PendingGroupReactionMembers.command(pending: PendingGroupReactionMembers, engine: LocalEngine, now_us: i64)
+    -> str fails { LocalError } {
+    let _ = reaction_members_scope(engine, pending, now_us)?
+    let chat = pending.read.chat
+    let arg = reaction_argument(pending.reaction)?
+    "/_reaction members ${chat.session.user_id} ${chat.target.command_arg()} ${pending.original.item_id} $arg"
+}
+
+priv fn check_reaction_member_list(stored: StoredChat, actor: GroupMetadata, identity: UserIdentity,
+    row: LocalItem, reaction: DirectReaction, list: std.json.DocNode) -> Vec<GroupReactionMember> fails { LocalError } {
+    let .Some(roster) = stored.roster else { fail .Unavailable }
+    if !list.is_array() || list.len() > roster.members.len() + 1 { fail .InvalidItem }
+    let mine = user_reacted(row.reactions, reaction)
+    let own: u64 = if mine { 1 } else { 0 }
+    if list.len() != other_reactions(row.reactions, reaction) + own { fail .InvalidItem }
+    let members: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    let versions: std.BTreeMap<i64, MemberVersion> = std.BTreeMap.new()
+    for i in 0..roster.members.len() { members.insert(roster.members[i].member_id, i) }
+    for version in roster.versions { versions.insert(version.member_id, version) }
+    let times: std.BTreeMap<i64, i64> = std.BTreeMap.new()
+    let result: Vec<GroupReactionMember> = []
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        only_fields(entry, ["groupMember", "reactionTs"])?
+        let .Some(node) = entry.get("groupMember") else { fail .InvalidItem }
+        let _ = observed_member(node, roster.group_id) catch { _ => fail .InvalidItem }
+        let member = member_record(roster.group_id, node)?
+        let id = member.member_id
+        let stamp = text_micros(contact_string(entry, "reactionTs")?)?
+        if times.replace(id, stamp) is .Some(_) { fail .InvalidItem }
+        if id == actor.member_id {
+            if member.fingerprint != actor.member_fingerprint || member.profile_id != actor.profile_id ||
+                member.category != "user" || member.role != actor.role || member.status != actor.status ||
+                member.blocked != actor.blocked || member.contact_id != .Some(identity.user_contact_id) ||
+                contact_id_field(node, "memberContactProfileId")? != identity.profile_id { fail .InvalidProfile }
+        } else {
+            let .Some(index) = members.get_cloned(id) else { fail .UnknownItem }
+            if member != roster.members[index] || !visible_participant(actor, member) ||
+                member.contact_id == .Some(identity.user_contact_id) ||
+                invitation_version(node, member)? != versions.get_cloned(id) { fail .StaleSession }
+        }
+        result.push(GroupReactionMember { member_id: id, reaction_ts: stamp })
+    }
+    if (times.get_cloned(actor.member_id) is .Some(_)) != mine { fail .InvalidItem }
+    if group_reaction_index(stored, row.item_id) is .Some(index) {
+        let saved = stored.group_reactions[index]
+        for choice in saved.choices {
+            if choice.reaction == reaction && (times.get_cloned(choice.member_id) is .Some(_)) != choice.added {
+                fail .InvalidItem
+            }
+        }
+        if saved.reaction == reaction && saved.add &&
+            times.get_cloned(saved.peer.unwrap_or(actor.member_id)) != row.last_reaction_at { fail .InvalidItem }
+    }
+    move result
+}
+
+/// Pair only the response to this read. A list is never applied to
+/// history and cannot establish a new choice, membership or permission.
+pub fn LocalEngine.decode_group_reaction_members(engine: LocalEngine, pending: PendingGroupReactionMembers,
+    now_us: i64, envelope: str) -> ConnectionResult<Vec<GroupReactionMember>> fails { LocalError } {
+    let i = reaction_members_scope(engine, pending, now_us)?
+    let session = pending.read.chat.session
+    let doc = direct_document(envelope)?
+    check_group_envelope(engine, session, doc.root())?
+    let result = direct_result(doc.root(), session, "reactionMembers") catch {
+        DirectFailure.Command(kind) => {
+            check_command_refusal(engine, session, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    only_fields(result, ["type", "user", "memberReactions"])?
+    let identity = group_writer_result(engine, session, result)?
+    let .Some(list) = result.get("memberReactions") else { fail .InvalidItem }
+    let .Some(data) = pending.read.reviewed else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    .Success(check_reaction_member_list(engine.state.chats[i], actor, identity, pending.original, pending.reaction, list)?)
+}

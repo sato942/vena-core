@@ -38,7 +38,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6768–6770 | Review | [Edits](../src/commands/raw_edit_tests.blood), [direct deletion](../src/commands/raw_direct_tests.blood), [sent group text deletion](../src/messages/groups/group_delete_tests.blood) and [member item moderation](../src/commands/raw_groups_tests.blood) have separate authority checks. |
 | 6771–6772 | Gap | Archive and delete reports. |
 | 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood) and [ordinary group reactions](../src/messages/groups/group_reaction_tests.blood) require a supported original and current permission. |
-| 6774 | Gap | Reaction member lookup. |
+| 6774 | Review | [Reaction member lists](independent.md#group-reaction-member-lists) require the independently selected account, ordinary group, text item and emoji. The response lacks the item ID and emoji. |
 | 6775–6778 | Review | [Forward plans and copies](../src/commands/raw_forward.blood), [group sources](../src/messages/forwarding/group_forward_tests.blood) and [sharing](../src/messages/links/chat_share.blood) require reviewed scopes. |
 | 6779–6780 | Gap | Mark an entire user read. |
 | 6781 | Review | [Private support](../src/groups/support/support_receiver_tests.blood) only. A generic group result cannot confirm a private read. |
@@ -162,6 +162,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [group reaction member lists](../PLAN.md#next-change) at branch 6774. Verify the selected item, author, shared ID and roster before interpreting a supplied list.
+1. Extend [group reaction comparisons](../PLAN.md#next-change) to ordinary group web links, including the complete saved preview and reaction member lookup.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

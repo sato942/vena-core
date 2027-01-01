@@ -101,6 +101,8 @@ An [ordered group event](independent.md#reactions-to-ordinary-group-text) record
 
 [Migration and reopen tests](../src/messages/groups/group_reaction_store_tests.blood) check explicit conversion, invalid or duplicate records, refreshed membership and a member removing a reaction after restart. [Interrupted writes](../src/messages/groups/group_send_store_tests.blood) cover local and member changes separately. The [cross-build check](../handover.md#what-was-verified) starts from a schema 45 snapshot.
 
+For the [member list check](independent.md#group-reaction-member-lists), Windows opened a copy of the migrated Debian snapshot and Debian opened a copy from Windows. Both refreshed the roster and checked the four supplied members on reply 11, including the local timestamp. Each returned the supplied order and left the snapshot bytes unchanged during the read. A member list creates no new persisted authority.
+
 ### Conversion to schema 45
 
 Each chat gains a required `sender_marks` list. A [sender mark](../src/messages/groups/group_delete_state.blood) binds the retained group text and deletion time to the saved send. The store rejects an orphan, a duplicate, a changed binding or a second claim on a [moderated](independent.md#saving-group-moderation) row. Earlier snapshots must omit this list. Migration initializes it empty and grants no new authority to imported text.

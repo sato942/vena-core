@@ -46,7 +46,7 @@ For more operations, see [profiles](#read-and-switch-profiles), [group administr
 
 ## Project layout
 
-The SDK is one Blood package, `vena_core`. Start in [src](../src) and look beside each implementation for its `*_tests.blood` files. The [contributor guide](../AGENTS.md#source-and-test-map) links individual operations to their source and tests.
+The SDK is one Blood package, `vena_core`. Start in [src](../src) and look beside each implementation for its `*_tests.blood` files. The [source and test map](../SOURCE_MAP.md) links each operation to its implementation, tests and rules. Follow the [contributor instructions](../AGENTS.md#source-and-test-map) before making changes.
 
 | Area | Where to look |
 | --- | --- |

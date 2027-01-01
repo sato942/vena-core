@@ -659,7 +659,7 @@ Returns [contactInfo](messages.md#response-contactinfo), [chatCmdError](messages
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 
-**Vena** can [refresh inherited permissions](../independent.md#refreshing-inherited-permissions) for a registered contact using a supplied result bound to the reviewed contact and active profile.
+**Vena** can [refresh inherited permissions](../independent.md#refreshing-inherited-permissions) for a registered contact using a supplied result bound to the reviewed contact and active profile. A [contact default](../independent.md#refreshing-inherited-permissions) must agree with its source. Incognito defaults require the saved private connection.
 
 ## APIGetChatItemInfo
 
@@ -801,7 +801,7 @@ Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProf
 
 ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 
-**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts. The [display shortcuts](../independent.md#profile-and-image-reads) cannot apply a profile change. The native [bot menu shortcuts](../independent.md#bot-command-shortcuts) prepare this explicit update after checking the selected menu and bot type.
+**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts. The [display shortcuts](../independent.md#profile-and-image-reads) cannot apply a profile change. The native [bot menu shortcuts](../independent.md#bot-command-shortcuts) prepare this explicit update after checking the selected menu and bot type. [User feature shortcuts](../independent.md#user-feature-shortcuts) also use this operation. The timer shortcut clears any account duration.
 
 ## APISetContactPrefs
 

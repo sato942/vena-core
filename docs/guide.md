@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,064 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,026-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,076 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,038-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -410,6 +410,8 @@ For [profile and image reads](independent.md#profile-and-image-reads), use `engi
 Use `commands.review_implicit_profile(engine, session, action, text)` to match [profile and address aliases](independent.md#implicit-profile-commands). Supply the full intended action, even for a short command. Review the numeric command the method returns through `pending.command(engine)`. Keep the receiver through confirmation.
 
 For [bot command shortcuts](independent.md#bot-command-shortcuts), select `.Update(profile)` with `peerType` set to `bot`. Match `/set bot commands Go:/go` to a command labelled `Go` with keyword `go` and no parameters. For `/delete bot commands`, supply an empty command list. Keep all other settings.
+
+For [user feature shortcuts](independent.md#user-feature-shortcuts), keep every unrelated field. `/set disappear no` sets `preferences.timedMessages` to `{"allow":"no"}` without a duration. After confirmation, call `engine.inherited_contact_reads(session)` even if the response listed no changed contacts. Already scheduled messages keep their deadlines.
 
 For [address auto-replies](independent.md#address-auto-replies), put one structured message in `BotOptions.welcome_content` and call `next_bot_setup` after each supplied result. Raw `prepare_address_settings(engine, session, pq_ratchet, text)` takes the JSON from a canonical command. `review_profile_command(engine, session, action, text)` checks the whole command against a separately selected action. Keep the receiver active until the result and any confirmation have been applied. The address snapshot retains the complete reply. Older readers that lack support for these reply types can reject the snapshot even at schema 34.
 

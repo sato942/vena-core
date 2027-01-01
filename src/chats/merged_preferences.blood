@@ -12,15 +12,29 @@ priv fn merged_allow(p: std.json.DocNode, timed: bool) -> str fails { LocalError
     value
 }
 
-// Timed messages require both sides. Other features can allow the peer
-// even when the local user cannot use the feature, or vice versa.
-priv fn checked_merged_fields(merged: std.json.DocNode, preferences: std.json.DocNode) fails { LocalError } {
-    read_merged_fields(merged, .Some(preferences))?
+// Without a contact override the core inherits from the account. An
+// incognito connection instead reports the built-in default as contact.
+priv fn check_preference_source(key: str, user: std.json.DocNode, prefs: std.json.DocNode, incognito: bool)
+    fails { LocalError } {
+    if prefs.get(key) is .Some(_) { return }
+    if (contact_string(user, "type")? == "contact") != incognito { fail .InvalidItem }
+    if incognito {
+        let defaults = direct_document(DEFAULT_CHAT_PREFS)?
+        let .Some(expected) = defaults.root().get(key) else { fail .InvalidItem }
+        let .Some(local) = user.get("preference") else { fail .InvalidItem }
+        if !same_fields(expected.to_value(), local.to_value()) { fail .InvalidItem }
+    }
+}
+
+priv fn checked_merged_fields(merged: std.json.DocNode, preferences: std.json.DocNode, incognito: bool = false)
+    fails { LocalError } {
+    read_merged_fields(merged, .Some(preferences), .Some(incognito))?
 }
 
 // A history or event projection reports permission flags. Only a reviewed
 // settings read can reconcile them with the local overrides for use.
-priv fn read_merged_fields(merged: std.json.DocNode, reviewed: Option<std.json.DocNode>) fails { LocalError } {
+priv fn read_merged_fields(merged: std.json.DocNode, reviewed: Option<std.json.DocNode>, incognito: Option<bool> = .None)
+    fails { LocalError } {
     only_fields(merged, ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions", "commands"])?
     if merged.get("commands") is .Some(menu) { let _ = checked_menu(menu, 1, 128)? }
     for key in ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions"] {
@@ -43,12 +57,14 @@ priv fn read_merged_fields(merged: std.json.DocNode, reviewed: Option<std.json.D
         let enabled_user = contact_flag(flags, "forUser")?
         let enabled_contact = contact_flag(flags, "forContact")?
         let .Some(preferences) = reviewed else { continue }
+        if incognito is .Some(hidden) { check_preference_source(key, user, preferences, hidden)? }
         if preferences.get(key) is .Some(override) {
             if source != "contact" || !same_fields(override.to_value(), local.to_value()) { fail .InvalidItem }
         } else if key == "timedMessages" && local.get("ttl") is .Some(_) {
             // mergeUserChatPrefs' inherits allow, never the profile's TTL.
             fail .InvalidItem
         }
+        // Timed messages require both sides. Other features can be asymmetric.
         let both = mine != "no" && theirs != "no"
         let for_user = both || (!timed && theirs == "always")
         let for_contact = both || (!timed && mine == "always")
@@ -75,6 +91,12 @@ priv fn check_saved_feature(engine: LocalEngine, chat: LocalChat, contact: Direc
     let .Some(feature) = merged.root().get(key) else { return .None }
     let .Some(user) = feature.get("userPreference") else { fail .InvalidItem }
     let .Some(flags) = feature.get("enabled") else { fail .InvalidItem }
+    // Older stores can contain an unsubstantiated source. Keep them
+    // readable, but require a fresh contact read before relying on it.
+    let i = locate_chat(engine, chat)?
+    let hidden = engine.state.chats[i].metadata is .Some(data) && data.invitation is .Some(.Direct { incognito: true, .. })
+    let prefs = direct_document(contact.preferences)?
+    check_preference_source(key, user, prefs.root(), hidden) catch { _ => fail .StaleSession }
     if contact_string(user, "type")? == "user" && engine.profile_snapshot(chat.session)? is .Some(snapshot) {
         let full = direct_document(snapshot.effective_preferences()?)?
         if inherited_differs(user, full.root(), key)? { fail .StaleSession }
@@ -92,8 +114,16 @@ priv fn direct_actor_permission(engine: LocalEngine, chat: LocalChat, contact: D
     .Some(contact_flag(enabled, "forContact")?)
 }
 
-priv fn check_saved_timing(engine: LocalEngine, chat: LocalChat, stored: StoredChat) fails { LocalError } {
+priv fn check_saved_timing(engine: LocalEngine, chat: LocalChat, stored: StoredChat, requested: Option<i64> = .None)
+    fails { LocalError } {
     if stored.metadata is .Some(data) && data.subject is .Direct(contact) {
-        let _ = check_saved_feature(engine, chat, contact, "timedMessages")?
+        if check_saved_feature(engine, chat, contact, "timedMessages")? is .Some(_) { return }
+    }
+    // A missing contact read cannot establish an exception to an account
+    // refusal. A reviewed contact override or incognito default can.
+    if requested is .Some(_) && chat.target is .Direct(_) && engine.profile_snapshot(chat.session)? is .Some(snapshot) {
+        let doc = direct_document(snapshot.profile)?
+        if doc.root().get("preferences") is .Some(prefs) && prefs.get("timedMessages") is .Some(timing) &&
+            contact_string(timing, "allow")? == "no" { fail .Unavailable }
     }
 }

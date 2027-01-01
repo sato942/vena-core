@@ -1,0 +1,307 @@
+namespace vena_core
+
+priv fn feature_profile(key: str, allow: str) -> str {
+    "{\"displayName\":\"first\",\"fullName\":\"\",\"preferences\":{\"$key\":{\"allow\":\"$allow\"}}}"
+}
+
+test "account shortcuts match all pinned feature choices and explicit defaults under the same receiver" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for (name, key) in [("voice", "voice"), ("files", "files"), ("calls", "calls"),
+        ("delete", "fullDelete"), ("disappear", "timedMessages")] {
+        for allow in ["always", "yes", "no"] {
+            if name == "disappear" && allow == "always" { continue }
+            let profile = feature_profile(key, allow)
+            let line = "/set $name $allow"
+            let action = ProfileAction.Update(profile.clone())
+            let frame = changed_frame(SIMPLE_PROFILE, profile, contact_entry(42))
+            implicit_case(e, r, action, line, frame)?
+            let copy = e.clone()
+            let request = raw.review_implicit_profile(copy, s, action, line)?
+            assert request.command(copy)? == "/_profile 7 {\"displayName\": \"first\", \"fullName\": \"\", \"preferences\": {\"$key\": {\"allow\": \"$allow\"}}}"
+            let .Applied(.Some(summary)) = copy.apply_profile(request, frame)? else { fail LocalError.InvalidItem }
+            assert summary.successes == 1 && summary.failures == 2 && summary.changed_contacts.len() == 1
+            assert equal_settings(profile_data(copy, s)?.profile, profile)?
+            let saved = copy.state.clone()
+            let repeated = raw.review_implicit_profile(copy, s, action, line)?
+            assert copy.apply_profile(repeated, profile_frame("userProfileNoChange", profile, ""))? == .Unchanged(.None)
+            assert copy.state == saved
+        }
+    }
+    e.end_receive(r)?
+}
+
+test "account shortcuts reject contact and group targets, unsupported features and ambiguous arguments" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let original = e.state.clone()
+    let other = HistorySession { user_id: 8, generation: s.generation }
+    for (name, key) in [("voice", "voice"), ("files", "files"), ("calls", "calls"),
+        ("delete", "fullDelete"), ("disappear", "timedMessages")] {
+        let action = ProfileAction.Update(feature_profile(key, "yes"))
+        let line = "/set $name yes"
+        assert (try raw.review_implicit_profile(e, other, action, line)) is .Err(.StaleSession)
+        for bad in ["/set $name", "/set $name @alice yes", "/set $name #room on", "/set $name 7 yes",
+            "/set $name on", "/set $name no", "/set $name always", "/set $name  yes", "/set $name YES",
+            "$line ", "$line\n/user", "$line 30", "/_set $name yes", "/set reactions yes", "/set sessions yes"] {
+            assert (try raw.review_implicit_profile(e, s, action, bad)) is .Err(.InvalidRequest)
+        }
+        assert (try raw.review_implicit_profile(e, s, .Update(SIMPLE_PROFILE), line)) is .Err(.InvalidRequest)
+    }
+    for key in ["reactions", "sessions", "fullDelete", "timedMessages"] {
+        let action = ProfileAction.Update(feature_profile(key, "yes"))
+        assert (try raw.review_implicit_profile(e, s, action, "/set $key yes")) is .Err(.InvalidRequest)
+    }
+    let always = ProfileAction.Update(feature_profile("timedMessages", "always"))
+    assert (try raw.review_implicit_profile(e, s, always, "/set disappear always")) is .Err(.InvalidRequest)
+    assert e.state == original
+    e.end_receive(r)?
+}
+
+test "account preferences preserve every other override, the bot menu and identity" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let setup = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    let _ = e.apply_profile(setup, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let line = "/set files always"
+    let next = RICH_PROFILE.replace("no", "always")
+    let reordered = next.replace(r#""allow":"yes","ttl":30"#, r#""ttl":30,"allow":"yes""#)
+    assert reordered != next
+    implicit_case(e, r, .Update(reordered.clone()), line, changed_frame(RICH_PROFILE, next, ""))?
+    for bad in [next.replace("30", "90"), next.replace("go", "start"), next.replace("bot", "human"),
+        next.replace("demo", "other"), next.replace("é", ""), next.replace("first", "second"),
+        next.replace("\"files\"", "\"voice\":{\"allow\":\"yes\"},\"files\""),
+        next.replace(r#""timedMessages":{"allow":"yes","ttl":30},"#, ""), feature_profile("files", "always")] {
+        assert (try raw.review_implicit_profile(e, s, .Update(bad.clone()), line)) is .Err(.InvalidRequest)
+    }
+    let calls = next.replace("\"files\"", "\"calls\":{\"allow\":\"no\"},\"files\"")
+    let change = raw.review_implicit_profile(e, s, .Update(next.clone()), line)?
+    let _ = e.apply_profile(change, changed_frame(RICH_PROFILE, next, ""))?
+    implicit_case(e, r, .Update(calls.clone()), "/set calls no", changed_frame(next, calls, ""))?
+    e.end_receive(r)?
+}
+
+test "disappearing message choices replace the user duration even when allow does not change" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let setup = e.prepare_profile(s, .Update(RICH_PROFILE))?
+    let _ = e.apply_profile(setup, changed_frame(SIMPLE_PROFILE, RICH_PROFILE, ""))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for allow in ["yes", "no"] {
+        let line = "/set disappear $allow"
+        let kept = RICH_PROFILE.replace("yes", allow)
+        let after = kept.replace(",\"ttl\":30", "")
+        assert (try raw.review_implicit_profile(e, s, .Update(kept.clone()), line)) is .Err(.InvalidRequest)
+        assert (try raw.review_implicit_profile(e, s, .Update(kept.replace("30", "10")), line)) is .Err(.InvalidRequest)
+        let plan = raw.review_implicit_profile(e, s, .Update(after.clone()), line)?
+        let copy = e.clone()
+        assert !plan.command(copy)?.contains("\"ttl\"")
+        assert (try copy.apply_profile(plan, profile_frame("userProfileNoChange", RICH_PROFILE, ""))) is .Err(_)
+        assert (try copy.apply_profile(plan, changed_frame(RICH_PROFILE, kept, ""))) is .Err(_)
+        assert copy.state == e.state
+        assert copy.apply_profile(plan, changed_frame(RICH_PROFILE, after, ""))? is .Applied(.Some(_))
+        let saved = profile_data(copy, s)?
+        assert equal_settings(saved.profile, after)? && !saved.effective_preferences()?.contains("\"ttl\"")
+    }
+    e.end_receive(r)?
+}
+
+test "feature shortcut confirmations verify complete users and reject changed receipts, stale actions and errors" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let after = feature_profile("calls", "no")
+    let change = raw.review_implicit_profile(e, s, .Update(after.clone()), "/set calls no")?
+    let stale = raw.review_implicit_profile(e, s, .Update(feature_profile("voice", "no")), "/set voice no")?
+    let result = changed_frame(SIMPLE_PROFILE, after, read_contact_example()?)
+    let prefs = user_defaults(direct_document(after)?.root())?
+    let wrong = expand_profile_reply(result, after)
+    let complete = wrong.replace(SHARE_PREFS, prefs)
+    let original = e.state.clone()
+    assert e.apply_profile(change, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    for bad in [result, wrong, complete.replace("profileId\":37", "profileId\":38"),
+        complete.replace("\"calls\"", "\"voice\""), complete.replace("updateFailures\":2", "updateFailures\":-2")] {
+        assert (try e.apply_profile(change, bad, true)) is .Err(_)
+        assert e.state == original
+    }
+    assert e.apply_profile(change, complete, true)? is .Applied(.Some(_))
+    assert e.apply_profile(change, complete, true)? is .Replay(.Some(_))
+    assert profile_data(e, s)?.full_preferences == .Some(prefs)
+    assert (try stale.command(e)) is .Err(.StaleSession)
+    assert (try e.apply_profile(stale, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    assert (try e.apply_profile(stale, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "each account feature identifies only affected inherited settings independent of the notification list" {
+    let e = LocalEngine.new()
+    let s = inheritance_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chat = text_chat(s)
+    let base = inherited_contact(42, false, true)
+    for (name, key, feature) in [("voice", "voice", ContactFeature.Voice), ("files", "files", .Files),
+        ("calls", "calls", .Calls), ("delete", "fullDelete", .FullDelete)] {
+        let copy = e.clone()
+        let allow = if name == "delete" { "always" } else { "no" }
+        let profile = feature_profile(key, allow)
+        let request = raw.review_implicit_profile(copy, s, .Update(profile.clone()), "/set $name $allow")?
+        let frame = changed_frame(SIMPLE_PROFILE, profile, "")
+        let .Applied(.Some(summary)) = copy.apply_profile(request, frame)? else { fail LocalError.InvalidProfile }
+        assert summary.changed_contacts.is_empty()
+        let reads = copy.inherited_contact_reads(s)?
+        assert reads.len() == 1 && reads[0].chat() == chat && reads[0].features() == [feature]
+        let previous = if name == "files" { "always" } else if name == "delete" { "no" } else { "yes" }
+        let initial = inherited_field(key, previous, previous, name != "delete", name != "delete")
+        let updated = inherited_field(key, allow, previous, name == "files", name == "delete")
+        let row = base.replace(initial, updated)
+        assert row != base
+        let .Some(saved) = copy.chat_metadata(chat)? else { fail LocalError.InvalidItem }
+        let .Direct(old) = saved.subject else { fail LocalError.InvalidItem }
+        assert (try check_saved_feature(copy, chat, old, key)) is .Err(.StaleSession)
+        let pending = raw.prepare_preference_refresh(copy, chat, "/_info @42")?
+        let reply = inherited_reply(profile, row)
+        assert copy.record_preference_refresh(pending, reply)? == .Applied
+        assert copy.record_preference_refresh(pending, reply)? == .Replay
+        assert copy.inherited_contact_reads(s)?.is_empty()
+        let .Some(current) = copy.chat_metadata(chat)? else { fail LocalError.InvalidItem }
+        let .Direct(fresh) = current.subject else { fail LocalError.InvalidItem }
+        assert direct_actor_permission(copy, chat, fresh, key, true)? == .Some(name == "files")
+        assert direct_actor_permission(copy, chat, fresh, key, false)? == .Some(name == "delete")
+    }
+    e.end_receive(r)?
+}
+
+priv fn running_feature_timer(mut e: LocalEngine, r: Receiver) fails { LocalError } {
+    let chat = text_chat(r.session)
+    let incoming = item_batch(received_timed(8)).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+    let event = e.decode_event(r, incoming) catch { _ => fail .InvalidItem }
+    let _ = e.record_direct_text(chat, event)?
+    assert e.mark_read_at(chat, [8], 20)? == 1
+    assert e.next_direct_expiry(chat)? == .Some(30000020)
+}
+
+test "disabling timers invalidates pending inherited sends but keeps explicit overrides and existing deadlines" {
+    let e = LocalEngine.new()
+    let s = inheritance_setup(mut e)?
+    let r = e.begin_receive(s)?
+    running_feature_timer(mut e, r)?
+    let raw = e.local_commands(r)?
+    let chat = text_chat(s)
+    let other = LocalChat { session: s, target: .Direct(44) }
+    let messages: Vec<DirectText> = [DirectText { text: "new" }]
+    let expired = e.prepare_contact_text(e.saved_contact(chat)?, messages, .Some(15))?
+    let explicit = e.prepare_contact_text(e.saved_contact(other)?, messages, .Some(15))?
+    let profile = feature_profile("timedMessages", "no")
+    let request = raw.review_implicit_profile(e, s, .Update(profile.clone()), "/set disappear no")?
+    let _ = e.apply_profile(request, changed_frame(SIMPLE_PROFILE, profile, ""))?
+    assert (try expired.command(e)) is .Err(.StaleSession)
+    assert explicit.command(e)?.starts_with("/_send @44 ttl=15 ")
+    let reads = e.inherited_contact_reads(s)?
+    assert reads.len() == 2 && reads[0].features() == [.TimedMessages] && reads[1].features() == [.TimedMessages]
+    let prior = inherited_contact(42, false, true)
+    let after = prior.replace(inherited_field("timedMessages", "yes", "yes", true, true),
+        inherited_field("timedMessages", "no", "yes", false, false))
+    assert e.record_preference_refresh(reads[1], inherited_reply(profile, after))? == .Applied
+    let current = e.saved_contact(chat)?
+    assert (try e.prepare_contact_text(current, messages, .Some(15))) is .Err(.Unauthorized)
+    assert e.next_direct_expiry(chat)? == .Some(30000020)
+    assert e.expire_direct(chat, 30000019)?.is_empty()
+    assert e.expire_direct(chat, 30000020)? == [8]
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "reopening an account with timers disabled rediscovers inherited contacts and keeps the original running timer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-feature-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 798, key, .Create)?
+        let profile = feature_profile("timedMessages", "no")
+        let reply = changed_frame(SIMPLE_PROFILE, profile, "")
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try inheritance_setup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            store.transaction { mut e => try running_feature_timer(mut e, r) }?
+            let raw = store.engine.local_commands(r)?
+            let p = raw.review_implicit_profile(store.engine, s, .Update(profile.clone()), "/set disappear no")?
+            let path = "$dir/vena.snapshot"
+            let before = std.sys.Fs.read(path)?
+            assert store.apply_profile(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert (try store.apply_profile(p, reply.replace("no\"", "yes\""))) is .Err(_)
+            assert std.sys.Fs.read(path)? == before
+            assert store.apply_profile(p, reply)? is .Applied(.Some(_))
+            let saved = std.sys.Fs.read(path)?
+            assert store.apply_profile(p, reply)? is .Replay(.Some(_))
+            assert std.sys.Fs.read(path)? == saved
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 798, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let s = opened.transaction { mut e => try startup(mut e) }?
+        let r = opened.transaction { mut e => try e.begin_receive(s) }?
+        assert (try opened.apply_profile(old, reply)) is .Err(.InvalidReceiver)
+        let chat = text_chat(s)
+        assert equal_settings(profile_data(opened.engine, s)?.profile, profile)?
+        assert opened.engine.next_direct_expiry(chat)? == .Some(30000020)
+        let reads = opened.engine.inherited_contact_reads(s)?
+        assert reads.len() == 2 && reads[0].features() == [.TimedMessages]
+        assert opened.record_preference_refresh(reads[0], inherited_reply(profile, inherited_contact(43, true, false)))? == .Applied
+        assert opened.engine.inherited_contact_reads(s)?.len() == 1
+        opened.end_receive(r)?
+    }
+}
+
+test "an account refusal requires reviewed timing before timed text, mixed sends or forwards" {
+    let e = LocalEngine.new()
+    let folder = plain_notes(mut e)?
+    let s = folder.session
+    let chat = text_chat(s)
+    let reduced = timing_contact(e, chat, r#"{"timedMessages":{"enabled":{"forUser":true,"forContact":true},"userPreference":{"type":"contact","preference":{"allow":"yes","ttl":30}},"contactPreference":{"allow":"yes"}}}"#)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(SIMPLE_PROFILE)))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let messages: Vec<DirectText> = [DirectText { text: "new" }]
+    let access = file_access(chat)
+    let batch: Vec<MessageInput> = [mixed_text("first"), mixed_text("second")]
+    let text = e.prepare_timed_text(chat, messages, 7)?
+    let supplied = e.prepare_contact_text(reduced, messages, .None)?
+    let mixed = e.prepare_messages(access, batch, FILE_LIMIT, .Some(7))?
+    let initial = e.note_forward_access(folder, chat, 1, true)?
+    let forward = e.prepare_forward(initial, [11], .Some(7), 0)?
+    let profile = feature_profile("timedMessages", "no")
+    let disable = raw.review_implicit_profile(e, s, .Update(profile.clone()), "/set disappear no")?
+    let _ = e.apply_profile(disable, changed_frame(SIMPLE_PROFILE, profile, ""))?
+    assert (try text.command(e)) is .Err(.Unavailable)
+    assert (try supplied.command(e)) is .Err(.Unavailable)
+    assert (try mixed.command(e, access)) is .Err(.StaleSession)
+    assert (try forward.command(e, initial, 0)) is .Err(.StaleSession)
+    let current = e.note_forward_access(folder, chat, 1, true)?
+    assert (try e.prepare_timed_text(chat, messages, 7)) is .Err(.Unavailable)
+    assert (try e.prepare_contact_text(reduced, messages, .None)) is .Err(.Unavailable)
+    assert (try e.prepare_messages(access, batch, FILE_LIMIT, .Some(7))) is .Err(.Unavailable)
+    assert (try e.prepare_forward(current, [11], .Some(7), 0)) is .Err(.Unavailable)
+    let _ = e.prepare_composed_text(chat, messages)?
+    let _ = e.prepare_messages(access, batch, FILE_LIMIT, .None)?
+    let _ = e.prepare_forward(current, [11], .None, 0)?
+    record_initial(mut e, chat, inherited_reply(profile, metadata_direct(30, "")))?
+    let _ = e.prepare_timed_text(chat, messages, 7)?
+    let _ = e.prepare_messages(access, batch, FILE_LIMIT, .Some(7))?
+    let reviewed = e.note_forward_access(folder, chat, 1, true)?
+    let _ = e.prepare_forward(reviewed, [11], .Some(7), 0)?
+    e.end_receive(r)?
+}

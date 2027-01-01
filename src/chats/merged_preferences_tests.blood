@@ -49,3 +49,100 @@ test "merged permissions recheck inherited timing when the active profile change
     assert (try batch.command(e)) is .Err(.StaleSession)
     assert (try e.prepare_contact_text(saved, [DirectText { text: "check" }], .Some(20))) is .Err(.StaleSession)
 }
+
+test "ordinary contacts cannot claim an override for any of the seven inherited permissions" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let original = e.state.clone()
+    let read = e.prepare_metadata(chat)?
+    let row = inherited_contact(42, false, true)
+    for key in ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions"] {
+        let allow = if key == "files" { "always" } else if key == "fullDelete" || key == "sessions" { "no" } else { "yes" }
+        let field = inherited_field(key, allow, allow, allow != "no", allow != "no")
+        let incorrect = row.replace(field, field.replace("\"user\"", "\"contact\""))
+        assert incorrect != row
+        assert (try e.record_metadata(read, inherited_reply(SIMPLE_PROFILE, incorrect))) is .Err(.InvalidItem)
+        assert e.state == original
+    }
+    assert e.record_metadata(read, inherited_reply(SIMPLE_PROFILE, row))? == .Applied
+}
+
+test "incognito defaults require a known private connection and the actual default preference" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let read = e.prepare_metadata(chat)?
+    let row = inherited_contact(42, false, false)
+        .replace(r#""type":"user","preference""#, r#""type":"contact","preference""#)
+        .replace("connId\":11", "connId\":11,\"customUserProfileId\":27")
+    let hidden = row.replace("contactId\":42", "contactId\":42,\"contactUsed\":true")
+        .replace("connId\":11", "connId\":11,\"connLevel\":0")
+    for bad in [row, hidden.replace("yes", "always"), hidden.replace("\"customUserProfileId\":27,", ""),
+        hidden.replace(r#""type":"contact","preference""#, r#""type":"user","preference""#)] {
+        assert bad != hidden
+        assert (try e.record_metadata(read, inherited_reply(SIMPLE_PROFILE, bad))) is .Err(.InvalidItem)
+        assert e.chat_metadata(chat)? is .None
+    }
+    assert e.record_metadata(read, inherited_reply(SIMPLE_PROFILE, hidden))? == .Applied
+    let _ = change_permissions(mut e, s)?
+    assert e.inherited_contact_reads(s)?.is_empty()
+    let plan = e.prepare_contact_text(e.saved_contact(chat)?, [DirectText { text: "sample" }], .Some(7))?
+    assert plan.command(e)?.contains("ttl=7")
+}
+
+// Simulate a schema 48 observation accepted before the contact source
+// check. The saved shape remains readable for correction on a fresh read.
+priv fn legacy_timer_source(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    record_initial(mut e, chat, inherited_reply(SIMPLE_PROFILE, inherited_contact(42, false, false)))?
+    let .Some(data) = e.chat_metadata(chat)? else { fail .InvalidItem }
+    let .Direct(prior) = data.subject else { fail .InvalidItem }
+    let contact = prior.clone()
+    contact.merged_preferences = contact.merged_preferences.replace(r#""type": "user""#, r#""type": "contact""#)
+    let doc = direct_document(contact.merged_preferences)?
+    contact.timing = timing_fields(doc.root())?
+    assert contact.timing is .Some(DirectTiming { source: .Contact, .. })
+    data.subject = .Direct(contact)
+    e.state.chats[0].metadata = .Some(data)
+    let profile = feature_profile("timedMessages", "no")
+    let change = e.prepare_profile(s, .Update(profile.clone()))?
+    let _ = e.apply_profile(change, changed_frame(SIMPLE_PROFILE, profile, ""))?
+    s
+}
+
+test "a legacy timer with no actual override needs a fresh contact read after protected reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-old-source-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 799, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let _ = first.transaction { mut e => try legacy_timer_source(mut e) }?
+        }
+        close_clean(move first)?
+        let stored = LocalStore.open(dir, 799, key, .Existing)?
+        defer LocalStore.release(move stored)
+        let s = stored.transaction { mut e => try startup(mut e) }?
+        let chat = text_chat(s)
+        let previous = stored.engine.saved_contact(chat)?
+        let messages: Vec<DirectText> = [DirectText { text: "sample" }]
+        let before = std.sys.Fs.read("$dir/vena.snapshot")?
+        assert (try stored.engine.prepare_contact_text(previous, messages, .Some(7))) is .Err(.StaleSession)
+        assert std.sys.Fs.read("$dir/vena.snapshot")? == before
+        let read = stored.engine.prepare_metadata(chat)?
+        let profile = feature_profile("timedMessages", "no")
+        let reply = inherited_reply(profile, inherited_contact(42, true, false))
+        assert stored.record_metadata(read, reply)? == .Applied
+        let current = stored.engine.saved_contact(chat)?
+        assert (try stored.engine.prepare_contact_text(current, messages, .Some(7))) is .Err(.Unauthorized)
+        let _ = stored.engine.prepare_contact_text(current, messages, .None)?
+    }
+}

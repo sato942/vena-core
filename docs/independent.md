@@ -129,6 +129,7 @@ Use [`review_implicit_profile`](../src/commands/raw_implicit_profile.blood) with
 | `/profile` or `/p` followed by a name | The [update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3671-L3676) replaces the display name and short description and clears the full name. Keep all other fields. |
 | `/set profile image` or `/delete profile image` | Only the image may change. Use an inline PNG or JPG data URI with valid Base64 and matching file signature, up to 12,500 bytes. No file read occurs. |
 | `/set bot commands` or `/delete bot commands` | Compare the [ordered menu](#bot-command-shortcuts) and bot type with the independently selected profile. |
+| `/set voice`, `/set files`, `/set calls`, `/set delete` or `/set disappear` | Match [one account preference](#user-feature-shortcuts) and preserve every other field. |
 
 A rename allocates a [new local display name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Profiles.hs#L352-L367). The [allocation rule](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Shared.hs#L600-L622) accepts the new display name or that name followed by an underscore and a positive decimal suffix. [Result tests](../src/profiles/profile_results_tests.blood) check typed, numeric and implicit requests, an unchanged snapshot on rejection and the accepted suffix after reopening. [Alias tests](../src/commands/raw_implicit_profile_tests.blood) check preserved fields, exact options, errors, replay and receiver replacement.
 
@@ -141,6 +142,24 @@ For example, `/set bot commands 'Orders: help':{Track:/lookup order number,FAQ:h
 Use `/delete bot commands` with an explicit empty `preferences.commands` list. Omitting that field, omitting the bot type or supplying an empty set command fails review. The [profile reader](../src/profiles/profile_fields.blood) allows up to 128 entries across eight list levels. The shortcut accepts a single line and rejects incomplete quotes, trailing spaces or tabs, and a final UTF-8 byte of `0xa0` that the [native byte trim](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L468-L469) would remove. A final empty submenu such as `Empty:{}` is accepted. A later colon makes the closing brace ambiguous, so the review refuses that form.
 
 Apply the supplied result with the same receiver. An unchanged profile has no summary. Partial contact notification failures can accompany a saved update. [Nine tests](../src/commands/raw_bot_commands_tests.blood) compare the explicit and shortcut requests, full and reduced replies, stale reviews, protected reopen and ten interrupted writes. This operation describes a menu. It never runs a bot command.
+
+### User feature shortcuts
+
+Select the current receiver and a complete `.Update(profile)` independently from the [command text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058). Call [`commands.review_implicit_profile(engine, session, action, text)`](../src/commands/raw_implicit_profile.blood). Inspect the numeric `/_profile` request and use [`apply_profile`](../src/profiles/profile_results.blood) for its paired result. These shortcuts have no chat argument. Contact and group forms have separate handlers.
+
+| Command | Field under `preferences` | Permitted `allow` |
+| --- | --- | --- |
+| `/set voice` | `voice` | `always`, `yes`, `no` |
+| `/set files` | `files` | `always`, `yes`, `no` |
+| `/set calls` | `calls` | `always`, `yes`, `no` |
+| `/set delete` | `fullDelete` | `always`, `yes`, `no` |
+| `/set disappear` | `timedMessages` | `yes`, `no` |
+
+The [ordinary handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3682-L3684) stores one [explicit choice](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L133-L152), even when it matches the default. The [value parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L993-L1013) uses exact lowercase tokens. For example, `/set delete always` sets `preferences.fullDelete.allow` to `always`. It leaves the current messages alone. Preserve the remaining profile fields and preferences, including any bot menu. When preferences were absent, supply just the selected entry.
+
+The [timer handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3702-L3706) replaces the entire setting. If it was `{"allow":"yes","ttl":30}`, then `/set disappear yes` requires `{"allow":"yes"}`. Choosing `no` also removes the duration. An existing item retains its original deadline. A saved contact override keeps its own duration.
+
+A partial notification result can still confirm the profile change. [Find inherited settings](#refreshing-inherited-permissions) separately after applying it. [Nine tests](../src/commands/raw_user_feature_tests.blood) compare all fourteen choices, errors, no-change replies, profile preservation, refresh, replay and restart.
 
 ### User domain changes
 
@@ -200,6 +219,8 @@ Use [`review_contacts` or `review_groups`](../src/commands/raw_lists.blood) with
 
 [Permission checks](../src/chats/merged_preferences.blood) distinguish [two-way timing from directional permissions](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L1147-L1154). A saved denial blocks a reaction even if the caller permits it. On the metadata path a contact may inherit the user's timing permission, but [its TTL requires a contact override](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L1054-L1075). Changed metadata invalidates reviewed contact text, forwards and reactions. Refresh inherited settings if the active profile changes. These checks do not establish remote permissions.
 
+On a reviewed contact read, the [source of each choice](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L705-L733) must agree with the contact settings. An ordinary contact with no override inherits from the account. Incognito connections report the [built-in default](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L553-L564) as a contact choice when an override is absent. That case requires the custom profile ID, connection level and contact-used flag so the saved record retains the incognito status. A reduced or contradictory claim cannot establish an exception. [Source tests](../src/chats/merged_preferences_tests.blood) cover all seven permissions, private defaults and legacy data.
+
 ### Raw metadata commands
 
 [These reviews](../src/commands/raw_metadata.blood) bind the receiver and the independently selected registered chat. They return a read or a pending change. The local executor never forwards the text.
@@ -232,6 +253,8 @@ After an [active profile update](sdk-7.1.3/commands.md#apiupdateprofile), the [p
 4. On `Applied`, read `saved_contact(chat)` again. An exact repeat returns `Replay`. A refusal leaves this contact outstanding and preserves other completed reads. Recompute the list after a profile change or restart. No pending request is saved.
 
 The [checks](../src/chats/preference_refresh_tests.blood) cover timing, full deletion, reactions, voice, files, calls and sessions. A missing observation creates no grant. Known incognito connections, deleted or unavailable chats and explicit choices are excluded. A user-level duration never becomes a contact default. A changed permission affects new work and preserves running deadlines. [Store tests](../src/chats/preference_refresh_store_tests.blood) cover partial progress, byte-identical replay and ten simulated interruptions.
+
+Older saved contacts with an unsupported override remain readable. Affected requests fail with `.StaleSession`. Use a fresh [metadata read](#chat-metadata-and-custom-data) to replace the record. A refresh limited to inherited settings cannot change which side supplied the choice.
 
 ## Connection intent and message batches
 
@@ -1771,6 +1794,8 @@ For later edits use [received caption review](#direct-attachment-captions) and, 
 
 [Contact reads](../src/contacts/contact_reads.blood) project the source and both enabled flags of `mergedPreferences.timedMessages` when present. [`prepare_contact_text`](../src/messages/direct/direct_preferences.blood) requires an active, undeleted contact and a supplied preference. Following the [core timing selection](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Messages.hs#L586-L607), both flags must permit a timer. An enabled default comes from `userPreference.preference.ttl`. Only an explicit override appears in command text. The supplied result must agree with the selected timer or absence of one. A disabled override fails before formatting. Refresh the saved contact with a [complete update](#contact-preference-refresh) or a new metadata read when preferences change.
 
+When the [account disables timers](#user-feature-shortcuts), preparing a timed text, mixed send or forward without reviewed contact timing returns `.Unavailable`. Read the contact settings to establish an exception. Untimed requests remain available. Recheck drafts made before the change. A mixed send or forward tied to an earlier profile can return `.StaleSession` first.
+
 ### Timed direct messages
 
 Use [`prepare_timed_text(chat, messages, ttl_seconds)`](../src/messages/direct/text_batch.blood) with a positive TTL and a vector of `DirectText`. A supplied send result must confirm that TTL and give an absolute deletion time for every returned row. A live direct [text](#live-direct-text), [link](#live-direct-links) or [attachment](#live-direct-attachment-captions) send defers the deadline until finalization. Ordinary sends also retain [contact-provided timers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L187-L191). The clock uses signed UTC microseconds. TTLs use seconds.
@@ -2775,7 +2800,7 @@ Use `review_named_group_item_info` with [group details](#ordinary-group-item-det
 
 For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
 
-For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type.
+For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type. For [account feature changes](#user-feature-shortcuts), the same operation reviews the full profile and one explicit setting.
 
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
@@ -2905,7 +2930,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,064 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,076 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

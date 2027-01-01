@@ -160,7 +160,18 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 7038 | Review | [Show profile](../src/commands/raw_profile_read_tests.blood) compares `/profile` or `/p` with `userProfile` on the selected receiver. |
 | 7039 | Gap | Badge addition. |
 | 7040–7041 | Review | [Bot command shortcuts](independent.md#bot-command-shortcuts) compare the ordered menu and bot type with the selected profile update. [Tests](../src/commands/raw_bot_commands_tests.blood) cover nested commands, explicit deletion, unchanged fields and recovery. |
-| 7042–7065 | Gap | Individual feature toggles, layout and incognito. [Merged preferences](../src/chats/merged_preferences_tests.blood) evaluate settings without interpreting these shortcuts. |
+| 7042–7043 | Gap | Group and contact voice settings. |
+| 7044 | Review | [Account voice choice](independent.md#user-feature-shortcuts) sets one explicit preference. |
+| 7045–7046 | Gap | Group and contact file settings. |
+| 7047 | Review | [Account file choice](independent.md#user-feature-shortcuts) preserves other settings. |
+| 7048–7050 | Gap | Group history and reactions, contact calls. |
+| 7051 | Review | [Account calls](independent.md#user-feature-shortcuts) accept `always`, `yes` or `no`. |
+| 7052–7053 | Gap | Group and contact deletion settings. |
+| 7054 | Review | [Account deletion preference](independent.md#user-feature-shortcuts) sets `fullDelete`. No message is removed. |
+| 7055–7057 | Gap | Direct messages in groups, group and contact timers. |
+| 7058 | Review | [Account timing](../src/commands/raw_user_feature_tests.blood) accepts `yes` or `no` and clears the profile duration. Running deadlines remain intact. |
+| 7059–7064 | Gap | Group reports, signatures, support, links, admission review and layout. |
+| 7065 | Outside | The incognito shortcut displays help. |
 | 7066–7073 | Outside | Device settings, remote host administration and file operations. |
 | 7074–7080 | Typed and held | The [pairing model](../src/client/remote_pairing_tests.blood) formats a connection and code check at 7074 and 7077 and handles supplied observations. No raw remote sessions, discovery, controller list or remote control. |
 | 7081 | Review | [Standalone upload](../src/files/standalone_upload_tests.blood) checks the user and selected source. Progress and redirects are supplied observations. |
@@ -173,6 +184,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [user feature shortcuts](../PLAN.md#next-change) at [7044, 7047, 7051, 7054 and 7058](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7044-L7058) with an independently selected profile update. Preserve unrelated settings and check timer behavior.
+1. Compare [contact feature shortcuts](../PLAN.md#next-change) at [7043, 7046, 7050, 7053 and 7057](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7043-L7057) with a reviewed contact preference change. Check the name, omitted overrides and timer choices.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

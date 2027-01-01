@@ -133,7 +133,9 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6996 | Review | [Text edits](../src/commands/raw_named_changes.blood) cover sent direct, group and note text with an explicit source prefix. No implicit last item. Group mentions require reviewed names. |
 | 6997 | Review | [Direct reactions](independent.md#message-shortcuts) and [ordinary group reactions](independent.md#reactions-to-ordinary-group-text) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. On a [group web link](independent.md#reactions-to-ordinary-group-web-links), the prefix selects visible message text. For [attachments](independent.md#reactions-to-ordinary-group-attachments) it selects the displayed caption or voice label. |
 | 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
-| 7006–7010 | Gap | File and image shortcuts, forwarding by file ID and file descriptions. [Reviewed attachments](../src/files/outgoing_file.blood) require a supplied file input. |
+| 7006–7007 | Review | [File and image shortcuts](independent.md#file-and-image-shortcuts) compare `/file`, `/f`, `/image` and `/img` for one plain file or image in a direct chat or ordinary group. [Tests](../src/commands/raw_named_attachment_tests.blood) check name lookup, the supplied path, size, preview, permissions and restart. Note targets and encryption options stay open. |
+| 7008–7009 | Gap | [Forwarding by file ID](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4349-L4356) requires a separate transfer lookup and a new send. |
+| 7010 | Gap | The [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3567-L3567) returns a command error for file descriptions. |
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
 | 7012 | Gap | Marking a file for later receipt. It cannot authorize an immediate download. |
 | 7013–7014 | Review | [Cancellation](../src/commands/raw_files.blood) accepts `/fcancel` and `/fc`. [Status](../src/files/file_status_tests.blood) accepts `/fstatus` and `/fs` for an active XFTP job. |
@@ -162,6 +164,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare the [file and image shortcuts](../PLAN.md#next-change) at branches 7006–7007 with reviewed direct and ordinary group sends. Require an independent destination and attachment input.
+1. Compare [forwarding by file ID](../PLAN.md#next-change) at branches 7008–7009 with a fresh [file or image send](independent.md#file-and-image-shortcuts). Check source availability, the approved file and both scopes.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

@@ -145,6 +145,8 @@ A disposable build at `6fa296b` wrote a 3,433-byte schema 43 snapshot with a ret
 
 Each chat gains a completed submission counter and an optional [file reservation](independent.md#recovering-attachment-submissions). The [validator](../src/files/submission_state.blood) checks the next serial, user, target, profile revision, access revision, counts and digests. Older chats start with a zero counter and no reservation. Existing rows and file jobs retain their previous meaning.
 
+[File and image shortcuts](independent.md#file-and-image-shortcuts) use the existing reservation fields in schema 48. Their digest also covers the named review and destination name. Use a build that supports these shortcuts to reconcile a pending named upload. A numeric review cannot resolve that reservation. Existing typed and numeric reservations keep their prior format.
+
 Windows and Debian each read a copy of a 2,042-byte schema 42 store from `e32b325`. `Existing` required migration and left both copies unchanged. `Migrate` retained file 91 with no reservation. After staging another upload and reopening, a matching result added file 92. A final reopen found both jobs and no outstanding submission. [Interruption tests](../src/files/submission_interruption_tests.blood) cover 40 publication points.
 
 ### Conversion to schema 42

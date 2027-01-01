@@ -18,7 +18,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 
 | Operation | What you can verify locally |
 | --- | --- |
-| [History and storage](local-engine.md) | Query five chat targets with five pagination modes, switch profiles and reopen protected snapshots. |
+| [History and storage](local-engine.md) | Query five chat targets with five pagination modes, [search by chat name](independent.md#scoped-history-shortcuts), switch profiles and reopen protected snapshots. |
 | [Messages](independent.md#direct-text-batches) | Prepare sends, apply supplied results, detect replay and reconcile partial batches. Inspect [edits](independent.md#direct-text-edits), [reactions](independent.md#direct-reactions), [forwarded links](independent.md#forwarding-direct-links-into-ordinary-groups) and [local notes](#local-notes). |
 | [Contacts](independent.md#connection-plans) | Inspect connection plans and supplied contact requests. Registration requires explicit approval and a matching observation. |
 | [Groups and channels](#groups-and-channels) | Check membership, mentions, private support scope and public post attribution. |
@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,956 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,918-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,964 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,926-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -129,6 +129,8 @@ test "read private support history in memory" {
 ```
 
 The [local query](local-engine.md#history-selection) rejects content filters on support threads and nonempty searches with initial pagination. The formatter can represent both. See the [typed](../src/engine/local_history_tests.blood) and [raw](../src/commands/raw_commands_tests.blood) query matrices.
+
+For a registered contact whose local name is `local`, create a `HistoryRequest` with the contact’s numeric target and `.Last(10)`. Pass that request and `/tail @local` or `/t @local` to [`commands.review_named_history(engine, request, text)`](independent.md#scoped-history-shortcuts). Use `review.read(mut engine)` for a local page and `review.decode(engine, envelope)` for a supplied response to `review.command(engine)`. For `/? @local 10 2027`, set the search to `2027` and keep the explicit count. `commands.review_named_last_item_id(engine, chat, 0, text)` checks `/last_item_id @local`. Use `review.read(engine)` for the latest available ID.
 
 ## Prepare and apply direct text
 

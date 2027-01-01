@@ -8,7 +8,7 @@ The [generated command module](https://github.com/simplex-chat/simplex-chat/blob
 
 | Local text | Behavior in Vena |
 | --- | --- |
-| Chat and history | [`ChatRef.command_arg`](../../src/engine/chat_ref.blood) formats five target types. [`HistoryRequest.command`](../../src/engine/history.blood) adds the content tag, page and search in order. [`from_command`](../../src/commands/raw_commands.blood) accepts a canonical round trip. |
+| Chat and history | [`ChatRef.command_arg`](../../src/engine/chat_ref.blood) formats five target types. [`HistoryRequest.command`](../../src/engine/history.blood) adds the content tag, page and search in order. [`from_command`](../../src/commands/raw_commands.blood) accepts a canonical round trip. [Named history](../independent.md#scoped-history-shortcuts) requires an explicit count before search text starting with a digit. |
 | Connection | [`connection_command`](../../src/connections/connections.blood) requires explicit creation or a target. It refuses unsupported incognito and rejection-notification guarantees. |
 | Plan and preparation | [Plan text](../../src/connections/connection_plan.blood) omits the default `unknown` suffix. [Short-link commands](../../src/connections/link_preparation.blood) preserve supported object order. [Prepared starts](../../src/connections/prepared_connection.blood) put group owner options before optional text. |
 | SDK users | [Reads](../../src/users/user_reads.blood) format `/user` and `/users`. [Creation](../../src/users/user_creation.blood) preserves helper key order and ASCII escapes. [Activation](../../src/users/user_activation.blood) and [removal](../../src/users/user_removal.blood) use decimal IDs and optional JSON-quoted passwords. The delete flag is `del_smp=on` or `del_smp=off`. |

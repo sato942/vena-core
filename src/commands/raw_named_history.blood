@@ -1,0 +1,184 @@
+namespace vena_core
+
+/// A name is a check on a registered chat. It never selects another chat
+/// or authorizes a search across the user's history.
+pub struct NamedHistoryRead {
+    priv owner: Receiver
+    priv users: UserRead
+    priv request: HistoryRequest
+    priv metadata: Option<ChatMetadata>
+    priv roster: u64
+}
+
+priv fn named_history_target(engine: LocalEngine, chat: LocalChat, input: str) -> str fails { LocalError } {
+    check_named_destination(engine, chat)?
+    if chat.target is .Local(_) { return "*" }
+    let (target, _) = named_text_prefix(engine, chat, false, input, .None)?
+    if target.starts_with("#") && !target.starts_with("#'") && target.contains("(_support") {
+        fail .InvalidRequest
+    }
+    target
+}
+
+priv fn bind_named_history(commands: LocalCommands, engine: LocalEngine, request: HistoryRequest,
+    input: str) -> (NamedHistoryRead, str) fails { LocalError } {
+    let chat = LocalChat { session: request.session, target: request.target }
+    if is_support(chat.target) || request.content is .Some(_) || !(request.page is .Last(_)) { fail .Unsupported }
+    validate_history_request(request) catch {
+        HistoryError.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    let target = named_history_target(engine, chat, input)?
+    let read = NamedHistoryRead { owner: commands.owner, users: engine.prepare_user_read()?, request: request.clone(),
+        metadata: stored.metadata.clone(), roster: roster_revision(stored) }
+    (move read, move target)
+}
+
+// msgCountP consumes a decimal prefix even if the rest of the token is
+// text. Require the explicit count when a search starts with a digit.
+priv fn leading_history_digit(query: str) -> bool {
+    for c in query.chars() { return c >= '0' && c <= '9' }
+    false
+}
+
+/// Compare a scoped /tail or /search (including /t and /?) with the
+/// caller's own last-page request. The pinned default count is ten.
+pub fn LocalCommands.review_named_history(commands: LocalCommands, engine: LocalEngine, request: HistoryRequest,
+    text: str) -> NamedHistoryRead fails { LocalError } {
+    raw_session_scope(commands, engine, request.session, text)?
+    let args = text.split_once(" ") catch { _ => fail .InvalidRequest }
+    let search = match args.before {
+        "/tail" | "/t" => false
+        "/search" | "/?" => true
+        _ => fail .InvalidRequest
+    }
+    if search != (request.search is .Some(_)) { fail .InvalidRequest }
+    let .Last(count) = request.page else { fail .Unsupported }
+    let (read, target) = bind_named_history(commands, engine, request, args.after)?
+    let implicit = count == 10
+    let suffix = ""
+    if request.search is .Some(query) {
+        if query.is_empty() { fail .InvalidRequest }
+        for c in query.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+        if leading_history_digit(query) { implicit = false }
+        suffix.push(" $query")
+    }
+    if args.after != "$target $count$suffix" && !(implicit && args.after == "$target$suffix") {
+        fail .InvalidRequest
+    }
+    read
+}
+
+priv fn check_named_history(read: NamedHistoryRead, engine: LocalEngine) -> u64 fails { LocalError } {
+    local_scope(engine, read.owner)?
+    check_user_read(engine, read.users)?
+    let chat = LocalChat { session: read.request.session, target: read.request.target }
+    let i = locate_chat(engine, chat)?
+    let stored = engine.state.chats[i]
+    if stored.metadata != read.metadata || roster_revision(stored) != read.roster { fail .StaleSession }
+    check_named_destination(engine, chat)?
+    i
+}
+
+pub fn NamedHistoryRead.command(read: NamedHistoryRead, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = check_named_history(read, engine)?
+    read.request.command() catch { _ => fail .InvalidRequest }
+}
+
+pub fn NamedHistoryRead.read(read: NamedHistoryRead, mut engine: LocalEngine) -> LocalPage fails { LocalError } {
+    let _ = check_named_history(read, engine)?
+    engine.history(read.request)?
+}
+
+priv fn check_history_name(stored: StoredChat, info: std.json.DocNode) fails { HistoryError } {
+    if stored.target is .Local(_) { return }
+    let .Some(data) = stored.metadata else { fail .WrongTarget }
+    let subject = match data.subject {
+        .Direct(saved) => {
+            let contact = required(info, "contact")?
+            check_event_contact(stored, contact)?
+            if contact.get("activeConn") is .Some(conn) && conn.get("connId") is .Some(_) &&
+                saved.connection_id != .Some(number(conn, "connId")?) { fail .WrongTarget }
+            contact
+        }
+        .Group(_) => {
+            let group = required(info, "groupInfo")?
+            check_event_group(stored, group, true)?
+            group
+        }
+    }
+    if subject.get("localDisplayName") is .Some(_) && string_field(subject, "localDisplayName")? != data.local_name {
+        fail .WrongTarget
+    }
+}
+
+/// Decode the paired numeric APIGetChat result. The envelope cannot prove
+/// completeness or ordering. It cannot populate local history or permissions.
+pub fn NamedHistoryRead.decode(read: NamedHistoryRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> HistoryResponse fails { HistoryError } {
+    let i = check_named_history(read, engine) catch { _ => fail .StaleSession }
+    let doc = client_document(envelope)?
+    let req = read.request
+    let response = history_result(req, doc.root(), complete)?
+    let result = required(doc.root(), "result")?
+    if result.get("user") is .Some(_) { metadata_user(engine, req.session, result) catch { _ => fail .WrongUser } }
+    if response is .Page(page) {
+        let .Last(count) = req.page else { fail .Malformed }
+        if page.items.len() > count { fail .Malformed }
+        check_history_name(engine.state.chats[i], required(required(result, "chat")?, "chatInfo")?)?
+        if req.search is .Some(query) {
+            let pattern = std.text.ascii_lower_str(query)
+            let budget = HISTORY_SEARCH_WORK
+            for row in page.items {
+                let matches = search_matches(row.text, pattern, mut budget) catch { _ => fail .LimitExceeded }
+                if !matches { fail .Malformed }
+            }
+        }
+    }
+    response
+}
+
+pub struct NamedLastItemRead {
+    priv history: NamedHistoryRead
+}
+
+/// The controller takes the first item of the last index + 1 rows.
+/// A short nonempty page therefore yields its oldest available ID.
+pub fn LocalCommands.review_named_last_item_id(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    index: u64, text: str) -> NamedLastItemRead fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    if index >= MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let input = text.strip_prefix("/last_item_id ") catch { _ => fail .InvalidRequest }
+    let request = HistoryRequest { session: chat.session, target: chat.target, page: .Last(index + 1) }
+    let (history, target) = bind_named_history(commands, engine, request, input)?
+    if input != "$target $index" && !(index == 0 && input == target) { fail .InvalidRequest }
+    NamedLastItemRead { history: move history }
+}
+
+pub fn NamedLastItemRead.command(read: NamedLastItemRead, engine: LocalEngine) -> str fails { LocalError } {
+    read.history.command(engine)?
+}
+
+pub fn NamedLastItemRead.read(read: NamedLastItemRead, engine: LocalEngine) -> Option<i64> fails { LocalError } {
+    let i = check_named_history(read.history, engine)?
+    let stored = engine.state.chats[i]
+    // Use the same last-page selection without copying the message bodies.
+    let indexes = page_indexes(stored, read.history.request, "")?
+    if indexes.is_empty() { .None } else { .Some(stored.rows[indexes[0]].item_id) }
+}
+
+pub fn NamedLastItemRead.decode(read: NamedLastItemRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<Option<i64>> fails { HistoryError } {
+    let result = read.history.decode(engine, envelope, complete) catch {
+        HistoryError.ApiError(kind) => return .ApiError(kind)
+        other => fail other
+    }
+    match result {
+        .CommandError(kind) => .CommandError(kind)
+        .Page(page) => {
+            let id: Option<i64> = if page.items.is_empty() { .None } else { .Some(page.items[0].item_id) }
+            .Success(id)
+        }
+    }
+}

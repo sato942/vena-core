@@ -59,6 +59,8 @@ A [received group quote](independent.md#receiving-quoted-group-text) uses `recei
 
 The [query engine](../src/engine/local_history.blood) accepts `HistoryRequest` and returns `LocalPage`. It requires a running session and an available, registered scope. The [typed matrix](../src/engine/local_history_tests.blood) and [raw matrix](../src/commands/raw_commands_tests.blood) cover five targets by five page modes. Local results carry projected rows and attention state. A [decoded HistoryPage](compatibility.md#offline-history) retains the supplied user and chat information instead.
 
+[Scoped shortcuts](independent.md#scoped-history-shortcuts) require an independently selected last page for one contact, group or note folder. `/last_item_id` uses the same selection and copies only the ID. The [review](../src/commands/raw_named_history.blood) checks the receiver, user, saved metadata, roster revision and name uniqueness before use. A supplied page cannot update history. [Restart tests](../src/commands/raw_named_history_tests.blood) confirm that a fresh read leaves the snapshot unchanged.
+
 | Request | Selection |
 | --- | --- |
 | Last | Return up to the requested number of matching rows in chronological order. |

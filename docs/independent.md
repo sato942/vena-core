@@ -2603,13 +2603,32 @@ Choose [complete event records](#complete-event-records) for a source that suppl
 
 [Restart tests](../src/files/transfer_records_tests.blood) used a disposable directory and synthetic events. A changed destination or description could neither update the snapshot nor reach a callback. Matching progress survived another reopen. No file was downloaded or opened at the reported path.
 
+## Scoped history shortcuts
+
+Use a current [receiver](local-engine.md#session-ownership) and select the chat independently. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7000-L7002) also accepts commands without a chat. Those [global queries](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3523-L3536) use another store operation. Vena only reviews one registered chat here.
+
+| Example | Independent selection | Numeric history request |
+| --- | --- | --- |
+| `/tail @local` or `/t @'local'` | Contact 42, last ten, no filter | `/_get chat @42 count=10` |
+| `/search #'Study Hall' 3 annual report` | Group 42, last three matching rows | `/_get chat #42 count=3 search=annual report` |
+| `/? * 10 2027` | The only note folder, ID 42, last ten matching rows | `/_get chat *42 count=10 search=2027` |
+| `/last_item_id #Room 1` | Group 42, index one from the end | `/_get chat #42 count=2` |
+
+1. For a page, call [`commands.review_named_history(engine, request, text)`](../src/commands/raw_named_history.blood) with a `HistoryRequest` using `.Last(count)` and no content filter. Set `search` only for `/search` and `/?`. Use [the local name](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3814-L3823) with `@` or `#`. Single quotes delimit names with spaces or commas. A [note folder](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7253-L7256) uses `*` alone. An ambiguous name, second folder, private thread or unregistered target fails.
+2. The [default count](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7282) is ten. Include it explicitly before a search that begins with digits. For example, `/? @local 10 3 cats` searches for `3 cats`, while `/? @local 3 cats` requests three matches for `cats`. Search text must be nonempty and preserve the approved spacing. Control characters and trailing whitespace are rejected. The [same search limits](local-engine.md#history-selection) apply to local reads and supplied rows. The [SQLite query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1573-L1610) treats `%` and `_` as wildcards.
+3. For one ID, call `commands.review_named_last_item_id(engine, chat, index, text)`. The omitted index is zero. The [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3530-L3533) takes the first row of the last `index + 1` rows. A short nonempty page yields its oldest ID. An empty page yields `.None`. The 1,000-row limit permits indices 0 through 999.
+4. Use `review.command(engine)` for the numeric command. For local results, use `review.read(mut engine)` on a page review or `review.read(engine)` on an ID review. The [local query](../src/engine/local_history.blood) orders direct items and notes by creation time and group items by message time. Equal timestamps use item ID. Neither operation marks messages read.
+5. For a paired numeric response, call `review.decode(engine, envelope)`. The [decoder](../src/engine/history.blood) checks the chat, account and records. The review also checks supplied names and identities, the page limit and search matches. Pass `true` as the last argument to require [complete records](#complete-history-pages). Supplied pages retain their order and cannot establish completeness or update local state. A native shortcut reply alone cannot replace the numeric response.
+
+[Eight tests](../src/commands/raw_named_history_tests.blood) compare both spellings, literal digits, wildcard searches, ties, short pages, identity replacement, malformed responses and errors. The review expires with its receiver. Reopening requires a fresh review and leaves the snapshot unchanged on a read.
+
 ## Local raw operations
 
 For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.review_member_inspection`](../src/commands/raw_member_chat.blood) compares `/_info @42` with the event review and the separately approved direct chat. Use `LocalCommands.review_member_acceptance` for an in-memory engine or `LocalStore.review_member_acceptance` for durable reservation. Both require the same receiver as the dispatcher and compare `/_accept member contact @42` with the independently selected contact before reserving it. Use the actual decimal contact ID. Apply the reply through `apply_member_acceptance` on that engine or store.
 
 [Stage 9](../PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native parser](sdk-7.1.3/raw.md) · [Profile command review](#address-auto-replies)
 
-[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The list below is exhaustive. All other routes in the [native index](sdk-7.1.3/core-index.md) remain unavailable, including SQL, host paths, shell and extension hooks, remote control and network mutations.
+[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
 
 | Input | Local behavior |
 | --- | --- |
@@ -2730,7 +2749,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,956 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,964 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

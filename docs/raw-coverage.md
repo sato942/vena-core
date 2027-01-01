@@ -28,7 +28,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6732–6746 | Outside | Database operations, app settings and SQL. The [store](local-engine.md) is private to Vena. |
 | 6747 | Local | [Saved tags](../src/commands/raw_commands_tests.blood) for the receiver's user. |
 | 6748 | Gap | Native chat list filters and paging. |
-| 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
+| 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Named shortcuts](independent.md#scoped-history-shortcuts) also use this numeric request. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
 | 6756–6757 | Gap | Content-type summaries and cross-chat items. |
 | 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. |
 | 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. [Quoted group text](independent.md#quoted-text-in-ordinary-groups) also requires the selected source observation. No free-form text fallback. |
@@ -132,7 +132,10 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6995 | Review | [Moderation](../src/commands/raw_named_group_items_tests.blood) checks a selected ordinary group author with an explicit `@` and a current roster. |
 | 6996 | Review | [Text edits](../src/commands/raw_named_changes.blood) cover sent direct, group and note text with an explicit source prefix. No implicit last item. Group mentions require reviewed names. |
 | 6997 | Review | [Direct reactions](independent.md#message-shortcuts) and [ordinary group reactions](independent.md#reactions-to-ordinary-group-text) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. On a [group web link](independent.md#reactions-to-ordinary-group-web-links), the prefix selects visible message text. For [attachments](independent.md#reactions-to-ordinary-group-attachments) it selects the displayed caption or voice label. |
-| 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
+| 6998–6999 | Gap | Feed and chat lists. Local previews have a separate typed API. |
+| 7000–7001 | Review | [Tail and search](independent.md#scoped-history-shortcuts) require an explicit contact, group or unique note folder. [Both alias pairs](../src/commands/raw_named_history_tests.blood) match the approved last page. Global reads remain open. |
+| 7002 | Review | [Last item ID](../src/commands/raw_named_history.blood) takes the first row of the selected last page. No global lookup. |
+| 7003–7005 | Gap | Display settings, global item display and text-based item details. Numeric scoped detail reads have their own route. |
 | 7006–7007 | Review | [File and image shortcuts](independent.md#file-and-image-shortcuts) compare `/file`, `/f`, `/image` and `/img` for one plain file or image in a direct chat or ordinary group. [Tests](../src/commands/raw_named_attachment_tests.blood) check name lookup, the supplied path, size, preview, permissions and restart. Note targets and encryption options stay open. |
 | 7008–7009 | Review | [Forwarding by file ID](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4349-L4356) starts a [new attachment](independent.md#forwarding-by-file-id). [Both alias pairs](../src/messages/forwarding/file_resend_tests.blood) require one approved source and an independently selected destination. Local notes, private support, public posts and encrypted sources stay outside this review. |
 | 7010 | Gap | The [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3567-L3567) returns a command error for file descriptions. |
@@ -164,6 +167,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [scoped tail and search shortcuts](../PLAN.md#next-change) at [branches 7000–7001](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7000-L7001) with a typed last-page read. Check the default count, explicit counts and exact search string. Keep global queries separate.
+1. Compare [item details by message prefix](../PLAN.md#next-change) at [branch 7005](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7005) with numeric item detail preparation. Guard against competing matches in support history.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

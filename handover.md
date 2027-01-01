@@ -1,14 +1,14 @@
 # Vena Core handover
 
-1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 47
+1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 48
 
-**Windows and Debian passed all 1,936 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 1,944 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Schema 47](docs/local-engine.md#conversion-to-schema-47) is the current store format.** Both schema 46 builds require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [reactions to ordinary group attachments](#next-independent-task). Stage 4 live integration remains on hold.
+**[Schema 48](docs/local-engine.md#conversion-to-schema-48) is the current store format.** Schemas 1–47 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [file and image shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 296 implementation files and 502 sibling test files. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 296 implementation files and 504 sibling test files. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4) and [progress](PROGRESS.md). Follow the [project instructions](AGENTS.md#source-and-test-map) to review the [source and test map](SOURCE_MAP.md). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,16 +32,18 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,936 | 1,936 |
-| Isolated SDK without relay code and sender or recipient state | 1,898 | 1,898 |
+| Full offline SDK including relay files | 1,944 | 1,944 |
+| Isolated SDK without relay code and sender or recipient state | 1,906 | 1,906 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 1,933 SDK cases from [98122a7](https://github.com/sato942/vena-core/commit/98122a7) and added [three migration tests](src/engine/schema_46_migration_tests.blood). They compare all state across the upgrade and restart, check failed conversions without replacement and interrupt the migration before and after each simulated disk change. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 1,936 SDK tests from [4596f58](https://github.com/sato942/vena-core/commit/4596f58) and added [six behavior tests](src/messages/groups/group_attachment_reaction_tests.blood) and [two storage tests](src/messages/groups/group_attachment_reaction_store_tests.blood). The [interruption matrix](src/messages/groups/group_send_store_tests.blood) now includes ten disk cuts each for a sent image and a received voice message. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
 
 The [schema 47 comparison](docs/compatibility.md#implementation-audit) used copies of both earlier stores. Debian migrated unreacted links from Windows. Windows migrated links with both a local and a member reaction from Debian. Each schema 46 reader reported `.NewerSchema` for its upgraded copy in both `.Existing` and `.Migrate` modes, leaving the bytes untouched. Both new readers reopened the other host’s upgrade and changed the local choice after refreshing the roster. Preserve the pre-upgrade backup for any rollback.
+
+The [schema 48 comparison](docs/compatibility.md#implementation-audit) used a Windows store from `4596f58` containing four sent files. Debian required explicit migration and added a reaction to the image. The previous Windows reader rejected the upgraded copy unchanged. The new reader removed the reaction and recovered all four jobs after restart.
 
 **[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian reproduced all 120 saved results from the pinned Linux x86_64 core on Blood 0.0.30. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
@@ -167,20 +169,21 @@ The [schema 47 comparison](docs/compatibility.md#implementation-audit) used copi
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 47](docs/local-engine.md#conversion-to-schema-47) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–46 explicitly. An old display cannot establish a card identity.
+- [Schema 48](docs/local-engine.md#conversion-to-schema-48) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–47 explicitly. An old display cannot establish a card identity.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Support reactions to ordinary group attachments.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Review file and image shortcuts.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
 
 [Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
-[Received group text](src/messages/groups/incoming_group_messages.blood) can contain an optional quote direction, local ID and shared ID. The stored `received_quote` never authorizes access to an original. A later edit must retain it. [Storage evidence](src/messages/groups/received_group_reply_store_tests.blood) includes retirement and independent first-read expiry. Schema 44 introduced these rows. Schema 47 retains the same quotation fields.
+[Received group text](src/messages/groups/incoming_group_messages.blood) can contain an optional quote direction, local ID and shared ID. The stored `received_quote` never authorizes access to an original. A later edit must retain it. [Storage evidence](src/messages/groups/received_group_reply_store_tests.blood) includes retirement and independent first-read expiry. Schema 44 introduced these rows. Schema 48 retains the same quotation fields.
 
-1. Compare [direct attachment reactions](src/messages/direct/direct_reaction_media_tests.blood) and [ordinary group link reactions](src/messages/links/group_link_reaction_tests.blood). Identify how sent and received group items bind their files and captions.
-2. Verify the author, shared ID, permission, file identity and caption for commands, member events and [member list reads](src/messages/groups/group_reaction_members.blood). Leave files and transfer jobs untouched.
-3. Check substitutions, stale reviews after edits, expiry, replay, interrupted saves and restart. Keep Stage 4 on hold.
+[Ordinary group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments) check the latest file and caption, including changes to a transfer in progress. A fresh roster is required after reopen. Legacy unbound receipts stay unbound on replay.
+
+1. Check `/file`, `/f`, `/image` and `/img` against the pinned parser and handlers. Compare them with [typed attachment preparation](src/files/outgoing_file.blood).
+2. Verify the chosen target, receiver, input and any preview independently. Exercise rejected options, changed inputs, command errors, replay and reopen. Keep Stage 4 on hold.
 
 ## Keep Stage 4 separate
 
@@ -191,7 +194,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records the latest com
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-47) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-48) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

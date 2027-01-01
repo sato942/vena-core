@@ -82,16 +82,24 @@ A [whole-thread read or named deletion](independent.md#private-support-results) 
 
 ## Protected recovery
 
-Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 47](#conversion-to-schema-47). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
+Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 48](#conversion-to-schema-48). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
 
 The [receive loop and iterator](independent.md#polling-a-supplied-source) use the dispatcher's existing lease. [Shutdown with active workers](../src/engine/worker_shutdown_tests.blood) exercises a stored file observation, expiry and a staged outbox write. Cancellation stops polling and expiry. The writer resolves its transaction before the owner closes the store. Reopening retains exactly the committed work. The dispatcher, held input and subscriber backlog are transient.
 
 A `LocalStore` is a linear value. The application must close it, retry a refused close or use emergency release. Keep external side effects outside a transaction callback because rollback covers only the candidate engine.
 
-1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–46 to schema 47. A newer schema returns `.NewerSchema` even in migration mode.
+1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–47 to schema 48. A newer schema returns `.NewerSchema` even in migration mode.
 2. Bound the file to 16 MiB. Authenticate the encrypted snapshot before decoding its schema, profiles, rows or queue. AES-256-GCM uses a fresh 12-byte nonce per write and binds the format domain and store ID as associated data. Validate the decoded state. Persist a new generation on reopen.
 3. Apply the callback to a candidate copy. An error discards its changes. For a changed durable state, validate and publish one staged snapshot covering both chat and agent data before releasing the result. An ambiguous rename or directory sync failure suspends transactions. End any lease, close, reopen and inspect pending IDs before retrying.
 4. Close stops the engine first. `Retry` returns ownership on a refused stop or unlock failure. `CloseFailed` reports an error after the descriptor was consumed. Never reuse that descriptor. `release` is emergency cleanup. The store wipes its secret and temporary plaintext buffers. Decoded fields and allocator copies can remain in memory.
+
+### Conversion to schema 48
+
+Schema 47 cannot represent [reactions to ordinary group attachments](independent.md#reactions-to-ordinary-group-attachments). Schema 48 uses the same fields, with an explicit version change so an earlier reader can report `.NewerSchema` before interpreting the new rows. Keep the original closed store, owner ID and key for rollback.
+
+1. Stop the writer. Work on a disposable copy. If `.Existing` returns `.MigrationRequired`, open that copy once with `.Migrate` and the same owner and key. Any supported schema from 1 to 47 can upgrade directly. After an uncertain save, check with `.Existing` again before retrying.
+2. The [reader](../src/engine/local_store.blood) authenticates the source, checks the original schema and validates the resulting state before publication. For 46 and 47 it also compares the complete decoded record with the original JSON. Object order and whitespace may differ. The upgrade preserves the fields, including group web link decisions, queues, captions and file jobs. Only the version and normal reopen generation change. A source claiming to be version 47 cannot already contain attachment reactions.
+3. Close normally and reopen with `.Existing`. Refresh group membership before reviewing reactions. An unbound file remains unbound, even after a repeated receipt. New read-only sends can bind the file without acquiring caption edit rights. [Store tests](../src/messages/groups/group_attachment_reaction_store_tests.blood) and the [cross-platform comparison](compatibility.md#implementation-audit) cover migration and restart. To return to an older SDK, restore its matching backup in a separate directory. Changes since that backup stay in the upgraded store.
 
 ### Conversion to schema 47
 
@@ -107,7 +115,7 @@ The [reader](../src/engine/local_store.blood) authenticates the snapshot before 
 
 ### Conversion to schema 46
 
-Schema 46 added `group_reactions` to each stored chat. During [migration to schema 47](#conversion-to-schema-47), the reader requires this field from schema 46 and rejects it in schemas 1–45. Earlier groups start with no reaction records. The migration preserves [sender marks](#conversion-to-schema-45), replies and direct reaction history. It cannot infer a member choice from a count.
+Schema 46 added `group_reactions` to each stored chat. During [migration to schema 48](#conversion-to-schema-48), the reader requires this field from schemas 46 and 47 and rejects it in schemas 1–45. Earlier groups start with no reaction records. The migration preserves [sender marks](#conversion-to-schema-45), replies and direct reaction history. It cannot infer a member choice from a count.
 
 An [ordered group event](independent.md#reactions-to-ordinary-group-text) records the latest observed choice for that member and emoji. The [store checks](../src/messages/groups/group_reaction_state.blood) bind the record to the original, revision, timestamp and totals. A first received item can carry peer totals without any decisions. Marking a message keeps its record. Removing or redacting the body clears it.
 
@@ -241,7 +249,7 @@ Open earlier disposable stores once with `LocalStore.open(dir, owner, key, .Migr
 
 ### Conversion to schema 28
 
-The [current migration](#conversion-to-schema-47) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
+The [current migration](#conversion-to-schema-48) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
 
 Each row gains a nullable `group_preview_origin`. It is present on [sent](independent.md#outgoing-group-link-previews) and [received](independent.md#received-group-link-previews) ordinary group previews. It binds the user, group, local membership, author, item, timestamps, optional shared ID, visible text, preview, mention references and any reported origin. A sent preview also binds the observed edit permission. Read markers stay independent. A retired member fingerprint can validate saved history. Only a fresh roster can authorize a new observation.
 

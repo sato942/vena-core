@@ -1,0 +1,147 @@
+namespace vena_core
+
+test "schema 47 migration preserves group files and keeps local and member choices through restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-files-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let now = WITHDRAW_TIME
+        let e = LocalEngine.with_owner(963)
+        let group = group_caption_setup(mut e, info)?
+        let jobs = e.file_jobs(group)?
+        let prior = e.state.clone()
+        prior.version = 47
+        save_state(path, 963, key.expose_bytes(), prior)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 963, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 964, key, .Migrate)? == LocalError.Authentication
+        assert std.sys.Fs.read(path)? == before
+        let first = LocalStore.open(dir, 963, key, .Migrate)?
+        let entry = group_caption_entry(info, .Video, "caption", false)
+        let (old, list, saved) = {
+            errdefer LocalStore.release(move first)
+            prior.version = 48
+            prior.generation += 1
+            assert first.engine.state == prior
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let access = ReactionAccess { chat, enabled: true }
+            assert (try first.engine.prepare_reaction(access, 13, .Heart, true)) is .Err(.Unavailable)
+            let _ = first.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let r = first.transaction { mut engine => try engine.begin_receive(s) }?
+            let local = first.engine.prepare_reaction(access, 13, .Heart, true)?
+            let frame = room_heart(entry, true, 1)
+            let initial = std.sys.Fs.read(path)?
+            assert (try first.apply_reaction(access, local, frame.replace("demo.bin", "changed.bin"))) is .Err(_)
+            assert std.sys.Fs.read(path)? == initial
+            assert first.apply_reaction(access, local, frame)? is .Applied { .. }
+            let p = first.engine.review_received_group_reaction(r, chat, 13, 18, now)?
+            let event = room_heart(entry, true, 2, .Some(18))
+            assert first.apply_received_group_reaction(p, now, event)? is .Applied { .. }
+            let bytes = std.sys.Fs.read(path)?
+            assert first.apply_received_group_reaction(p, now, event)? is .Replay { .. }
+            assert bytes != initial && std.sys.Fs.read(path)? == bytes
+            let read = first.engine.prepare_group_reaction_members(chat, 13, .Heart, now)?
+            first.end_receive(r)?
+            (p, read, first.engine.item(chat, 13)?)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 963, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let access = ReactionAccess { chat, enabled: true }
+            assert opened.engine.file_jobs(chat)? == jobs && opened.engine.item(chat, 13)? == saved
+            assert saved.reactions[0].total == 2 && saved.reactions[0].user_reacted
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let r = opened.transaction { mut engine => try engine.begin_receive(s) }?
+            let read = opened.engine.prepare_group_reaction_members(chat, 13, .Heart, now)?
+            let mine = reaction_member_self(info)?
+            let other = reaction_member_entry(named_peer(18, "New"))
+            let members = reaction_member_answer("$other,$mine")
+            assert (try opened.engine.decode_group_reaction_members(list, now, members)) is .Err(.StaleSession)
+            assert opened.engine.decode_group_reaction_members(read, now, members)? is .Success(_)
+            let remove = room_heart(entry, true, 1, .Some(18), false)
+            assert (try opened.apply_received_group_reaction(old, now, remove)) is .Err(_)
+            let fresh = opened.engine.review_received_group_reaction(r, chat, 13, 18, now)?
+            assert (try opened.apply_received_group_reaction(fresh, now, room_heart(entry, true, 3, .Some(18)))) is .Err(.InvalidItem)
+            assert opened.apply_received_group_reaction(fresh, now, remove)? is .Applied { .. }
+            let drop = opened.engine.prepare_reaction(access, 13, .Heart, false)?
+            assert opened.apply_reaction(access, drop, room_heart(entry, false, 0, .None, false))? is .Applied { .. }
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 963, key, .Existing)?
+        defer LocalStore.release(move last)
+        let s = last.transaction { mut engine => try startup(mut engine) }?
+        let row = last.engine.item(roster_room(s), 13)?
+        assert row.reactions.is_empty() && row.reaction_revision == 4 && last.engine.file_jobs(roster_room(s))? == jobs
+    }
+}
+
+test "an unbound schema 47 receipt stays unbound and damaged attachment decisions never replace the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-file-origin-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(964)
+        let info = mention_info()?
+        let group = peer_setup(mut e, info, mention_roster("New"))?
+        let file = file_access(group)
+        let send = e.prepare_attachments(file, [media_input(.File)], FILE_LIMIT)?
+        let entry = group_caption_entry(info, .File, "caption", false).replace("editable\":true", "editable\":false")
+        let response = support_batch(entry)
+        let _ = e.apply_attachments(file, send, response)?
+        let i = locate_chat(e, group)?
+        let j = find_row(e.state.chats[i], 11)?
+        let legacy = e.state.clone()
+        legacy.version = 47
+        legacy.chats[i].rows[j].group_edit_origin = .None
+        save_state(path, 964, key.expose_bytes(), legacy)?
+        let old = LocalStore.open(dir, 964, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move old)
+            let s = old.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let _ = old.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let f = file_access(chat)
+            let again = old.engine.prepare_attachments(f, [media_input(.File)], FILE_LIMIT)?
+            let before = std.sys.Fs.read(path)?
+            assert old.apply_attachments(f, again, response)? is .Replay(_)
+            assert (try old.apply_attachments(f, again, response.replace("file-11", "other"))) is .Err(.AlreadyExists)
+            assert before == std.sys.Fs.read(path)?
+            assert old.engine.item(chat, 11)?.group_edit_origin is .None
+            let a = ReactionAccess { chat, enabled: true }
+            assert (try old.engine.prepare_reaction(a, 11, .Heart, true)) is .Err(.Unauthorized)
+        }
+        close_clean(move old)?
+        let a = ReactionAccess { chat: group, enabled: true }
+        let p = e.prepare_reaction(a, 11, .Heart, true)?
+        let _ = e.apply_reaction(a, p, room_heart(entry, true, 3))?
+        let row = e.item(group, 11)?
+        let .Some(origin) = row.group_edit_origin else { fail LocalError.InvalidItem }
+        let evidence = e.state.chats[i].group_reactions[0]
+        let snapshot = std.json.encode(e.state)
+        publish_snapshot(path, 964, key.expose_bytes(), snapshot)?
+        let good = LocalStore.open(dir, 964, key, .Existing)?
+        close_clean(move good)?
+        for bad in [snapshot.replace("\"version\":48", "\"version\":47"), snapshot.replace("demo.bin", "other.bin"),
+            snapshot.replace("file-11", "changed"), snapshot.replace(origin, file_digest("unrelated")),
+            snapshot.replace(evidence.binding, file_digest("other")), snapshot.replace("\"total\":3", "\"total\":4"),
+            snapshot.replace("\"editable\":false", "\"editable\":true"), snapshot.replace(std.json.encode(evidence), "")] {
+            assert bad != snapshot
+            publish_snapshot(path, 964, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 964, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

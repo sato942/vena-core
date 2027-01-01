@@ -38,7 +38,7 @@ priv fn group_author_for_reaction(engine: LocalEngine, chat: LocalChat, id: i64)
 }
 
 priv fn check_group_reaction_original(engine: LocalEngine, chat: LocalChat, original: LocalItem, now: Option<i64>)
-    fails { LocalError } {
+    -> Option<FileTransfer> fails { LocalError } {
     if original.deleted_at is .Some(_) || original.shared_msg_id is .None { fail .InvalidItem }
     if !group_reaction_content(original) { fail .Unsupported }
     reaction_time(original, now)?
@@ -46,18 +46,23 @@ priv fn check_group_reaction_original(engine: LocalEngine, chat: LocalChat, orig
     check_group_reaction_identity(engine, chat, original)?
 }
 
-priv fn check_group_reaction_identity(engine: LocalEngine, chat: LocalChat, row: LocalItem) fails { LocalError } {
+priv fn check_group_reaction_identity(engine: LocalEngine, chat: LocalChat, row: LocalItem)
+    -> Option<FileTransfer> fails { LocalError } {
     if row.group_preview_origin is .Some(_) {
         check_group_preview_origin(engine, chat, row)?
         // The edited preview check also verifies the initial edit binding.
-        if edited_group_preview(row) { return }
+        if edited_group_preview(row) { return .None }
         if row.group_edit_origin is .None {
             let _ = group_reaction_origin(row)?
             unique_group_author_message(engine.state.chats[locate_chat(engine, chat)?], row)?
-            return
+            return .None
         }
     }
-    let _ = check_group_edit_origin(engine, chat, row)?
+    // The edit identity binds the original media. Keep the whole transfer
+    // in the pending review so even a progress change expires the review.
+    let file = check_group_edit_origin(engine, chat, row)?
+    if file is .Some(job) && (job.cancel_pending || job.phase == .Requested) { fail .PendingWork }
+    file
 }
 
 priv fn review_group_reaction(engine: LocalEngine, chat: LocalChat, id: i64, peer: Option<i64>, now: Option<i64>)
@@ -69,10 +74,10 @@ priv fn review_group_reaction(engine: LocalEngine, chat: LocalChat, id: i64, pee
     let contact_revision = data.revision
     let users = read.users.clone()
     let original = engine.item(chat, id)?
-    check_group_reaction_original(engine, chat, original, now)?
+    let file = check_group_reaction_original(engine, chat, original, now)?
     if original.reaction_revision == std.u64.MAX { fail .LimitExceeded }
     ReactionReview {
-        chat, original, file: .None, users, contact_revision
+        chat, original, file, users, contact_revision
         history_revision: .Some(history_change(engine, chat)), group: .Some(GroupReactionReview { read, peer })
     }
 }
@@ -87,7 +92,7 @@ priv fn check_group_reaction_review(engine: LocalEngine, review: ReactionReview,
     let .Some(data) = group.read.reviewed else { fail .Unavailable }
     group_reaction_access(engine, chat, data, group.peer)?
     let j = find_row(engine.state.chats[i], review.original.item_id)?
-    check_group_reaction_identity(engine, chat, review.original)?
+    if check_group_reaction_identity(engine, chat, review.original)? != review.file { fail .StaleSession }
     (i, j)
 }
 
@@ -117,13 +122,14 @@ priv fn apply_group_reaction(mut engine: LocalEngine, review: ReactionReview, gr
     let item = direct_record(details, chat)?
     let updated = review.original.clone()
     let _ = observed_group_author(engine, chat, updated, record)?
-    if item.direction is .GroupReceived(_) && item.record.get_view("meta") is .Some(meta) &&
+    if (item.direction is .GroupReceived(_) || read_only_group_attachment(updated)) && item.record.get_view("meta") is .Some(meta) &&
         meta.get_view("editable") is .Some(editable) && editable.as_bool() != .Some(false) { fail .InvalidItem }
     updated.reactions = reaction_counts(item.record, true)?
     updated.reaction_revision += 1
     updated.last_reaction_at = .Some(action.sent_at)
-    check_stored_item(record, item, updated, .None)?
-    if updated.group_preview_origin is .Some(_) || updated.has_link || record.get("formattedText") is .Some(_) {
+    check_stored_item(record, item, updated, review.file)?
+    if updated.group_preview_origin is .Some(_) || updated.has_link || record.get("formattedText") is .Some(_) ||
+        record.get("quotedItem") is .Some(_) {
         // The preview URI is inert. Check newly supplied display segments
         // using the original author's role, independent of who reacted.
         let .Some(data) = group.read.reviewed else { fail .Unavailable }

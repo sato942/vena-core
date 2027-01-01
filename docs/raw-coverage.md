@@ -37,8 +37,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6766–6767 | Gap | Numeric and named reports. |
 | 6768–6770 | Review | [Edits](../src/commands/raw_edit_tests.blood), [direct deletion](../src/commands/raw_direct_tests.blood), [sent group text deletion](../src/messages/groups/group_delete_tests.blood) and [member item moderation](../src/commands/raw_groups_tests.blood) have separate authority checks. |
 | 6771–6772 | Gap | Archive and delete reports. |
-| 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood), [ordinary group text](../src/messages/groups/group_reaction_tests.blood) and [group web links](../src/messages/links/group_link_reaction_tests.blood) require a supported original and current permission. |
-| 6774 | Review | [Reaction member lists](independent.md#group-reaction-member-lists) require the independently selected account, ordinary group, item (text or [web link](independent.md#reactions-to-ordinary-group-web-links)) and emoji. The response lacks the item ID and emoji. |
+| 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood), [ordinary group text](../src/messages/groups/group_reaction_tests.blood), [group web links](../src/messages/links/group_link_reaction_tests.blood) and [group attachments](../src/messages/groups/group_attachment_reaction_tests.blood) require a supported original and current permission. |
+| 6774 | Review | [Reaction member lists](independent.md#group-reaction-member-lists) require the independently selected account, ordinary group, item (text, [web link](independent.md#reactions-to-ordinary-group-web-links) or [attachment](independent.md#reactions-to-ordinary-group-attachments)) and emoji. The response lacks the item ID and emoji. |
 | 6775–6778 | Review | [Forward plans and copies](../src/commands/raw_forward.blood), [group sources](../src/messages/forwarding/group_forward_tests.blood) and [sharing](../src/messages/links/chat_share.blood) require reviewed scopes. |
 | 6779–6780 | Gap | Mark an entire user read. |
 | 6781 | Review | [Private support](../src/groups/support/support_receiver_tests.blood) only. A generic group result cannot confirm a private read. |
@@ -131,7 +131,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6994 | Review | [Direct](../src/commands/raw_named_changes_tests.blood) and [ordinary group](independent.md#deleting-sent-group-text) broadcasts require one independently selected sent item. A group prefix cannot search private support history. Notes and moderation have separate operations. |
 | 6995 | Review | [Moderation](../src/commands/raw_named_group_items_tests.blood) checks a selected ordinary group author with an explicit `@` and a current roster. |
 | 6996 | Review | [Text edits](../src/commands/raw_named_changes.blood) cover sent direct, group and note text with an explicit source prefix. No implicit last item. Group mentions require reviewed names. |
-| 6997 | Review | [Direct reactions](independent.md#message-shortcuts) and [ordinary group reactions](independent.md#reactions-to-ordinary-group-text) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. On a [group web link](independent.md#reactions-to-ordinary-group-web-links), the prefix selects visible message text. |
+| 6997 | Review | [Direct reactions](independent.md#message-shortcuts) and [ordinary group reactions](independent.md#reactions-to-ordinary-group-text) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. On a [group web link](independent.md#reactions-to-ordinary-group-web-links), the prefix selects visible message text. For [attachments](independent.md#reactions-to-ordinary-group-attachments) it selects the displayed caption or voice label. |
 | 6998–7005 | Gap | Feed, chat lists, tail, search, last ID, display and text-based item details. Explicit scoped history remains available at 6755. |
 | 7006–7010 | Gap | File and image shortcuts, forwarding by file ID and file descriptions. [Reviewed attachments](../src/files/outgoing_file.blood) require a supplied file input. |
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
@@ -162,6 +162,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Extend [group reaction comparisons](../PLAN.md#next-change) to ordinary group attachments, including saved captions, file identity and member list reads.
+1. Compare the [file and image shortcuts](../PLAN.md#next-change) at branches 7006–7007 with reviewed direct and ordinary group sends. Require an independent destination and attachment input.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

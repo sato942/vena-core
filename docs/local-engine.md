@@ -103,6 +103,8 @@ An [ordered group event](independent.md#reactions-to-ordinary-group-text) record
 
 For the [member list check](independent.md#group-reaction-member-lists), Windows opened a copy of the migrated Debian snapshot and Debian opened a copy from Windows. Both refreshed the roster and checked the four supplied members on reply 11, including the local timestamp. Each returned the supplied order and left the snapshot bytes unchanged during the read. A member list creates no new persisted authority.
 
+**Keep a pre-update snapshot if you may downgrade.** [Group web link reactions](independent.md#reactions-to-ordinary-group-web-links) use the existing schema 46 fields. Earlier readers can reject choices on unedited previews. In a disposable test, [the previous Windows build](https://github.com/sato942/vena-core/commit/93b1155) saved one sent and one received link. Debian opened the store with `.Existing`, added a local heart to the sent item and a member’s heart to the received item, then reopened it. The previous Windows reader returned `.InvalidStore` on a copy without changing its bytes. The updated Windows reader checked the members, removed both choices and reopened both previews with empty totals and reaction revision 2.
+
 ### Conversion to schema 45
 
 Each chat gains a required `sender_marks` list. A [sender mark](../src/messages/groups/group_delete_state.blood) binds the retained group text and deletion time to the saved send. The store rejects an orphan, a duplicate, a changed binding or a second claim on a [moderated](independent.md#saving-group-moderation) row. Earlier snapshots must omit this list. Migration initializes it empty and grants no new authority to imported text.

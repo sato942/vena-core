@@ -2,13 +2,13 @@
 
 1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 46
 
-**Windows and Debian passed all 1,923 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 1,933 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Group reaction member lists](docs/independent.md#group-reaction-member-lists) now have a read-only typed and raw comparison.** The result omits the item and emoji. Pair it with the original request. The read checks known member choices and totals without adding to either. Next, [reactions to ordinary group web links](#next-independent-task). Stage 4 live integration remains on hold.
+**[Ordinary group web links](docs/independent.md#reactions-to-ordinary-group-web-links) now support reactions on sent and received items.** Typed and raw choices, ordered member events and [member lists](docs/independent.md#group-reaction-member-lists) use the current item and roster. Replaying an original send receipt preserves newer choices. Next, [reactions to ordinary group attachments](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 296 implementation files and 499 sibling test files. The previous storage schema is at `67d490b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 296 implementation files and 501 sibling test files. The previous storage schema is at `67d490b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,14 +32,16 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,923 | 1,923 |
-| Isolated SDK without relay code and sender or recipient state | 1,885 | 1,885 |
+| Full offline SDK including relay files | 1,933 | 1,933 |
+| Isolated SDK without relay code and sender or recipient state | 1,895 | 1,895 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 1,918 cases from [4cf9c73](https://github.com/sato942/vena-core/commit/4cf9c73) and added [five reaction member tests](src/messages/groups/group_reaction_members_tests.blood). They cover paired responses, conflicting identities, count and time changes, ambiguous history, errors and stale reviews. [Command](src/messages/groups/group_reaction_tests.blood), [member event](src/messages/groups/group_member_reaction_tests.blood) and [store tests](src/messages/groups/group_reaction_store_tests.blood) cover typed and raw requests, membership, totals, replay, expiry and migration. The [interruption suite](src/messages/groups/group_send_store_tests.blood) covers ten cuts each for local and member reactions. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 1,923 cases from [93b1155](https://github.com/sato942/vena-core/commit/93b1155) and added [eight group web link reaction cases](src/messages/links/group_link_reaction_tests.blood) and [two store tests](src/messages/links/group_link_reaction_store_tests.blood). These cover preview and quote substitutions, role changes, early totals, conversion between text and links, live edits, expiry and restart. [Send replay](src/messages/direct/text_batch.blood) now accepts an unchanged original after reactions without replacing the saved row or duplicating a file job. The [interruption suite](src/messages/groups/group_send_store_tests.blood) exercised ten cuts each for local and member reactions on links. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
-The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the previous Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
+The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
+
+**Keep a backup for downgrades.** [Schema 46](docs/local-engine.md#conversion-to-schema-46) is unchanged. The updated Debian SDK read a disposable Windows store from `93b1155` and added reactions to two unedited links. That previous Windows reader rejected the result without writing. The updated Windows reader checked a member list, removed both choices and reopened the previews successfully.
 
 **[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian reproduced all 120 saved results from the pinned Linux x86_64 core on Blood 0.0.30. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
@@ -170,15 +172,15 @@ The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with
 
 ## Next independent task
 
-**Support reactions to ordinary group web links.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Support reactions to ordinary group attachments.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
 [Received group text](src/messages/groups/incoming_group_messages.blood) can contain an optional quote direction, local ID and shared ID. The stored `received_quote` never authorizes access to an original. A later edit must retain it. [Storage evidence](src/messages/groups/received_group_reply_store_tests.blood) includes retirement and independent first-read expiry. Schema 44 introduced these rows. Schema 46 retains the same quotation fields.
 
-1. Follow the [group text review](src/messages/groups/group_reaction.blood) and [group preview rules](docs/independent.md#received-group-link-previews). Compare [direct link reactions](src/messages/links/direct_link_reaction_tests.blood) and the saved group preview.
-2. Bind the original author, shared ID, preview, visible text and quote to local commands, ordered events and [member list reads](src/messages/groups/group_reaction_members.blood). Keep the link unopened.
-3. Demonstrate substituted previews, text and link conversions, stale requests, timing, replay and interrupted saves. Keep Stage 4 on hold.
+1. Compare [direct attachment reactions](src/messages/direct/direct_reaction_media_tests.blood) and [ordinary group link reactions](src/messages/links/group_link_reaction_tests.blood). Identify how sent and received group items bind their files and captions.
+2. Verify the author, shared ID, permission, file identity and caption for commands, member events and [member list reads](src/messages/groups/group_reaction_members.blood). Leave files and transfer jobs untouched.
+3. Check substitutions, stale reviews after edits, expiry, replay, interrupted saves and restart. Keep Stage 4 on hold.
 
 ## Keep Stage 4 separate
 

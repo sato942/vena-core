@@ -1,0 +1,114 @@
+namespace vena_core
+
+test "group preview choices survive a saved edit and reopen while pending operations expire" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-preview-choices-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let now = WITHDRAW_TIME
+        let first = LocalStore.open(dir, 959, key, .Create)?
+        let current = revised_preview(info, "Next", GROUP_UNKNOWN_PREVIEW)
+        let (old, list, saved) = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut engine => try received_preview_setup(mut engine, info) }?
+            let a = ReactionAccess { chat, enabled: true }
+            let pending = first.engine.prepare_reaction(a, 10, .Heart, true)?
+            let frame = room_heart(room_preview(info, 10, "look"), true, 1)
+            let before = std.sys.Fs.read(path)?
+            assert (try first.apply_reaction(a, pending, frame.replace("Title", "other"))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == before
+            assert first.apply_reaction(a, pending, frame)? is .Applied { .. }
+            let change = first.engine.decode_event(r, group_change(with_counts(current, reaction_count("❤", true, 1))))?
+            assert first.record_group_edit(chat, 10, change)? is .Updated(_)
+            let p = first.engine.review_received_group_reaction(r, chat, 10, 18, now)?
+            let event = room_heart(current, true, 2, .Some(18))
+            assert first.apply_received_group_reaction(p, now, event)? is .Applied { .. }
+            let bytes = std.sys.Fs.read(path)?
+            assert first.apply_received_group_reaction(p, now, event)? is .Replay { .. }
+            assert bytes != before && std.sys.Fs.read(path)? == bytes
+            let read = first.engine.prepare_group_reaction_members(chat, 10, .Heart, now)?
+            first.end_receive(r)?
+            (p, read, first.engine.item(chat, 10)?)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 959, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let a = ReactionAccess { chat, enabled: true }
+            let row = opened.engine.item(chat, 10)?
+            assert row == saved && row.reactions[0].total == 2 && row.reactions[0].user_reacted
+            assert row.link_preview is .Some(ReceivedLinkPreview { title: "Next", .. })
+            assert (try opened.engine.text_versions(chat, 10)) is .Err(.Unavailable)
+            assert (try opened.engine.prepare_reaction(a, 10, .Heart, false)) is .Err(.Unavailable)
+            let _ = opened.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            assert opened.engine.text_versions(chat, 10)?[1].link_preview is .Some(ReceivedLinkPreview { title: "Title", .. })
+            let r = opened.transaction { mut engine => try engine.begin_receive(s) }?
+            let read = opened.engine.prepare_group_reaction_members(chat, 10, .Heart, now)?
+            let mine = reaction_member_self(info)?
+            let other = reaction_member_entry(named_peer(18, "New"))
+            let members = reaction_member_answer("$other,$mine")
+            assert (try opened.engine.decode_group_reaction_members(list, now, members)) is .Err(.StaleSession)
+            assert opened.engine.decode_group_reaction_members(read, now, members)? is .Success(_)
+            let remove = room_heart(current, true, 1, .Some(18), false)
+            assert (try opened.apply_received_group_reaction(old, now, remove)) is .Err(_)
+            let fresh = opened.engine.review_received_group_reaction(r, chat, 10, 18, now)?
+            assert (try opened.apply_received_group_reaction(fresh, now, room_heart(current, true, 3, .Some(18)))) is .Err(.InvalidItem)
+            assert opened.apply_received_group_reaction(fresh, now, remove)? is .Applied { .. }
+            let drop = opened.engine.prepare_reaction(a, 10, .Heart, false)?
+            assert opened.apply_reaction(a, drop, room_heart(current, false, 0, .None, false))? is .Applied { .. }
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+        let last = LocalStore.open(dir, 959, key, .Existing)?
+        {
+            errdefer LocalStore.release(move last)
+            let s = last.transaction { mut engine => try startup(mut engine) }?
+            let row = last.engine.item(roster_room(s), 10)?
+            assert row.reactions.is_empty() && row.reaction_revision == 4 && row.link_preview == saved.link_preview
+        }
+        close_clean(move last)?
+    }
+}
+
+test "stored read only group previews reject damaged reaction evidence without rewriting the snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-react-binding-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(960)
+        let info = mention_info()?
+        let chat = peer_setup(mut e, info, mention_roster("New"))?
+        let access = file_access(chat)
+        let send = e.prepare_messages(access, [.Link(sample_direct_link())], FILE_LIMIT, .None)?
+        let entry = sent_room_link(info, 10, "look").replace("editable\":true", "editable\":false")
+        let _ = e.apply_messages(access, send, support_batch(entry))?
+        let a = ReactionAccess { chat, enabled: true }
+        let p = e.prepare_reaction(a, 10, .Heart, true)?
+        let _ = e.apply_reaction(a, p, room_heart(entry, true, 3))?
+        let row = e.item(chat, 10)?
+        let .Some(origin) = row.group_preview_origin else { fail LocalError.InvalidItem }
+        let snapshot = std.json.encode(e.state)
+        let evidence = e.state.chats[locate_chat(e, chat)?].group_reactions[0]
+        publish_snapshot(path, 960, key.expose_bytes(), snapshot)?
+        let good = LocalStore.open(dir, 960, key, .Existing)?
+        close_clean(move good)?
+        for bad in [snapshot.replace("Title", "Other"), snapshot.replace("fake-10", "other"),
+            snapshot.replace(origin, file_digest("unrelated")), snapshot.replace(evidence.binding, file_digest("other")),
+            snapshot.replace("\"total\":3", "\"total\":4"), snapshot.replace(std.json.encode(evidence), "")] {
+            assert bad != snapshot
+            publish_snapshot(path, 960, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 960, key, .Existing)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}

@@ -1,0 +1,170 @@
+namespace vena_core
+
+priv fn incoming_answer(info: str, quote: str, body: str = "reply", id: i64 = 11) -> str {
+    let outer = origin_member(ordinary_reply(info, linked_media(text_entry(id, body), id)))
+    outer.replace("\"mentions\":{}", "\"mentions\":{},\"quotedItem\":$quote")
+}
+
+priv fn other_quote() -> str {
+    room_quote(9, "another", true).replace(roster_row(17), named_peer(18, "New"))
+}
+
+priv const DETACHED_GROUP: str = r#"{"sentAt":"2026-01-01T00:00:00Z","content":{"type":"text","text":"earlier"}}"#
+
+test "incoming group quotes distinguish the local actor the sender and another member without importing the source" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let own = incoming_answer(info, room_quote(8, "mine", false))
+    let same = incoming_answer(info, room_quote(7, "theirs", true), "same", 12)
+    let peer = incoming_answer(info, other_quote(), "other", 13)
+    let event = e.decode_event(r, support_batch("$own,$same,$peer"))?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.inserted == [11, 12, 13]
+    assert e.mark_read(group, [11])? == 1
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.replayed == [11, 12, 13]
+    assert !e.item(group, 11)?.unread
+    let cases: Vec<(i64, HistoryDirection)> = [(11, .GroupSent), (12, .GroupReceived(17)), (13, .GroupReceived(18))]
+    for (reply, expected) in cases {
+        let row = e.item(group, reply)?
+        let .Some(q) = row.received_quote else { fail LocalError.InvalidItem }
+        assert row.direction == .GroupReceived(17) && !row.editable && row.quote is .None
+        assert q.direction == .Some(expected) && q.sent_at == GROUP_EDIT_TIME
+        let .Some(id) = q.item_id else { fail LocalError.InvalidItem }
+        assert q.shared_msg_id == .Some("file-$id") && (try e.item(group, id)) is .Err(.UnknownItem)
+    }
+    let json = std.json.encode(e.state)
+    assert !json.contains("demo-token") && !json.contains("groupMemberId")
+}
+
+test "incoming detached group snapshots keep absent fields and an explicit unidentified author distinct" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let unknown = DETACHED_GROUP.replace("\"sentAt\":", "\"chatDir\":{\"type\":\"channelRcv\"},\"sentAt\":")
+    let one = incoming_answer(info, DETACHED_GROUP)
+    let two = incoming_answer(info, unknown, "two", 12)
+    let three = incoming_answer(info, other_quote().replace("\"itemId\":9,", ""), "three", 13)
+    let event = e.decode_event(r, support_batch("$one,$two,$three"))?
+    assert e.record_group_messages(group, event, FILE_LIMIT)?.inserted == [11, 12, 13]
+    let .Some(a) = e.item(group, 11)?.received_quote else { fail LocalError.InvalidItem }
+    assert a.item_id is .None && a.shared_msg_id is .None && a.direction is .None && a.text == "earlier"
+    let .Some(b) = e.item(group, 12)?.received_quote else { fail LocalError.InvalidItem }
+    assert b.item_id is .None && b.direction == .Some(.ChannelReceived) && b.shared_msg_id is .None
+    let .Some(c) = e.item(group, 13)?.received_quote else { fail LocalError.InvalidItem }
+    assert c.item_id is .None && c.direction == .Some(.GroupReceived(18)) && c.shared_msg_id == .Some("file-9")
+    let changed = e.decode_event(r, support_batch(incoming_answer(info, unknown)))?
+    assert (try e.record_group_messages(group, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let forged = e.item(group, 11)?
+    forged.group_edit_origin = .None
+    forged.shared_msg_id = .None
+    forged.item_id = 81
+    assert (try e.append(group, forged)) is .Err(.InvalidRequest)
+}
+
+test "one mismatched quoted member or unsupported source rejects a whole incoming group batch" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let first = origin_text(info, false)
+    let q = other_quote()
+    let before = e.state.clone()
+    for bad in [q.replace("demo-token-18", "demo-token-19"), q.replace("profileId\":20", "profileId\":21"),
+        q.replace("invitee", "user"), q.replace("blockedByAdmin\":false", "blockedByAdmin\":true"),
+        q.replace("memberRole\":\"member", "memberRole\":\"admin"), q.replace("groupMemberId\":18", "groupMemberId\":19"),
+        q.replace(named_peer(18, "New"), roster_row(41))] {
+        assert bad != q
+        let entry = incoming_answer(info, bad)
+        let decoded = e.decode_event(r, support_batch("$first,$entry"))?
+        assert (try e.record_group_messages(group, decoded, FILE_LIMIT)) is .Err(_)
+        assert e.state == before
+    }
+    let file = mention_offer(info, .Voice).replace("\"mentions\":", "\"quotedItem\":$q,\"mentions\":")
+    let live = live_entry(incoming_answer(info, q), true)
+    let rich = incoming_answer(info, q.replace("\"type\":\"text\"", "\"type\":\"file\""))
+    for unsupported in [file, live, rich] {
+        let event = e.decode_event(r, support_batch("$first,$unsupported"))?
+        assert (try e.record_group_messages(group, event, FILE_LIMIT)) is .Err(.Unsupported)
+        assert e.state == before
+    }
+}
+
+test "incoming group reply authority expires across roster changes history removal and receiver replacement" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = received_group_setup(mut e, info)?
+    let frame = support_batch(incoming_answer(info, room_quote(7, "theirs", true)))
+    let event = e.decode_event(r, frame)?
+    let other = e.clone()
+    other.end_receive(r)?
+    let _ = other.begin_receive(group.session)?
+    assert (try other.record_group_messages(group, event, FILE_LIMIT)) is .Err(.InvalidReceiver)
+    let roster = e.clone()
+    let _ = refresh_support(mut roster, group.session, info, mention_roster("Newer"))?
+    assert (try roster.record_group_messages(group, event, FILE_LIMIT)) is .Err(.StaleSession)
+    e.delete_item(group, 7)?
+    assert (try e.record_group_messages(group, event, FILE_LIMIT)) is .Err(.StaleSession)
+    let current = e.decode_event(r, frame)?
+    assert e.record_group_messages(group, current, FILE_LIMIT)?.inserted == [11]
+    assert (try e.item(group, 7)) is .Err(.UnknownItem)
+    assert e.item(group, 11)?.received_quote is .Some(ReceivedQuote { item_id: .Some(7), .. })
+}
+
+test "received group edits retain the quote and reject changed author identity or quoted content" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let q = other_quote()
+    let event = e.decode_event(r, support_batch(incoming_answer(info, q)))?
+    let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+    let before = e.state.clone()
+    let update = group_change(edited_note(incoming_answer(info, q, "second")))
+    for bad in [update.replace("another", "changed"), update.replace("file-9", "missing"),
+        update.replace("demo-token-18", "other"), update.replace(q, DETACHED_GROUP),
+        update.replace(q, room_quote(9, "another", false)), update.replace(",\"quotedItem\":$q", "")] {
+        assert bad != update
+        let change = e.decode_event(r, bad)?
+        assert (try e.record_group_edit(group, 11, change)) is .Err(_)
+        assert e.state == before
+    }
+    let change = e.decode_event(r, update)?
+    assert e.record_group_edit(group, 11, change)? is .Updated(_)
+    assert e.record_group_edit(group, 11, change)? is .Replay(_)
+    let row = e.item(group, 11)?
+    assert row.edit_revision == 1 && row.text == "second"
+    assert row.received_quote is .Some(ReceivedQuote { text: "another", direction: .Some(.GroupReceived(18)), .. })
+    assert e.text_versions(group, 11)?.len() == 2
+}
+
+test "received group quotes check hidden and visible restricted targets against the sender" {
+    let e = LocalEngine.new()
+    let info = restricted_room("owner")?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let hidden = r#""formattedText":[{"text":"earlier","format":{"type":"hyperLink","linkUri":"https://example.invalid/c/#demo"}}],"sentAt""#
+    for bad in [DETACHED_GROUP.replace("\"sentAt\"", hidden), DETACHED_GROUP.replace("earlier", "simplex:/contact#/?v=1")] {
+        let event = e.decode_event(r, support_batch(incoming_answer(info, bad)))?
+        assert (try e.record_group_messages(group, event, FILE_LIMIT)) is .Err(.Unauthorized)
+    }
+    let ok = e.decode_event(r, support_batch(incoming_answer(info, DETACHED_GROUP)))?
+    assert e.record_group_messages(group, ok, FILE_LIMIT)?.inserted == [11]
+}
+
+test "replying to a received quotation uses its own sender and body only" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (group, r) = missing_group_setup(mut e, info)?
+    let frame = support_batch(incoming_answer(info, other_quote()))
+    let event = e.decode_event(r, frame)?
+    let _ = e.record_group_messages(group, event, FILE_LIMIT)?
+    let raw = e.local_commands(r)?
+    let message = room_reply(11, "next")
+    let p = raw.review_named_group_reply(e, group, message, frame, ">#Room (re) next")?
+    assert (try e.prepare_group_reply(group, [message.clone()], frame.replace("another", "different"))) is .Err(.InvalidItem)
+    assert (try e.prepare_group_reply(group, [message.clone()], frame.replace("demo-token-18", "forged"))) is .Err(.StaleSession)
+    let quote = room_quote(11, "reply", true)
+    let result = support_batch(room_answer(info, quote, "next", 12))
+    assert (try e.apply_text(p, result.replace(quote, other_quote()))) is .Err(.InvalidItem)
+    assert e.apply_text(p, result)? == .Accepted([12])
+    let saved = e.item(group, 12)?
+    assert saved.quote is .Some(TextQuote { item_id: 11, text: "reply", direction: .GroupReceived(17), .. })
+    assert !std.json.encode(saved).contains("another")
+}

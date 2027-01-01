@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,888 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,850-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,897 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,859-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -468,6 +468,8 @@ For [timed group intake](independent.md#received-group-timers), supply a fresh r
 To [mention a member](independent.md#composing-group-mentions), pass `DirectText { text: "Hi @New!", mentions: [GroupMention { label: "New", member_id: 18 }] }` in the batch to `prepare_composed_group_text(chat, messages)`. Use the membership ID for this group. Up to three different members can be mentioned in each message. In mixed ordinary group batches, `AttachmentInput` captions and `DirectLink` text accept the same field. An inline preview creates no file job. `prepare_group_text` keeps every name literal.
 
 To [record an incoming group batch](independent.md#receiving-ordinary-group-messages), refresh the roster, decode a supplied `newChatItems` event on the current receiver and call `record_group_messages(chat, event, limits)` on the engine or store. It saves text, [rich links](independent.md#received-group-link-previews) and file invitations together. File consent is separate.
+
+When [receiving quoted text](independent.md#receiving-quoted-group-text), read `row.received_quote` separately from `row.direction`. The quote can identify another member or omit its author and local item ID. Preserve those omissions. The SDK never inserts an original from a quote. An edit keeps the snapshot, and reading the reply starts only its own timer.
 
 Use `row.link_preview` to distinguish a reviewed preview from a plain URL in the `.Link` filter. Check `preview.matches_uri(uri)` and `preview.has_image()` to compare a supplied URI or check for an image. The library never opens the URI. A preview alone cannot create a file job.
 

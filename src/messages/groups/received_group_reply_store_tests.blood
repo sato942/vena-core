@@ -1,0 +1,98 @@
+namespace vena_core
+
+test "received group reply reopens after removal and member retirement with no lookup or implicit authority" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-received-group-quote-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let frame = support_batch(incoming_answer(info, room_quote(7, "theirs", true)))
+        let first = LocalStore.open(dir, 941, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move first)
+            let (chat, r) = first.transaction { mut e => try received_group_setup(mut e, info) }?
+            let event = first.engine.decode_event(r, frame)?
+            assert first.record_group_messages(chat, event, FILE_LIMIT)?.inserted == [11]
+            first.end_receive(r)?
+            first.transaction { mut e => try e.delete_item(chat, 7) }?
+            event
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 941, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.record_group_messages(chat, old, FILE_LIMIT)) is .Err(_)
+            let early = second.engine.decode_event(r, frame)?
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            assert (try second.record_group_messages(chat, early, FILE_LIMIT)) is .Err(.Unavailable)
+            let replay = second.engine.decode_event(r, frame)?
+            let before = std.sys.Fs.read(path)?
+            assert second.record_group_messages(chat, replay, FILE_LIMIT)?.replayed == [11]
+            assert std.sys.Fs.read(path)? == before
+            let update = group_change(edited_note(incoming_answer(info, room_quote(7, "theirs", true), "second")))
+            let edit = second.engine.decode_event(r, update)?
+            assert second.record_group_edit(chat, 11, edit)? is .Updated(_)
+            second.end_receive(r)?
+            let _ = second.transaction { mut e => try refresh_support(mut e, s, info, roster_row(18)) }?
+        }
+        close_clean(move second)?
+        let third = LocalStore.open(dir, 941, key, .Existing)?
+        let damaged = {
+            errdefer LocalStore.release(move third)
+            let chat = roster_room(third.transaction { mut e => try startup(mut e) }?)
+            let row = third.engine.item(chat, 11)?
+            assert row.text == "second" && row.edit_revision == 1 && row.direction == .GroupReceived(17)
+            assert row.received_quote is .Some(ReceivedQuote { text: "theirs", direction: .Some(.GroupReceived(17)), .. })
+            assert (try third.engine.item(chat, 7)) is .Err(.UnknownItem)
+            std.json.encode(third.engine.state).replace("theirs", "different")
+        }
+        close_clean(move third)?
+        publish_snapshot(path, 941, key.expose_bytes(), damaged)?
+        let prior = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 941, key, .Existing)? == LocalError.InvalidStore
+        assert prior == std.sys.Fs.read(path)?
+    }
+}
+
+test "incoming quoted text starts its own timer once and expires without removing the original" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-quote-timer-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = timed_room()?
+        let first = LocalStore.open(dir, 942, key, .Create)?
+        {
+            errdefer LocalStore.release(move first)
+            let (group, r) = first.transaction { mut e => try missing_group_setup(mut e, info) }?
+            let original = incoming_group_timer(origin_text(info, false), 60)
+            let answer = incoming_group_timer(incoming_answer(info, room_quote(7, "theirs", true)))
+            let event = first.engine.decode_event(r, support_batch("$original,$answer"))?
+            assert first.record_group_messages(group, event, FILE_LIMIT)?.inserted == [7, 11]
+            assert first.engine.next_group_expiry(group)? is .None
+            assert first.transaction { mut e => try e.mark_read_at(group, [11], GROUP_EDIT_TIME) }? == 1
+            assert first.record_group_messages(group, event, FILE_LIMIT)?.replayed == [7, 11]
+            assert first.engine.next_group_expiry(group)? == .Some(GROUP_DUE)
+            first.end_receive(r)?
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 942, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let chat = roster_room(second.transaction { mut e => try startup(mut e) }?)
+            assert second.engine.item(chat, 11)?.received_quote is .Some(ReceivedQuote { item_id: .Some(7), .. })
+            assert second.expire_group(chat, GROUP_DUE - 1)?.is_empty()
+            assert second.expire_group(chat, GROUP_DUE)? == [11]
+            assert second.engine.item(chat, 7)?.unread && second.engine.next_group_expiry(chat)? is .None
+            assert (try second.engine.item(chat, 11)) is .Err(.UnknownItem)
+        }
+        close_clean(move second)?
+    }
+}

@@ -43,7 +43,7 @@ Each link identifies a distinct [declared event](https://github.com/simplex-chat
 
 | Signal | What it distinguishes |
 | --- | --- |
-| [newChatItems](messages.md#event-newchatitems) | Ordered list as received. [Direct messages can arrive with peer choices](../independent.md#reactions-on-arrival). Only incoming message content enters the message callback path. A [send response](messages.md#response-newchatitems) is a separate source of items. |
+| [newChatItems](messages.md#event-newchatitems) | Ordered list as received. [Direct messages can arrive with peer choices](../independent.md#reactions-on-arrival). [Received group quotes](../independent.md#receiving-quoted-group-text) can omit the local source ID and direction. Only incoming message content enters the message callback path. A [send response](messages.md#response-newchatitems) is a separate source of items. |
 | [chatItemUpdated](messages.md#event-chatitemupdated), [chatItemsStatusesUpdated](messages.md#event-chatitemsstatusesupdated) | One updated item versus a batch of item statuses. Inspect nested metadata before treating an item as delivered or read. |
 | [chatItemReaction](messages.md#event-chatitemreaction) | Added flag plus reaction with chat context. |
 | [chatItemsDeleted](messages.md#event-chatitemsdeleted), [groupChatItemsDeleted](messages.md#event-groupchatitemsdeleted) | General deletions include user and timer flags. Group deletion supplies item IDs, attribution flag and optional member. Preserve exact ID casing. |

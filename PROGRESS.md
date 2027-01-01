@@ -4,7 +4,7 @@
 
 [Stage summary](README.md#project-progress) · [Development queue](PLAN.md#remaining-work-independent-of-stage-4) · [Verification record](docs/compatibility.md#implementation-audit) · [Maintenance rules](AGENTS.md#maintain-the-progress-tracker)
 
-The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [receiving quoted text in ordinary groups](PLAN.md#remaining-work-independent-of-stage-4).
+The goal is to create a profile, communicate with an official SimpleX peer and recover after restart. **Live integration is on hold.** The next independent task is [supporting broadcast deletion of sent group text](PLAN.md#remaining-work-independent-of-stage-4).
 
 ## How to read the percentages
 
@@ -98,7 +98,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Review [rosters and member authority](docs/independent.md#reviewed-group-members) and invalidate them after relevant events.
 - [x] Apply supplied [group creation and profile updates](docs/independent.md#group-creation-and-profile-updates) and check [group links](docs/independent.md#group-links).
 - [x] Handle supplied [membership changes](docs/independent.md#group-invitations-and-membership) and [member contact decisions](docs/independent.md#member-contacts), including [crossed invitations](docs/independent.md#crossed-member-invitations) and [older contacts](docs/independent.md#older-member-invitations).
-- [x] Process [ordinary sends](docs/independent.md#ordinary-group-sends), [incoming messages](docs/independent.md#receiving-ordinary-group-messages), [mentions](docs/independent.md#composing-group-mentions) and [edits](docs/independent.md#ordinary-group-edits).
+- [x] Process [ordinary sends](docs/independent.md#ordinary-group-sends), [incoming messages](docs/independent.md#receiving-ordinary-group-messages), [sent](src/messages/groups/group_reply_tests.blood) and [received](src/messages/groups/received_group_reply_tests.blood) text replies, [mentions](docs/independent.md#composing-group-mentions) and [edits](docs/independent.md#ordinary-group-edits).
 - [x] Verify scoped [support sends](docs/independent.md#private-support), [lists, reads and deletions](docs/independent.md#private-support-results).
 - [x] Check supplied [public creation](docs/independent.md#public-group-creation), [channel changes](docs/independent.md#channel-profile-updates) and [posting permissions](docs/independent.md#posting-to-public-groups-and-channels).
 - [x] Handle [incoming private support batches](src/groups/support/support_messages_store_tests.blood), [changing scope and larger histories](src/groups/support/support_messages_tests.blood).

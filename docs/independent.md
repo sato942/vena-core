@@ -2599,7 +2599,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.29, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,855 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,855 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

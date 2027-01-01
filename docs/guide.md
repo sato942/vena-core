@@ -6,11 +6,11 @@ Use this guide with the offline `vena_core` package and disposable profiles. The
 
 ## Setup notes
 
-Follow the [build commands](../README.md#build-and-test) with the version in [package.blood](../package.blood). The first `blood pkg fetch` verifies the [locked Blood image and regex packages](../package.lock). Once cached, the root tests run offline. When upgrading to 0.0.29, run `blood load .` in each package to rebuild the local compiler stores. The SDK snapshot format stays at schema 44.
+Follow the [build commands](../README.md#build-and-test) with the version in [package.blood](../package.blood). The first `blood pkg fetch` verifies the [locked Blood image and regex packages](../package.lock). Once cached, the root tests run offline. When upgrading to 0.0.30, run `blood load .` in each package to rebuild the local compiler stores. The SDK snapshot format stays at schema 44.
 
-On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.29\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.29-linux-x86_64/blood`.
+On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.30\bin\blood.exe` in place of `blood`. On Debian x64 under WSL we used Clang 19 and `./.tools/blood-0.0.30-linux-x86_64/blood`. For `blood guide` and `blood rewrite`, use the same build in a private Linux directory such as `~/.blood/toolchains/v0.0.30/blood`. Blood rejected the guide directory on the group-writable Windows mount. The Linux-native copy passed the guide and package checks.
 
-If the [0.0.30 launcher](https://github.com/anomalyco/blood/releases/tag/v0.0.30) rejects this checkout’s older pin, use the 0.0.29 executable directly. Both packages and the [comparison results](blood-adoption.md#comparison-with-the-official-core) use 0.0.29.
+[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) requires Clang 16 or newer on x64. Non-Windows arm64 targets require Clang 18 or newer, or Apple Clang 17 or newer. Only Windows and Debian x64 were exercised. For a trusted checkout that still pins an older compiler, follow the [migration order](feasibility.md#blood-capabilities-and-provider-gaps) before running the normal build.
 
 For a first example, run `blood test --engine native src/engine/chat_ref_tests.blood`. The [three tests](../src/engine/chat_ref_tests.blood) show why a contact, group and private support thread with the same number have distinct identities.
 
@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.29, all **1,855 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,817-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,855 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,817-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -223,6 +223,8 @@ For [service replies](independent.md#recovering-service-replies), call `LocalSto
 For [asynchronous polling](independent.md#polling-a-supplied-source), use `client.serve` in a caller-owned task or acquire a cursor with `client.events(engine)` and call `cursor.next`. The source receives the lease, a maximum wait in microseconds and a cancellation token. The iterator yields after dispatch. Use `store.serve_events` or `cursor.next_store` for persistence. Use `client.serve_shared` with a store mutex when other workers also write. [Cancel and join workers](../src/engine/worker_shutdown_tests.blood) before closing the store.
 
 ### Compatibility notes for existing callers
+
+**Upgrading from the 0.0.29 SDK** requires only the [compiler and dependency update](feasibility.md#blood-capabilities-and-provider-gaps). The public SDK API, wire values and schema 44 are unchanged. If your code predates the [0.0.29 changes](https://github.com/sato942/vena-core/commit/df6628b), check the filter option, variant names and sealed types below.
 
 `MessageFilter.max_pattern_ops` optionally tightens the default bounded compiler budget. Set it only with `text_pattern`. Registration fails with `InvalidRequest` when the pattern exceeds it. Omitting the limit keeps the existing behavior. See [registration tests](../src/client/client_pattern_search_tests.blood).
 

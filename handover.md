@@ -1,10 +1,10 @@
 # Vena Core handover
 
-1 January 2027 · Dubai · `main` · Blood 0.0.29 · storage schema 44
+1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 44
 
 **Windows and Debian passed all 1,855 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Supplied keys and duplicate batches](docs/compatibility.md#supplied-keys-and-duplicate-batches) now use ordered indexes.** The shared storage helpers reject duplicate IDs and unmatched file jobs before changing history. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
+**[Blood 0.0.30](docs/blood-adoption.md#blood-0030) is verified on both x64 hosts.** The upgrade keeps the public SDK API and schema 44 unchanged. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
@@ -14,21 +14,21 @@
 
 ## Compiler upgrade
 
-The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) was published on 31 December 2026 at 20:45 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `1d5852f2` and Debian WSL build `60aab0c7` without overrides. The [lockfile](package.lock) contains first-party `image` and `regex`, both 0.1.0 from tag `v0.0.29`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
+The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) was published on 1 January 2027 at 02:42 UTC. Both the [root package](package.blood) and [probes](probes/package.blood) selected Windows build `29ac5249` and Debian WSL build `b47e811c` without overrides. The [lockfile](package.lock) contains first-party `image` and `regex`, both 0.1.0 from tag `v0.0.30`. The [migration notes](docs/feasibility.md#blood-capabilities-and-provider-gaps) record the dependency and permission checks.
 
-The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives, migration sheet and API diff remain in `.tools/blood-0.0.29-assets/`. All five SHA-256 values matched the published release. The compiler rewrite changed only the two pins. The subsequent implementation and test changes are documented below.
+The [project-local compilers](docs/guide.md#setup-notes) are installed beside 0.0.29 in ignored `.tools/`. All six downloads in `.tools/blood-0.0.30-assets/` matched the published SHA-256 values. Debian also has the same compiler under `~/.blood/toolchains/v0.0.30/` for trusted guide and migration access. The rewrite changed only the pins. Both locked package hashes stayed the same.
 
-**[Blood adoption](docs/blood-adoption.md) now covers 0.0.27 through 0.0.29.** The SDK resizes supplied JPEG and PNG bytes and returns bounded previews. All 24 original advisories were resolved. Review the [caller migrations](docs/guide.md#compatibility-notes-for-existing-callers) and [native image comparison](docs/blood-adoption.md#comparison-with-the-official-core). Live relay work remains on hold.
+**[Blood adoption](docs/blood-adoption.md) now covers 0.0.27 through 0.0.30.** The [stricter ownership checks and constant layout fix](docs/blood-adoption.md#blood-0030) apply automatically. No new public API or SDK source changes were needed. All 24 original advisories were resolved. Review the [caller migrations](docs/guide.md#compatibility-notes-for-existing-callers) and [native image comparison](docs/blood-adoption.md#comparison-with-the-official-core). Live relay work remains on hold.
 
-A disposable schema 44 store written on Windows 0.0.28 reopened in sequence on Debian 0.0.29, Windows 0.0.29 and Debian 0.0.28. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
+The 0.0.30 recovery check started with a disposable schema 44 store written on Windows with 0.0.29. Debian 0.0.30, Windows 0.0.30 and Windows 0.0.29 reopened it in order. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
 
-With the new SDK implementation, Windows at `23dd5a7` using 0.0.28 wrote a fresh disposable store. Debian using the updated SDK on 0.0.29 read it and advanced the outbox. The original Windows build reopened it, checked both queues, the private rows and attention, and advanced the outbox again.
+In the previous migration, Windows at `23dd5a7` using 0.0.28 wrote a fresh disposable store. Debian using the updated SDK on 0.0.29 read it and advanced the outbox. The original Windows build reopened it, checked both queues, the private rows and attention, and advanced the outbox again.
 
-Before the next development task, check [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases). [Blood 0.0.30](docs/blood-adoption.md#pending-upgrade) was available at publication. Follow the [required upgrade checks](AGENTS.md#start-every-development-cycle-with-blood) before changing SDK behavior.
+Before the next development task, check [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) again. Follow the [required upgrade checks](AGENTS.md#start-every-development-cycle-with-blood) and preserve the [comparison evidence](docs/blood-adoption.md#blood-0030).
 
 ## What was verified
 
-The [implementation audit](docs/compatibility.md#implementation-audit) records the **Blood 0.0.29** results on Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
+The [implementation audit](docs/compatibility.md#implementation-audit) records the **Blood 0.0.30** results on Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
@@ -37,9 +37,9 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained the 1,850 tests from `df6628b` and added five [image regressions](src/files/image_resize_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery matched all 1,855 SDK tests in `6f9f1d0`, including the [image regressions](src/files/image_resize_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
-**[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian matched all 120 cases against the pinned Linux x86_64 core. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
+**[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian reproduced all 120 saved results from the pinned Linux x86_64 core on Blood 0.0.30. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
 - [Five regression cases](docs/compatibility.md#supplied-keys-and-duplicate-batches) check late duplicates in reaction and owner lists, row insertion, retirement and file replay. The last three reproduced failures in the internal helpers at `2543ae8`. Keep untrusted keys out of unseeded hash tables and keep result order independent of the index.
 - [Named text and live send tests](src/commands/raw_named_text_tests.blood) compare typed commands and supplied responses for contacts, groups, channels, private support and notes. The review checks visible mentions and rejects ambiguous routing. Reopening preserves accepted text and its deadline and requires a new review.
@@ -178,7 +178,7 @@ Use the [parser map](docs/raw-coverage.md), [named sends](src/commands/raw_named
 
 ## Keep Stage 4 separate
 
-The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records the latest combined issue check. Follow the [once-daily rule](AGENTS.md#daily-stage-4-check) and reuse any attempt already recorded for the current Dubai day. A compiler check does not trigger an issue review. Check the [live prerequisites](docs/relay.md#live-prerequisites) before any future change in scope. No live relay tests or publication were performed.
+The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records the latest combined issue check. Follow the [once-daily rule](AGENTS.md#daily-stage-4-check) and reuse any attempt already recorded for the current Dubai day. A compiler check does not trigger an issue review. Check the [live prerequisites](docs/relay.md#live-prerequisites) before any future change in scope. The 0.0.30 verification used synthetic data and loopback probes. Live relay testing remains on hold.
 
 ## Earlier implementation notes
 

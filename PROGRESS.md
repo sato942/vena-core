@@ -29,7 +29,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **67% · 4/6** · [Scope](PLAN.md#2-blood-dependencies) · [Probe results](docs/feasibility.md#stage-2-results)
 
-- [x] Verify the locked [image](docs/blood-adoption.md#image-resizing) and [regex](docs/feasibility.md#message-filter-dependency) packages and their permissions on both target platforms.
+- [x] Verify the locked [image](docs/blood-adoption.md#image-resizing) and [regex](docs/feasibility.md#message-filter-dependency) packages and their permissions on both target platforms. [Blood 0.0.30 verification](docs/blood-adoption.md#blood-0030) confirmed unchanged package contents and runtime grants.
 - [x] Demonstrate [loopback reuse and task cancellation](probes/transport_tests.blood) on Windows and Debian.
 - [x] Exercise [exclusive locks, protected replacement and explicit migration](probes/storage_tests.blood) with synthetic data.
 - [x] Recover a complete old or new snapshot across the [176 simulated storage outcomes](docs/feasibility.md#stage-2-results).

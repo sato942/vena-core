@@ -8,7 +8,7 @@ An independent SimpleX Chat client SDK written in [Blood](https://github.com/ano
 
 ## Build and test
 
-Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and a native toolchain with Clang. Then clone the repository and run the offline suite.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and a native toolchain with [a compatible Clang version](docs/guide.md#setup-notes). Then clone the repository and run the offline suite.
 
 ```text
 git clone https://github.com/sato942/vena-core.git
@@ -22,7 +22,7 @@ blood check
 blood lint
 ```
 
-For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. Existing callers should check [three renamed variants](docs/guide.md#compatibility-notes-for-existing-callers) before upgrading.
+For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [0.0.30 upgrade](docs/blood-adoption.md#blood-0030) keeps the SDK API and storage schema unchanged.
 
 ## Project progress
 

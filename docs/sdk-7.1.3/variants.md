@@ -485,6 +485,8 @@ The [network snapshot reader](../../src/commands/network_settings.blood) separat
 
 [L2574](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L2574) · Literal · `"text"`, `"link"`, `"image"`, `"video"`, `"voice"`, `"file"`, `"report"`, `"chat"`
 
+The [native tag type](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L641-L685) also carries unfamiliar strings. [Chat content type comparisons](../independent.md#chat-content-types) preserve those strings as observations. Only the eight literals above can select a typed history filter.
+
 ### MsgDecryptError
 
 [L2576](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L2576) · Literal · `"ratchetHeader"`, `"tooManySkipped"`, `"ratchetEarlier"`, `"other"`, `"ratchetSync"`

@@ -337,10 +337,36 @@ priv fn count_item(mut stats: ChatStats, target: ChatRef, item: LocalItem) {
     }
 }
 
-priv fn content_matches(item: LocalItem, filter: Option<MsgContentTag>) -> bool {
+// SimpleX writes msg_content_tag at insertion. An edit replaces the
+// body, but leaves both that column and the independent has_link flag.
+// Index the logs once so a filtered scan never searches them per row.
+priv fn content_edit_index(stored: StoredChat) -> std.BTreeMap<i64, u64> {
+    let index: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    for i in 0..stored.edits.len() { index.insert(stored.edits[i].item_id, i) }
+    index
+}
+
+priv fn stored_content_tag(stored: StoredChat, edits: std.BTreeMap<i64, u64>, row: LocalItem)
+    -> Option<MsgContentTag> fails { LocalError } {
+    if row.edit_revision == 0 || !(row.content is .Some(.Text | .Link | .Chat)) { return row.content }
+    // A recreated update starts a new local item at revision one.
+    let first: u64 = if row.original_unseen { 1 } else { 0 }
+    if row.edit_revision == first { return row.content }
+    let .Some(i) = edits.get_cloned(row.item_id) else { fail .Unsupported }
+    let log = stored.edits[i]
+    if log.prior.is_empty() || log.prior[0].revision != first || log.prior[0].display_only { fail .Unsupported }
+    if log.prior[0].prior_card is .Some(_) { return .Some(.Chat) }
+    if log.prior[0].link_preview is .Some(_) { return .Some(.Link) }
+    .Some(.Text)
+}
+
+priv fn content_matches(stored: StoredChat, edits: std.BTreeMap<i64, u64>, item: LocalItem,
+    filter: Option<MsgContentTag>, pivot: bool = false) -> bool fails { LocalError } {
     match filter {
         .None => true
-        .Some(.Link) => item.has_link
+        // Only the group unread pivot uses the actual tag for links.
+        .Some(.Link) => if pivot { stored_content_tag(stored, edits, item)? == filter } else { item.has_link }
+        .Some(.Text | .Chat) => stored_content_tag(stored, edits, item)? == filter
         .Some(_) => item.content == filter
     }
 }
@@ -384,12 +410,13 @@ priv fn search_matches(text: str, search: str, mut budget: u64) -> bool fails { 
     true
 }
 
-priv fn initial_pivot(stored: StoredChat, filter: Option<MsgContentTag>) -> Option<u64> {
+priv fn initial_pivot(stored: StoredChat, edits: std.BTreeMap<i64, u64>, filter: Option<MsgContentTag>)
+    -> Option<u64> fails { LocalError } {
     let first: Option<u64> = .None
     let viewed: Option<u64> = .None
     for i in 0..stored.rows.len() {
         let row = stored.rows[i]
-        if is_group(stored.target) && filter is .Some(_) && row.content != filter { continue }
+        if is_group(stored.target) && !content_matches(stored, edits, row, filter, true)? { continue }
         if row.unread && first is .None { first = .Some(i) }
         if row.viewed { viewed = .Some(i) }
     }
@@ -397,7 +424,8 @@ priv fn initial_pivot(stored: StoredChat, filter: Option<MsgContentTag>) -> Opti
     if viewed is .Some(_) { viewed } else { first }
 }
 
-priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str) -> Vec<u64> fails { LocalError } {
+priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str, edits: std.BTreeMap<i64, u64>)
+    -> Vec<u64> fails { LocalError } {
     let end = stored.rows.len()
     let zero: u64 = 0
     let (pivot, before, after, include) = match req.page {
@@ -405,7 +433,7 @@ priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str) -> Ve
         .After { item_id, count } => (find_row(stored, item_id)?, zero, count, false)
         .Before { item_id, count } => (find_row(stored, item_id)?, count, zero, false)
         .Around { item_id, count } => (find_row(stored, item_id)?, count, count, true)
-        .Initial(n) => match initial_pivot(stored, req.content) {
+        .Initial(n) => match initial_pivot(stored, edits, req.content)? {
             .Some(index) => (index, n, n, true)
             .None => (end, n, zero, false)
         }
@@ -416,7 +444,7 @@ priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str) -> Ve
     while cursor > 0 && prior.len() < before {
         cursor -= 1
         let row = stored.rows[cursor]
-        if content_matches(row, req.content) && search_matches(row.text, search, mut budget)? {
+        if content_matches(stored, edits, row, req.content)? && search_matches(row.text, search, mut budget)? {
             prior.push(cursor)
         }
     }
@@ -427,7 +455,7 @@ priv fn page_indexes(stored: StoredChat, req: HistoryRequest, search: str) -> Ve
     cursor = pivot + 1
     while cursor < end && selected.len() < limit {
         let row = stored.rows[cursor]
-        if content_matches(row, req.content) && search_matches(row.text, search, mut budget)? {
+        if content_matches(stored, edits, row, req.content)? && search_matches(row.text, search, mut budget)? {
             selected.push(cursor)
         }
         cursor += 1
@@ -459,7 +487,10 @@ pub fn LocalEngine.history(mut engine: LocalEngine, req: HistoryRequest) -> Loca
     if initial && !search.is_empty() { fail .Unsupported }
     if is_support(req.target) && req.content is .Some(_) { fail .Unsupported }
     let stored = engine.state.chats[index]
-    let indexes = page_indexes(stored, req, search)?
+    let need_tags = req.content is .Some(.Text | .Chat) ||
+        (initial && is_group(req.target) && req.content == .Some(.Link))
+    let edits: std.BTreeMap<i64, u64> = if need_tags { content_edit_index(stored) } else { std.BTreeMap.new() }
+    let indexes = page_indexes(stored, req, search, edits)?
     let items: Vec<LocalItem> = []
     for i in indexes { items.push(stored.rows[i].clone()) }
     let nav_info: Option<NavigationInfo> = .None
@@ -476,7 +507,7 @@ pub fn LocalEngine.history(mut engine: LocalEngine, req: HistoryRequest) -> Loca
                 if row.unread { nav.after_unread += 1 }
             }
             count_item(mut stats, req.target, row)
-            if filtered && first_match is .None && row.unread && row.content == req.content {
+            if filtered && first_match is .None && row.unread && content_matches(stored, edits, row, req.content, true)? {
                 first_match = .Some(row.item_id)
             }
         }

@@ -2605,6 +2605,18 @@ Choose [complete event records](#complete-event-records) for a source that suppl
 
 [Restart tests](../src/files/transfer_records_tests.blood) used a disposable directory and synthetic events. A changed destination or description could neither update the snapshot nor reach a callback. Matching progress survived another reopen. No file was downloaded or opened at the reported path.
 
+## Chat content types
+
+Use [`prepare_content_types`](../src/commands/raw_content_types.blood) with the active receiver and one registered chat. For raw input, use `review_content_types` with the same chat and the exact command. For example, `/_get content types #42`, `/_get content types #42(_support)` and `/_get content types #42(_support:17)` select three different histories. A support read needs a current group review. Access changes, a changed contact or group revision, deletion through the local history API, receiver replacement and restart can invalidate a review.
+
+- `command` formats the [native command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6755-L6757). `read` returns the distinct [message types](sdk-7.1.3/variants.md#msgcontenttag) in token order. An empty chat returns an empty list. The [store query](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1226-L1241) ignores rows without a message type. A marked row can still contribute its type until removed.
+- `compare` checks a supplied [response](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L832) against local history at comparison time. For example, `{"result":{"type":"chatContentTypes","contentTypes":["file","text"]}}` contains no user or target. Inspect `observed`, `local` and `matches_local`. Agreement cannot establish which chat produced the reply. Reading and comparing leave messages, support attention and permissions unchanged.
+- The [native format](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Protocol.hs#L641-L685) permits unfamiliar tags. Vena keeps them as observations only. It accepts at most 1,000 unique strings in ascending order, each 1–256 bytes without whitespace or control characters. A different list is a comparison result. A duplicate, a malformed list or an added scope field fails decoding. API and command errors stay separate.
+
+**An edited message can look different from its stored type.** A text message containing a URL may match a link search while the type list contains only `text`. A preview changed to plain text can still contribute `link`. The [history reader](local-engine.md#history-selection) uses the earliest known stored body for edits. If only a rendered display survives or a prior body was discarded, it returns `.Unsupported` when the original type is needed. Unfiltered history remains available.
+
+[Scope and recovery tests](../src/commands/raw_content_types_tests.blood) cover all five targets. [Attachment tests](../src/files/outgoing_file_tests.blood) check the four media types. [Edited cards](../src/messages/links/direct_card_edit_tests.blood) and [group link conversions](../src/messages/links/received_group_link_edit_tests.blood) also exercise the history filters.
+
 ## Chat lists and shortcuts
 
 For the current receiver, create a [`ChatListRequest`](../src/commands/raw_chat_list.blood) with the active session and the maximum number of entries to return. The count is an integer from 0 to 1,000. A zero count selects an empty page. The defaults match the [SDK helper](sdk-7.1.3/helpers.md#chats-and-custom-data), with pending connections off and both filters false.
@@ -2671,7 +2683,7 @@ For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.
 
 [Stage 9](../PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native parser](sdk-7.1.3/raw.md) · [Profile command review](#address-auto-replies)
 
-[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Chat lists](#chat-lists-and-shortcuts) and [scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
+[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Chat content types](#chat-content-types), [chat lists](#chat-lists-and-shortcuts) and [scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
 
 | Input | Local behavior |
 | --- | --- |
@@ -2793,7 +2805,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,990 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,000 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

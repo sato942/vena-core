@@ -29,7 +29,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6747 | Local | [Saved tags](../src/commands/raw_commands_tests.blood) for the receiver's user. |
 | 6748 | Review | [Last-page list](../src/commands/raw_chat_list.blood) with explicit user, count, pending option, favorite and unread filters or name search. An implicit limit needs the controller maximum. [Supplied responses](../src/engine/chat_list_tests.blood) can include requests and pending connections. Native before and after pagination remains open. |
 | 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Named shortcuts](independent.md#scoped-history-shortcuts) also use this numeric request. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
-| 6756–6757 | Gap | Content-type summaries and cross-chat items. |
+| 6756 | Review | [Chat content types](independent.md#chat-content-types) bind one selected chat and receiver. [Tests](../src/commands/raw_content_types_tests.blood) compare the unscoped reply with distinct local tags, including both private scopes. |
+| 6757 | Gap | [Cross-chat history](../PLAN.md#next-change) and its unnamed shortcuts. |
 | 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. [Named requests](independent.md#item-details-by-message-prefix) format the same numeric read. |
 | 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. [Quoted group text](independent.md#quoted-text-in-ordinary-groups) also requires the selected source observation. No free-form text fallback. |
 | 6760–6764 | Gap | Tag creation, assignment, deletion, changes and ordering. |
@@ -169,6 +170,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [chat content types](../PLAN.md#next-change) at [branch 6756](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6756) with stored tags. Keep each support scope separate.
+1. Compare [cross-chat history](../PLAN.md#next-change) at [branch 6757](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6757) with the global item query. Confirm access to each selected chat before exposing a page.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

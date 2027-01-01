@@ -1,0 +1,109 @@
+namespace vena_core
+
+/// The native reply has neither a user nor a target. The caller supplies
+/// the chat independently and keeps this review through the comparison.
+pub struct ContentTypesRead {
+    priv owner: Receiver
+    priv users: UserRead
+    priv chat: LocalChat
+    priv authority: Option<MetadataRead>
+    priv history_epoch: u64
+}
+
+/// Unknown native tags remain observations. They cannot become filters.
+@derive(Eq)
+pub struct ContentTypeComparison {
+    pub observed: Vec<str>
+    pub local: Vec<MsgContentTag>
+    pub matches_local: bool
+}
+
+pub fn LocalEngine.prepare_content_types(engine: LocalEngine, owner: Receiver, chat: LocalChat)
+    -> ContentTypesRead fails { LocalError } {
+    local_scope(engine, owner)?
+    if chat.session != owner.session { fail .StaleSession }
+    let _ = locate_chat(engine, chat)?
+    let authority: Option<MetadataRead> = match chat.target {
+        .Direct(_) | .Group(_) => .Some(engine.prepare_metadata(chat)?)
+        .Local(_) => .None
+        _ => {
+            let .Some(i) = support_index(engine, chat)? else { fail .Unavailable }
+            .Some(engine.prepare_metadata(engine.support[i].group)?)
+        }
+    }
+    ContentTypesRead { owner, users: engine.prepare_user_read()?, chat, authority: move authority,
+        history_epoch: history_change(engine, chat) }
+}
+
+priv fn check_content_types(engine: LocalEngine, read: ContentTypesRead) -> u64 fails { LocalError } {
+    local_scope(engine, read.owner)?
+    check_user_read(engine, read.users)?
+    let i = locate_chat(engine, read.chat)?
+    if read.history_epoch != history_change(engine, read.chat) { fail .StaleSession }
+    if read.authority is .Some(authority) { check_metadata_read(engine, authority)? }
+    i
+}
+
+pub fn ContentTypesRead.command(read: ContentTypesRead, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = check_content_types(engine, read)?
+    "/_get content types ${read.chat.target.command_arg()}"
+}
+
+pub fn LocalCommands.review_content_types(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    text: str) -> ContentTypesRead fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    let read = engine.prepare_content_types(commands.owner, chat)?
+    if text != read.command(engine)? { fail .InvalidRequest }
+    read
+}
+
+/// Match DISTINCT, non-null msg_content_tag in the selected scope.
+/// A deletion marker keeps its row. Removed items no longer contribute.
+pub fn ContentTypesRead.read(read: ContentTypesRead, engine: LocalEngine) -> Vec<MsgContentTag> fails { LocalError } {
+    let stored = engine.state.chats[check_content_types(engine, read)?]
+    let edits = content_edit_index(stored)
+    let tags: Vec<MsgContentTag> = []
+    for row in stored.rows {
+        if stored_content_tag(stored, edits, row)? is .Some(tag) && !tags.contains(tag) { tags.push(tag) }
+    }
+    tags.sort_by { a, b => content_token(a).cmp(content_token(b)) }
+    tags
+}
+
+/// Compare with current local evidence only. Even an exact match cannot
+/// establish which conversation produced the supplied response.
+pub fn ContentTypesRead.compare(read: ContentTypesRead, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<ContentTypeComparison> fails { LocalError } {
+    let _ = check_content_types(engine, read)?
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = user_result(root, read.users, "chatContentTypes") catch {
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, read.chat.session, root, false)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    let .Some(list) = result.get("contentTypes") else { fail .InvalidItem }
+    if !list.is_array() { fail .InvalidItem }
+    if list.len() > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let observed: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        let .Some(tag) = entry.as_str() else { fail .InvalidItem }
+        if tag.len() > 256 { fail .LimitExceeded }
+        check_link_token(tag) catch { _ => fail .InvalidItem }
+        if !observed.is_empty() && observed[observed.len() - 1].cmp(tag) != .Less { fail .InvalidItem }
+        observed.push(tag.clone())
+    }
+    let local = read.read(engine)?
+    let matches_local = observed.len() == local.len()
+    if matches_local {
+        for i in 0..local.len() {
+            if observed[i] != content_token(local[i]) { matches_local = false }
+        }
+    }
+    .Success(ContentTypeComparison { observed: move observed, local: move local, matches_local })
+}

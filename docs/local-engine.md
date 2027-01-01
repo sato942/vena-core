@@ -61,6 +61,8 @@ The [query engine](../src/engine/local_history.blood) accepts `HistoryRequest` a
 
 [Scoped shortcuts](independent.md#scoped-history-shortcuts) require an independently selected last page for one contact, group or note folder. `/last_item_id` uses the same selection and copies only the ID. The [review](../src/commands/raw_named_history.blood) checks the receiver, user, saved metadata, roster revision and name uniqueness before use. A supplied page cannot update history. [Restart tests](../src/commands/raw_named_history_tests.blood) confirm that a fresh read leaves the snapshot unchanged.
 
+[Item detail reviews](independent.md#item-details-by-message-prefix) store no new fields on disk. Pending reads bind the selected row and history change counter. Removing and recreating an identical row invalidates the old request, including a request for a forwarded copy whose original was replaced. [Reopen checks](../src/commands/raw_named_item_info_tests.blood) require a new receiver and preserve the snapshot during decoding.
+
 | Request | Selection |
 | --- | --- |
 | Last | Return up to the requested number of matching rows in chronological order. |

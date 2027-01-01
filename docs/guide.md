@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,964 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,926-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,974 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,936-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -131,6 +131,8 @@ test "read private support history in memory" {
 The [local query](local-engine.md#history-selection) rejects content filters on support threads and nonempty searches with initial pagination. The formatter can represent both. See the [typed](../src/engine/local_history_tests.blood) and [raw](../src/commands/raw_commands_tests.blood) query matrices.
 
 For a registered contact whose local name is `local`, create a `HistoryRequest` with the contact’s numeric target and `.Last(10)`. Pass that request and `/tail @local` or `/t @local` to [`commands.review_named_history(engine, request, text)`](independent.md#scoped-history-shortcuts). Use `review.read(mut engine)` for a local page and `review.decode(engine, envelope)` for a supplied response to `review.command(engine)`. For `/? @local 10 2027`, set the search to `2027` and keep the explicit count. `commands.review_named_last_item_id(engine, chat, 0, text)` checks `/last_item_id @local`. Use `review.read(engine)` for the latest available ID.
+
+To inspect item 8 whose text starts with `be`, use [`commands.review_named_item_info(engine, chat, 8, "be", "/item info @local be")`](independent.md#item-details-by-message-prefix). Format the numeric request with `pending.command(engine)` and pass a supplied result to `engine.decode_item_info(pending, envelope)`. For a received group message, pass its member ID to `review_named_group_item_info`. Use `review_named_forward_info` when the original chat is known.
 
 ## Prepare and apply direct text
 
@@ -523,7 +525,7 @@ A [recreated caption](independent.md#recovering-group-captions) with `caption_me
 
 If events may be out of order or an earlier body returns `PendingWork`, use [`prepare_group_edit_check(chat, id, event)`](independent.md#checking-delayed-group-edits). Read `pending.command(engine)` and supply the separate item-info response to `record_group_edit_check(pending, envelope)`. The result distinguishes a new revision, recovered history, confirmation and a superseded event.
 
-For [sent group item details](independent.md#ordinary-group-item-details), use `prepare_group_item_info(chat, id)`, `pending.command(engine)` and `decode_group_item_info(pending, envelope)`. Use `record_group_item_info` to retain matching version IDs and times for eligible edits. A version returned as text leaves any previously observed preview intact. A known local original requires `prepare_forward_info` with its original chat. The returned member statuses describe the supplied response. They do not confirm delivery.
+For [sent group item details](independent.md#ordinary-group-item-details), use `prepare_group_item_info(chat, id)`, `pending.command(engine)` and `decode_group_item_info(pending, envelope)`. Use `record_group_item_info` to retain matching version IDs and times for eligible edits. A version returned as text leaves any previously observed preview intact. A known local original requires `prepare_forward_info` with its original chat. The returned member statuses describe the supplied response. They do not confirm delivery. For a received message from member 17, select that author with `prepare_group_item_info(chat, id, .Some(17))`. The result must omit member delivery statuses. [The shortcut](independent.md#item-details-by-message-prefix) requires the same author and a unique prefix.
 
 ### Channel profiles and relays
 

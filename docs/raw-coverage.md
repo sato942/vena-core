@@ -30,7 +30,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6748 | Gap | Native chat list filters and paging. |
 | 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Named shortcuts](independent.md#scoped-history-shortcuts) also use this numeric request. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
 | 6756–6757 | Gap | Content-type summaries and cross-chat items. |
-| 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. |
+| 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. [Named requests](independent.md#item-details-by-message-prefix) format the same numeric read. |
 | 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. [Quoted group text](independent.md#quoted-text-in-ordinary-groups) also requires the selected source observation. No free-form text fallback. |
 | 6760–6764 | Gap | Tag creation, assignment, deletion, changes and ordering. |
 | 6765 | Review | [Notes](../src/messages/notes/local_notes.blood) use the chosen local folder. [Attachment inputs](../src/messages/notes/note_media_tests.blood) require separate review. |
@@ -135,7 +135,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6998–6999 | Gap | Feed and chat lists. Local previews have a separate typed API. |
 | 7000–7001 | Review | [Tail and search](independent.md#scoped-history-shortcuts) require an explicit contact, group or unique note folder. [Both alias pairs](../src/commands/raw_named_history_tests.blood) match the approved last page. Global reads remain open. |
 | 7002 | Review | [Last item ID](../src/commands/raw_named_history.blood) takes the first row of the selected last page. No global lookup. |
-| 7003–7005 | Gap | Display settings, global item display and text-based item details. Numeric scoped detail reads have their own route. |
+| 7003–7004 | Gap | Display settings and global item display. |
+| 7005 | Review | [Item details by prefix](independent.md#item-details-by-message-prefix) require a unique literal match in one chosen chat. [Tests](../src/commands/raw_named_item_info_tests.blood) cover both directions, received group authors, private history, forwards and reopen. |
 | 7006–7007 | Review | [File and image shortcuts](independent.md#file-and-image-shortcuts) compare `/file`, `/f`, `/image` and `/img` for one plain file or image in a direct chat or ordinary group. [Tests](../src/commands/raw_named_attachment_tests.blood) check name lookup, the supplied path, size, preview, permissions and restart. Note targets and encryption options stay open. |
 | 7008–7009 | Review | [Forwarding by file ID](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4349-L4356) starts a [new attachment](independent.md#forwarding-by-file-id). [Both alias pairs](../src/messages/forwarding/file_resend_tests.blood) require one approved source and an independently selected destination. Local notes, private support, public posts and encrypted sources stay outside this review. |
 | 7010 | Gap | The [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3567-L3567) returns a command error for file descriptions. |
@@ -167,6 +168,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [item details by message prefix](../PLAN.md#next-change) at [branch 7005](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7005) with numeric item detail preparation. Guard against competing matches in support history.
+1. Compare [chat list shortcuts](../PLAN.md#next-change) at [branch 6999](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6999) with local previews. Check the effective count, ordering and separately reported errors.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

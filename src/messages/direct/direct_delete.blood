@@ -11,6 +11,7 @@ pub struct PendingDelete {
     priv users: UserRead
     priv revision: u64
     priv links: LinkDeletionBatch
+    priv group: Option<GroupDeletion> = .None
     priv raw_owner: Option<Receiver> = .None
     priv named_source: Option<NamedSource> = .None
 }
@@ -32,7 +33,7 @@ pub enum DirectDeleteResult {
 
 priv fn deletion_chat(engine: LocalEngine, chat: LocalChat) -> u64 fails { LocalError } {
     let i = locate_chat(engine, chat)?
-    if !(chat.target is .Direct(_) | .Local(_)) { fail .Unsupported }
+    if !(chat.target is .Direct(_) | .Local(_) | .Group(_)) { fail .Unsupported }
     if !engine.state.chats[i].queue.is_empty() { fail .PendingWork }
     i
 }
@@ -45,9 +46,9 @@ priv fn check_delete_mode(mode: DirectDeleteMode, row: LocalItem, now_us: i64) f
     }
     if mode != .Internal && row.deleted_at is .Some(_) { fail .InvalidItem }
     if mode != .Broadcast { return }
-    if row.direction != .DirectSent || row.shared_msg_id is .None { fail .Unauthorized }
+    if !(row.direction is .DirectSent | .GroupSent) || row.shared_msg_id is .None { fail .Unauthorized }
     if row.timer is .Some(timer) && timer.delete_at is .Some(at) && now_us >= at { fail .Unauthorized }
-    // The direct command permits a six-hour margin beyond the one-day UI flag.
+    // Both broadcast commands permit six hours beyond the one-day UI flag.
     let window: i64 = 108000000000
     if now_us >= std.i64.MIN + window && row.item_ts <= now_us - window { fail .Unauthorized }
 }
@@ -56,6 +57,7 @@ pub fn LocalEngine.prepare_delete(engine: LocalEngine, chat: LocalChat, ids: Vec
     // The core *removes* local items even for internalMark and history.
     // Require a deliberate removal request to use another spelling.
     if chat.target is .Local(_) && mode != .Internal { fail .Unsupported }
+    if chat.target is .Group(_) && mode != .Broadcast { fail .Unsupported }
     prepare_deletion(engine, chat, ids, mode, now_us)?
 }
 
@@ -104,9 +106,12 @@ priv fn prepare_deletion(engine: LocalEngine, chat: LocalChat, ids: Vec<i64>, mo
         if bytes > MAX_HISTORY_RESPONSE_BYTES { fail .LimitExceeded }
         reviewed.push(row.clone())
     }
-    if mode == .Broadcast { check_link_delete_ids(stored, reviewed, true)? }
+    let group: Option<GroupDeletion> = .None
+    if chat.target is .Group(_) {
+        group = .Some(review_group_deletion(engine, chat, stored, reviewed)?)
+    } else if mode == .Broadcast { check_link_delete_ids(stored, reviewed, true)? }
     let links = link_deletion_batch(stored, reviewed, history_change(engine, chat))
-    PendingDelete { chat, mode, reviewed, files, users, revision: metadata_revision(stored), links }
+    PendingDelete { chat, mode, reviewed, files, users, revision: metadata_revision(stored), links, group }
 }
 
 priv fn deletion_request(engine: LocalEngine, pending: PendingDelete) -> u64 fails { LocalError } {
@@ -118,7 +123,9 @@ priv fn deletion_request(engine: LocalEngine, pending: PendingDelete) -> u64 fai
     if pending.revision != metadata_revision(stored) { fail .StaleSession }
     if pending.links.card_history is .Some(old) && old != history_change(engine, pending.chat) { fail .StaleSession }
     check_deletion_files(stored, pending)?
-    check_link_delete_ids(stored, pending.reviewed, pending.mode == .Broadcast)?
+    if pending.group is .Some(group) {
+        check_group_deletion(engine, group, stored, pending.reviewed)?
+    } else { check_link_delete_ids(stored, pending.reviewed, pending.mode == .Broadcast)? }
     i
 }
 
@@ -175,6 +182,10 @@ priv fn decode_deletions(engine: LocalEngine, pending: PendingDelete, result: st
     if result.len() != 5 { fail .InvalidItem }
     let full: Option<bool> = if pending.chat.target is .Direct(_) && pending.mode == .Broadcast {
         full_delete_policy(engine, pending.chat, by_user)?
+    } else if pending.group is .Some(group) {
+        if !by_user { fail .Unauthorized }
+        if group_writer_result(engine, pending.chat.session, result)? != group.identity { fail .InvalidProfile }
+        .Some(group.full)
     } else { .None }
     let .Some(user) = result.get("byUser") else { fail .InvalidItem }
     let .Some(timed) = result.get("timed") else { fail .InvalidItem }
@@ -186,6 +197,7 @@ priv fn decode_deletions(engine: LocalEngine, pending: PendingDelete, result: st
     let links = pending.links.clone()
     let next: u64 = 0
     let marking: Option<bool> = .None
+    let group_stamp: Option<i64> = .None
     while entries.next(list) is .Some(entry) {
         only_fields(entry, ["deletedChatItem", "toChatItem"])?
         let .Some(old) = entry.get("deletedChatItem") else { fail .InvalidItem }
@@ -207,6 +219,17 @@ priv fn decode_deletions(engine: LocalEngine, pending: PendingDelete, result: st
         let replacement = entry.get("toChatItem")
         let mark = replacement is .Some(_)
         if full == .Some(mark) { fail .Unauthorized }
+        if pending.group is .Some(group) {
+            let original = direct_record(old, pending.chat)?
+            let _ = check_group_original(engine, group.read, group.identity, old, original, reviewed)?
+            if replacement is .Some(value) {
+                let at = group_sender_mark(pending.chat, old, value)?
+                if group_stamp is .Some(first) && first != at { fail .InvalidItem }
+                group_stamp = .Some(at)
+                effects.push(.Marked { item_id: id, deleted_at: at })
+            } else { effects.push(.Removed(id)) }
+            continue
+        }
         let broadcast = pending.mode == .Broadcast
         let original = direct_deletion_entry(engine, old, pending.chat, reviewed, file,
             DeletionEvidence { broadcast, by_user, marked: mark }, mut links)?
@@ -280,9 +303,11 @@ priv fn commit_deletions(mut stored: StoredChat, pending: PendingDelete, effects
     let marked_ids: std.BTreeSet<i64> = std.BTreeSet.new()
     for (index, at) in marked {
         let _ = marked_ids.insert(stored.rows[index].item_id)
-        stored.rows[index] = marked_copy(stored.target, stored.rows[index], at)
+        let item = marked_copy(stored.target, stored.rows[index], at)
+        if pending.group is .Some(_) { stored.sender_marks.push(sender_mark(item)) }
+        stored.rows[index] = move item
     }
-    if !marked.is_empty() {
+    if !marked.is_empty() && pending.group is .None {
         forget_edits(mut stored, marked_ids)
         for j in 0..stored.files.len() {
             if marked_ids.contains(stored.files[j].item_id) {
@@ -297,6 +322,7 @@ priv fn commit_deletions(mut stored: StoredChat, pending: PendingDelete, effects
 pub fn LocalEngine.apply_delete(mut engine: LocalEngine, pending: PendingDelete, envelope: str) -> DirectDeleteResult fails { LocalError } {
     let i = deletion_request(engine, pending)?
     let doc = direct_document(envelope)?
+    if pending.group is .Some(_) { check_group_envelope(engine, pending.chat.session, doc.root())? }
     if doc.root().len() != 1 { fail .InvalidItem }
     let result = direct_result(doc.root(), pending.chat.session, "chatItemsDeleted") catch {
         DirectFailure.Command(kind) => {

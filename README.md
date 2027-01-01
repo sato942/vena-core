@@ -22,7 +22,7 @@ blood check
 blood lint
 ```
 
-For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [0.0.30 upgrade](docs/blood-adoption.md#blood-0030) keeps the SDK API and storage schema unchanged.
+For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [compiler upgrade](docs/blood-adoption.md#blood-0030) and [SDK store migration](docs/local-engine.md#conversion-to-schema-45) are separate steps.
 
 ## Project progress
 
@@ -43,8 +43,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 44](docs/local-engine.md#conversion-to-schema-44) keeps expired group messages from returning after restart. Older stores require explicit migration.
+[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 45](docs/local-engine.md#conversion-to-schema-45) distinguishes [a sender deleting their own group text](docs/independent.md#deleting-sent-group-text) from moderation. Older stores require explicit migration.
 
-**Next up** · [Support broadcast deletion of sent group text](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Support reactions to ordinary group text](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

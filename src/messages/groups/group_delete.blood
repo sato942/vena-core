@@ -1,0 +1,79 @@
+namespace vena_core
+
+// A sender can still withdraw an earlier message after demotion to
+// observer. A newly prepared send or a moderator action has different rules.
+priv struct GroupDeletion {
+    read: MetadataRead
+    identity: UserIdentity
+    history: u64
+    full: bool
+}
+
+priv fn review_group_deletion(engine: LocalEngine, chat: LocalChat, stored: StoredChat, rows: Vec<LocalItem>)
+    -> GroupDeletion fails { LocalError } {
+    let role = ordinary_actor(engine, chat, .Observer)?
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    let identity = group_writer(engine, chat.session)?
+    check_group_identity(data, .Some(identity))?
+    let full = group_full_delete(data, role)?
+    for row in rows {
+        if row.content != .Some(.Text) || row.public_post is .Some(_) || row.forwarded is .Some(_) ||
+            row.forward_media is .Some(_) || row.original_unseen { fail .Unsupported }
+        // append cannot confer sender authority. The original send, even
+        // when no longer editable upstream, must bind this membership.
+        let _ = check_group_edit_origin(engine, chat, row)?
+    }
+    check_group_delete_ids(stored, rows, full)?
+    GroupDeletion { read, identity, history: history_change(engine, chat), full }
+}
+
+priv fn check_group_deletion(engine: LocalEngine, group: GroupDeletion, stored: StoredChat, rows: Vec<LocalItem>)
+    fails { LocalError } {
+    let chat = group.read.chat
+    check_metadata_read(engine, group.read)?
+    if group.history != history_change(engine, chat) { fail .StaleSession }
+    let _ = ordinary_actor(engine, chat, .Observer)?
+    check_group_delete_ids(stored, rows, group.full)?
+}
+
+// Shared IDs belong to one author. A retired item from expiry cannot
+// establish successful broadcast removal, nor can a moderator's mark.
+priv fn check_group_delete_ids(stored: StoredChat, rows: Vec<LocalItem>, full: bool) fails { LocalError } {
+    let selected: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    let wanted: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    for i in 0..rows.len() {
+        let id = rows[i].item_id
+        let .Some(shared) = rows[i].shared_msg_id else { fail .Unauthorized }
+        if wanted.replace(shared.clone(), id) is .Some(_) { fail .AlreadyExists }
+        selected.insert(id, i)
+    }
+    for row in stored.rows {
+        if row.direction == .GroupSent && row.shared_msg_id is .Some(shared) &&
+            wanted.get_cloned(shared) is .Some(id) && id != row.item_id { fail .AlreadyExists }
+    }
+    for entry in stored.moderations {
+        if selected.contains(entry.change.item_id) { fail .InvalidItem }
+    }
+    for i in 0..stored.retired_ids.len() {
+        if selected.get_cloned(stored.retired_ids[i]) is .Some(index) {
+            if !full || stored.retired_group[i] != group_message_digest(stored, rows[index]) { fail .InvalidItem }
+        }
+    }
+}
+
+priv fn group_sender_mark(chat: LocalChat, before: std.json.DocNode, after: std.json.DocNode)
+    -> i64 fails { LocalError } {
+    let .Some(old) = before.get("chatItem") else { fail .InvalidItem }
+    let .Some(next) = after.get("chatItem") else { fail .InvalidItem }
+    let .Some(prior) = old.get("meta") else { fail .InvalidItem }
+    let .Some(meta) = next.get("meta") else { fail .InvalidItem }
+    let .Some(marker) = meta.get("itemDeleted") else { fail .InvalidItem }
+    let _ = direct_record(after, chat)?
+    if contact_string(marker, "type")? != "deleted" || contact_flag(meta, "editable")? ||
+        contact_flag(meta, "deletable")? { fail .InvalidItem }
+    unchanged_deletion_fields(before, after, ["chatItem"])?
+    unchanged_deletion_fields(old, next, ["meta"])?
+    unchanged_deletion_fields(prior, meta, ["itemDeleted", "editable", "deletable"])?
+    text_micros(contact_string(marker, "deletedTs")?)?
+}

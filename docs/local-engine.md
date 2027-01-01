@@ -82,20 +82,28 @@ A [whole-thread read or named deletion](independent.md#private-support-results) 
 
 ## Protected recovery
 
-Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 44](#conversion-to-schema-44). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
+Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 45](#conversion-to-schema-45). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
 
 The [receive loop and iterator](independent.md#polling-a-supplied-source) use the dispatcher's existing lease. [Shutdown with active workers](../src/engine/worker_shutdown_tests.blood) exercises a stored file observation, expiry and a staged outbox write. Cancellation stops polling and expiry. The writer resolves its transaction before the owner closes the store. Reopening retains exactly the committed work. The dispatcher, held input and subscriber backlog are transient.
 
 A `LocalStore` is a linear value. The application must close it, retry a refused close or use emergency release. Keep external side effects outside a transaction callback because rollback covers only the candidate engine.
 
-1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–43 to schema 44. A newer schema fails closed.
+1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–44 to schema 45. A newer schema fails closed.
 2. Bound the file to 16 MiB. Authenticate the encrypted snapshot before decoding its schema, profiles, rows or queue. AES-256-GCM uses a fresh 12-byte nonce per write and binds the format domain and store ID as associated data. Validate the decoded state. Persist a new generation on reopen.
 3. Apply the callback to a candidate copy. An error discards its changes. For a changed durable state, validate and publish one staged snapshot covering both chat and agent data before releasing the result. An ambiguous rename or directory sync failure suspends transactions. End any lease, close, reopen and inspect pending IDs before retrying.
 4. Close stops the engine first. `Retry` returns ownership on a refused stop or unlock failure. `CloseFailed` reports an error after the descriptor was consumed. Never reuse that descriptor. `release` is emergency cleanup. The store wipes its secret and temporary plaintext buffers. Decoded fields and allocator copies can remain in memory.
 
+### Conversion to schema 45
+
+Each chat gains a required `sender_marks` list. A [sender mark](../src/messages/groups/group_delete_state.blood) binds the retained group text and deletion time to the saved send. The store rejects an orphan, a duplicate, a changed binding or a second claim on a [moderated](independent.md#saving-group-moderation) row. Earlier snapshots must omit this list. Migration initializes it empty and grants no new authority to imported text.
+
+A [full sender deletion](independent.md#deleting-sent-group-text) retires the local item ID with a digest of the account, group and outgoing shared ID. The store drops the row and version log. The digest prevents reinsertion under a new number. Existing quotes keep their own text. Expiry of a sent item still leaves an empty retirement entry.
+
+A Windows build at [`27baf83`](https://github.com/sato942/vena-core/commit/27baf8321db7f39502d76b194115e708fb25832d) wrote a disposable 4,633-byte schema 44 snapshot containing a sent message and its reply. Windows and Debian opened separate copies. `.Existing` required migration without changing the bytes. After `.Migrate` and a fresh roster review, each build marked the original and reopened the store with the mark and quote intact. [Storage tests](../src/messages/groups/group_delete_store_tests.blood) also check malformed marks, stale requests and replay. [Simulated interruptions](../src/messages/groups/group_send_store_tests.blood) recovered the prior or complete history at ten cut points for each outcome.
+
 ### Conversion to schema 44
 
-[Group retirement](../src/messages/groups/group_retirement.blood) pairs every retired ordinary group item number with an optional digest. For received messages the digest binds the account, group, author and shared message ID. This prevents a late observation or an edit with a different local item number from restoring an expired message. Sent items use an empty entry. The reader checks the layout, lengths, digests and uniqueness. Older stores could only expire sent group messages, so migration adds empty entries for their retired group IDs. Other chats keep an empty vector.
+[Group retirement](../src/messages/groups/group_retirement.blood) pairs every retired ordinary group item number with an optional digest. For received messages the digest binds the account, group, author and shared message ID. This prevents a late observation or an edit with a different local item number from restoring an expired message. In schema 44 sent items used an empty entry. The reader checks the layout, lengths, digests and uniqueness. Older stores could only expire sent group messages, so migration adds empty entries for their retired group IDs. Other chats keep an empty vector.
 
 A disposable build at `6fa296b` wrote a 3,433-byte schema 43 snapshot with a retired sent item and an active timed upload. Windows and Debian each opened a separate copy. `.Existing` required migration and left the bytes unchanged. `.Migrate` retained the upload and deadline. After a received message was read and expired, reopening preserved the upload and both retirement entries. [Recovery tests](../src/messages/groups/received_timer_store_tests.blood) also cover interrupted publication.
 
@@ -209,7 +217,7 @@ Open earlier disposable stores once with `LocalStore.open(dir, owner, key, .Migr
 
 ### Conversion to schema 28
 
-The [current migration](#conversion-to-schema-44) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
+The [current migration](#conversion-to-schema-45) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
 
 Each row gains a nullable `group_preview_origin`. It is present on [sent](independent.md#outgoing-group-link-previews) and [received](independent.md#received-group-link-previews) ordinary group previews. It binds the user, group, local membership, author, item, timestamps, optional shared ID, visible text, preview, mention references and any reported origin. A sent preview also binds the observed edit permission. Read markers stay independent. A retired member fingerprint can validate saved history. Only a fresh roster can authorize a new observation.
 

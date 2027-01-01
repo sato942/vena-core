@@ -1,0 +1,268 @@
+namespace vena_core
+
+priv const WITHDRAW_TIME: i64 = 1767225601000000
+
+priv fn sender_room(full: bool) -> str fails { LocalError } {
+    let profile = if full { send_profile(r#""fullDelete":{"enable":"on"}"#) } else { GROUP_SIMPLE }
+    support_actor("author", profile)?
+}
+
+priv fn sender_pair(old: str, full: bool) -> str {
+    if full { return remove_entry(old) }
+    let marker = r#""itemDeleted":{"type":"deleted","chatType":"group","deletedTs":"2026-01-01T00:00:01Z"}"#
+    let next = old.replace("\"editable\":true,", "").replace("\"editable\":false,", "").replace("\"deletable\":false,", "")
+        .replace("\"meta\":{", "\"meta\":{\"editable\":false,\"deletable\":false,$marker,")
+    moderation_pair(old, next)
+}
+
+priv fn sender_answer(info: str, full: bool) -> str {
+    moderation_response(sender_pair(group_edit_entry(info, "mine", false), full))
+}
+
+test "sender deletion agrees across typed numeric and named commands and is separate from moderation" {
+    for full in [true, false] {
+        let e = LocalEngine.new()
+        let info = sender_room(full)?
+        let chat = group_edit_setup(mut e, info)?
+        let now = GROUP_EDIT_TIME
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let line = "/_delete item #42 8 broadcast"
+        let p = e.prepare_delete(chat, [8], .Broadcast, now)?
+        let q = raw.prepare_delete(e, chat, line, now)?
+        assert p.command(e, now)? == line && q.command(e, now)? == line
+        let frame = sender_answer(info, full)
+        let keep = e.state.clone()
+        assert e.apply_delete(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+        assert e.apply_delete(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+        assert (try e.apply_delete(p, sender_answer(info, !full))) is .Err(.Unauthorized)
+        assert e.state == keep
+        for mode in [DirectDeleteMode.Internal, .InternalMark, .History] {
+            assert (try e.prepare_delete(chat, [8], mode, now)) is .Err(.Unsupported)
+        }
+        for bad in [line.replace("42", "41"), line.replace("8", "08"), line.replace("8", "8,8"),
+            line.replace("broadcast", "internal"), "$line "] {
+            assert (try raw.prepare_delete(e, chat, bad, now)) is .Err(_)
+        }
+        for bad in ["\\\\#Room mine", "\\#Room _", "\\#Room ", "\\#Other mine", "\\#Room theirs"] {
+            assert (try raw.review_named_broadcast_delete(e, chat, 8, bad, now)) is .Err(_)
+        }
+        let change: DeletionEffect = if full { .Removed(8) } else { .Marked { item_id: 8, deleted_at: WITHDRAW_TIME } }
+        let typed = e.clone()
+        assert typed.apply_delete(p, frame)? == .Applied([change])
+        assert typed.apply_delete(q, frame)? == .Replay { changes: [change], missing: [] }
+        if full {
+            assert (try typed.item(chat, 8)) is .Err(.UnknownItem)
+            let send = typed.prepare_group_text(chat, ["mine"])?
+            let renumbered = group_edit_entry(info, "mine", false).replace("\"itemId\":8", "\"itemId\":9")
+            assert (try typed.apply_text(send, support_batch(renumbered))) is .Err(.AlreadyExists)
+        } else {
+            let item = typed.item(chat, 8)?
+            assert item.deleted_at == .Some(WITHDRAW_TIME) && !item.editable && item.text == "mine"
+            assert typed.saved_moderation(chat, 8)? is .None
+            assert (try typed.prepare_group_edit(chat, 8, "other", [], now)) is .Err(_)
+        }
+        validate_state(typed.state)?
+        for name in ["\\#Room mine", "\\ #'Room' MI"] {
+            let copy = e.clone()
+            let named = raw.review_named_broadcast_delete(copy, chat, 8, name, now)?
+            assert named.command(copy, now)? == line
+            assert copy.apply_delete(named, frame)? == .Applied([change])
+            assert copy.apply_delete(named, frame)? is .Replay { .. } && copy.state == typed.state
+        }
+        e.end_receive(r)?
+        assert (try e.apply_delete(q, frame)) is .Err(.InvalidReceiver)
+        assert e.apply_delete(p, frame)? == .Applied([change])
+    }
+}
+
+test "group broadcast checks the command window even for an observer with expired UI flags" {
+    let e = LocalEngine.new()
+    let chat = group_edit_setup(mut e, sender_room(false)?)?
+    let now = GROUP_EDIT_TIME
+    let prior = e.prepare_delete(chat, [8], .Broadcast, now)?
+    let info = support_actor("observer", GROUP_SIMPLE)?
+    let _ = refresh_support(mut e, chat.session, info, mention_roster("New"))?
+    assert (try prior.command(e, now)) is .Err(.StaleSession)
+    assert (try e.apply_delete(prior, sender_answer(info, false))) is .Err(.StaleSession)
+    let end = now + 108000000000
+    let pending = e.prepare_delete(chat, [8], .Broadcast, now + 86400000000)?
+    assert pending.command(e, end - 1)? == "/_delete item #42 8 broadcast"
+    assert (try pending.command(e, end)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(chat, [8], .Broadcast, end)) is .Err(.Unauthorized)
+    let old = group_edit_entry(info, "mine", false).replace("\"editable\":true,", "\"editable\":false,\"deletable\":false,")
+    let frame = moderation_response(sender_pair(old, false)).replace("2026-01-01T00:00:01Z", "2026-01-02T01:00:00Z")
+    assert e.apply_delete(pending, frame)? is .Applied(_)
+}
+
+test "sender deletion rejects changed identity scope body and replacement without changing history" {
+    let e = LocalEngine.new()
+    let info = sender_room(false)?
+    let chat = group_edit_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    let p = e.prepare_delete(chat, [8], .Broadcast, now)?
+    let old = group_edit_entry(info, "mine", false)
+    let pair = sender_pair(old, false)
+    let frame = moderation_response(pair)
+    let keep = e.state.clone()
+    for bad in [frame.replace("demo-creator", "different"), frame.replace("agentUserId", "other"),
+        frame.replace("memberContactId\":27", "memberContactId\":28"), frame.replace("groupSnd", "directSnd"),
+        frame.replace(ordinary_info(info), support_info(info, .None)), frame.replace("file-8", "file-9"),
+        frame.replace("mine", "other"), frame.replace("itemId\":8", "itemId\":9"), frame.replace("000123", "000124"),
+        frame.replace("showGroupAsSender\":false", "showGroupAsSender\":true"), frame.replace("byUser\":true", "byUser\":false"),
+        frame.replace("timed\":false", "timed\":true"), frame.replace("chatType\":\"group", "chatType\":\"direct"),
+        frame.replace("deletedTs", "other"), frame.replace("deletable\":false", "deletable\":true"),
+        frame.replace("editable\":false", "editable\":true"), frame.replace("itemEdited\":false", "itemEdited\":true"),
+        frame.replace(old, old.replace("mine", "changed")), moderation_response("$pair,$pair"),
+        moderation_response(moderation_pair(old, moderation_marked(info, old)?))] {
+        assert bad != frame && (try e.apply_delete(p, bad)) is .Err(_)
+        assert e.state == keep
+    }
+    let edit = e.prepare_group_edit(chat, 8, "changed", [], now)?
+    let _ = e.apply_edit(edit, group_change(group_edit_entry(info, "changed", true)))?
+    assert (try p.command(e, now)) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, frame)) is .Err(.InvalidItem)
+    let reviewed = e.prepare_delete(chat, [8], .Broadcast, now)?
+    let answer = moderation_response(sender_pair(group_edit_entry(info, "changed", true), false))
+    assert e.apply_delete(reviewed, answer)? is .Applied(_)
+    validate_state(e.state)?
+    let i = locate_chat(e, chat)?
+    assert e.state.chats[i].edits.len() == 1 && e.item(chat, 8)?.text == "changed"
+}
+
+test "sender deletion excludes imports private scopes competing names and reused originals" {
+    let e = LocalEngine.new()
+    let info = sender_room(false)?
+    let chat = group_edit_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    let frame = sender_answer(info, false)
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let p = e.prepare_delete(chat, [8], .Broadcast, now)?
+    let q = raw.review_named_broadcast_delete(e, chat, 8, "\\#Room mi", now)?
+    let other = moderation_row(17, .GroupSent)
+    other.text = "mine too"
+    let _ = e.append(chat, other)?
+    assert (try q.command(e, now)) is .Err(.AlreadyExists)
+    assert (try e.apply_delete(q, frame)) is .Err(.AlreadyExists)
+    assert (try e.prepare_delete(chat, [17], .Broadcast, now)) is .Err(.Unauthorized)
+    let _ = e.append(chat, moderation_row(19, .GroupReceived(17)))?
+    assert (try e.prepare_delete(chat, [19], .Broadcast, now)) is .Err(.Unauthorized)
+    assert (try e.prepare_delete(own_thread(chat.session), [8], .Broadcast, now)) is .Err(_)
+    assert p.command(e, now)? == "/_delete item #42 8 broadcast"
+    let duplicate = moderation_row(18, .GroupSent)
+    duplicate.shared_msg_id = .Some("file-8")
+    let _ = e.append(chat, duplicate)?
+    assert (try p.command(e, now)) is .Err(.AlreadyExists)
+    assert (try e.apply_delete(p, frame)) is .Err(.AlreadyExists)
+    e.clear_history(chat)?
+    let send = e.prepare_group_text(chat, ["mine"])?
+    let _ = e.apply_text(send, support_batch(group_edit_entry(info, "mine", false)))?
+    assert (try e.apply_delete(p, frame)) is .Err(.StaleSession)
+}
+
+test "group deletion validates the full ordered subsequence before committing paired omissions" {
+    let e = LocalEngine.new()
+    let info = sender_room(false)?
+    let chat = group_edit_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let second = editable_group_entry(ordinary_reply(info, linked_media(text_entry(9, "next"), 9)), false)
+    let _ = e.apply_text(e.prepare_group_text(chat, ["next"])?, support_batch(second))?
+    let p = e.prepare_delete(chat, [9, 8], .Broadcast, GROUP_EDIT_TIME)?
+    let first = sender_pair(group_edit_entry(info, "mine", false), false)
+    let last = sender_pair(second, false)
+    let both = moderation_response("$last,$first")
+    let single = moderation_response(first)
+    let before = e.state.clone()
+    let late = first.replace(r#""deletedTs":"2026-01-01T00:00:01Z""#, r#""deletedTs":"2026-01-01T00:00:02Z""#)
+    assert late != first
+    assert (try e.apply_delete(p, moderation_response("$first,$last"))) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, moderation_response("$last,$late"))) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, both.replace("mine", "other"))) is .Err(.InvalidItem)
+    assert (try e.reconcile_delete(r, p, single, [STORE_EVENT, AGENT_EVENT])) is .Err(_)
+    assert e.apply_delete(p, moderation_response(""))? == .Partial { changes: [], missing: [9, 8] }
+    assert e.state == before
+    let copy = e.clone()
+    assert copy.apply_delete(p, both)? is .Applied(_)
+    validate_state(copy.state)?
+    let change = DeletionEffect.Marked { item_id: 8, deleted_at: WITHDRAW_TIME }
+    let partial = e.reconcile_delete(r, p, single, [STORE_EVENT])?
+    assert partial.errors == [.Store] && partial.result == .Partial { changes: [change], missing: [9] }
+    assert e.item(chat, 9)?.deleted_at is .None
+    assert e.reconcile_delete(r, p, single, [STORE_EVENT])?.result is .Replay { .. }
+    assert (try e.apply_delete(p, both)) is .Err(.InvalidItem)
+    assert (try e.apply_delete(p, MUTATION_COMMAND_ERROR)) is .Err(.InvalidItem)
+    e.end_receive(r)?
+    assert (try e.reconcile_delete(r, p, single, [STORE_EVENT])) is .Err(.InvalidReceiver)
+}
+
+test "group deletion preserves a quoted snapshot and checks it when the reply itself is withdrawn" {
+    for full in [false, true] {
+        let e = LocalEngine.new()
+        let info = sender_room(full)?
+        let chat = group_edit_setup(mut e, info)?
+        let origin = support_batch(group_edit_entry(info, "mine", false))
+        let send = e.prepare_group_reply(chat, [room_reply(8)], origin)?
+        let response = editable_group_entry(room_answer(info, room_quote(8, "mine", false)), false)
+        assert e.apply_text(send, support_batch(response))? == .Accepted([11])
+        let answer = e.item(chat, 11)?
+        let p = e.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+        assert e.apply_delete(p, sender_answer(info, full))? is .Applied(_)
+        assert e.item(chat, 11)? == answer && answer.quote is .Some(TextQuote { item_id: 8, text: "mine", .. })
+        validate_state(e.state)?
+        assert (try e.prepare_group_reply(chat, [room_reply(8)], origin)) is .Err(_)
+        let q = e.prepare_delete(chat, [11], .Broadcast, GROUP_EDIT_TIME)?
+        let frame = moderation_response(sender_pair(response, full))
+        assert (try e.apply_delete(q, frame.replace("mine", "other"))) is .Err(.InvalidItem)
+        assert e.apply_delete(q, frame)? is .Applied(_)
+        validate_state(e.state)?
+    }
+}
+
+test "self marks preserve live group drafts without creating a deadline or permitting further edits" {
+    for timed in [false, true] {
+        let e = LocalEngine.new()
+        let info = if timed { timed_room()? } else { mention_info()? }
+        let chat = start_group_text(mut e, info, timed)?
+        let p = e.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+        let old = live_group_entry(info, "mine", true)
+        let frame = moderation_response(sender_pair(if timed { live_timer(old) } else { old }, false))
+        assert (try e.apply_delete(p, frame.replace("itemLive\":true", "itemLive\":false"))) is .Err(.Unsupported)
+        assert e.apply_delete(p, frame)? is .Applied(_)
+        assert e.item(chat, 8)?.is_live() && e.next_group_expiry(chat)? is .None
+        assert (try e.prepare_live_group_edit(chat, 8, "more", [], GROUP_EDIT_TIME)) is .Err(_)
+        validate_state(e.state)?
+    }
+}
+
+test "group expiry does not impersonate deletion and disposes the sender mark with the row" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let chat = peer_setup(mut e, info, roster_row(17))?
+    let send = e.prepare_timed_group_text(chat, [DirectText { text: "mine" }])?
+    let old = timed_entry(group_edit_entry(info, "mine", false))
+    let _ = e.apply_text(send, support_batch(old))?
+    let p = e.prepare_delete(chat, [8], .Broadcast, GROUP_DUE - 1)?
+    assert (try p.command(e, GROUP_DUE)) is .Err(.Unauthorized)
+    let frame = moderation_response(sender_pair(old, false))
+    let expired = e.clone()
+    assert expired.expire_group(chat, GROUP_DUE)? == [8]
+    assert (try expired.apply_delete(p, frame)) is .Err(.StaleSession)
+    assert e.apply_delete(p, frame)? is .Applied(_)
+    assert e.expire_group(chat, GROUP_DUE)? == [8]
+    validate_state(e.state)?
+}
+
+test "sender deletion checks the saved mention even when two members have the same name" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let chat = peer_setup(mut e, info, mention_roster("New"))?
+    let send = e.prepare_composed_group_text(chat, [addressed_text(18)])?
+    let old = editable_group_entry(addressed_entry(info, 8, 18), false)
+    let other = editable_group_entry(addressed_entry(info, 8, 19), false)
+    assert e.apply_text(send, support_batch(old))? == .Accepted([8])
+    let p = e.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+    assert (try e.apply_delete(p, moderation_response(sender_pair(other, false)))) is .Err(.InvalidItem)
+    assert e.apply_delete(p, moderation_response(sender_pair(old, false)))? is .Applied(_)
+    validate_state(e.state)?
+}

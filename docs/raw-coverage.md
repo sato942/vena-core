@@ -35,7 +35,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6760–6764 | Gap | Tag creation, assignment, deletion, changes and ordering. |
 | 6765 | Review | [Notes](../src/messages/notes/local_notes.blood) use the chosen local folder. [Attachment inputs](../src/messages/notes/note_media_tests.blood) require separate review. |
 | 6766–6767 | Gap | Numeric and named reports. |
-| 6768–6770 | Review | [Edits](../src/commands/raw_edit_tests.blood), [deletion](../src/commands/raw_direct_tests.blood) and [member item moderation](../src/commands/raw_groups_tests.blood) have separate authority checks. |
+| 6768–6770 | Review | [Edits](../src/commands/raw_edit_tests.blood), [direct deletion](../src/commands/raw_direct_tests.blood), [sent group text deletion](../src/messages/groups/group_delete_tests.blood) and [member item moderation](../src/commands/raw_groups_tests.blood) have separate authority checks. |
 | 6771–6772 | Gap | Archive and delete reports. |
 | 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood) require a supported original. |
 | 6774 | Gap | Reaction member lookup. |
@@ -128,7 +128,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6989–6990 | Gap | Member contact shortcuts and interactive acceptance. |
 | 6991 | Review | [Live text](independent.md#named-text-sends) starts with nonempty direct or group text. Empty drafts and live support sends are unsupported. |
 | 6992–6993 | Review | [Received and sent replies](../src/commands/raw_named_reply_tests.blood) require an exact direction, independent source ID, literal prefix and approved body. |
-| 6994 | Review | [Direct broadcast deletion](../src/commands/raw_named_changes_tests.blood) checks one sent message and the deletion window. The group broadcast form remains [open](../PLAN.md#next-change). Note removal and member moderation use separate operations. |
+| 6994 | Review | [Direct](../src/commands/raw_named_changes_tests.blood) and [ordinary group](independent.md#deleting-sent-group-text) broadcasts require one independently selected sent item. A group prefix cannot search private support history. Notes and moderation have separate operations. |
 | 6995 | Review | [Moderation](../src/commands/raw_named_group_items_tests.blood) checks a selected ordinary group author with an explicit `@` and a current roster. |
 | 6996 | Review | [Text edits](../src/commands/raw_named_changes.blood) cover sent direct, group and note text with an explicit source prefix. No implicit last item. Group mentions require reviewed names. |
 | 6997 | Review | [Direct reactions](independent.md#message-shortcuts) accept the seven one-byte aliases with an independently chosen reaction, permission and add or remove decision. |
@@ -162,6 +162,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [broadcast deletion of sent group text](../PLAN.md#next-change) with the canonical numeric operation. Require an explicit selection and distinguish the caller’s own message from member moderation.
-2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards, group reactions and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
+1. Compare [reactions to ordinary group text](../PLAN.md#next-change) across numeric and interactive forms. Check the actor, message author, permission, prior choices and reported totals.
+2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

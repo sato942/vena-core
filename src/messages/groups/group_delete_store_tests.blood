@@ -1,0 +1,85 @@
+namespace vena_core
+
+test "schema 44 conversion preserves sent rows and requires a fresh membership before a sender mark" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sender-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(955)
+        let info = sender_room(false)?
+        let original = group_edit_setup(mut e, info)?
+        let row = e.item(original, 8)?
+        let snapshot = std.json.encode(e.state).replace("\"version\":$LOCAL_SCHEMA", "\"version\":44")
+        publish_snapshot(path, 955, key.expose_bytes(), snapshot)?
+        assert cannot_open(dir, 955, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 955, key.expose_bytes(), before_sender_marks(snapshot))?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 955, key, .Existing)? == LocalError.MigrationRequired
+        assert bytes == std.sys.Fs.read(path)?
+        let frame = sender_answer(info, false)
+        let first = LocalStore.open(dir, 955, key, .Migrate)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            assert first.engine.item(chat, 8)? == row
+            assert (try first.engine.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)) is .Err(.Unavailable)
+            let _ = first.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let p = first.engine.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+            let before = std.sys.Fs.read(path)?
+            assert (try first.apply_delete(p, frame.replace("mine", "changed"))) is .Err(.InvalidItem)
+            assert first.apply_delete(p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+            assert before == std.sys.Fs.read(path)?
+            assert first.apply_delete(p, frame)? is .Applied(_)
+            let after = std.sys.Fs.read(path)?
+            assert before != after
+            assert first.apply_delete(p, frame)? is .Replay { .. }
+            assert after == std.sys.Fs.read(path)?
+            p
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 955, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            assert second.engine.item(chat, 8)? == marked_copy(chat.target, row, WITHDRAW_TIME)
+            assert second.engine.saved_moderation(chat, 8)? is .None
+            assert (try second.apply_delete(pending, frame)) is .Err(.StaleSession)
+            second.transaction { mut engine => try engine.delete_item(chat, 8) }?
+            validate_state(second.engine.state)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "sender marks cannot be stripped duplicated moved or mistaken for moderation on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-sender-binding-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(956)
+        let info = sender_room(false)?
+        let chat = group_edit_setup(mut e, info)?
+        let p = e.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+        let _ = e.apply_delete(p, sender_answer(info, false))?
+        let encoded = std.json.encode(e.state)
+        let mark = std.json.encode(sender_mark(e.item(chat, 8)?))
+        for bad in [encoded.replace("sender_marks", "other"), encoded.replace(mark, ""),
+            encoded.replace(mark, "$mark,$mark"), encoded.replace("mine", "changed"),
+            encoded.replace(mark, mark.replace("item_id\":8", "item_id\":9")),
+            encoded.replace("\"deleted_at\":$WITHDRAW_TIME", "\"deleted_at\":null"),
+            encoded.replace("\"deleted_at\":$WITHDRAW_TIME", "\"deleted_at\":0")] {
+            assert bad != encoded
+            publish_snapshot("$dir/vena.snapshot", 956, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 956, key, .Existing)? == LocalError.InvalidStore
+        }
+        e.clear_history(chat)?
+        validate_state(e.state)?
+    }
+}

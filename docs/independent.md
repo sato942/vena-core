@@ -10,9 +10,11 @@ The [five Python helpers](sdk-7.1.3/helpers.md#users-and-member-contacts) cover 
 
 ### Read users
 
-Call [prepare_user_read()](../src/users/user_reads.blood) even when the engine has no active profile. The request captures owner, generation, active ID, registered IDs and known identity revisions. Use `read.active_command(engine)` for `/user` or `read.list_command(engine)` for `/users`. Supply the corresponding result to `engine.decode_active_user(read, envelope)` or `engine.decode_users(read, envelope)`. Command errors and outer API errors stay distinct. Only an outer `noActiveUser` on the active-user path yields `Absent`, and only when local state agrees.
+Call [prepare_user_read()](../src/users/user_reads.blood) even when the engine has no active profile. The request captures owner, generation, active ID, registered IDs and known identity revisions. Use `read.active_command(engine)` for `/user` or `read.list_command(engine)` for `/users`. Supply the corresponding result to `engine.decode_active_user(read, envelope)` or `engine.decode_users(read, envelope)`. Command errors and outer API errors stay distinct. Only an exact outer `noActiveUser` on the active-user path yields `Absent`, and only when local state agrees.
 
-A [usersList](sdk-7.1.3/messages.md#response-userslist) must include every provisioned user exactly once with the correct active flag. Up to 32 users can be registered. Repeated user, agent, user-contact or profile IDs fail. Use `directory.entries(engine)` in supplied order. A visible entry contains the [selected identity and settings](sdk-7.1.3/records.md#user) and a nonnegative unread count. The [core counts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Profiles.hs#L176-L204) depend on contact and group notification settings, so Vena keeps supplied totals separate from local chat statistics. An inactive hidden entry exposes only its local ID. A password verifier and salt never enter the record. [Read tests](../src/users/user_reads_tests.blood) check owner changes, missing IDs, malformed counts and first use.
+Both reads require one outer result or error. Vena validates supplied optional fields such as themes and profile timestamps before returning a record or saving a refresh. A command refusal may omit the user. If present, that user must be active and any supplied agent, contact and profile IDs must agree with the known account.
+
+A [usersList](sdk-7.1.3/messages.md#response-userslist) must include every provisioned user exactly once with the correct active flag. Each entry contains only `user` and `unreadCount`. Up to 32 users can be registered. Repeated user, agent, user-contact or profile IDs fail. Use `directory.entries(engine)` in supplied order. A visible entry contains the [selected identity and settings](sdk-7.1.3/records.md#user) and a nonnegative unread count. The [core counts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Profiles.hs#L176-L204) depend on contact and group notification settings, so Vena keeps supplied totals separate from local chat statistics. An inactive hidden entry exposes only its local ID. A password verifier and salt never enter the record. [Read tests](../src/users/user_reads_tests.blood) check owner changes, missing IDs, malformed counts and first use.
 
 ### Raw user commands
 
@@ -96,6 +98,23 @@ Pass `true` as the last argument to `apply_profile` on the engine or store, or t
 For auto-accept, pass the same flag to `pending.confirmation_command(engine, receipt, true)` and `confirm_auto_accept(pending, receipt, users, true)`. The optional user in `cmdOk` can show the old or new switch. The fresh directory must show the requested value on the same active profile. Complete confirmation checks every [UserInfo](sdk-7.1.3/records.md#userinfo), including inactive users. Hidden users stay hidden.
 
 The default accepts reduced records. Both modes require the exact missing-address error before clearing a saved address. [Six tests](../src/profiles/complete_profile_tests.blood) cover typed and raw commands, partial notification counts, changed records, errors, replay, rejected writes and reopening a protected store.
+
+### Profile and image reads
+
+First [record the active user](#profiles-and-addresses) and start a receiver. [Prepare a read](../src/commands/raw_profile_read.blood) with `engine.prepare_profile_read(receiver, kind)`. To compare a [raw command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7033-L7038), use `commands.review_profile_read(engine, session, kind, text)` with the same receiver. Choose the operation independently of the text.
+
+| Kind | Exact text | `read.command(engine)` | Supplied result |
+| --- | --- | --- | --- |
+| `.Profile` | `/profile` or `/p` | `/profile` | [`userProfile`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L901) |
+| `.Image` | `/show profile image` | `/show profile image` | [`userProfileImage`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L937) |
+
+Use `read.read(engine)` for the saved view. Pass a separately paired envelope to `read.decode(engine, envelope)` for comparison. Both the [profile handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3638) and the [image handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3681) return a user and a [public profile](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L850-L859). Both tags come from the [native encoder](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L1947) and are absent from the [generated SDK inventory](python-sdk-7.1.3.json). A command with a new name or picture belongs to [profile changes](#implicit-profile-commands).
+
+The result checks the four identities, active selection and saved settings, including the local alias. The nested user profile and the separate public profile must match the saved fields, including any image, descriptions and menu. Object order may differ. A supplied full preference set must match the effective settings. Pass `true` as the last argument to require it and full diagnostics. An error may omit the user. Neither a result nor an error refreshes the profile.
+
+`ProfileDisplay.user` contains the selected local [user fields](../src/users/user_reads.blood). `profile` is the saved public JSON. `image` holds the original data URI or `.None`. Reading it never opens a file, decodes an image or resizes it. A [local badge](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Badges.hs#L553-L567) can appear as a separate report. Any supplied badge presentation must match that report. The display omits credentials, proof bytes and domain verification flags. The domain name must match the saved claim. Neither a matching badge nor a matching domain establishes verification.
+
+The command, local view and decoder all recheck the original receiver and snapshot. Refreshing to different content, replacing the receiver or reopening the store requires a fresh read. [Display tests](../src/commands/raw_profile_read_tests.blood) include two different profiles with the same revision, a later restoration of earlier content and unchanged protected bytes across repeated reads.
 
 ### Implicit profile commands
 
@@ -2743,6 +2762,8 @@ Use `review_named_group_item_info` with [group details](#ordinary-group-item-det
 
 ## Local raw operations
 
+For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
+
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
 For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.review_member_inspection`](../src/commands/raw_member_chat.blood) compares `/_info @42` with the event review and the separately approved direct chat. Use `LocalCommands.review_member_acceptance` for an in-memory engine or `LocalStore.review_member_acceptance` for durable reservation. Both require the same receiver as the dispatcher and compare `/_accept member contact @42` with the independently selected contact before reserving it. Use the actual decimal contact ID. Apply the reply through `apply_member_acceptance` on that engine or store.
@@ -2871,7 +2892,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,043 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,055 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

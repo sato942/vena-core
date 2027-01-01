@@ -16,7 +16,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6681 | Review | [User creation](../src/commands/raw_users.blood) compares the full helper JSON with the requested profile and defaults. |
 | 6682 | Review | [Named creation](independent.md#raw-user-commands) accepts a display name and optional lossless short description with default flags. |
 | 6683–6684 | Gap | Interactive relay users and bot syntax. |
-| 6685–6687 | Review | [User list and selection](../src/commands/raw_users_tests.blood) use a current read, numeric ID or visible local name and a separately supplied optional JSON credential. |
+| 6685–6687 | Review | [User list and selection](../src/commands/raw_users_tests.blood) use a current read, numeric ID or visible local name and a separately supplied optional JSON credential. [User reads](independent.md#read-users) check optional fields and the exact roster entry shape. |
 | 6688–6692 | Gap | Receipt defaults. |
 | 6693–6696 | Review | [Explicit](../src/commands/raw_profile_tests.blood) and [implicit acceptance](independent.md#implicit-profile-commands) require the selected setting and a confirmation read. |
 | 6697–6705 | Gap | Hide, unhide, mute and client service changes. Reading a hidden profile does not implement these commands. |
@@ -155,9 +155,10 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 7031–7032 | Outside | Interactive Markdown and welcome display. |
 | 7033 | Outside | Reading a profile image from a host path. |
 | 7034–7035 | Review | [Inline image and deletion](../src/commands/raw_implicit_profile_tests.blood) preserve other profile fields. |
-| 7036 | Gap | Show profile image. |
+| 7036 | Review | [Show profile image](independent.md#profile-and-image-reads) requires `userProfileImage` and the full supported profile. The image can be absent. |
 | 7037 | Review | [Name and short description](independent.md#implicit-profile-commands) require the matching full profile with the full name cleared. |
-| 7038–7041 | Gap | Profile display, badge and bot command management. |
+| 7038 | Review | [Show profile](../src/commands/raw_profile_read_tests.blood) compares `/profile` or `/p` with `userProfile` on the selected receiver. |
+| 7039–7041 | Gap | Badge addition and bot command management. |
 | 7042–7065 | Gap | Individual feature toggles, layout and incognito. [Merged preferences](../src/chats/merged_preferences_tests.blood) evaluate settings without interpreting these shortcuts. |
 | 7066–7073 | Outside | Device settings, remote host administration and file operations. |
 | 7074–7080 | Typed and held | The [pairing model](../src/client/remote_pairing_tests.blood) formats a connection and code check at 7074 and 7077 and handles supplied observations. No raw remote sessions, discovery, controller list or remote control. |
@@ -171,6 +172,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [profile and image reads](../PLAN.md#next-change) at [branches 7036 and 7038](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7036-L7038) with the active profile. Check both response tags and separate the read forms from profile updates.
+1. Compare [bot command shortcuts](../PLAN.md#next-change) at [branches 7040 and 7041](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7040-L7041) with a reviewed profile update. Preserve the other preferences and check the bot type on deletion.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

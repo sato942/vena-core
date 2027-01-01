@@ -2,13 +2,13 @@
 
 2 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 48
 
-**Windows and Debian passed all 2,043 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 2,055 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Schema 48](docs/local-engine.md#conversion-to-schema-48) is the current store format.** Schemas 1–47 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [profile and image reads](#next-independent-task). Stage 4 live integration remains on hold.
+**[Schema 48](docs/local-engine.md#conversion-to-schema-48) is the current store format.** Schemas 1–47 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [bot command shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 309 implementation files and 517 sibling test files. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 310 implementation files and 518 sibling test files. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4) and [progress](PROGRESS.md). Follow the [project instructions](AGENTS.md#source-and-test-map) to review the [source and test map](SOURCE_MAP.md). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 2,043 | 2,043 |
-| Isolated SDK without relay code and sender or recipient state | 2,005 | 2,005 |
+| Full offline SDK including relay files | 2,055 | 2,055 |
+| Isolated SDK without relay code and sender or recipient state | 2,017 | 2,017 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 2,030 SDK tests from [fed18b8](https://github.com/sato942/vena-core/commit/fed18b8b10ad2a3eb294fec65dd998109ec127e6). Thirteen [contact decision cases](src/commands/raw_contact_decision_tests.blood) cover the six command spellings, reply identity and recovery, including 20 simulated interruptions. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 2,043 SDK tests from [cf6a122](https://github.com/sato942/vena-core/commit/cf6a1222699650c6af9007c508a87fa4c33dad8a). Ten [profile display cases](src/commands/raw_profile_read_tests.blood) and two [user read cases](src/users/user_reads_tests.blood) cover both native response tags, mixed envelopes, optional fields, identity substitution and protected reopen. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
 
@@ -64,6 +64,7 @@ The [schema 48 comparison](docs/compatibility.md#implementation-audit) used a Wi
 - [Connection command tests](src/commands/raw_connections_tests.blood) distinguish invitations, targets, full links and contact addresses. Link plans and preparation keep the approved options and receiver through supplied results.
 - [Raw metadata](src/commands/raw_metadata_tests.blood) checks numeric and named contact info, preferences and exact custom data. Both change paths validate supplied error identities. A contact’s empty object and a group’s large integer survived reopening independently.
 - [List reviews](src/commands/raw_lists_tests.blood) bind account, contact revision and receiver. At `b66a2ab`, group-list and direct metadata errors accepted a mismatched profile ID. Both now check the error’s account. The pinned group query ignores the optional contact ID.
+- [Profile and image reads](docs/independent.md#profile-and-image-reads) require a saved profile and the original receiver. Check both copies of the profile, even for `/show profile image`. An absent image is valid. A badge or domain observation grants no authority. A failed user refresh leaves the snapshot unchanged.
 - [Implicit profile reviews](src/commands/raw_implicit_profile_tests.blood) cover address aliases, layout, replies, acceptance, name and image changes. A reproduced rename bug at `afa4a59` allowed an unrelated local name. [Result tests](src/profiles/profile_results_tests.blood) now reject it and recover a valid suffix after restart.
 - [Raw user commands](src/commands/raw_users_tests.blood) compare the typed choices, preserve hidden identities and require independent consent for deletion. A staged selection survived two reopens without saving command text or credentials.
 - [Named invitation tests](src/commands/raw_named_invitation_tests.blood) cover `/add` and `/a` with the member default, shared contact permissions, result checks, reissue and recovery of the numeric request after restart.
@@ -183,7 +184,7 @@ The [schema 48 comparison](docs/compatibility.md#implementation-audit) used a Wi
 
 ## Next independent task
 
-**Review profile and image reads.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
+**Review bot command shortcuts.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
 
 [Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
@@ -191,8 +192,8 @@ The [schema 48 comparison](docs/compatibility.md#implementation-audit) used a Wi
 
 [Ordinary group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments) check the latest file and caption, including changes to a transfer in progress. A fresh roster is required after reopen. Legacy unbound receipts stay unbound on replay.
 
-1. Match [profile and image reads](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7036-L7038) to the current [profile snapshot](src/profiles/profile_state.blood). Keep the commands distinct from [profile changes](src/commands/raw_implicit_profile.blood).
-2. Compare [the profile result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3638) and [the image result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3681) against the original user and profile. Exercise wrong tags, no image, stale reads and unchanged storage after reopen.
+1. Compare [bot command shortcuts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7040-L7041) with the [nested menu parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7169-L7183) and the separately selected [profile update](src/profiles/profile_commands.blood).
+2. Check that [both operations](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3666-L3670) set the bot type, preserve unrelated fields and distinguish an empty list from omission. Exercise replay and restart.
 
 ## Keep Stage 4 separate
 

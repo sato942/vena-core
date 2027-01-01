@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,043 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,005-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,055 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,017-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -393,7 +393,7 @@ Use [`prepare_edit` or `prepare_note_caption`](independent.md#note-edits-and-ver
 
 ## Read and switch profiles
 
-Use [prepare_user_read](../src/users/user_reads.blood) to check an active user or a complete list against the registered profile IDs. The [user guide](independent.md#sdk-users) covers first use, creation, selection and removal. The [activation tests](../src/users/user_activation_tests.blood) switch profiles, reopen the store and recover queued work under the original profile. A supplied selection never verifies a password.
+Use [prepare_user_read](../src/users/user_reads.blood) to check an active user or a complete list against the registered profile IDs. The [user guide](independent.md#sdk-users) covers first use, creation, selection and removal. The [activation tests](../src/users/user_activation_tests.blood) switch profiles, reopen the store and recover queued work under the original profile. A supplied selection never verifies a password. The readers reject extra envelope fields and malformed optional user data before a refresh.
 
 [Raw user commands](independent.md#raw-user-commands) use `read.decode_active_command(engine, text, envelope)` or `read.decode_list_command(engine, text, envelope)`. Use the returned directory for `review_user_creation`, `review_activation` or `review_user_removal`. Compare the canonical request before staging. Keep passwords and command text out of logs.
 
@@ -404,6 +404,8 @@ For a client or bot, [ProfileSync.for_creation](../src/client/client_profile.blo
 For [recovery across restart](independent.md#recovering-a-user-change), stage a creation, selection or approved removal with the store before submitting it. The local session stops. Use `pending_user_change` and fresh `/user` and `/users` responses to resolve the intent. A hidden-only roster leaves the selection empty. The store never resubmits a command.
 
 Use [record_active_user](../src/profiles/profile_state.blood) to save a reviewed profile. [Profile operations](independent.md#profiles-and-addresses) reconcile supplied changes, address settings, auto-accept and bot setup. Changes survive reopen. The snapshot omits password material. A prepared command stays in memory.
+
+For [profile and image reads](independent.md#profile-and-image-reads), use `engine.prepare_profile_read(receiver, .Profile)` or `commands.review_profile_read(engine, session, .Image, "/show profile image")`. Call `read.read(engine)` for the saved view or `read.decode(engine, envelope, true)` for a supplied complete response. `display.image` is optional. Both operations leave the saved profile unchanged.
 
 Use `commands.review_implicit_profile(engine, session, action, text)` to match [profile and address aliases](independent.md#implicit-profile-commands). Supply the full intended action, even for a short command. Review the numeric command the method returns through `pending.command(engine)`. Keep the receiver through confirmation.
 

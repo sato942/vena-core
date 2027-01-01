@@ -1,0 +1,117 @@
+namespace vena_core
+
+/// Both native display commands return the user and a public profile.
+@derive(Copy, Eq)
+pub enum ProfileReadKind { Profile, Image }
+
+pub struct ProfileRead {
+    priv owner: Receiver
+    priv kind: ProfileReadKind
+    priv reviewed: ProfileSnapshot
+}
+
+/// Profile is the saved public projection. Badge observations have no
+/// authority and never include a presentation header or proof.
+@derive(Eq)
+pub struct ProfileDisplay {
+    pub kind: ProfileReadKind
+    pub user: UserRecord
+    pub profile: str
+    pub image: Option<str>
+    pub badge: Option<ReportedBadge> = .None
+    pub presentation: Option<LinkBadge> = .None
+}
+
+pub fn LocalEngine.prepare_profile_read(engine: LocalEngine, owner: Receiver, kind: ProfileReadKind)
+    -> ProfileRead fails { LocalError } {
+    local_scope(engine, owner)?
+    let .Some(reviewed) = engine.profile_snapshot(owner.session)? else { fail .Unavailable }
+    ProfileRead { owner, kind, reviewed }
+}
+
+pub fn LocalCommands.review_profile_read(commands: LocalCommands, engine: LocalEngine, session: HistorySession,
+    kind: ProfileReadKind, text: str) -> ProfileRead fails { LocalError } {
+    raw_session_scope(commands, engine, session, text)?
+    match kind {
+        .Profile => if text != "/profile" && text != "/p" { fail .InvalidRequest }
+        .Image => if text != "/show profile image" { fail .InvalidRequest }
+    }
+    engine.prepare_profile_read(commands.owner, kind)?
+}
+
+priv fn check_profile_read(read: ProfileRead, engine: LocalEngine) fails { LocalError } {
+    local_scope(engine, read.owner)?
+    let .Some(i) = profile_index(engine.state, read.owner.session.user_id) else { fail .StaleSession }
+    if engine.state.profiles[i] != read.reviewed { fail .StaleSession }
+}
+
+pub fn ProfileRead.command(read: ProfileRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_profile_read(read, engine)?
+    if read.kind == .Image { "/show profile image" } else { "/profile" }
+}
+
+priv fn profile_display(read: ProfileRead, profile: std.json.DocNode) -> ProfileDisplay fails { LocalError } {
+    let image: Option<str> = .None
+    if profile.get("image") is .Some(_) { image = .Some(contact_string(profile, "image")?) }
+    ProfileDisplay { kind: read.kind, user: read.reviewed.user.clone(), profile: read.reviewed.profile.clone(), image }
+}
+
+/// No image is a valid observation. Never open a path or decode bytes here.
+pub fn ProfileRead.read(read: ProfileRead, engine: LocalEngine) -> ProfileDisplay fails { LocalError } {
+    check_profile_read(read, engine)?
+    let doc = direct_document(read.reviewed.profile)?
+    profile_display(read, doc.root())?
+}
+
+// The local profile can carry additional display-only information. Check
+// its fields without admitting them to the durable profile or public JSON.
+priv fn display_user(read: ProfileRead, saved: std.json.DocNode, user: std.json.DocNode, complete: bool)
+    -> Option<ReportedBadge> fails { LocalError } {
+    check_history_user(user, read.owner.session) catch { _ => fail .InvalidItem }
+    if complete { complete_user_fields(user) catch { _ => fail .InvalidItem } }
+    if user_record(user)? != read.reviewed.user { fail .InvalidProfile }
+    if user.get("fullPreferences") is .Some(full) {
+        if !equal_settings(settings_json(full)?, user_defaults(saved)?)? { fail .InvalidProfile }
+    } else if read.reviewed.full_preferences is .Some(_) { fail .InvalidProfile }
+    let .Some(local) = user.get("profile") else { fail .InvalidItem }
+    let excluded: Vec<str> = ["profileId", "localAlias", "localBadge", "contactDomain", "contactDomainVerified"]
+    same_profile_remainder(saved, local, excluded) catch { _ => fail .InvalidProfile }
+    // fromLocalProfile removes the domain proof and verification flag.
+    let domain: Option<str> = .None
+    if contact_domain(local)? is .Some(claim) { domain = .Some(claim.domain.clone()) }
+    if domain != reported_user_domain(saved)? { fail .InvalidProfile }
+    reported_badge(local)?
+}
+
+/// Check both copies, even for image-only display. Return the reviewed
+/// representation so key order and private fields cannot change on replay.
+pub fn ProfileRead.decode(read: ProfileRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<ProfileDisplay> fails { LocalError } {
+    check_profile_read(read, engine)?
+    let profile = direct_document(read.reviewed.profile)?
+    let doc = profile_document(envelope, complete)?
+    let tag = if read.kind == .Image { "userProfileImage" } else { "userProfile" }
+    let result = direct_result(doc.root(), read.owner.session, tag) catch {
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        DirectFailure.Command(kind) => {
+            let .Some(error) = doc.root().get("result") else { fail .InvalidItem }
+            only_fields(error, ["type", "user", "chatError"])?
+            if error.get("user") is .Some(user) { let _ = display_user(read, profile.root(), user, complete)? }
+            return .CommandError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(public) = result.get("profile") else { fail .InvalidItem }
+    if result.len() != 3 || !public.is_object() { fail .InvalidItem }
+    let badge = display_user(read, profile.root(), user, complete)?
+    if public.get("preferences") is .Some(prefs) { validate_preferences(prefs, false)? }
+    same_profile_remainder(profile.root(), public, ["badge"]) catch { _ => fail .InvalidProfile }
+    let display = profile_display(read, profile.root())?
+    if public.get("badge") is .Some(proof) {
+        if badge is .None { fail .InvalidProfile }
+        display.presentation = .Some(read_badge_proof(proof, badge)?)
+    }
+    display.badge = move badge
+    .Success(move display)
+}

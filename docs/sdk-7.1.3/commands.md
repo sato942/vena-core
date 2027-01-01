@@ -741,7 +741,7 @@ Returns [activeUser](messages.md#response-activeuser), [chatCmdError](messages.m
 
 ChatApi · [`api_get_active_user`](helpers.md#users-and-member-contacts)
 
-**Vena** checks the [active result](../independent.md#read-users) against local selection. Only the outer no-active-user error represents absence on first use.
+**Vena** checks the [active result](../independent.md#read-users) against local selection. Only the exact outer no-active-user error represents absence on first use. [Profile display](../independent.md#profile-and-image-reads) uses different native tags.
 
 ## CreateActiveUser
 
@@ -765,7 +765,7 @@ Returns [usersList](messages.md#response-userslist), [chatCmdError](messages.md#
 
 ChatApi · [`api_list_users`](helpers.md#users-and-member-contacts)
 
-**Vena** checks the [complete provisioned roster](../../src/users/user_reads.blood) and limits inactive hidden entries to their local user ID.
+**Vena** checks the [complete provisioned roster](../../src/users/user_reads.blood) and limits inactive hidden entries to their local user ID. Each entry must contain exactly `user` and `unreadCount`. Supplied optional fields are validated before returning the list.
 
 ## APISetActiveUser
 
@@ -801,7 +801,7 @@ Returns [userProfileUpdated](messages.md#response-userprofileupdated), [userProf
 
 ChatApi · [`api_update_profile`](helpers.md#users-and-member-contacts)
 
-**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts.
+**Vena** [records the changed profile](../../src/profiles/profile_results.blood) even on partial contact delivery. An unchanged profile returns no summary. [Finding stale contacts](../../src/chats/preference_refresh.blood) uses the saved permission sources independently of the summary. [Complete results](../independent.md#complete-profile-results) require the full user and changed contacts. The [display shortcuts](../independent.md#profile-and-image-reads) cannot apply a profile change.
 
 ## APISetContactPrefs
 

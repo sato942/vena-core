@@ -111,7 +111,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 
 **78% · 7/9** · [Scope](PLAN.md#8-files-and-media) · [Incoming transfers](docs/independent.md#incoming-files)
 
-[Image tests](src/files/image_resize_tests.blood) cover full images and bounded profile and message previews. [Reference codec comparisons](docs/blood-adoption.md#image-resizing) remain part of the [full SDK assessment](#10-release-assessment). Resizing alone cannot demonstrate protected transfer or receipt.
+[Image tests](src/files/image_resize_tests.blood) cover full images and bounded profile and message previews. All [120 cases against the pinned core](docs/blood-adoption.md#comparison-with-the-official-core) matched. The [full SDK assessment](#10-release-assessment), protected transfer and independent receipt remain open.
 
 - [x] Match [file, image, video and voice records](docs/independent.md#outgoing-attachments) and explicitly paired partial results.
 - [x] Bind [captions](docs/independent.md#direct-attachment-captions) and [forward approvals](docs/independent.md#direct-attachment-forwarding) to reviewed media.

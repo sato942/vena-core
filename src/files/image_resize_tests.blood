@@ -35,10 +35,12 @@ test "resizing respects exact byte and data URI limits including padding" {
     let tiny = image.Image { w: 1, h: 1, pixels: [1,2,3,128] }
     let data = image.png_encode(tiny)?
     let png = chat_resize_image(data, 1000, .Png)?
+    assert png.len() == 73 && std.hash.crc32(png) == 2107204729
     let size = png.len().to_i64()
     assert chat_resize_image(data, size, .Png)? == png
     assert (try chat_resize_image(data, size - 1, .Png)) is .Err(.ResizeFailed)
     let uri = chat_resize_image_uri(data, 1000)?
+    assert uri.len() == 122
     assert uri.len() == 22 + std.enc.base64_encoded_len(png.len(), .Standard)
     assert chat_resize_image_uri(data, uri.len().to_i64())? == uri
     assert (try chat_resize_image_uri(data, uri.len().to_i64() - 1)) is .Err(.ResizeFailed)
@@ -66,17 +68,31 @@ test "resizing rejects foreign formats, incomplete images and dimensions before 
     assert (try display_bounds(4321, 1)) is .Err(.ResizeFailed)
 }
 
-test "a large noisy portrait fits both previews and the full image without cropping or upscaling" {
+// The reference bytes for these deterministic inputs came from core-7.1.3.0.
+// CRC-32 detects encoder changes. Also decode the output to verify its shape.
+priv fn check_core_image(data: [u8], length: u64, checksum: u32, w: u32, h: u32) fails { ResizeError } {
+    assert data.len == length && std.hash.crc32(data) == checksum
+    let frame = image.decode(data, image.Caps.default()) catch { _ => fail .ResizeFailed }
+    assert frame.w == w && frame.h == h
+}
+
+priv fn noisy_raster(w: u32, h: u32, alpha: Option<u8>) -> image.Image {
     let pixels: Vec<u8> = []
     let value: u64 = 7
-    for _ in 0..(240 * 360) {
+    for i in 0..(w.to_u64() * h.to_u64()) {
         for _ in 0..3 {
             value = (value * 48271) % 2147483647
             pixels.push((value % 256).to_u8())
         }
-        pixels.push(128)
+        let x = i % w.to_u64()
+        let y = i / w.to_u64()
+        pixels.push(if alpha is .Some(a) { a } else { ((x * 57 + y * 13) % 256).to_u8() })
     }
-    let frame = image.Image { w: 240, h: 360, pixels: move pixels }
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "a large noisy portrait fits both previews and the full image without cropping or upscaling" {
+    let frame = noisy_raster(240, 360, .Some(128))
     let original = image.png_encode(frame)?
     assert original.len() > 261120
     for choice in [ImageSize.Image, ImageSize.ProfilePreview, ImageSize.MessagePreview] {
@@ -90,12 +106,17 @@ test "a large noisy portrait fits both previews and the full image without cropp
                 preview_bytes(uri)?
             }
         }
+        match choice {
+            .Image => check_core_image(bytes, 257177, 878606735, 236, 354)?
+            .ProfilePreview => check_core_image(bytes, 9281, 2163095225, 49, 74)?
+            .MessagePreview => check_core_image(bytes, 10459, 2012395305, 52, 78)?
+        }
         let scaled = image.decode(bytes, image.Caps.default())?
         assert scaled.w < 240 && scaled.w > 1 && scaled.h == (scaled.w * 3 + 1) / 2
         assert scaled.pixels[3] == 128
     }
     let compressed = chat_resize_image(original, 4000, .Jpeg)?
-    assert compressed.len() <= 4000 && image.decode(compressed, image.Caps.default())?.w < 240
+    check_core_image(compressed, 3951, 1376753333, 103, 155)?
 }
 
 test "all JPEG EXIF orientations are applied before fitting and invalid offsets stay bounded" {
@@ -130,7 +151,63 @@ test "recognized Display P3 is canonicalized within budget and unrelated metadat
     assert !png_profile(chat_resize_image(data, 4799, .Png)?)
     assert !png_profile(preview_bytes(chat_resize_image_uri(data, 6399)?)?)
     assert png_profile(preview_bytes(chat_resize_image_uri(data, 6400)?)?)
-    let invalid = std.enc.base64_decode_vec_with(DISPLAY_P3_PROFILE, .Standard, .Strict)?
+    let invalid = p3_bytes()?
     invalid[16] = 0
     assert !display_p3(invalid)
+}
+
+test "core PNG and complete URI budgets change resolution at the same byte boundary" {
+    let src = image.png_encode(noisy_raster(11, 7, .None))?
+    let smaller = chat_resize_image(src, 183, .Png)?
+    let larger = chat_resize_image(src, 184, .Png)?
+    check_core_image(smaller, 168, 2489853092, 6, 4)?
+    check_core_image(larger, 184, 2433341879, 7, 4)?
+    assert preview_bytes(chat_resize_image_uri(src, 269)?)? == smaller
+    let exact = chat_resize_image_uri(src, 270)?
+    assert exact.len() == 270 && preview_bytes(exact)? == larger
+    check_core_image(chat_resize_image(src, 94, .Png)?, 94, 2433526714, 3, 2)?
+    check_core_image(chat_resize_image(src, 430, .Jpeg)?, 427, 3631306426, 11, 7)?
+}
+
+test "core JPEG fitting accounts for the initial quality and the complete Base64 envelope" {
+    let data = image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?
+    check_core_image(chat_resize_image(data, 331, .Jpeg)?, 331, 4167057260, 1, 1)?
+    check_core_image(chat_resize_image(data, 1000, .Jpeg)?, 332, 4205535640, 1, 1)?
+    assert (try chat_resize_image_uri(data, 465)) is .Err(.ResizeFailed)
+    let uri = chat_resize_image_uri(data, 466)?
+    assert uri.len() == 466 && uri.starts_with("data:image/jpg;base64,")
+    check_core_image(preview_bytes(uri)?, 331, 934362434, 1, 1)?
+    let p3 = add_image_profile(image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 128] })?, .Png)?
+    check_core_image(chat_resize_image(p3, 4799, .Png)?, 73, 2107204729, 1, 1)?
+    check_core_image(chat_resize_image(p3, 4800, .Png)?, 418, 3325221115, 1, 1)?
+}
+
+test "core JPEG quality and scan selection preserve the largest fitting noisy picture" {
+    let data = image.png_encode(noisy_raster(256, 160, .Some(255)))?
+    check_core_image(chat_resize_image(data, 1000, .Jpeg)?, 898, 1998980582, 77, 48)?
+    check_core_image(chat_resize_image(data, 11000, .Jpeg)?, 10884, 823783031, 216, 135)?
+    check_core_image(preview_bytes(chat_resize_image_uri(data, 12500)?)?, 9314, 343387661, 256, 160)?
+    check_core_image(preview_bytes(chat_resize_image_uri(data, 14000)?)?, 10321, 1040099701, 256, 160)?
+    let .Bytes(full) = resize_image(data, .Image)? else { fail ResizeError.ResizeFailed }
+    check_core_image(full, 39174, 172507540, 256, 160)?
+}
+
+test "core progressive scans and clipped highlights survive display halving" {
+    let pixels: Vec<u8> = []
+    for y in 0..8 {
+        for x in 0..8640 {
+            for c in 1..4 { pixels.push(((x * 7 + y * c) % 256).to_u8()) }
+            pixels.push(255)
+        }
+    }
+    let src = image.png_encode(image.Image { w: 8640, h: 8, pixels: move pixels })?
+    let .Bytes(full) = resize_image(src, .Image)? else { fail ResizeError.ResizeFailed }
+    check_core_image(full, 18197, 2691709237, 4320, 4)?
+}
+
+test "short transparent PNGs use the core block sizes even when every channel is zero" {
+    let tiny = image.png_encode(image.Image { w: 1, h: 1, pixels: [0, 0, 0, 0] })?
+    check_core_image(chat_resize_image(tiny, 500, .Png)?, 73, 1456476656, 1, 1)?
+    let flat = image.png_encode(image.Image { w: 3, h: 3, pixels: Vec.filled(36, 0) })?
+    check_core_image(preview_bytes(chat_resize_image_uri(flat, 14000)?)?, 69, 417388024, 3, 3)?
 }

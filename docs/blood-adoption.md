@@ -2,7 +2,7 @@
 
 [Upgrade rules](../AGENTS.md#adopt-every-applicable-blood-capability) · [Pinned SimpleX scope](sdk-7.1.3/README.md#source-identity) · [Build evidence](compatibility.md#implementation-audit) · [Work in order](#work-in-order)
 
-**1 January 2027 · Blood 0.0.27 through 0.0.29.** The SDK now resizes PNG and JPEG images, limits optional filter compilation, validates stored signing keys and uses the new type and collection APIs. All 24 lexicon findings are resolved. Both native modes passed on Windows and Debian. [Image codec equivalence](#image-resizing) and [live interoperability](relay.md#live-prerequisites) remain unverified.
+**1 January 2027 · Blood 0.0.27 through 0.0.29.** The SDK now resizes PNG and JPEG images, limits optional filter compilation, validates stored signing keys and uses the new type and collection APIs. All 24 lexicon findings are resolved. Both native modes passed on Windows and Debian. The [pinned image comparison](#comparison-with-the-official-core) matched all 120 cases. [Live interoperability](relay.md#live-prerequisites) remains unverified.
 
 ## Release evidence
 
@@ -16,7 +16,7 @@ The table pairs each official release with its migration sheet, counts from the 
 
 All six migration and diff files matched their published SHA-256 values. SDK and probe pins matched each release at the corresponding snapshot. The [current lock](../package.lock) selects first-party `image` and `regex` 0.1.0 at the same 0.0.29 commit. Neither brings in a runtime dependency. The [probes](../probes/package.blood) have no package dependencies. Production grants remain empty.
 
-The [earlier results](compatibility.md#earlier-results) record the original migrations. On the updated tree, [native verification](compatibility.md#implementation-audit) passed 1,850 SDK tests, 1,812 isolated tests, six examples and five probes in each mode on each platform. Debian also passed the full suite under AddressSanitizer. The [earlier Windows refusals](compatibility.md#windows-test-runner) did not recur. A [fresh store](../handover.md#compiler-upgrade) passed from the previous Windows build to the current Debian build and back. All data was synthetic.
+The [earlier results](compatibility.md#earlier-results) record the original migrations. On the updated tree, [native verification](compatibility.md#implementation-audit) passed 1,855 SDK tests, 1,817 isolated tests, six examples and five probes in each mode on each platform. Debian also passed the full suite under AddressSanitizer. The [earlier Windows refusals](compatibility.md#windows-test-runner) did not recur. A [fresh store](../handover.md#compiler-upgrade) passed from the previous Windows build to the current Debian build and back. All data was synthetic.
 
 ## Changes since the original migrations
 
@@ -52,7 +52,34 @@ The pinned core defines [PNG/JPEG admission, orientation and colour profile hand
 
 [Metadata handling](../src/files/image_metadata.blood) limits optional profile data to 1 MiB. If the RGB primaries match Display P3 within two fixed-point units, the SDK can emit the [pinned 480-byte profile](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Image/DisplayP3-v4.icc) from [CC0 Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles). This requires a budget of at least ten times the profile length, counting 640 bytes for Base64. The final size check includes the entire encoded result. No arbitrary source profile or EXIF block is copied.
 
-**Codec differences.** Blood uses bicubic resampling and a five-tap unsharp mask with sigma 0.6 and amount 0.5. JPEG uses 4:2:0 encoding. PNG takes the smaller result from adaptive encoding and a level-nine pass with filter zero. The reference uses STB Catmull-Rom and different encoders. [Synthetic tests](../src/files/image_resize_tests.blood) check output limits, formats, transparency, portraits, orientation, colour metadata and malformed input. Pixel values, selected dimensions and encoded bytes can differ. Independent native-core comparisons remain open.
+[Catmull-Rom filtering](../src/files/image_filter.blood) keeps the horizontal pass in single precision and clamps the edges. For PNG, Vena premultiplies colour by alpha before scaling, sharpens with a five-tap kernel and restores straight alpha afterward. The encoder compares unfiltered and adaptive RGBA rows with [bounded DEFLATE compression](../src/files/image_deflate.blood). The [JPEG encoder](../src/files/image_jpeg.blood) uses 4:2:0 sampling, [coefficient selection](../src/files/image_quantize.blood) and [progressive scans](../src/files/image_progressive.blood) with [per-scan Huffman tables](../src/files/image_scans.blood). These choices affect the size and quality that fit a given budget.
+
+#### Comparison with the official core
+
+**1 January 2027 · 120 of 120 cases matched.** Vena on Windows and Debian produced 78 identical binary images, 29 identical complete data URIs and the same 13 rejections as the Linux x86_64 SimpleX core. The 34 synthetic inputs covered opaque and transparent pixels, noisy portraits, narrow images, gradients, clipped highlights, 16-bit PNG, all eight JPEG orientations, Display P3, malformed data, unsupported GIF and the 16,384-pixel side limit.
+
+The [official Linux archive](https://github.com/simplex-chat/simplex-chat-libs/releases/download/core-7.1.3.0/simplex-chat-libs-linux-x86_64.zip) matched the [SDK pin](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/_version.py#L7-L16) for `core-7.1.3.0` (SHA-256 `12b6ea97c64a5ea53a66f47e827dc8c0d6bc767fd44b22aab47786ac90e91d01`). The library ran in a separate process under GDB. Its [file and memory entry points](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Mobile/File.hs#L147-L209) share the same resize functions after input loading. The SDK build and tests remain Blood-only.
+
+For each of the 120 input and budget combinations, the memory and file entry points returned identical results. The byte calls (`chat_resize_image` and `chat_resize_image_file`) used forced PNG in 47 cases, forced JPEG in 30 and automatic format in eight. Vena matched the images after decoding the native Base64. The 35 preview cases matched the complete strings returned by `chat_resize_image_uri` and `chat_resize_image_file_uri`, including MIME spelling and padding. An empty native result counted as a rejection. [Regression tests](../src/files/image_resize_tests.blood) check representative sizes, dimensions and CRC-32 values from those results. The external comparison used full byte equality.
+
+| Input and budget | Before the fix at `df6628b` | Official core and updated Vena |
+| --- | --- | --- |
+| Translucent 1×1 PNG, 70 bytes or 118 URI characters | Accepted both | Rejected both. Minimums are 73 bytes and 122 characters for this input. |
+| Opaque 1×1 JPEG, 630 bytes | Rejected | 332 bytes |
+| Display P3 PNG, 4,800 bytes | 409 bytes | 418 bytes with the canonical profile |
+| Opaque 64×48 gradient, 1,000 JPEG bytes | 22×17, 811 bytes | 64×48, 997 bytes |
+| 11×7 noise with varying alpha, 185 PNG bytes | 7×4, 184 bytes with 86 differing channel values | 7×4, 184 bytes with identical pixels |
+| Half-transparent 240×360 portrait, 14,000 URI characters | 54×81, 10,339 PNG bytes | 52×78, 10,459 PNG bytes |
+| Opaque 256×160 noise, 11,000 JPEG bytes | 190×119, 10,704 bytes | 216×135, 10,884 bytes |
+
+The first 69 comparisons found three disagreements on acceptance and ten on dimensions. The next 30 exercised adjacent size limits, including a 1,000-byte JPEG that must fit at 77×48. The final 21 included fully transparent 1×1 and 3×3 PNGs where matching pixels alone missed a difference in compression. These results apply to the sampled inputs and the pinned Linux library. They leave other decoder limits, other core builds, the Python loader and peer transfers unverified.
+
+To reproduce the first boundary, decode the following input as standard Base64 and pass the resulting 70 bytes to `chat_resize_image_uri`. A budget of 121 fails. At 122 the entire second line is the expected output.
+
+```text
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgZGJuAAAAlQCHE8j2iQAAAABJRU5ErkJggg==
+data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR42gEFAPr/AAECA4AAlQCH7x1qIQAAAABJRU5ErkJggg==
+```
 
 ### Lint review
 
@@ -101,9 +128,15 @@ The path comparison passed on all three compilers. The query, decoding and regex
 | 0.0.27–0.0.29 security and transport | Explicit TLS and crypto services, AWS-LC replacing OpenSSL, group selection and RSA/ECDSA support leave the [relay requirements](relay.md#live-prerequisites) open. AWS-LC uses native code. Disabled providers do not implement the missing operations. Offline validation now uses `ed25519_public_key_valid` on stored signing keys in [sender](../src/relay/smp_sender.blood) and [receiver](../src/relay/smp_receiver.blood) state. Tests reject zero keys and check synthetic recovery. Identity binding and key agreement stay separate. |
 | All three releases, outside current use | No pinned SDK operation requires a UI toolkit, fonts, audio synthesis, document rendering, telemetry exports, MCP, gRPC, a web server, S3 signing or a new archive format. Likewise there is no requirement for a C bridge, host installer, hot reload, raw SIMD or a new target ABI. Revisit when a pinned operation needs one. |
 
+## Pending upgrade
+
+[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) was published on 1 January 2027 at 02:42 UTC. The release reports no public signature changes. It tightens ownership checks on borrowed values, changes the minimum checkout pin and fixes staged constant handling. The new compiler floor for non-Windows AArch64 does not affect the two x64 hosts used here. The SDK and probes still pin 0.0.29.
+
+Before further development, follow the [upgrade and adoption procedure](../AGENTS.md#start-every-development-cycle-with-blood). Review borrowed image buffers and the encoder tables under the new compiler, rerun the [reference comparison](#comparison-with-the-official-core) and record the results for both packages. Compatibility with 0.0.30 remains unverified.
+
 ## Work in order
 
 1. Keep [direct reply shortcuts](../PLAN.md#next-change) next in the independent parser queue. Live relay work remains on hold.
-2. For [Stage 8](../PLAN.md#8-files-and-media), compare synthetic portraits, alpha edges, EXIF, Display P3 and exact size boundaries against pinned reference outputs when available. Record dimensions, decoded pixels and encoded size separately.
-3. Keep the [full SDK comparison](../PROGRESS.md#10-release-assessment) open until independent evidence is available. Local tests alone cannot establish codec equivalence or peer behavior.
+2. For [Stage 8](../PLAN.md#8-files-and-media), repeat the [core comparison](#comparison-with-the-official-core) when a codec or core pin changes. Extend coverage to large reduced-resolution JPEG decodes and unusual colour profiles.
+3. Keep the [full SDK comparison](../PROGRESS.md#10-release-assessment) open until the remaining operations have independent evidence. The image comparison covers the sampled inputs only.
 4. At the next release, [repeat the adoption review](../AGENTS.md#adopt-every-applicable-blood-capability) for all intervening versions. Carry forward these comparison limits and check the [Windows result](compatibility.md#windows-test-runner) on the new compiler.

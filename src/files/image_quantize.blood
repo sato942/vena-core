@@ -1,0 +1,147 @@
+namespace vena_core
+
+// Choose the least expensive path through a block of quantized JPEG
+// frequencies. Costs combine the actual run-length code width with
+// squared error in quantization steps. Keep cumulative costs in single precision.
+priv fn coefficient_width(n: i32) -> u32 {
+    let v = if n < 0 { -n } else { n }
+    let width: u32 = 0
+    while v != 0 { v = v >> 1; width += 1 }
+    width
+}
+
+priv fn refine_block(raw: [i16], mut block: [i16], steps: [i32], rates: [u32]) -> f32 {
+    let energy: f32 = 0.0
+    let source = [0i16; 64]
+    for i in 1..64 { source[image.jpeg.ZIGZAG[i]] = raw[i] }
+    for i in 1..64 {
+        let v = source[i].to_f32()
+        energy += v * v
+    }
+    // 2^14.75 and 2^16.5 are the scale and noise floor of the rate model.
+    let weight = (27554.493735033717 / (92681.90002368316 + (energy / 63.0).to_f64())).to_f32()
+    let cost = [0.0f32; 64]
+    let zeros = [0.0f32; 64]
+    let prev = [0u64; 64]
+    for i in 1..64 {
+        let val = block[i].to_i32()
+        let x = if raw[i] < 0 { -raw[i].to_i32() } else { raw[i].to_i32() }
+        let scale = 64.0f32 / (steps[i] * steps[i]).to_f32()
+        zeros[i] = zeros[i - 1] + (x * x).to_f32() * weight * scale
+        if val == 0 { continue }
+        let magnitude = if val < 0 { -val } else { val }
+        let width = coefficient_width(magnitude).to_u64()
+        let levels = [0i32; 12]
+        let error = [0.0f32; 12]
+        for k in 1..(width + 1) {
+            levels[k] = if k == width { magnitude } else { (1i32 << k.to_i32()) - 1 }
+            let diff = levels[k] * steps[i] - x
+            error[k] = (diff * diff).to_f32() * weight * scale
+        }
+        let chosen: i32 = 0
+        cost[i] = 1.0e30
+        for j in 0..i {
+            if j != 0 && block[j] == 0 { continue }
+            let run = i - 1 - j
+            let prefix = zeros[i - 1] - zeros[j] + cost[j]
+            if prefix >= cost[i] || (run >= 16 && rates[240] == 0) { continue }
+            let skip = (run / 16).to_u32() * rates[240]
+            for k in 1..(width + 1) {
+                let symbol = rates[16 * (run % 16) + k]
+                if symbol == 0 { continue }
+                let total = (skip + symbol + k.to_u32()).to_f32() + error[k] + prefix
+                if total < cost[i] {
+                    chosen = levels[k]
+                    cost[i] = total
+                    prev[i] = j
+                }
+            }
+        }
+        block[i] = (if val < 0 { -chosen } else { chosen }).to_i16()
+    }
+    let tail: u64 = 0
+    let best = zeros[63] + rates[0].to_f32()
+    for i in 1..64 {
+        if block[i] == 0 { continue }
+        let total = cost[i] + zeros[63] - zeros[i]
+        if i < 63 { total += rates[0].to_f32() }
+        if total < best { best = total; tail = i }
+    }
+    for i in 0..63 {
+        let k = 63 - i
+        if k == tail { tail = prev[k] } else { block[k] = 0 }
+    }
+    weight * (64.0 / (steps[0] * steps[0]).to_f32())
+}
+
+priv fn dc_widths(plane: u64) -> [u32; 12] {
+    let counts = if plane == 0 { image.jpeg.DEFAULT_DC_LUMA_COUNTS } else { image.jpeg.DEFAULT_DC_CHROMA_COUNTS }
+    let widths = [0u32; 12]
+    let pos: u64 = 0
+    for i in 1..17 {
+        for _ in 0..counts[i].to_u64() {
+            widths[pos] = i.to_u32()
+            pos += 1
+        }
+    }
+    widths
+}
+
+// Predict DC from the preceding block, keeping at most nine candidates
+// per column. Select the least-cost row backwards after seeing its end.
+priv fn refine_plane(mut plane: ResizePlane, raw: [i16], quant: [u16; 64], channel: u64) {
+    let model = ScanWriter { out: std.bytes.Bytes.new() }
+    // Every legal run and magnitude must be available during rate
+    // estimation, including codes absent from the initial quantization.
+    for run in 0..16 {
+        for size in 0..12 { model.tables[0].counts[run * 16 + size] = 1 }
+    }
+    ac_blocks(mut model, plane)
+    build_scan_table(mut model.tables[0])
+    let rates = model.tables[0].lengths
+    let dc = dc_widths(channel)
+    let steps = [0i32; 64]
+    for i in 0..64 { steps[i] = 8 * quant[image.jpeg.ZIGZAG[i]].to_i32() }
+    let span = std.num.min(9u64, (2 + 60 / quant[0].to_u64()) | 1)
+    let path: Vec<u64> = Vec.filled(plane.columns * span, 0)
+    let choices: Vec<i32> = Vec.filled(plane.columns * span, 0)
+    let last: i32 = 0
+    for y in 0..plane.rows {
+        if channel != 0 || y % 2 == 0 { last = 0 }
+        let prev = [0.0f32; 9]
+        for x in 0..plane.columns {
+            let start = (y * plane.columns + x) * 64
+            let scale = refine_block(raw[start..start + 64], mut plane.coefficients[start..start + 64], steps, rates)
+            let target = raw[start].to_i32()
+            let costs = [0.0f32; 9]
+            for i in 0..span {
+                let delta = i.to_i32() - (span / 2).to_i32()
+                let trial = plane.coefficients[start].to_i32() + (if target < 0 { -delta } else { delta })
+                let value = std.num.clamp(trial, -1023, 1023)
+                choices[x * span + i] = value
+                let d = value * steps[0] - target
+                let distortion = (d * d).to_f32() * scale
+                costs[i] = 1.0e30
+                let m = if x == 0 { 1 } else { span }
+                for k in 0..m {
+                    let from_dc = if x == 0 { last } else { choices[(x - 1) * span + k] }
+                    let bits = coefficient_width(value - from_dc)
+                    let score = (bits + dc[bits]).to_f32() + distortion + prev[k]
+                    if score < costs[i] {
+                        path[x * span + i] = k
+                        costs[i] = score
+                    }
+                }
+            }
+            prev = costs
+        }
+        let best: u64 = 0
+        for k in 1..span { if prev[k] < prev[best] { best = k } }
+        last = choices[(plane.columns - 1) * span + best]
+        for k in 0..plane.columns {
+            let x = plane.columns - 1 - k
+            plane.coefficients[(y * plane.columns + x) * 64] = choices[x * span + best].to_i16()
+            best = path[x * span + best]
+        }
+    }
+}

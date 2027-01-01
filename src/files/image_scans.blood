@@ -1,0 +1,224 @@
+namespace vena_core
+
+priv struct ScanTable {
+    counts: [u32; 257] = [0u32; 257]
+    symbols: [u8; 256] = [0u8; 256]
+    sizes: [u8; 17] = [0u8; 17]
+    bits: [u32; 256] = [0u32; 256]
+    lengths: [u32; 256] = [0u32; 256]
+    total: u64 = 0
+}
+
+priv struct ScanWriter {
+    out: std.bytes.Bytes
+    tables: [ScanTable; 2] = [ScanTable {}, ScanTable {}]
+    measuring: bool = true
+    pending: u32 = 0
+    used: u32 = 0
+}
+
+// A pseudo-symbol reserves the all-one bit string for padding. Equal
+// frequencies combine from the end, so smaller symbols sort first.
+priv fn smallest_weight(freq: [u32], skip: u64) -> u64 {
+    let best: u64 = 257
+    for i in 0..257 {
+        if i == skip || freq[i] == 0 { continue }
+        if best == 257 || freq[i] <= freq[best] { best = i }
+    }
+    best
+}
+
+priv fn build_scan_table(mut table: ScanTable) {
+    let freq = table.counts
+    freq[256] = 1
+    let lengths = [0u32; 257]
+    let roots = [0u64; 257]
+    for i in 0..257 { roots[i] = i }
+    while true {
+        let a = smallest_weight(freq, 257)
+        let b = smallest_weight(freq, a)
+        if b == 257 { break }
+        freq[a] += freq[b]
+        freq[b] = 0
+        for i in 0..257 {
+            if roots[i] == a || roots[i] == b {
+                roots[i] = a
+                lengths[i] += 1
+            }
+        }
+    }
+    let counts = [0u32; 257]
+    let longest: u64 = 0
+    for i in 0..257 {
+        let length = lengths[i].to_u64()
+        counts[length] += 1
+        longest = std.num.max(longest, length)
+    }
+    for n in 1..(longest + 1) {
+        for i in 0..256 {
+            if lengths[i].to_u64() == n {
+                table.symbols[table.total] = i.to_u8()
+                table.total += 1
+            }
+        }
+    }
+    // Annex K length limiting. Replace the deepest pair by its parent
+    // and split the nearest shorter branch that can take another bit.
+    while longest > 16 {
+        while counts[longest] != 0 {
+            let j = longest - 2
+            while counts[j] == 0 { j -= 1 }
+            counts[longest] -= 2
+            counts[longest - 1] += 1
+            counts[j] -= 1
+            counts[j + 1] += 2
+        }
+        longest -= 1
+    }
+    while counts[longest] == 0 { longest -= 1 }
+    counts[longest] -= 1
+    let code: u32 = 0
+    let pos: u64 = 0
+    for n in 1..17 {
+        table.sizes[n] = counts[n].to_u8()
+        for _ in 0..counts[n].to_u64() {
+            let symbol = table.symbols[pos].to_u64()
+            table.lengths[symbol] = n.to_u32()
+            table.bits[symbol] = code
+            pos += 1
+            code += 1
+        }
+        code = code << 1
+    }
+}
+
+priv fn scan_dictionary(mut out: std.bytes.Bytes, table: view ScanTable, selector: u8) {
+    out.push_byte(selector)
+    out.push_bytes(table.sizes[1..17])
+    out.push_bytes(table.symbols[0..table.total])
+}
+
+priv fn scan_bits(mut w: ScanWriter, bits: u32, length: u32) {
+    w.pending = (w.pending << length) | bits
+    w.used += length
+    while w.used >= 8 {
+        w.used -= 8
+        let b = (w.pending >> w.used).to_u8()
+        w.out.push_byte(b)
+        if b == 255 { w.out.push_byte(0) }
+    }
+    w.pending &= (1u32 << w.used) - 1
+}
+
+priv fn finish_scan(mut w: ScanWriter) {
+    let pad = (8 - w.used) % 8
+    scan_bits(mut w, (1u32 << pad) - 1, pad)
+    w.tables = [ScanTable {}, ScanTable {}]
+    w.measuring = true
+}
+
+priv fn scan_symbol(mut w: ScanWriter, index: u64, symbol: u64, bits: u32, width: u32) {
+    if w.measuring { w.tables[index].counts[symbol] += 1 }
+    else {
+        let code = w.tables[index].bits[symbol]
+        let length = w.tables[index].lengths[symbol]
+        scan_bits(mut w, code, length)
+        scan_bits(mut w, bits, width)
+    }
+}
+
+priv fn scan_coefficient(mut w: ScanWriter, index: u64, run: u64, value: i32) {
+    let abs = if value < 0 { (-value).to_u32() } else { value.to_u32() }
+    let width: u32 = 0
+    while (abs >> width) != 0 { width += 1 }
+    let bits = if value < 0 { (1u32 << width) - 1 - abs } else { abs }
+    scan_symbol(mut w, index, run * 16 + width.to_u64(), bits, width)
+}
+
+priv fn dc_blocks(mut w: ScanWriter, y: view ResizePlane, cb: view ResizePlane, cr: view ResizePlane) {
+    let last_y: i32 = 0
+    let last_cb: i32 = 0
+    let last_cr: i32 = 0
+    for j in 0..cb.rows {
+        for i in 0..cb.columns {
+            for k in 0..4 {
+                let x = i * 2 + k % 2
+                let row = j * 2 + k / 2
+                let v = if x >= y.columns || row >= y.rows { last_y }
+                    else { y.coefficients[(row * y.columns + x) * 64].to_i32() }
+                scan_coefficient(mut w, 0, 0, v - last_y)
+                last_y = v
+            }
+            let pos = (j * cb.columns + i) * 64
+            let u = cb.coefficients[pos].to_i32()
+            let v = cr.coefficients[pos].to_i32()
+            scan_coefficient(mut w, 1, 0, u - last_cb)
+            scan_coefficient(mut w, 1, 0, v - last_cr)
+            last_cb = u
+            last_cr = v
+        }
+    }
+}
+
+priv fn dc_scan(mut w: ScanWriter, y: view ResizePlane, cb: view ResizePlane, cr: view ResizePlane) {
+    dc_blocks(mut w, y, cb, cr)
+    build_scan_table(mut w.tables[0])
+    build_scan_table(mut w.tables[1])
+    w.out.push_bytes([255, 196])
+    w.out.push_u16_be((36 + w.tables[0].total + w.tables[1].total).to_u16())
+    scan_dictionary(mut w.out, w.tables[0], 0)
+    scan_dictionary(mut w.out, w.tables[1], 1)
+    w.out.push_bytes([255, 218, 0, 12, 3, 1, 0, 2, 16, 3, 16, 0, 0, 0])
+    w.measuring = false
+    dc_blocks(mut w, y, cb, cr)
+    finish_scan(mut w)
+}
+
+priv fn end_blocks(mut w: ScanWriter, count: u32) {
+    if count == 0 { return }
+    let width: u32 = 0
+    while (count >> (width + 1)) != 0 { width += 1 }
+    scan_symbol(mut w, 0, width.to_u64() * 16, count - (1u32 << width), width)
+}
+
+@derive(Copy)
+priv struct ScanBand { start: u64 = 1, end: u64 = 63, shift: u8 = 0, refine: bool = false }
+
+priv fn ac_blocks(mut w: ScanWriter, plane: view ResizePlane, band: ScanBand = ScanBand {}) {
+    if band.refine { refinement_blocks(mut w, plane, band.shift); return }
+    let end_count: u32 = 0
+    for block in 0..(plane.rows * plane.columns) {
+        let zeros: u64 = 0
+        for i in band.start..(band.end + 1) {
+            let raw = plane.coefficients[block * 64 + i].to_i32()
+            let scale = 1i32 << band.shift.to_i32()
+            let value = if raw < 0 { -((-raw) / scale) } else { raw / scale }
+            if value == 0 { zeros += 1; continue }
+            end_blocks(mut w, end_count)
+            end_count = 0
+            while zeros >= 16 {
+                scan_symbol(mut w, 0, 240, 0, 0)
+                zeros -= 16
+            }
+            scan_coefficient(mut w, 0, zeros, value)
+            zeros = 0
+        }
+        if zeros > 0 { end_count += 1 }
+        if end_count == 32767 { end_blocks(mut w, end_count); end_count = 0 }
+    }
+    end_blocks(mut w, end_count)
+}
+
+priv fn ac_scan(mut w: ScanWriter, plane: view ResizePlane, component: u8, band: ScanBand) {
+    ac_blocks(mut w, plane, band)
+    build_scan_table(mut w.tables[0])
+    let index: u8 = if component == 1 { 0 } else { 1 }
+    w.out.push_bytes([255, 196])
+    w.out.push_u16_be((19 + w.tables[0].total).to_u16())
+    scan_dictionary(mut w.out, w.tables[0], 16 + index)
+    let approx = if band.refine { 16 * (band.shift + 1) + band.shift } else { band.shift }
+    w.out.push_bytes([255, 218, 0, 8, 1, component, index, band.start.to_u8(), band.end.to_u8(), approx])
+    w.measuring = false
+    ac_blocks(mut w, plane, band)
+    finish_scan(mut w)
+}

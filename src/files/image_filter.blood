@@ -1,0 +1,102 @@
+namespace vena_core
+
+// Keep the edge contributions separate. Combining them or rounding the
+// horizontal pass to bytes can change the size chosen by the encoder.
+@derive(Copy)
+priv struct SampleSpan {
+    first: i64
+    offset: u64
+    count: u64
+}
+
+priv struct SampleAxis {
+    spans: Vec<SampleSpan> = []
+    weights: Vec<f32> = []
+}
+
+priv fn cubic_weight(t: f32) -> f32 {
+    if t >= 2.0 { return 0.0 }
+    if t >= 1.0 { return ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0 }
+    1.0 + (t * t) * (1.5 * t - 2.5)
+}
+
+priv fn sample_axis(source: u64, target: u64) -> SampleAxis {
+    let axis = SampleAxis {}
+    let step = source.to_f64() / target.to_f64()
+    let scale = target.to_f32() / source.to_f32()
+    for x in 0..target {
+        let center = (x.to_f64() + 0.5) * step - 0.5
+        let first = std.f64.floor(center - 2.0 * step).to_i64()
+        let last = std.f64.ceil(center + 2.0 * step).to_i64()
+        let offset = axis.weights.len()
+        let count = (last - first + 1).to_u64()
+        let sum: f32 = 0.0
+        for k in 0..count {
+            let at = first + k.to_i64()
+            let distance = (at.to_f32() + 0.5) * scale - (x.to_f32() + 0.5)
+            let weight = cubic_weight(if distance < 0.0 { -distance } else { distance }) * scale
+            axis.weights.push(weight)
+            sum += weight
+        }
+        let normalize: f32 = 1.0 / sum
+        for i in 0..count { axis.weights[offset + i] *= normalize }
+        axis.spans.push(SampleSpan { first, offset, count })
+    }
+    move axis
+}
+
+priv fn filter_row(src: view image.Image, y: u64, axis: view SampleAxis, format: ImageFormat,
+    mut row: [f32], mut samples: [f32]) {
+    let base = y * src.w.to_u64() * 4
+    for i in 0..src.w.to_u64() {
+        let a = src.pixels[base + 4 * i + 3].to_u32()
+        for c in 0..4 {
+            let offset = 4 * i + c
+            let value = src.pixels[base + offset].to_u32()
+            let v = if format == .Png && c != 3 && a != 255 { (value * a + 127) / 255 } else { value }
+            samples[offset] = v.to_f32() / 255.0
+        }
+    }
+    for x in 0..axis.spans.len() {
+        let span = axis.spans[x]
+        let sums = [0.0f32; 4]
+        for k in 0..span.count {
+            let i = std.num.clamp(span.first + k.to_i64(), 0, src.w.to_i64() - 1).to_u64()
+            let weight = axis.weights[span.offset + k]
+            for c in 0..4 { sums[c] += samples[i * 4 + c] * weight }
+        }
+        for c in 0..4 { row[4 * x + c] = sums[c] }
+    }
+}
+
+priv fn resize_samples(src: image.Image, size: RasterSize, format: ImageFormat) -> image.Image {
+    let xs = sample_axis(src.w.to_u64(), size.w)
+    let ys = sample_axis(src.h.to_u64(), size.h)
+    let stride = 4 * size.w
+    let pixels: Vec<u8> = Vec.filled(stride * size.h, 0)
+    // Only keep horizontal rows still needed by the vertical filter.
+    let capacity: u64 = 1
+    for span in ys.spans { capacity = std.num.max(capacity, span.count) }
+    let rows: Vec<f32> = Vec.filled(stride * capacity, 0.0)
+    let samples: Vec<f32> = Vec.filled(4 * src.w.to_u64(), 0.0)
+    let sum: Vec<f32> = Vec.filled(stride, 0.0)
+    let next: u64 = 0
+    for y in 0..size.h {
+        let span = ys.spans[y]
+        for i in 0..stride { sum[i] = 0.0 }
+        for k in 0..span.count {
+            let weight = ys.weights[span.offset + k]
+            let sy = std.num.clamp(span.first + k.to_i64(), 0, src.h.to_i64() - 1).to_u64()
+            let start = (sy % capacity) * stride
+            if sy >= next {
+                filter_row(src, sy, xs, format, mut rows[start..start + stride], mut samples)
+                next = sy + 1
+            }
+            for i in 0..stride { sum[i] += rows[start + i] * weight }
+        }
+        for i in 0..stride {
+            pixels[y * stride + i] = std.num.clamp(sum[i] * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    image.Image { w: size.w.to_u32(), h: size.h.to_u32(), pixels: move pixels }
+}

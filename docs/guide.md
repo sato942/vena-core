@@ -10,6 +10,8 @@ Follow the [build commands](../README.md#build-and-test) with the version in [pa
 
 On Windows, the tested setup uses Clang 21, MSVC tools and the Windows SDK. Windows support is experimental. If you installed Blood under `.tools`, use `.\.tools\blood-0.0.29\bin\blood.exe` in place of `blood`. On Debian under WSL the corresponding project-local executable is `./.tools/blood-0.0.29-linux-x86_64/blood`.
 
+If the [0.0.30 launcher](https://github.com/anomalyco/blood/releases/tag/v0.0.30) rejects this checkout’s older pin, use the 0.0.29 executable directly. Both packages and the [comparison results](blood-adoption.md#comparison-with-the-official-core) use 0.0.29.
+
 For a first example, run `blood test --engine native src/engine/chat_ref_tests.blood`. The [three tests](../src/engine/chat_ref_tests.blood) show why a contact, group and private support thread with the same number have distinct identities.
 
 ## What runs today
@@ -25,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.29, all **1,850 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,812-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.29, all **1,855 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,817-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -234,7 +236,7 @@ Obtain `Receiver`, `ClientEvent` and `PendingTextBatch` through SDK operations. 
 
 ## Resize an image
 
-The [resize helpers](../src/files/image_resize.blood) accept PNG or JPEG bytes in memory. They do not read files or start transfers. Automatic format selects JPEG for opaque pixels and PNG for transparency. JPEG orientation is applied before fitting. [Six tests](../src/files/image_resize_tests.blood) cover output limits, orientation, malformed inputs and Display P3 handling.
+The [resize helpers](../src/files/image_resize.blood) accept PNG or JPEG bytes in memory. They do not read files or start transfers. Automatic format selects JPEG for opaque pixels and PNG for transparency. JPEG orientation is applied before fitting. [Eleven tests](../src/files/image_resize_tests.blood) cover output limits, orientation, malformed inputs, Display P3 and results from the [official core comparison](blood-adoption.md#comparison-with-the-official-core).
 
 | Call | Result |
 | --- | --- |
@@ -257,7 +259,7 @@ test "resize supplied PNG bytes into a message preview" {
 }
 ```
 
-`ResizeError.InvalidLength` means an input length or limit is outside the signed 32-bit range. `ResizeFailed` covers decode and codec failures, resource limits or no fitting output. Compare the [codec and resource limits](blood-adoption.md#image-resizing) before relying on identical output across implementations.
+`ResizeError.InvalidLength` means an input length or limit is outside the signed 32-bit range. `ResizeFailed` covers decode and codec failures, resource limits or no fitting output. For a 1×1 translucent PNG with RGBA (1, 2, 3, 128), the [pinned core](blood-adoption.md#comparison-with-the-official-core) and Vena both require 73 bytes or 122 characters for a complete URI. The minimum varies with the input.
 
 Use `.ProfilePreview` for profile fields and `.MessagePreview` for [outgoing attachments](independent.md#outgoing-attachments). These presets bound the URI itself. The surrounding record and any stricter caller limits are checked separately.
 

@@ -2,13 +2,13 @@
 
 1 January 2027 · Dubai · `main` · Blood 0.0.29 · storage schema 44
 
-**Windows and Debian passed all 1,850 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 1,855 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
 **[Supplied keys and duplicate batches](docs/compatibility.md#supplied-keys-and-duplicate-batches) now use ordered indexes.** The shared storage helpers reject duplicate IDs and unmatched file jobs before changing history. Next, check [direct reply shortcuts](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 279 implementation files and 484 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 285 implementation files and 484 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -18,13 +18,13 @@ The [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) 
 
 The [project-local compilers](docs/guide.md#setup-notes) are installed beside the previous builds in ignored `.tools/`. The archives, migration sheet and API diff remain in `.tools/blood-0.0.29-assets/`. All five SHA-256 values matched the published release. The compiler rewrite changed only the two pins. The subsequent implementation and test changes are documented below.
 
-**[Blood adoption](docs/blood-adoption.md) now covers 0.0.27 through 0.0.29.** The SDK resizes supplied JPEG and PNG bytes and returns bounded previews. All 24 original advisories were resolved. Review the [caller migrations](docs/guide.md#compatibility-notes-for-existing-callers) and [codec differences](docs/blood-adoption.md#image-resizing). Live relay work remains on hold.
+**[Blood adoption](docs/blood-adoption.md) now covers 0.0.27 through 0.0.29.** The SDK resizes supplied JPEG and PNG bytes and returns bounded previews. All 24 original advisories were resolved. Review the [caller migrations](docs/guide.md#compatibility-notes-for-existing-callers) and [native image comparison](docs/blood-adoption.md#comparison-with-the-official-core). Live relay work remains on hold.
 
 A disposable schema 44 store written on Windows 0.0.28 reopened in sequence on Debian 0.0.29, Windows 0.0.29 and Debian 0.0.28. Each reader checked private support history, read state, attention and both queues, then advanced the outbox. The [storage limitations](docs/local-engine.md#protected-recovery) still apply.
 
 With the new SDK implementation, Windows at `23dd5a7` using 0.0.28 wrote a fresh disposable store. Debian using the updated SDK on 0.0.29 read it and advanced the outbox. The original Windows build reopened it, checked both queues, the private rows and attention, and advanced the outbox again.
 
-At the next development cycle, recheck [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases) and follow the [required checks](AGENTS.md#start-every-development-cycle-with-blood).
+Before the next development task, check [latest](https://github.com/anomalyco/blood/releases/latest) and [release history](https://github.com/anomalyco/blood/releases). [Blood 0.0.30](docs/blood-adoption.md#pending-upgrade) was available at publication. Follow the [required upgrade checks](AGENTS.md#start-every-development-cycle-with-blood) before changing SDK behavior.
 
 ## What was verified
 
@@ -32,12 +32,14 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,850 | 1,850 |
-| Isolated SDK without relay code and sender or recipient state | 1,812 | 1,812 |
+| Full offline SDK including relay files | 1,855 | 1,855 |
+| Isolated SDK without relay code and sender or recipient state | 1,817 | 1,817 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 1,840 earlier test names and added ten tests. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer. No official peer or reference codec comparison was run.
+Discovery retained the 1,850 tests from `df6628b` and added five [image regressions](src/files/image_resize_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+
+**[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian matched all 120 cases against the pinned Linux x86_64 core. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
 - [Five regression cases](docs/compatibility.md#supplied-keys-and-duplicate-batches) check late duplicates in reaction and owner lists, row insertion, retirement and file replay. The last three reproduced failures in the internal helpers at `2543ae8`. Keep untrusted keys out of unseeded hash tables and keep result order independent of the index.
 - [Named text and live send tests](src/commands/raw_named_text_tests.blood) compare typed commands and supplied responses for contacts, groups, channels, private support and notes. The review checks visible mentions and rejects ambiguous routing. Reopening preserves accepted text and its deadline and requires a new review.

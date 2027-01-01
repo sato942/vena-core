@@ -1,0 +1,329 @@
+namespace vena_core
+
+// RFC 1951 scanline compression. An encoder's block boundaries and tie breaks
+// change the length that the image fitter uses to choose a resolution.
+priv struct PngBits {
+    bytes: Vec<u8> = [120, 218]
+    pending: u32 = 0
+    used: u32 = 0
+}
+
+priv fn put_low(mut dst: PngBits, value: u32, width: u32) {
+    dst.pending |= value << dst.used
+    dst.used += width
+    while dst.used >= 8 {
+        dst.bytes.push(dst.pending.to_u8())
+        dst.pending = dst.pending >> 8
+        dst.used -= 8
+    }
+}
+
+priv fn align_png(mut dst: PngBits) {
+    if dst.used != 0 { dst.bytes.push(dst.pending.to_u8()) }
+    dst.pending = 0
+    dst.used = 0
+}
+
+priv struct PngTree {
+    lengths: Vec<u8>
+    codes: Vec<u32>
+}
+
+priv fn png_symbol(mut dst: PngBits, tree: view PngTree, symbol: u64) {
+    put_low(mut dst, tree.codes[symbol], tree.lengths[symbol].to_u32())
+}
+
+// Merge two sorted queues. Leaves precede parents on an equal weight.
+// Assign shorter words to the highest numbered symbols on a tie.
+priv fn png_tree(freq: [u32], limit: u64) -> PngTree from {} {
+    let active: Vec<u64> = []
+    for i in 0..freq.len { if freq[i] > 0 { active.push(i) } }
+    let order = std.Vec.sorted_by_key(move active) { i => freq[i] }
+    let n = order.len()
+    let tree = PngTree { lengths: Vec.filled(freq.len, 0), codes: Vec.filled(freq.len, 0) }
+    if n == 0 { return move tree }
+    if n == 1 { tree.lengths[order[0]] = 1; return move tree }
+    let weights: Vec<u32> = Vec.filled(n * 2, 0)
+    let parent: Vec<u64> = Vec.filled(n * 2, 0)
+    for i in 0..n { weights[i] = freq[order[i]] }
+    let leaf: u64 = 0
+    let branch = n
+    let root = 2 * n - 2
+    for i in n..(root + 1) {
+        for _ in 0..2 {
+            let take_leaf = leaf < n && (branch == i || weights[leaf] <= weights[branch])
+            let child = if take_leaf { leaf } else { branch }
+            if take_leaf { leaf += 1 } else { branch += 1 }
+            weights[i] += weights[child]
+            parent[child] = i
+        }
+    }
+    let counts = [0u32; 16]
+    let space: u32 = 0
+    parent[root] = 0
+    for j in 0..root {
+        let i = root - 1 - j
+        let depth = parent[parent[i]] + 1
+        parent[i] = depth
+        if i < n {
+            let d = std.num.min(depth, limit)
+            counts[d] += 1
+            space += 1u32 << (limit - d).to_u32()
+        }
+    }
+    while space > (1u32 << limit.to_u32()) {
+        let d = limit - 1
+        while counts[d] == 0 { d -= 1 }
+        counts[d] -= 1
+        counts[d + 1] += 2
+        counts[limit] -= 1
+        space -= 1
+    }
+    let next = [0u32; 16]
+    let pos = n
+    for i in 1..(limit + 1) {
+        next[i] = (next[i - 1] + counts[i - 1]) << 1
+        for _ in 0..counts[i].to_u64() {
+            pos -= 1
+            tree.lengths[order[pos]] = i.to_u8()
+        }
+    }
+    for i in 0..freq.len {
+        let width = tree.lengths[i].to_u64()
+        if width == 0 { continue }
+        let code = next[width]
+        next[width] += 1
+        let bits: u32 = 0
+        for _ in 0..width { bits = (bits << 1) | (code & 1); code = code >> 1 }
+        tree.codes[i] = bits
+    }
+    move tree
+}
+
+@derive(Copy)
+priv struct PngRun {
+    symbol: u64
+    extra: u32 = 0
+    width: u32 = 0
+}
+
+priv fn png_runs(lengths: [u8]) -> Vec<PngRun> from {} {
+    let runs: Vec<PngRun> = []
+    let i: u64 = 0
+    while i < lengths.len {
+        let x = lengths[i]
+        let end = i + 1
+        while end < lengths.len && lengths[end] == x { end += 1 }
+        if x != 0 { runs.push(PngRun { symbol: x.to_u64() }); i += 1 }
+        while i < end {
+            let n = end - i
+            if n < 3 { runs.push(PngRun { symbol: x.to_u64() }); i += 1 }
+            else if x != 0 {
+                let k = std.num.min(n, 6)
+                runs.push(PngRun { symbol: 16, extra: (k - 3).to_u32(), width: 2 })
+                i += k
+            } else if n <= 10 {
+                runs.push(PngRun { symbol: 17, extra: (n - 3).to_u32(), width: 3 })
+                i = end
+            } else {
+                let k = std.num.min(n, 138)
+                runs.push(PngRun { symbol: 18, extra: (k - 11).to_u32(), width: 7 })
+                i += k
+            }
+        }
+    }
+    move runs
+}
+
+priv fn png_tables(mut dst: PngBits, lit: view PngTree, dist: view PngTree) {
+    let nl: u64 = 286
+    while nl > 257 && lit.lengths[nl - 1] == 0 { nl -= 1 }
+    let nd: u64 = 30
+    while nd > 1 && dist.lengths[nd - 1] == 0 { nd -= 1 }
+    let lengths = lit.lengths[0..nl].to_vec()
+    lengths.push_bytes(dist.lengths[0..nd])
+    let runs = png_runs(lengths)
+    let freq = [0u32; 19]
+    for run in runs { freq[run.symbol] += 1 }
+    let tree = png_tree(freq, 7)
+    let order = [16u64, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let nc: u64 = 19
+    while nc > 4 && tree.lengths[order[nc - 1]] == 0 { nc -= 1 }
+    put_low(mut dst, (nl - 257).to_u32(), 5)
+    put_low(mut dst, (nd - 1).to_u32(), 5)
+    put_low(mut dst, (nc - 4).to_u32(), 4)
+    for i in 0..nc { put_low(mut dst, tree.lengths[order[i]].to_u32(), 3) }
+    for run in runs {
+        png_symbol(mut dst, tree, run.symbol)
+        put_low(mut dst, run.extra, run.width)
+    }
+}
+
+priv const PNG_LENGTHS: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+priv const PNG_DISTANCES: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+    3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+
+@derive(Copy)
+priv struct PngToken {
+    symbol: u16
+    length: u16 = 0
+    distance: u16 = 0
+    slot: u16 = 0
+}
+
+priv fn png_match(len: u64, distance: u64) -> PngToken {
+    let l: u64 = 0
+    let d: u64 = 0
+    while l < 28 && PNG_LENGTHS[l + 1].to_u64() <= len { l += 1 }
+    while d < 29 && PNG_DISTANCES[d + 1].to_u64() <= distance { d += 1 }
+    PngToken { symbol: (257 + l).to_u16(), length: len.to_u16(), distance: distance.to_u16(), slot: d.to_u16() }
+}
+
+// RFC 1951 §3.2.6. The core uses fixed codes for short final blocks,
+// including the tiny images at the lower end of the width search.
+priv fn png_fixed(distance: bool) -> PngTree {
+    let n: u64 = if distance { 30 } else { 286 }
+    let tree = PngTree { lengths: Vec.filled(n, 0), codes: Vec.filled(n, 0) }
+    for i in 0..n {
+        let width: u8 = if distance { 5 } else if i >= 256 && i < 280 { 7 }
+            else if i >= 144 && i < 256 { 9 } else { 8 }
+        let code = if distance { i } else if i < 144 { 48 + i }
+            else if i < 256 { 256 + i } else if i < 280 { i - 256 } else { i - 88 }
+        tree.lengths[i] = width
+        for _ in 0..width.to_u64() {
+            tree.codes[i] = (tree.codes[i] << 1) | (code & 1).to_u32()
+            code = code >> 1
+        }
+    }
+    move tree
+}
+
+priv fn png_block(mut dst: PngBits, tokens: [PngToken], raw: [u8], final_block: bool) {
+    let literals = [0u32; 286]
+    let distances = [0u32; 30]
+    for t in tokens {
+        literals[t.symbol] += 1
+        if t.length != 0 { distances[t.slot] += 1 }
+    }
+    literals[256] = 1
+    let fixed = raw.len < 48
+    let lit = if fixed { png_fixed(false) } else { png_tree(literals, 15) }
+    let dist = if fixed { png_fixed(true) } else { png_tree(distances, 15) }
+    let mark = dst.bytes.len()
+    let start_bits = dst.used
+    let start_value = dst.pending
+    let last: u32 = if final_block { 1 } else { 0 }
+    if fixed { put_low(mut dst, 2 + last, 3) }
+    else {
+        put_low(mut dst, 4 + last, 3)
+        png_tables(mut dst, lit, dist)
+    }
+    for t in tokens {
+        png_symbol(mut dst, lit, t.symbol.to_u64())
+        if t.length == 0 { continue }
+        let l = t.symbol.to_u32() - 257
+        let d = t.slot.to_u32()
+        let a = if l < 8 || l == 28 { 0 } else { l / 4 - 1 }
+        let b = if d < 4 { 0 } else { d / 2 - 1 }
+        put_low(mut dst, t.length.to_u32() - PNG_LENGTHS[l], a)
+        png_symbol(mut dst, dist, d.to_u64())
+        put_low(mut dst, t.distance.to_u32() - PNG_DISTANCES[d], b)
+    }
+    png_symbol(mut dst, lit, 256)
+    if raw.len <= 32768 && dst.bytes.len() - mark + 1 >= raw.len {
+        dst.bytes.truncate(mark)
+        dst.used = start_bits
+        dst.pending = start_value
+        put_low(mut dst, last, 3)
+        align_png(mut dst)
+        dst.bytes.push_u16_le(raw.len.to_u16())
+        dst.bytes.push_u16_le((65535 - raw.len).to_u16())
+        dst.bytes.push_bytes(raw)
+    }
+}
+
+// A bounded chain indexes the last 32 KiB of the filtered scanlines.
+// Filtered rows discard short matches. Plain rows also use short,
+// nearby matches where their length and distance codes cost less.
+priv struct PngWindow {
+    filtered: bool
+    heads: Vec<u32> = Vec.filled(32768, 0)
+    prior: Vec<u32> = Vec.filled(32768, 0)
+    next: u64 = 0
+    budget: u64
+}
+
+priv fn window_key(data: [u8], i: u64) -> u64 {
+    ((data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()) & 32767
+}
+
+priv fn png_search(mut window: PngWindow, data: [u8], pos: u64) -> (u64, u64) {
+    let available = std.num.min(258, data.len - pos)
+    let minimum: u64 = if window.filtered { 6 } else { 3 }
+    if available < minimum { return (0, 0) }
+    while window.next < pos {
+        let i = window.next
+        let key = window_key(data, i)
+        window.prior[i % 32768] = window.heads[key]
+        window.heads[key] = i.to_u32()
+        window.next += 1
+    }
+    let prev = window.heads[window_key(data, pos)].to_u64()
+    let best = minimum - 1
+    let distance: u64 = 0
+    let probes: u64 = 0
+    // A 16-bit index of zero ends the chain. The ring starts anew every 32 KiB.
+    while prev % 65536 != 0 && pos - prev <= 32768 - available && probes < 768 && window.budget > 0 {
+        probes += 1
+        window.budget -= 1
+        if data[prev + best] == data[pos + best] {
+            let size: u64 = 0
+            while size < available && data[prev + size] == data[pos + size] { size += 1 }
+            window.budget -= std.num.min(window.budget, size)
+            if size > best {
+                distance = pos - prev
+                best = size
+                if size == available { break }
+            }
+        }
+        prev = window.prior[prev % 32768].to_u64()
+    }
+    if distance == 0 || distance == pos % 32768 || (best == 3 && distance >= 8192) { (0, 0) } else { (best, distance) }
+}
+
+priv fn compress_scanlines(data: [u8], filtered: bool) -> Vec<u8> from {} {
+    let dst = PngBits {}
+    let window = PngWindow { filtered, budget: 32 * data.len }
+    let pos: u64 = 0
+    while pos < data.len {
+        let start = pos
+        let tokens: Vec<PngToken> = []
+        let cost: u64 = 0
+        while pos < data.len {
+            let (len, dist) = png_search(mut window, data, pos)
+            if len >= 3 && len < 128 {
+                let (later, _) = png_search(mut window, data, pos + 1)
+                if later > len { len = 0 }
+            }
+            if len == 0 {
+                tokens.push(PngToken { symbol: data[pos].to_u16() })
+                pos += 1
+                cost += 1
+            } else {
+                tokens.push(png_match(len, dist))
+                pos += len
+                cost += 3
+            }
+            let storage = cost + tokens.len() / 8 + 1
+            if storage > 65528 || (pos - start > 31744 && storage * 115 / 128 >= pos - start) { break }
+        }
+        png_block(mut dst, tokens, data[start..pos], pos==data.len)
+    }
+    align_png(mut dst)
+    dst.bytes.push_u32_be(std.compress.deflate.adler32(data))
+    move dst.bytes
+}

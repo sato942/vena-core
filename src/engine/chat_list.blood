@@ -1,0 +1,245 @@
+namespace vena_core
+
+/// These observations are not registrations, contact decisions or grants.
+/// Do not log the private nested records.
+@derive(Copy, Eq)
+pub enum ListedTarget {
+    Chat { target: ChatRef }
+    Request { request_id: i64 }
+    Connection { connection_id: i64 }
+}
+
+pub struct ListedChat {
+    pub target: ListedTarget
+    pub info: std.json.Value
+    pub latest: Option<HistoryItem>
+    pub stats: ChatStats
+    pub chat_ts: Option<i64>
+}
+
+pub struct ObservedChatList {
+    pub session: HistorySession
+    pub user: std.json.Value
+    pub chats: Vec<ListedChat>
+    pub errors: Vec<HistoryErrorKind>
+}
+
+priv fn list_time(node: std.json.DocNode, key: str) -> Option<i64> fails { LocalError } {
+    if node.get(key) is .None { return .None }
+    .Some(text_micros(contact_string(node, key)?)?)
+}
+
+priv fn listing_key(target: ChatRef) -> str fails { LocalError } {
+    match target {
+        .Direct(_) => "contact"
+        .Group(_) => "groupInfo"
+        .Local(_) => "noteFolder"
+        _ => fail .Unsupported
+    }
+}
+
+priv fn check_list_filter(query: ChatListQuery, record: std.json.DocNode, target: ChatRef,
+    stats: ChatStats) fails { LocalError } {
+    if target is .Direct(_) && record.get("contactUsed") is .Some(_) && !contact_flag(record, "contactUsed")? {
+        fail .InvalidItem
+    }
+    if !(target is .Group(_)) && (stats.unread_mentions != 0 || stats.reports_count != 0) { fail .InvalidItem }
+    if stats.unread_mentions > stats.unread_count || (stats.unread_count == 0 && stats.min_unread_item_id != 0) {
+        fail .InvalidItem
+    }
+    let .Filters { favorite, unread } = query else { return }
+    if !favorite && !unread { return }
+    if unread && (stats.unread_count > 0 || stats.unread_chat) { return }
+    if !favorite { fail .InvalidItem }
+    if target is .Local(_) {
+        if !contact_flag(record, "favorite")? { fail .InvalidItem }
+    } else {
+        let .Some(settings) = record.get("chatSettings") else { fail .InvalidItem }
+        if !contact_flag(settings, "favorite")? { fail .InvalidItem }
+    }
+}
+
+priv fn list_identity(engine: LocalEngine, chat: LocalChat, info: std.json.DocNode) fails { LocalError } {
+    // An unregistered observation can be returned but never registers a chat.
+    for stored in engine.state.chats {
+        if stored.user_id != chat.session.user_id || stored.target != chat.target { continue }
+        if !stored.available { fail .Unavailable }
+        if stored.metadata is .Some(_) {
+            check_history_name(stored, info) catch { _ => fail .StaleSession }
+        }
+        return
+    }
+}
+
+priv fn listed_pending(read: ChatListRead, info: std.json.DocNode, complete: bool)
+    -> (ListedTarget, Option<i64>) fails { LocalError } {
+    if !read.request.pending_connections { fail .Unsupported }
+    if read.request.query is .Filters { favorite, unread } && (favorite || unread) { fail .InvalidItem }
+    let .Some(connection) = info.get("contactConnection") else { fail .InvalidItem }
+    let incognito = connection.get("customUserProfileId") is .Some(_)
+    let via = connection.get("viaContactUri") is .Some(_) && contact_flag(connection, "viaContactUri")?
+    let (id, _) = pending_connection_fields(connection, ConnectionExpectation { incognito, complete }, via)?
+    if decode_contact_status(connection, "pccConnStatus")? == .Prepared { fail .InvalidItem }
+    (.Connection(id), list_time(connection, "updatedAt")?)
+}
+
+priv fn listed_request(engine: LocalEngine, read: ChatListRead, info: std.json.DocNode, complete: bool)
+    -> (ListedTarget, Option<i64>) fails { LocalError } {
+    if read.request.query is .Filters { favorite: true, unread: false } { fail .InvalidItem }
+    let .Some(request) = info.get("contactRequest") else { fail .InvalidItem }
+    let reviewed = request_fields(engine, read.owner, request, complete)?
+    if reviewed.contact_id is .Some(_) { fail .InvalidItem }
+    (.Request(reviewed.request_id), .Some(reviewed.updated_at))
+}
+
+priv fn listed_chat(engine: LocalEngine, read: ChatListRead, user: std.json.DocNode, entry: std.json.DocNode,
+    complete: bool) -> ListedChat fails { LocalError } {
+    if entry.len() != 3 { fail .InvalidItem }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    let .Some(items) = entry.get("chatItems") else { fail .InvalidItem }
+    let .Some(counts) = entry.get("chatStats") else { fail .InvalidItem }
+    if !items.is_array() || items.len() > 1 { fail .InvalidItem }
+    let stats = decode_stats(counts) catch { _ => fail .InvalidItem }
+    let tag = contact_string(info, "type")?
+    if tag == "contactRequest" || tag == "contactConnection" {
+        if info.len() != 2 || items.len() != 0 || stats != zero_stats() { fail .InvalidItem }
+        let (target, chat_ts) = if tag == "contactRequest" { listed_request(engine, read, info, complete)? }
+            else { listed_pending(read, info, complete)? }
+        return ListedChat { target, info: info.to_value(), latest: .None, stats, chat_ts }
+    }
+    let session = read.request.session
+    let target = decode_target(info, session.user_id) catch { _ => fail .InvalidItem }
+    let .Some(record) = info.get(listing_key(target)?) else { fail .InvalidItem }
+    list_identity(engine, LocalChat { session, target }, info)?
+    check_list_filter(read.request.query, record, target, stats)?
+    if complete { complete_history_chat(user, info, target) catch { _ => fail .InvalidItem } }
+    let latest: Option<HistoryItem> = .None
+    let iterator = items.elems()
+    if iterator.next(items) is .Some(item) {
+        let row = decode_item(item, target, session.user_id) catch {
+            HistoryError.LimitExceeded => fail .LimitExceeded
+            _ => fail .InvalidItem
+        }
+        if complete { complete_history_item(item) catch { _ => fail .InvalidItem } }
+        latest = .Some(move row)
+    }
+    ListedChat { target: .Chat(target), info: info.to_value(), latest, stats, chat_ts: list_time(record, "chatTs")? }
+}
+
+priv fn listing_text(record: std.json.DocNode, key: str) -> str fails { LocalError } {
+    if record.get(key) is .None { return "" }
+    contact_string(record, key)?
+}
+
+// A search response must actually show a matching field. A reduced
+// projection with no such evidence cannot confirm a nonempty search.
+priv fn check_listing_search(info: std.json.DocNode, target: ListedTarget, search: str, mut budget: u64)
+    fails { LocalError } {
+    let key = match target {
+        .Chat(.Direct(_)) => "contact"
+        .Chat(.Group(_)) => "groupInfo"
+        .Chat(_) => fail .InvalidItem
+        .Request(_) => "contactRequest"
+        .Connection(_) => "contactConnection"
+    }
+    let .Some(record) = info.get(key) else { fail .InvalidItem }
+    if target is .Connection(_) {
+        if !search_matches(listing_text(record, "localAlias")?, std.text.ascii_lower_str(search), mut budget)? {
+            fail .InvalidItem
+        }
+        return
+    }
+    let group = target is .Chat(.Group(_))
+    let fields = ChatListNames {
+        local_name: listing_text(record, "localDisplayName")?, display_name: "", full_name: ""
+    }
+    let profile_key = if group { "groupProfile" } else { "profile" }
+    if record.get(profile_key) is .Some(profile) {
+        fields.display_name = listing_text(profile, "displayName")?
+        fields.full_name = listing_text(profile, "fullName")?
+        fields.short_description = listing_text(profile, "shortDescr")?
+        if group { fields.description = listing_text(profile, "description")? }
+        if target is .Chat(.Direct(_)) { fields.local_alias = listing_text(profile, "localAlias")? }
+    }
+    if !list_name_match(fields, group, search, mut budget)? { fail .InvalidItem }
+}
+
+priv fn list_key(target: ListedTarget) -> (str, u64) {
+    match target {
+        .Chat(chat) => (chat.command_arg(), preview_kind(chat))
+        .Request(id) => ("request$id", 3)
+        .Connection(id) => ("connection$id", 4)
+    }
+}
+
+// The core reports only store failures here. chatErrors has no owner or
+// request ID, so a caller must pair it explicitly with this success.
+priv fn preview_errors(event: str, remaining: u64, complete: bool) -> Vec<HistoryErrorKind> fails { LocalError } {
+    let doc = direct_document(event)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = client_envelope(doc.root()) catch { _ => fail .InvalidItem }
+    if contact_string(result, "type")? != "chatErrors" || result.len() != 2 { fail .InvalidItem }
+    let .Some(list) = result.get("chatErrors") else { fail .InvalidItem }
+    if !list.is_array() || list.len() == 0 || list.len() > remaining { fail .InvalidItem }
+    let errors: Vec<HistoryErrorKind> = []
+    let it = list.elems()
+    while it.next(list) is .Some(error) {
+        if contact_string(error, "type")? != "errorStore" { fail .InvalidItem }
+        event_error(error, complete) catch { _ => fail .InvalidItem }
+        errors.push(.Store)
+    }
+    errors
+}
+
+/// Decode a supplied numeric APIGetChats response. The result cannot prove
+/// completeness, filter coverage or the absence of a separate error event.
+pub fn ChatListRead.decode(read: ChatListRead, engine: LocalEngine, envelope: str,
+    paired_errors: Option<str> = .None, complete: bool = false) -> ConnectionResult<ObservedChatList> fails { LocalError } {
+    check_chat_list(engine, read)?
+    let session = read.request.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "apiChats") catch {
+        DirectFailure.Command(kind) => {
+            if paired_errors is .Some(_) { fail .InvalidItem }
+            connection_refusal(engine, session, doc.root(), complete)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => {
+            if paired_errors is .Some(_) { fail .InvalidItem }
+            return .ApiError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    connection_user(engine, session, result, complete)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(list) = result.get("chats") else { fail .InvalidItem }
+    if result.len() != 3 || !list.is_array() || list.len() > read.request.count { fail .InvalidItem }
+    let errors: Vec<HistoryErrorKind> = []
+    if paired_errors is .Some(event) {
+        if event.len() > MAX_HISTORY_RESPONSE_BYTES - envelope.len() { fail .LimitExceeded }
+        errors = preview_errors(event, read.request.count - list.len(), complete || engine.complete_events)?
+    }
+    let chats: Vec<ListedChat> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let budget = HISTORY_SEARCH_WORK
+    let previous: Option<i64> = .None
+    let prior_kind: u64 = 0
+    let it = list.elems()
+    while it.next(list) is .Some(entry) {
+        let row = listed_chat(engine, read, user, entry, complete)?
+        if read.request.query is .Search(search) {
+            let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+            check_listing_search(info, row.target, search, mut budget)?
+        }
+        let (key, kind) = list_key(row.target)
+        if !seen.insert(key) { fail .InvalidItem }
+        if row.chat_ts is .Some(stamp) {
+            if previous is .Some(last) && (stamp > last || (stamp == last && kind < prior_kind)) { fail .InvalidItem }
+            previous = .Some(stamp)
+            prior_kind = kind
+        }
+        chats.push(move row)
+    }
+    .Success(ObservedChatList { session, user: user.to_value(), chats, errors })
+}

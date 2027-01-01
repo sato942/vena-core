@@ -1,0 +1,215 @@
+namespace vena_core
+
+priv const LIST_BASE: str = r#"/_get chats 7 count=20 {"type": "filters", "favorite": false, "unread": false}"#
+priv const LIST_ISSUE: str = r#"{"result":{"type":"chatErrors","chatErrors":[{"type":"errorStore","storeError":{"type":"contactNotFound","contactId":42}}]}}"#
+
+priv fn list_request(s: HistorySession, n: u64 = 20) -> ChatListRequest {
+    ChatListRequest { session: s, count: n }
+}
+
+priv fn list_entry(info: str, rows: str = "", stats: str = STATS) -> str {
+    "{\"chatInfo\":$info,\"chatItems\":[$rows],\"chatStats\":$stats}"
+}
+
+priv fn list_result(entries: str, owner: str = OBSERVED_OWNER) -> str {
+    "{\"result\":{\"type\":\"apiChats\",\"user\":$owner,\"chats\":[$entries]}}"
+}
+
+priv fn list_scope(mut e: LocalEngine) -> HistorySession fails { LocalError } {
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    for chat in [note_folder(s), roster_room(s), text_chat(s)] { e.register(chat, .None)? }
+    s
+}
+
+test "chat list aliases and the generated API agree on twenty, explicit limits and a known maximum" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let req = list_request(s)
+    let typed = e.prepare_chat_list(r, req)?
+    assert typed.command(e)? == LIST_BASE
+    let full = typed.read(mut e)?
+    assert full.complete && full.chats.len() == 3 && full.chats[0].latest is .None
+    assert full.chats[0].chat == text_chat(s) && full.chats[1].chat == roster_room(s) && full.chats[2].chat == note_folder(s)
+    let before = e.state.clone()
+    for line in ["/chats", "/cs", "/chats 20", "/cs 20", LIST_BASE, "/_get chats 7 count=20", "/_get chats 7 pcc=off count=20"] {
+        let review = raw.review_chat_list(e, req, line)?
+        assert review.command(e)? == LIST_BASE
+        assert review.read(mut e)? == full && review.read(mut e)? == e.previews(s, 20)?
+    }
+    for line in ["/cs all", "/chats all", "/_get chats 7"] {
+        assert (try raw.review_chat_list(e, req, line)) is .Err(.InvalidRequest)
+        assert (try raw.review_chat_list(e, req, line, .Some(21))) is .Err(.InvalidRequest)
+        let review = raw.review_chat_list(e, list_request(s, 2), line, .Some(2))?
+        assert review.read(mut e)?.chats.len() == 2
+        assert review.command(e)? == LIST_BASE.replace("count=20", "count=2")
+    }
+    assert e.next_event(r)? is .None && before == e.state
+}
+
+test "chat lists reject count and scope substitution, duplicate fields, appended input and unrelated commands" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let req = list_request(s)
+    for line in ["/cs 19", "/chats 020", "/chats 20 ", "/chats -1", "/cs 20\n/quit", "/cs all 20", "/feed 20",
+        "/chats @alice", "/cs  20", "/_get chats 71 count=20", "/_get chats 7 count=200", "/_get chats 7 count=20 ",
+        "/_get chats 7 pcc=on count=20", "/_get chats 7 after=2 count=20", LIST_BASE.replace("false", "true"),
+        LIST_BASE.replace("\"type\":", "\"type\":\"filters\",\"type\":"), "$LIST_BASE\n/quit", "$LIST_BASE extra"] {
+        assert (try raw.review_chat_list(e, req, line)) is .Err(_)
+    }
+    assert (try raw.review_chat_list(e, list_request(s, 5), "/cs")) is .Err(.InvalidRequest)
+    assert (try raw.review_chat_list(e, list_request(s, 1001), "/cs 1001")) is .Err(.LimitExceeded)
+    assert (try raw.review_chat_list(e, list_request(test_session()), "/cs")) is .Err(.StaleSession)
+    assert (try raw.execute(mut e, "/chats")) is .Err(_)
+}
+
+test "chat list previews order by the right clock and compute minimum unread ID independently" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let raw = e.local_commands(e.begin_receive(s)?)?
+    let a = local_row(71, .DirectReceived, true)
+    a.created_at = 3
+    let b = local_row(9, .DirectReceived, true)
+    b.created_at = 10
+    let g = local_row(100, .GroupReceived(17), true)
+    g.item_ts = 10
+    g.user_mention = true
+    assert e.append(text_chat(s), b)? && e.append(text_chat(s), a)?
+    assert e.append(roster_room(s), g)?
+    let before = e.state.clone()
+    let read = raw.review_chat_list(e, list_request(s, 2), "/chats 2")?
+    let page = read.read(mut e)?
+    assert page == e.previews(s, 2)? && page.chats.len() == 2
+    assert page.chats[0].chat == text_chat(s) && page.chats[0].latest == .Some(b)
+    assert page.chats[0].stats.unread_count == 2 && page.chats[0].stats.min_unread_item_id == 9
+    assert page.chats[1].latest == .Some(g) && page.chats[1].stats.unread_mentions == 1
+    assert e.state == before
+}
+
+test "chat list applies the limit before preview failures and never fills a failed slot with an older chat" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for count in [0u64, 1, 2] {
+        let read = raw.review_chat_list(e, list_request(s, count), "/cs $count")?
+        e.set_available(roster_room(s), false)?
+        let before = e.state.clone()
+        let page = read.read(mut e)?
+        if count < 2 {
+            assert page.chats.len() == count && page.complete && e.next_event(r)? is .None
+        } else {
+            assert page.chats.len() == 1 && page.chats[0].chat == text_chat(s) && !page.complete
+            let .Some(event) = e.next_event(r)? else { fail LocalError.InvalidItem }
+            assert event.session == s && event.unavailable == [ChatRef.Group(42)]
+        }
+        assert e.state == before
+    }
+    e.set_available(text_chat(s), false)?
+    let one = raw.review_chat_list(e, list_request(s, 1), "/cs 1")?
+    let result = one.read(mut e)?
+    assert result.chats.is_empty() && !result.complete
+    let .Some(event) = e.next_event(r)? else { fail LocalError.InvalidItem }
+    assert event.unavailable == [ChatRef.Direct(42)] && e.next_event(r)? is .None
+}
+
+test "full preview error queues refuse an extra partial read without dropping previous errors" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    e.set_available(text_chat(s), false)?
+    let raw = e.local_commands(r)?
+    let read = raw.review_chat_list(e, list_request(s), "/chats")?
+    for _ in 0..64 { assert !read.read(mut e)?.complete }
+    assert (try read.read(mut e)) is .Err(.LimitExceeded)
+    assert raw.review_chat_list(e, list_request(s, 0), "/cs 0")?.read(mut e)?.complete
+    for _ in 0..64 { assert e.next_event(r)? is .Some(_) }
+    assert e.next_event(r)? is .None
+}
+
+test "a public list excludes both authorized support threads before ranking or reporting failures" {
+    let e = LocalEngine.new()
+    let info = support_actor("moderator", GROUP_SIMPLE)?
+    let s = support_setup(mut e, info, roster_row(17))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    assert e.append(private_thread(s), local_row(90, .GroupReceived(17), true))?
+    assert e.append(own_thread(s), local_row(91, .GroupReceived(17), true))?
+    assert e.previews(s, 20)?.chats.len() == 3
+    let read = raw.review_chat_list(e, list_request(s), "/chats")?
+    let before = e.state.clone()
+    let page = read.read(mut e)?
+    assert page.complete && page.chats.len() == 1 && page.chats[0].chat == roster_room(s)
+    assert page.chats[0].latest is .None && page.chats[0].stats == zero_stats() && e.state == before
+    e.set_available(private_thread(s), false)?
+    assert read.read(mut e)? == page && e.next_event(r)? is .None
+    for scope in [SUPPORT, MEMBER] {
+        assert (try read.decode(e, list_result(list_entry(scope), profile_user(SIMPLE_PROFILE)))) is .Err(_)
+    }
+}
+
+test "a caller can supply current chat clocks and flags to match the controller's union filters" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let raw = e.local_commands(e.begin_receive(s)?)?
+    assert e.append(text_chat(s), local_row(9, .DirectReceived, true))?
+    let a = ChatListSettings { chat: text_chat(s), chat_ts: 1, unread_chat: false, favorite: false }
+    let b = ChatListSettings { chat: roster_room(s), chat_ts: 20, unread_chat: false, favorite: true }
+    let c = ChatListSettings { chat: note_folder(s), chat_ts: 25, unread_chat: true, favorite: false }
+    let req = list_request(s)
+    let base = raw.review_chat_list(e, req, "/chats")?
+    let page = base.read(mut e, [b.clone(), a.clone(), c.clone()])?
+    assert page.chats[0].chat == c.chat && page.chats[0].latest is .None && page.chats[0].stats.unread_chat
+    assert (try base.read(mut e, [a.clone(), b.clone()])) is .Err(.InvalidRequest)
+    assert (try base.read(mut e, [a.clone(), b.clone(), b.clone()])) is .Err(.InvalidRequest)
+    for (favorite, unread, count) in [(true, false, 1u64), (false, true, 2), (true, true, 3)] {
+        req.query = .Filters { favorite, unread }
+        assert (try raw.review_chat_list(e, req, "/cs")) is .Err(.InvalidRequest)
+        let read = raw.review_chat_list(e, req, req.command()?)?
+        assert (try read.read(mut e)) is .Err(.Unavailable)
+        let filtered = read.read(mut e, [c.clone(), b.clone(), a.clone()])?
+        assert filtered.chats.len() == count
+        if !unread { assert filtered.chats[0].chat == b.chat }
+    }
+}
+
+test "chat list handles expire on receiver replacement before local reads, responses and command errors" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let read = e.local_commands(r)?.review_chat_list(e, list_request(s), "/cs")?
+    e.end_receive(r)?
+    let _ = e.begin_receive(s)?
+    assert (try read.command(e)) is .Err(.InvalidReceiver)
+    assert (try read.read(mut e)) is .Err(.InvalidReceiver)
+    assert (try read.decode(e, list_result(""))) is .Err(.InvalidReceiver)
+    assert (try read.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+}
+
+test "name searches use contact aliases and group descriptions, exclude notes and ignore message bodies" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let raw = e.local_commands(e.begin_receive(s)?)?
+    let q = list_request(s)
+    let names = ChatListNames {
+        local_name: "local", display_name: "display", full_name: "name", short_description: "coast"
+        description: "Blue room", local_alias: "desk"
+    }
+    let a = ChatListSettings { chat: text_chat(s), chat_ts: 10, unread_chat: false, favorite: false, names: .Some(names.clone()) }
+    let b = ChatListSettings { chat: roster_room(s), chat_ts: 20, unread_chat: false, favorite: false, names: .Some(names) }
+    let c = ChatListSettings { chat: note_folder(s), chat_ts: 30, unread_chat: false, favorite: false }
+    let settings: Vec<ChatListSettings> = [a, b, c]
+    assert e.append(text_chat(s), local_row(8, .DirectReceived, true))?
+    for (query, count) in [("DESK", 1u64), ("bl_e%", 1), ("coast", 2), ("item 8", 0), ("", 2)] {
+        q.query = .Search(query.clone())
+        let review = raw.review_chat_list(e, q, q.command()?)?
+        let page = review.read(mut e, settings)?
+        assert page.chats.len() == count
+        if query == "DESK" { assert page.chats[0].chat == text_chat(s) }
+        if query == "bl_e%" { assert page.chats[0].chat == roster_room(s) }
+    }
+}

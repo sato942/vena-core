@@ -1,0 +1,131 @@
+namespace vena_core
+
+@derive(Eq)
+pub enum ChatListQuery {
+    Filters { favorite: bool, unread: bool }
+    Search { search: str }
+}
+
+/// The effective last-page count is explicit, even for /chats all.
+pub struct ChatListRequest {
+    pub session: HistorySession
+    pub count: u64
+    pub pending_connections: bool = false
+    pub query: ChatListQuery = .Filters { favorite: false, unread: false }
+}
+
+pub struct ChatListRead {
+    priv owner: Receiver
+    priv users: UserRead
+    priv request: ChatListRequest
+}
+
+priv fn validate_chat_list(request: ChatListRequest) fails { LocalError } {
+    if request.session.user_id < 0 { fail .InvalidRequest }
+    if request.count > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    if request.query is .Search(search) {
+        if search.len() > MAX_HISTORY_SEARCH_BYTES { fail .LimitExceeded }
+        for c in search.chars() { if c == 0 { fail .InvalidRequest } }
+    }
+}
+
+pub fn ChatListRequest.command(request: ChatListRequest) -> str fails { LocalError } {
+    validate_chat_list(request)?
+    let pcc = if request.pending_connections { " pcc=on" } else { "" }
+    let query = match request.query {
+        .Filters { favorite, unread } => "{\"type\": \"filters\", \"favorite\": $favorite, \"unread\": $unread}"
+        .Search(search) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(r#"{"type": "search", "search": "#)
+            std.json.push_str_with(mut out, search, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+            out.push_str("}")
+            out.to_str() catch { _ => fail .InvalidRequest }
+        }
+    }
+    "/_get chats ${request.session.user_id}$pcc count=${request.count} $query"
+}
+
+pub fn LocalEngine.prepare_chat_list(engine: LocalEngine, owner: Receiver, request: ChatListRequest)
+    -> ChatListRead fails { LocalError } {
+    local_scope(engine, owner)?
+    if request.session != owner.session { fail .StaleSession }
+    validate_chat_list(request)?
+    ChatListRead { owner, users: engine.prepare_user_read()?, request: request.clone() }
+}
+
+priv fn check_chat_list(engine: LocalEngine, read: ChatListRead) fails { LocalError } {
+    local_scope(engine, read.owner)?
+    check_user_read(engine, read.users)?
+}
+
+pub fn ChatListRead.command(read: ChatListRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_chat_list(engine, read)?
+    read.request.command()?
+}
+
+/// Local projections never include a private thread, request or connection.
+/// Filtering by saved flags needs one reviewed setting per eligible chat.
+pub fn ChatListRead.read(read: ChatListRead, mut engine: LocalEngine, settings: Vec<ChatListSettings> = [])
+    -> PreviewList fails { LocalError } {
+    check_chat_list(engine, read)?
+    let request = read.request
+    if request.pending_connections { fail .Unsupported }
+    list_previews(mut engine, request.session, request.count, false, settings, request.query)?
+}
+
+priv fn compare_list_query(expected: ChatListQuery, text: str) fails { LocalError } {
+    if text.is_empty() {
+        if expected != (.Filters { favorite: false, unread: false }) { fail .InvalidRequest }
+        return
+    }
+    if text.trim() != text { fail .InvalidRequest }
+    for c in text.chars() { if c < 32 { fail .InvalidRequest } }
+    let doc = client_document(text) catch { _ => fail .InvalidRequest }
+    let node = doc.root()
+    let tag = contact_string(node, "type") catch { _ => fail .InvalidRequest }
+    match expected {
+        .Filters { favorite, unread } => {
+            if tag != "filters" || node.len() != 3 || contact_flag(node, "favorite")? != favorite ||
+                contact_flag(node, "unread")? != unread { fail .InvalidRequest }
+        }
+        .Search(search) => {
+            if tag != "search" || node.len() != 2 || contact_string(node, "search")? != search { fail .InvalidRequest }
+        }
+    }
+}
+
+// Compare with independent choices. Text cannot authorize a different
+// user, a larger limit or additional pending connections.
+priv fn match_list_api(request: ChatListRequest, text: str, maximum: Option<u64>) fails { LocalError } {
+    let prefix = "/_get chats ${request.session.user_id}"
+    let args = text.strip_prefix(prefix) catch { _ => fail .InvalidRequest }
+    if request.pending_connections {
+        args = args.strip_prefix(" pcc=on") catch { _ => fail .InvalidRequest }
+    } else if args.starts_with(" pcc=off") { args = args.strip_prefix(" pcc=off") catch { _ => fail .InvalidRequest } }
+    if args.starts_with(" count=") {
+        args = args.strip_prefix(" count=${request.count}") catch { _ => fail .InvalidRequest }
+    } else if maximum != .Some(request.count) { fail .InvalidRequest }
+    if !args.is_empty() {
+        args = args.strip_prefix(" ") catch { _ => fail .InvalidRequest }
+        if args.is_empty() { fail .InvalidRequest }
+    }
+    compare_list_query(request.query, args)?
+}
+
+/// Review a last-page API command or either interactive alias. An omitted
+/// API count and the word "all" both require a known controller maximum.
+pub fn LocalCommands.review_chat_list(commands: LocalCommands, engine: LocalEngine, request: ChatListRequest,
+    text: str, max_chats: Option<u64> = .None) -> ChatListRead fails { LocalError } {
+    raw_session_scope(commands, engine, request.session, text)?
+    let read = engine.prepare_chat_list(commands.owner, request)?
+    if text.starts_with("/_get chats ") {
+        match_list_api(request, text, max_chats)?
+        return read
+    }
+    if request.pending_connections || request.query != (.Filters { favorite: false, unread: false }) { fail .InvalidRequest }
+    for alias in ["/chats", "/cs"] {
+        if (text == alias && request.count == 20) || text == "$alias ${request.count}" ||
+            (text == "$alias all" && max_chats == .Some(request.count)) { return read }
+    }
+    fail .InvalidRequest
+}

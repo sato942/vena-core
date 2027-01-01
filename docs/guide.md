@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **1,974 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,936-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **1,990 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,952-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -129,6 +129,8 @@ test "read private support history in memory" {
 ```
 
 The [local query](local-engine.md#history-selection) rejects content filters on support threads and nonempty searches with initial pagination. The formatter can represent both. See the [typed](../src/engine/local_history_tests.blood) and [raw](../src/commands/raw_commands_tests.blood) query matrices.
+
+For a [chat list](independent.md#chat-lists-and-shortcuts), create `ChatListRequest { session, count: 20 }` and pass it to `commands.review_chat_list(engine, request, "/cs")`. Use `review.read(mut engine)` to list registered chats or `review.command(engine)` and `review.decode(engine, envelope)` for a supplied numeric result. Supply the controller maximum separately for `/chats all`. Private support threads are excluded. Pass one `ChatListSettings` per registered public chat for controller timestamps or filters.
 
 For a registered contact whose local name is `local`, create a `HistoryRequest` with the contact’s numeric target and `.Last(10)`. Pass that request and `/tail @local` or `/t @local` to [`commands.review_named_history(engine, request, text)`](independent.md#scoped-history-shortcuts). Use `review.read(mut engine)` for a local page and `review.decode(engine, envelope)` for a supplied response to `review.command(engine)`. For `/? @local 10 2027`, set the search to `2027` and keep the explicit count. `commands.review_named_last_item_id(engine, chat, 0, text)` checks `/last_item_id @local`. Use `review.read(engine)` for the latest available ID.
 

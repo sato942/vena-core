@@ -613,6 +613,8 @@ ChatApi · [`api_list_groups`](helpers.md#chats-and-custom-data)
 
 ## APIGetChats
 
+**Vena** prepares the [last-page request](../../src/commands/raw_chat_list.blood) for the active user with explicit count, optional pending connections and a filter or search query. [Local reads](../independent.md#chat-lists-and-shortcuts) use registered chats only. [Supplied results](../../src/engine/chat_list.blood) also support request and connection previews. A paired `chatErrors` event must contain store errors within the approved page size.
+
 [L712](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L712) · Network usage no · `userId: int` (int64) · `pendingConnections: bool` · `pagination?: PaginationByTime` → [PaginationByTime](variants.md#paginationbytime) · `query: ChatListQuery` → [ChatListQuery](variants.md#chatlistquery)
 
 `/_get chats {userId}[ pcc=on?pendingConnections][ {time:pagination}] {json:query}`

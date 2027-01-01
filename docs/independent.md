@@ -2605,6 +2605,37 @@ Choose [complete event records](#complete-event-records) for a source that suppl
 
 [Restart tests](../src/files/transfer_records_tests.blood) used a disposable directory and synthetic events. A changed destination or description could neither update the snapshot nor reach a callback. Matching progress survived another reopen. No file was downloaded or opened at the reported path.
 
+## Chat lists and shortcuts
+
+For the current receiver, create a [`ChatListRequest`](../src/commands/raw_chat_list.blood) with the active session and the maximum number of entries to return. The count is an integer from 0 to 1,000. A zero count selects an empty page. The defaults match the [SDK helper](sdk-7.1.3/helpers.md#chats-and-custom-data), with pending connections off and both filters false.
+
+| Approved request | Review |
+| --- | --- |
+| Last 20 | `commands.review_chat_list(engine, request, "/chats")` or `"/cs"` |
+| Last 5 | Set `count` to 5 and review `/chats 5` or `/cs 5`. |
+| Configured maximum of 50 | Set `count` to 50 and supply `.Some(50)` as the last argument for `/cs all` or `/chats all`. |
+| Typed SDK query | Use `engine.prepare_chat_list(receiver, request)`. The raw review also accepts `request.command()`. |
+
+The [aliases](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6999) use the [current user](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3517-L3522). They cannot select a different profile, turn on pending connections or add a filter. `all` means the controller's configured maximum. An omitted count in the [numeric grammar](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6748-L6753) requires the same independent maximum. The review emits an explicit [`APIGetChats`](sdk-7.1.3/commands.md#apigetchats) request through `review.command(engine)`. For user 7 the default is `/_get chats 7 count=20 {"type": "filters", "favorite": false, "unread": false}`. Decode the numeric `apiChats` envelope. The native interactive `chats` response lacks the user field. Neither form runs through `execute`.
+
+### Local list selection
+
+Use `review.read(mut engine)` to list registered direct chats, groups and notes. Use [`engine.previews`](local-engine.md#history-selection) separately for a view that can also contain authorized private support threads. Neither call marks messages read. Every read checks the active profile and the review also requires its original receiver. Reopen a store with a fresh review.
+
+The [pinned store](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L747-L774) sorts by chat time and selects the page before loading the entries. A failed preview consumes its slot. It sets `complete` to false and queues its target in a separate `PreviewErrors` event. A failure outside the page has no effect. The 64-event queue refuses overflow without evicting older failures. Equal times put direct chats before groups and groups before notes. Vena uses registration order for a tie within a kind. The SQL queries do not specify that final tie break.
+
+The local store keeps item times. For controller ordering, pass a vector of `ChatListSettings` as the second argument to `read`, with one entry for each eligible registered chat, including unavailable ones. Supply the chat, signed UTC microseconds in `chat_ts`, `favorite` and the manual `unread_chat` flag. Without these settings, the unfiltered local list uses the latest row time and puts empty chats last. [Direct](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L804-L831) and [note](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1018-L1043) previews use creation time, [groups](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L907-L943) use item time, and the unread marker uses the smallest unread item ID. The group list excludes private messages and counts only local group reports.
+
+For `ChatListQuery.Filters`, either enabled flag can qualify a chat. Unread includes the manual flag or unread messages. For `ChatListQuery.Search`, include `ChatListNames` in each direct and group entry. Both check the local, display and full names plus the short description. [Contacts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L864-L881) also match the local alias, [groups](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L975-L992) the description. [Notes](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1077) are absent. Matching uses the bounded local history matcher with ASCII case folding, `%` and `_`. Non-ASCII case conversion can differ from the controller. These inputs do not update saved names or flags. Registration alone cannot reproduce the controller's entire directory or contact eligibility.
+
+### Supplied list results
+
+Pass the response to [`review.decode(engine, envelope)`](../src/engine/chat_list.blood). The result preserves the supplied order, target, chat information, statistics and at most one latest item. A complete read uses `review.decode(engine, envelope, .None, true)`. It applies the same nested field checks as [complete history](#complete-history-pages). Conflicting owners, duplicate targets, private threads, unexpected filters and out-of-order observed timestamps invalidate the page. Missing optional clock fields limit order checks.
+
+The [controller](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L708-L713) can emit one separate [`chatErrors` event](sdk-7.1.3/messages.md#event-chaterrors). Pass `.Some(event)` as the third argument only for a known pairing. The event has no user or request ID. Each store error consumes one place in the approved count, even when there are no successful previews. The response and event share a 1 MiB limit. Only error categories are returned. A short list alone cannot prove a failure or completeness.
+
+[Contact requests](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1137-L1182) and explicitly requested [pending connections](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L1184-L1216) are supplied observations only. They carry empty statistics and no items. A list cannot register a chat, approve a connection or authorize a contact decision. Local reads with pending connections enabled are unavailable. See the [nine command cases](../src/commands/raw_chat_list_tests.blood) and [seven decoder and restart cases](../src/engine/chat_list_tests.blood).
+
 ## Scoped history shortcuts
 
 Use a current [receiver](local-engine.md#session-ownership) and select the chat independently. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7000-L7002) also accepts commands without a chat. Those [global queries](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3523-L3536) use another store operation. Vena only reviews one registered chat here.
@@ -2640,7 +2671,7 @@ For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.
 
 [Stage 9](../PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native parser](sdk-7.1.3/raw.md) · [Profile command review](#address-auto-replies)
 
-[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
+[`LocalEngine.local_commands`](../src/commands/raw_commands.blood) binds a `LocalCommands` instance to the current receiver. Execute inside `LocalStore.transaction` for durable changes. `execute` accepts at most 24,576 bytes. The table lists every `execute` route. [Chat lists](#chat-lists-and-shortcuts) and [scoped history shortcuts](#scoped-history-shortcuts) use separate review methods. The [native index](sdk-7.1.3/core-index.md) includes unsupported operations such as SQL, host paths, shell and extension hooks, remote control and network mutations.
 
 | Input | Local behavior |
 | --- | --- |
@@ -2762,7 +2793,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,974 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 1,990 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

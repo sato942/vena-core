@@ -493,6 +493,8 @@ Declared by [ListUsers](commands.md#listusers)
 
 Declared by [APIGetChats](commands.md#apigetchats)
 
+[Vena’s decoder](../../src/engine/chat_list.blood) checks the active user and each preview. Contact requests and pending connections cannot register a chat. Pair a separate [store error event](#event-chaterrors) only when its source is known.
+
 ## Events
 
 ### Event contactConnected
@@ -714,3 +716,5 @@ Declared by [APIGetChats](commands.md#apigetchats)
 ### Event chatErrors
 
 [L346](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_events.py#L346) · `ChatErrors` · `chatErrors: list[ChatError]` → [ChatError](variants.md#chaterror)
+
+For [chat list results](../independent.md#chat-lists-and-shortcuts), each supplied store error counts against the selected page size. The event alone identifies neither a user nor a request.

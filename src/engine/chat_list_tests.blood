@@ -1,0 +1,193 @@
+namespace vena_core
+
+priv fn list_user() -> str {
+    profile_user(SIMPLE_PROFILE).replace("\"activeOrder\":", "\"fullPreferences\":$SHARE_PREFS,\"activeOrder\":")
+}
+
+test "complete supplied chat lists validate populated direct, group and local records without registering them" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let _ = e.start(s, StartOptions {})?
+    let r = e.begin_receive(s)?
+    let read = e.local_commands(r)?.review_chat_list(e, list_request(s), "/chats")?
+    let direct = list_entry(full_page_contact(), full_page_item(r#"{"type":"directRcv"}"#, false))
+    let group = list_entry(ordinary_info(full_page_group()?), full_page_item(member_direction(full_page_peer()), false))
+    let note = list_entry(full_page_folder(), full_page_item(r#"{"type":"localSnd"}"#, true))
+    let answer = list_result("$direct,$group,$note", list_user())
+    let before = e.state.clone()
+    let .Success(list) = read.decode(e, answer, .None, true)? else { fail LocalError.InvalidItem }
+    assert list.session == s && list.chats.len() == 3 && list.errors.is_empty()
+    for i in 0..3 {
+        let row = list.chats[i]
+        assert row.target == .Chat(targets()[i]) && row.latest is .Some(HistoryItem { item_id: 71, .. })
+    }
+    assert list.chats[2].chat_ts == .Some(2000000)
+    let reduced = list_result(list_entry(DIRECT))
+    assert read.decode(e, reduced)? is .Success(_)
+    assert (try read.decode(e, reduced, .None, true)) is .Err(_)
+    assert (try read.decode(e, answer.replace("groupId\":42", "groupId\":-1"), .None, true)) is .Err(_)
+    assert read.read(mut e)?.chats.is_empty() && e.state == before
+}
+
+test "a supplied page is checked as a unit for duplicate scopes, order, count, owner, stats and nested rows" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let read = e.local_commands(e.begin_receive(s)?)?.review_chat_list(e, list_request(s, 2), "/cs 2")?
+    let direct = DIRECT.replace("\"contactId\":", "\"chatTs\":\"1970-01-01T00:00:02Z\",\"contactId\":")
+    let one = list_entry(direct)
+    let two = list_entry(full_page_folder())
+    let row = RECEIVED.replace("DIRECTION", r#"{"type":"directRcv"}"#)
+    let good = list_result("$one,$two")
+    assert read.decode(e, good)? is .Success(_)
+    assert read.decode(e, list_result(""))? is .Success(_)
+    for bad in [list_result("$two,$one"), list_result("$one,$one"), list_result("$one,$two,$one"),
+        list_result(list_entry(DIRECT, "$row,$row")), list_result(list_entry(GROUP, row)),
+        list_result(list_entry(DIRECT, "", STATS.replace("reportsCount\":0", "reportsCount\":1"))),
+        good.replace("00:00:02Z\",\"contactId", "00:00:01Z\",\"contactId"),
+        good.replace("userId\":7", "userId\":8"), good.replace("unreadCount\":0", "unreadCount\":-1"),
+        good.replace("\"noteFolderId\":42", "\"noteFolderId\":42,\"noteFolderId\":42"),
+        good.replace("\"chats\":", "\"extra\":false,\"chats\":"), good.replace("apiChats", "chats"),
+        good.replace("\"result\":", "\"remoteHostId\":2,\"result\":"), good.replace("activeUser\":true", "activeUser\":false")] {
+        assert bad != good && (try read.decode(e, bad)) is .Err(_)
+    }
+}
+
+test "partial list responses require explicit bounded store diagnostics even when every preview failed" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let p = raw.review_chat_list(e, list_request(s, 2), "/cs 2")?
+    let before = e.state.clone()
+    let reply = list_result(list_entry(DIRECT))
+    let .Success(partial) = p.decode(e, reply, .Some(LIST_ISSUE))? else { fail LocalError.InvalidItem }
+    assert partial.chats.len() == 1 && partial.errors == [HistoryErrorKind.Store]
+    let one = raw.review_chat_list(e, list_request(s, 1), "/cs 1")?
+    let .Success(none) = one.decode(e, list_result(""), .Some(LIST_ISSUE))? else { fail LocalError.InvalidItem }
+    assert none.chats.is_empty() && none.errors == [HistoryErrorKind.Store]
+    assert (try one.decode(e, reply, .Some(LIST_ISSUE))) is .Err(.InvalidItem)
+    for bad in [LIST_ISSUE.replace("errorStore", "errorAgent"), LIST_ISSUE.replace("contactId", "unknown"),
+        LIST_ISSUE.replace("chatErrors", "chatError"), MUTATION_COMMAND_ERROR, MUTATION_API_ERROR] {
+        assert (try p.decode(e, reply, .Some(bad.clone()))) is .Err(_)
+    }
+    assert p.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert p.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try p.decode(e, MUTATION_COMMAND_ERROR, .Some(LIST_ISSUE))) is .Err(.InvalidItem)
+    assert e.next_event(r)? is .None && e.state == before
+}
+
+test "unlinked contact requests and optional pending connections are observations only" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let raw = e.local_commands(e.begin_receive(s)?)?
+    let request = list_request(s)
+    let p = raw.review_chat_list(e, request, "/cs")?
+    let fields = REQUEST_FIELDS.replace(r#""contactId_":49,"#, "")
+    let invite = "{\"type\":\"contactRequest\",$fields}"
+    let pending = r#"{"type":"contactConnection","contactConnection":{"pccConnId":33,"pccConnStatus":{"type":"new"},"viaContactUri":true,"localAlias":"example","updatedAt":"1970-01-01T00:00:01Z"}}"#
+    let one = list_entry(invite)
+    let two = list_entry(pending)
+    let before = e.state.clone()
+    assert p.decode(e, list_result(one))? is .Success(_)
+    assert (try p.decode(e, list_result(two))) is .Err(.Unsupported)
+    request.pending_connections = true
+    assert (try raw.review_chat_list(e, request, "/cs")) is .Err(.InvalidRequest)
+    let lease = raw.review_chat_list(e, request, "/_get chats 7 pcc=on count=20")?
+    assert (try lease.read(mut e)) is .Err(.Unsupported)
+    let answer = list_result("$one,$two")
+    let .Success(result) = lease.decode(e, answer)? else { fail LocalError.InvalidItem }
+    assert result.chats[0].target == .Request(33) && result.chats[1].target == .Connection(33)
+    for bad in [answer.replace(fields, REQUEST_FIELDS), answer.replace("\"new\"", "\"prepared\""),
+        answer.replace("\"new\"", "\"bogus\""), list_result("$two,$one"), list_result("$one,$one"),
+        answer.replace("\"unreadChat\":false", "\"unreadChat\":true"), list_result(list_entry(pending, "{}"))] {
+        assert (try lease.decode(e, bad)) is .Err(_)
+    }
+    assert e.contact_requests.is_empty() && before == e.state
+}
+
+test "query review preserves Unicode search, checks explicit filters and does not generalize local history" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let raw = e.local_commands(e.begin_receive(s)?)?
+    let q = list_request(s)
+    q.query = .Search("مرحبا \"Hi\"")
+    let line = q.command()?
+    assert line.contains(r#"\u0645\u0631\u062d\u0628\u0627"#)
+    let read = raw.review_chat_list(e, q, line)?
+    assert read.command(e)? == line && read.decode(e, list_result(""))? is .Success(_)
+    assert (try raw.review_chat_list(e, q, line.replace("Hi", "Bye"))) is .Err(.InvalidRequest)
+    assert (try raw.review_chat_list(e, q, "/cs 20")) is .Err(.InvalidRequest)
+    assert (try read.read(mut e)) is .Err(.Unavailable)
+    q.query = .Search("room")
+    let search = raw.review_chat_list(e, q, q.command()?)?
+    let group = GROUP.replace("\"groupId\":42", "\"groupId\":42,\"localDisplayName\":\"Room\"")
+    assert search.decode(e, list_result(list_entry(group)))? is .Success(_)
+    assert (try search.decode(e, list_result(list_entry(full_page_folder())))) is .Err(.InvalidItem)
+    assert (try search.decode(e, list_result(list_entry(group.replace("Room", "other"))))) is .Err(.InvalidItem)
+    q.query = .Filters { favorite: true, unread: false }
+    let fav = raw.review_chat_list(e, q, q.command()?)?
+    assert fav.decode(e, list_result(list_entry(full_page_folder())))? is .Success(_)
+    assert (try fav.decode(e, list_result(list_entry(full_page_contact())))) is .Err(.InvalidItem)
+    q.query = .Filters { favorite: false, unread: true }
+    let unread = raw.review_chat_list(e, q, q.command()?)?
+    assert (try unread.decode(e, list_result(list_entry(LOCAL)))) is .Err(.InvalidItem)
+    let stats = STATS.replace("\"unreadChat\":false", "\"unreadChat\":true")
+    assert unread.decode(e, list_result(list_entry(DIRECT, "", stats)))? is .Success(_)
+}
+
+test "list responses do not replace registered contact identities or bypass availability" {
+    let e = LocalEngine.new()
+    let chat = named_item_chat(mut e)?
+    let raw = e.local_commands(e.begin_receive(chat.session)?)?
+    let p = raw.review_chat_list(e, list_request(chat.session), "/cs")?
+    let unused = list_result(list_entry(observed_contact_info(invite_person())))
+    assert (try p.decode(e, unused)) is .Err(.InvalidItem)
+    let reply = unused.replace("\"contactUsed\":false", "\"contactUsed\":true")
+    assert p.decode(e, reply)? is .Success(_)
+    for bad in [reply.replace("profileId\":5", "profileId\":7"), reply.replace("\"local\"", "\"other\"")] {
+        assert bad != reply && (try p.decode(e, bad)) is .Err(.StaleSession)
+    }
+    e.set_available(chat, false)?
+    assert (try p.decode(e, reply)) is .Err(.Unavailable)
+}
+
+test "chat list reopen keeps ordering, unread state and saved bytes but retires the old review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-list-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(dir, 1093, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let s = store.transaction { mut e => try list_scope(mut e) }?
+            let _ = store.transaction { mut e => try e.append(text_chat(s), local_row(8, .DirectReceived, true)) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let raw = store.engine.local_commands(r)?
+            let p = raw.review_chat_list(store.engine, list_request(s), "/cs")?
+            let page = store.transaction { mut e => try p.read(mut e) }?
+            assert page.chats[0].stats.unread_count == 1
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let next = LocalStore.open(dir, 1093, key, .Existing)?
+        {
+            errdefer LocalStore.release(move next)
+            let s = next.transaction { mut e => try startup(mut e) }?
+            let r = next.transaction { mut e => try e.begin_receive(s) }?
+            let raw = next.engine.local_commands(r)?
+            let bytes = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try old.command(next.engine)) is .Err(_)
+            assert (try old.decode(next.engine, list_result(""))) is .Err(_)
+            let p = raw.review_chat_list(next.engine, list_request(s), "/chats 20")?
+            let page = next.transaction { mut e => try p.read(mut e) }?
+            assert page.chats.len() == 3 && page.chats[0].chat == text_chat(s)
+            assert page.chats[0].stats.unread_count == 1 && page.chats[0].latest == .Some(local_row(8, .DirectReceived, true))
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == bytes
+            next.end_receive(r)?
+        }
+        close_clean(move next)?
+    }
+}

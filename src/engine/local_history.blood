@@ -66,6 +66,7 @@ pub struct LocalPage {
     pub attention_changed: bool
 }
 
+@derive(Eq)
 pub struct ChatPreview {
     pub chat: LocalChat
     pub latest: Option<LocalItem>
@@ -77,6 +78,7 @@ pub struct PreviewErrors {
     pub unavailable: Vec<ChatRef>
 }
 
+@derive(Eq)
 pub struct PreviewList {
     pub session: HistorySession
     pub chats: Vec<ChatPreview>
@@ -500,30 +502,158 @@ pub fn LocalEngine.history(mut engine: LocalEngine, req: HistoryRequest) -> Loca
     LocalPage { chat, items, stats, nav_info, attention, attention_changed }
 }
 
-priv fn preview_time(preview: ChatPreview) -> i64 {
-    if preview.latest is .Some(row) { order_time(preview.chat.target, row) } else { std.i64.MIN }
+/// Search uses names and descriptions, never the latest message text.
+/// The controller searches the local alias on contacts and the longer
+/// description on groups. The other three names are common to both.
+@derive(Eq)
+pub struct ChatListNames {
+    pub local_name: str
+    pub display_name: str
+    pub full_name: str
+    pub short_description: str = ""
+    pub local_alias: str = ""
+    pub description: str = ""
 }
 
-/// Failed previews leave their own scoped event and do not hide healthy entries.
-pub fn LocalEngine.previews(mut engine: LocalEngine, session: HistorySession, count: u64) -> PreviewList fails { LocalError } {
-    check_running(engine, session)?
-    if count > MAX_HISTORY_COUNT { fail .LimitExceeded }
-    let chats: Vec<ChatPreview> = []
-    let unavailable: Vec<ChatRef> = []
-    for stored in engine.state.chats {
+priv fn list_name_match(names: ChatListNames, group: bool, search: str, mut budget: u64) -> bool fails { LocalError } {
+    let query = std.text.ascii_lower_str(search)
+    search_matches(names.local_name, query, mut budget)? ||
+        search_matches(names.display_name, query, mut budget)? ||
+        search_matches(names.full_name, query, mut budget)? ||
+        search_matches(names.short_description, query, mut budget)? ||
+        (if group { search_matches(names.description, query, mut budget)? }
+         else { search_matches(names.local_alias, query, mut budget)? })
+}
+
+/// Per-read chat settings. The local history store does not persist the
+/// controller's chat clock, favorite flag or manual unread flag.
+@derive(Eq)
+pub struct ChatListSettings {
+    pub chat: LocalChat
+    pub chat_ts: i64
+    pub favorite: bool
+    pub unread_chat: bool
+    pub names: Option<ChatListNames> = .None
+}
+
+@derive(Copy)
+priv struct PreviewCandidate {
+    index: u64
+    time: i64
+    kind: u64
+    unread_chat: bool
+}
+
+priv fn preview_kind(target: ChatRef) -> u64 {
+    match target {
+        .Direct(_) => 0
+        .Group(_) => 1
+        .Local(_) => 2
+        .GroupSupport(_) | .MemberSupport { .. } => 3
+    }
+}
+
+priv fn preview_before(a: PreviewCandidate, b: PreviewCandidate) -> bool {
+    if a.time != b.time { return a.time > b.time }
+    if a.kind != b.kind { return a.kind < b.kind }
+    a.index < b.index
+}
+
+priv fn preview_flags(settings: Vec<ChatListSettings>, chat: LocalChat) -> u64 fails { LocalError } {
+    for i in 0..settings.len() {
+        if settings[i].chat == chat { return i }
+    }
+    fail .InvalidRequest
+}
+
+priv fn preview_in_filter(stored: StoredChat, flags: ChatListSettings, query: ChatListQuery, mut budget: u64)
+    -> bool fails { LocalError } {
+    if query is .Search(search) {
+        if stored.target is .Local(_) { return false }
+        let .Some(names) = flags.names else { fail .Unavailable }
+        if stored.metadata is .Some(data) &&
+            (data.local_name != names.local_name || data.display_name != names.display_name) { fail .StaleSession }
+        return list_name_match(names, stored.target is .Group(_), search, mut budget)?
+    }
+    let .Filters { favorite, unread } = query else { fail .Unsupported }
+    if !favorite && !unread { return true }
+    if favorite && flags.favorite { return true }
+    if unread {
+        if flags.unread_chat { return true }
+        for item in stored.rows { if item.unread { return true } }
+    }
+    false
+}
+
+priv fn preview_candidates(engine: LocalEngine, session: HistorySession, support: bool,
+    settings: Vec<ChatListSettings>, query: ChatListQuery) -> Vec<PreviewCandidate> fails { LocalError } {
+    if settings.len() > engine.state.chats.len() { fail .InvalidRequest }
+    if settings.is_empty() && query != (.Filters { favorite: false, unread: false }) { fail .Unavailable }
+    let budget = HISTORY_SEARCH_WORK
+    let eligible: u64 = 0
+    let rows: Vec<PreviewCandidate> = []
+    for index in 0..engine.state.chats.len() {
+        let stored = engine.state.chats[index]
         if stored.user_id != session.user_id { continue }
         let chat = LocalChat { session, target: stored.target }
-        if is_support(chat.target) && (try support_index(engine, chat)) is .Err(_) { continue }
+        if is_support(chat.target) && (!support || (try support_index(engine, chat)) is .Err(_)) { continue }
+        eligible += 1
+        let time = std.i64.MIN
+        let unread_chat = false
+        if !settings.is_empty() {
+            let flags = settings[preview_flags(settings, chat)?]
+            if !preview_in_filter(stored, flags, query, mut budget)? { continue }
+            time = flags.chat_ts
+            unread_chat = flags.unread_chat
+        } else if !stored.rows.is_empty() {
+            time = order_time(chat.target, stored.rows[stored.rows.len() - 1])
+        }
+        rows.push(PreviewCandidate { index, time, kind: preview_kind(chat.target), unread_chat })
+    }
+    // Each distinct eligible target had to match. Equality also excludes
+    // duplicate, extra, private and cross-session settings.
+    if !settings.is_empty() && settings.len() != eligible { fail .InvalidRequest }
+    rows.sort_by { a, b =>
+        if preview_before(a, b) { .Less }
+        else if preview_before(b, a) { .Greater }
+        else { .Equal }
+    }
+    rows
+}
+
+priv fn preview_stats(stored: StoredChat, unread_chat: bool) -> ChatStats {
+    let stats = zero_stats()
+    stats.unread_chat = unread_chat
+    for row in stored.rows {
+        count_item(mut stats, stored.target, row)
+        // Preview SQL uses MIN(id), even if timestamps and IDs disagree.
+        if row.unread && row.item_id < stats.min_unread_item_id { stats.min_unread_item_id = row.item_id }
+    }
+    stats
+}
+
+priv fn list_previews(mut engine: LocalEngine, session: HistorySession, count: u64, support: bool,
+    settings: Vec<ChatListSettings>, query: ChatListQuery) -> PreviewList fails { LocalError } {
+    check_running(engine, session)?
+    if count > MAX_HISTORY_COUNT { fail .LimitExceeded }
+    let candidates = preview_candidates(engine, session, support, settings, query)?
+    let chats: Vec<ChatPreview> = []
+    let unavailable: Vec<ChatRef> = []
+    // The controller takes the requested page before loading the chats.
+    // Failed rows occupy their slots. Later failures cannot taint this page.
+    for i in 0..candidates.len() {
+        if i >= count { break }
+        let selected = candidates[i]
+        let stored = engine.state.chats[selected.index]
         if !stored.available {
             unavailable.push(stored.target)
             continue
         }
-        let stats = zero_stats()
-        for row in stored.rows { count_item(mut stats, stored.target, row) }
+        let chat = LocalChat { session, target: stored.target }
+        let stats = preview_stats(stored, selected.unread_chat)
         let latest: Option<LocalItem> = if stored.rows.is_empty() { .None } else { stored.rows.get_cloned(stored.rows.len() - 1) }
         chats.push(ChatPreview { chat, latest, stats })
     }
-    chats.sort_by { a, b => preview_time(b).cmp(preview_time(a)) }
     let complete = unavailable.is_empty()
     if !complete {
         if engine.events.len() >= 64 { fail .LimitExceeded }
@@ -532,6 +662,11 @@ pub fn LocalEngine.previews(mut engine: LocalEngine, session: HistorySession, co
         for event in move prior { events.push(move event) }
         engine.events = events
     }
-    if chats.len() > count { chats = chats.slice(0, count) }
     PreviewList { session, chats, complete }
+}
+
+/// This local view also includes separately authorized support threads.
+/// Use prepare_chat_list for the controller's unscoped chat list.
+pub fn LocalEngine.previews(mut engine: LocalEngine, session: HistorySession, count: u64) -> PreviewList fails { LocalError } {
+    list_previews(mut engine, session, count, true, [], .Filters { favorite: false, unread: false })?
 }

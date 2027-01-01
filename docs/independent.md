@@ -537,7 +537,7 @@ The [pinned direct send](https://github.com/simplex-chat/simplex-chat/blob/97646
 
 ### Named text sends
 
-[LocalCommands.review_named_text](../src/commands/raw_named_text.blood) compares one interactive line with an independently selected chat, `DirectText` and live flag. It returns a [PendingTextBatch](../src/messages/direct/text_batch.blood). Issue only its numeric command. Apply a supplied response with `apply_text`. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6982-L6994) has separate branches for sharing, forwarding, member contact creation and replies. This review accepts none of those operations.
+[LocalCommands.review_named_text](../src/commands/raw_named_text.blood) compares one interactive line with an independently selected chat, `DirectText` and live flag. It returns a [PendingTextBatch](../src/messages/direct/text_batch.blood). Issue only its numeric command. Apply a supplied response with `apply_text`. The [pinned parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6982-L6994) has separate branches for sharing, forwarding, [member messages](#member-contact-shortcuts) and replies. This review accepts none of those operations.
 
 | Input | Required review |
 | --- | --- |
@@ -2377,6 +2377,31 @@ Use [`apply_moderation(action, envelope)`](../src/groups/moderation_apply.blood)
 
 The [effect tests](../src/groups/moderation_apply_tests.blood) check identity, replay and competing work. [Restart tests](../src/groups/moderation_store_tests.blood) check both policies under interruption. After reopening, inspect `engine.saved_moderation(chat, id)` for the moderator, effect and time. [Schema 41](local-engine.md#conversion-to-schema-41) stores a digest of the receipt. No local operation here removes host files or proves deletion on another device.
 
+### Member contact shortcuts
+
+The [interactive parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6989-L6990) accepts `@#Room @local hello` and `/accept_member_contact @local`. The first names a group member. The second names an invited direct contact. The two local names can differ.
+
+**Message a member**
+
+Use [`LocalCommands.review_member_message`](../src/commands/raw_member_message.blood) with the current receiver, registered group, selected member ID, optional direct target, approved body, exact command and a complete `groupMembers` response. Match the response to the saved roster. A missing or duplicate local name fails the review. Quote spaces as in `@#'Study Hall' @'Peer Name' hello`. For a multiline message or trailing spaces use the JSON string encoding of the approved text. The invitation uses a structured text object in that case. An @ inside the body stays literal.
+
+The [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2643-L2659) chooses a path using the member’s contact ID. Vena requires the caller to approve the same path before preparing a numeric command.
+
+| Caller supplies | Result | What to do next |
+| --- | --- | --- |
+| `.None` for an unmapped member | `.Create(pending)` | Check `pending.command(engine)` and apply the supplied `newMemberContact` with `apply_member_chat`. Only this successful named creation yields `report.next_invitation`. |
+| `.Some(chat)` for the exact existing contact | `.Direct(batch)` | Check `batch.command(engine)` and use [`apply_text`](../src/messages/direct/text_batch.blood). The approved body goes to the direct chat with its own timer. No group row or invitation is created. |
+
+After creation, refresh the roster and [inspect the new direct contact](#member-contacts). Pass the returned `MemberMessageInvitation`, the approved direct chat and the refreshed list to `review_created_member_invitation` on the same receiver. It compares both names, the member, contact and connections and rechecks the group permission. It reserves the invitation before exposing the command. Apply the supplied `newMemberContactSentInv` with `apply_member_chat`. This reply cannot establish receipt of the message.
+
+For an existing contact the [direct review](../src/messages/direct/text_quote.blood) requires the current group and member mapping plus an active direct contact with a ready or send-ready connection. A separate member connection and permission to create a contact are unnecessary. A changed roster, pending replacement or different direct profile invalidates the review.
+
+**Accept an invitation**
+
+Use [`review_member_acceptance`](../src/commands/raw_member_chat.blood) with the current dispatcher, group, member ID and inspected direct contact. The [name lookup](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2660-L2662) accepts the unique local contact name, including a suffix or quotes. It prepares the same numeric request as `/_accept member contact @42`. Recheck it through `attempt.command` and `apply_member_acceptance`. A crossed invitation needs [inspection of the new connection](#crossed-member-invitations). A reported automatic start blocks acceptance.
+
+**On disk** use `LocalStore.transaction` for the two message reviews and `LocalStore.review_member_acceptance` for acceptance. The [reservation](local-engine.md#member-contact-shortcuts) contains neither the shortcut nor the invitation body. Changing receivers or reopening the store discards the continuation. Inspect outstanding work before a new decision. Never replay an uncertain submission. See the [comparison cases](../src/commands/raw_member_message_tests.blood) and [interrupted writes](../src/commands/raw_member_message_store_tests.blood).
+
 ### Member contacts
 
 The [Python helpers](sdk-7.1.3/helpers.md#users-and-member-contacts) can create a direct contact from a group member, send an invitation and accept an incoming invitation. Vena checks supplied responses and observations. It never creates a network connection or sends a message.
@@ -2849,7 +2874,7 @@ For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profil
 
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
-For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.review_member_inspection`](../src/commands/raw_member_chat.blood) compares `/_info @42` with the event review and the separately approved direct chat. Use `LocalCommands.review_member_acceptance` for an in-memory engine or `LocalStore.review_member_acceptance` for durable reservation. Both require the same receiver as the dispatcher and compare `/_accept member contact @42` with the independently selected contact before reserving it. Use the actual decimal contact ID. Apply the reply through `apply_member_acceptance` on that engine or store.
+For [incoming member invitations](#crossed-member-invitations), [`LocalCommands.review_member_inspection`](../src/commands/raw_member_chat.blood) compares `/_info @42` with the event review and the separately approved direct chat. Use `LocalCommands.review_member_acceptance` for an in-memory engine or `LocalStore.review_member_acceptance` for durable reservation. Both require the same receiver as the dispatcher and compare `/_accept member contact @42` or [the local name](#member-contact-shortcuts) with the independently selected contact before reserving it. Apply the reply through `apply_member_acceptance` on that engine or store.
 
 [Stage 9](../PLAN.md#9-raw-operations-remote-control-and-platforms) · [Native parser](sdk-7.1.3/raw.md) · [Profile command review](#address-auto-replies)
 
@@ -2975,7 +3000,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,099 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,111 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

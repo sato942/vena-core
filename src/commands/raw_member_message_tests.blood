@@ -1,0 +1,345 @@
+namespace vena_core
+
+priv fn member_room_info(profile: str = MEMBER_DM, local: str = "Room", hidden: bool = false) -> str fails { LocalError } {
+    owned_group(profile, local, hidden)?.replace("\"membership\":{", "\"membership\":{\"localDisplayName\":\"Myself\",")
+}
+
+priv fn named_peer_create(raw: LocalCommands, mut e: LocalEngine, room: LocalChat, info: str)
+    -> PendingMemberContact fails { LocalError } {
+    let list = peer_list(info, chat_peer(false))
+    let .Create(p) = raw.review_member_message(mut e, room, 17, .None, "private note", "@#Room @local private note", list)?
+        else { fail LocalError.InvalidItem }
+    p
+}
+
+priv fn member_message_receipt(mut e: LocalEngine, p: PendingMemberContact, frame: str)
+    -> MemberMessageInvitation fails { LocalError } {
+    let .Success(result) = e.apply_member_chat(p, frame)? else { fail LocalError.InvalidItem }
+    assert result.phase == .Created && result.registered && result.refresh_roster
+    let .Some(next) = result.next_invitation else { fail LocalError.InvalidItem }
+    next
+}
+
+test "member message creation and invitation match both numeric steps and keep the body private" {
+    for hidden in [false, true] {
+        let info = member_room_info(MEMBER_DM, "Room", hidden)?
+        let e = LocalEngine.new()
+        let room = peer_setup(mut e, info, chat_peer(false))?
+        let lease = e.begin_receive(room.session)?
+        let raw = e.local_commands(lease)?
+        let direct = text_chat(room.session)
+        let typed = e.clone()
+        let create = named_peer_create(raw, mut e, room, info)?
+        let numeric = typed.begin_member_chat(room, 17, .Create)?
+        assert create.command(e)? == numeric.command(typed)? && e.state == typed.state
+        assert !std.json.encode(e.state).contains("private note")
+        let reply = peer_creation(info, hidden)
+        let saved = e.state.clone()
+        assert (try e.apply_member_chat(create, reply.replace("\"local\"", "\"Other\""))) is .Err(.StaleSession)
+        assert saved == e.state
+        let next = member_message_receipt(mut e, create, reply)?
+        let .Success(made) = typed.apply_member_chat(numeric, reply)? else { fail LocalError.InvalidItem }
+        assert made.next_invitation is .None && e.state == typed.state
+        let list = peer_list(info, chat_peer(true))
+        assert (try e.apply_member_chat(create, reply)) is .Err(.StaleSession)
+        assert (try raw.review_created_member_invitation(mut e, next, direct, list)) is .Err(_)
+        let _ = e.record_roster(e.prepare_roster(room)?, list)?
+        let _ = typed.record_roster(typed.prepare_roster(room)?, list)?
+        assert (try raw.review_created_member_invitation(mut e, next, direct, list)) is .Err(.StaleSession)
+        let contact = peer_direct(hidden, false)
+        let _ = peer_review(mut e, room, contact)?
+        let _ = peer_review(mut typed, room, contact)?
+        let prior = e.state.clone()
+        for bad in [list.replace("\"local\"", "\"other\""), list.replace("demo-token-17", "another"),
+            list.replace("\"connId\":18", "\"connId\":29"), list.replace("\"memberContactId\":42", "\"memberContactId\":41")] {
+            assert bad != list && (try raw.review_created_member_invitation(mut e, next, direct, bad)) is .Err(_)
+        }
+        let wrong = LocalChat { session: room.session, target: .Direct(43) }
+        assert (try raw.review_created_member_invitation(mut e, next, wrong, list)) is .Err(.Unauthorized)
+        assert e.state == prior
+        let send = raw.review_created_member_invitation(mut e, next, direct, list)?
+        let invite = typed.begin_member_chat(room, 17, peer_invite(room.session, .Text("private note")))?
+        assert send.command(e)? == invite.command(typed)? && e.state == typed.state
+        assert !std.json.encode(e.state).contains("private note")
+        assert (try raw.review_created_member_invitation(mut e, next, direct, list)) is .Err(.PendingWork)
+        let sent = peer_frame("newMemberContactSentInv", info, chat_peer(true), peer_direct(hidden, true))
+        assert (try e.apply_member_chat(send, sent.replace("\"local\"", "\"new\""))) is .Err(.StaleSession)
+        let .Success(done) = e.apply_member_chat(send, sent)? else { fail LocalError.InvalidItem }
+        assert done.next_invitation is .None && done.phase == .Sent
+        assert typed.apply_member_chat(invite, sent)? is .Success(_) && e.state == typed.state
+        assert (try e.apply_member_chat(send, sent)) is .Err(.StaleSession)
+        assert (try raw.review_created_member_invitation(mut e, next, direct, list)) is .Err(.PendingWork)
+        assert e.state.chats[1].rows.is_empty()
+        e.end_receive(lease)?
+    }
+}
+
+test "member message preserves quoted names and JSON text including newlines and trailing spaces" {
+    let info = member_room_info(MEMBER_DM, "Study Hall")?
+    let row = chat_peer(false).replace("\"local\"", "\"Peer Name\"")
+    let mapped = chat_peer(true).replace("\"local\"", "\"Peer Name\"")
+    let e = LocalEngine.new()
+    let room = peer_setup(mut e, info, row)?
+    let lease = e.begin_receive(room.session)?
+    let raw = e.local_commands(lease)?
+    let body = "مرحبا 👋\n@literal  "
+    let encoded = std.json.encode(body)
+    let text = "@#'Study Hall' @'Peer Name' $encoded"
+    let .Create(p) = raw.review_member_message(mut e, room, 17, .None, body, text, peer_list(info, row))?
+        else { fail LocalError.InvalidItem }
+    let contact = peer_direct(false, false).replace("\"local\"", "\"Peer Name\"")
+    let continuation = member_message_receipt(mut e, p, peer_frame("newMemberContact", info, row, contact))?
+    let list = peer_list(info, mapped)
+    let _ = e.record_roster(e.prepare_roster(room)?, list)?
+    let _ = peer_review(mut e, room, contact)?
+    let typed = e.clone()
+    let message = MemberMessage.Json("{\"type\":\"text\",\"text\":$encoded}")
+    let invite = typed.begin_member_chat(room, 17, peer_invite(room.session, message))?
+    let request = raw.review_created_member_invitation(mut e, continuation, text_chat(room.session), list)?
+    assert request.command(e)? == invite.command(typed)?
+    assert !std.json.encode(e.state).contains("@literal")
+    e.end_receive(lease)?
+}
+
+test "member messages reject missing and duplicate names, changed IDs, extra text and stale receivers" {
+    let e = LocalEngine.new()
+    let info = member_room_info()?
+    let row = chat_peer(false)
+    let list = peer_list(info, row)
+    let room = peer_setup(mut e, info, row)?
+    let lease = e.begin_receive(room.session)?
+    let raw = e.local_commands(lease)?
+    let prior = e.state.clone()
+    let line = "@#Room @local Hi"
+    for bad in ["@Room @local Hi", "@#Room local Hi", "@#room @local Hi", "@#Room @test Hi", "@#Room @17 Hi",
+        "@#Room @local hi", "@#Room @local Hi ", "@#Room @local Hi\n/u", "@#Room  @local Hi", "@#Room @local  Hi"] {
+        assert (try raw.review_member_message(mut e, room, 17, .None, "Hi", bad, list)) is .Err(.InvalidRequest)
+    }
+    for bad in [list.replace("\"Myself\"", "\"local\""), list.replace("\"localDisplayName\":\"local\",", ""),
+        list.replace("\"profileId\":19", "\"profileId\":29"), list.replace("\"Room\"", "\"Else\"")] {
+        assert bad != list && (try raw.review_member_message(mut e, room, 17, .None, "Hi", line, bad)) is .Err(_)
+    }
+    assert (try raw.review_member_message(mut e, room, 17, .None, "", "@#Room @local \"\"", list)) is .Err(_)
+    assert (try raw.review_member_message(mut e, room, 19, .None, "Hi", line, list)) is .Err(_)
+    assert (try raw.review_member_message(mut e, private_thread(room.session), 17, .None, "Hi", line, list)) is .Err(_)
+    assert (try raw.review_member_message(mut e, room, 17, .Some(text_chat(room.session)), "Hi", line, list)) is .Err(_)
+    assert (try raw.execute(mut e, line)) is .Err(.Unsupported)
+    assert e.state == prior
+    let p = named_peer_create(raw, mut e, room, info)?
+    let other = via_room(room.session)
+    let conflict = e.clone()
+    conflict.register(other, .None)?
+    assert (try p.command(conflict)) is .Err(.Unavailable)
+    let duplicate = info.replace("groupId\":42", "groupId\":43").replace("demo-creator", "new-creator")
+    let _ = conflict.record_roster(conflict.prepare_roster(other)?, owned_roster_frame(duplicate))?
+    assert (try conflict.apply_member_chat(p, peer_creation(info, false))) is .Err(.AlreadyExists)
+    assert (try conflict.apply_member_chat(p, NO_ACTIVE_USER)) is .Err(.AlreadyExists)
+    e.end_receive(lease)?
+    let later = e.begin_receive(room.session)?
+    assert (try p.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_member_chat(p, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    e.end_receive(later)?
+}
+
+priv fn ready_member_person() -> str {
+    invite_person().replace("\"profileId\":5", "\"profileId\":19").replace("\"local\"", "\"Local Friend\"")
+}
+
+test "existing member messages use the selected direct contact and its timer even when new chats are disabled" {
+    let e = LocalEngine.new()
+    let info = member_room_info(GROUP_SIMPLE)?
+    let room = peer_setup(mut e, info, chat_peer(true))?
+    let chat = text_chat(room.session)
+    let person = ready_member_person()
+    e.register(chat, .None)?
+    record_initial(mut e, chat, peer_info(person))?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let list = peer_list(info, chat_peer(true))
+    let line = "@#Room @local Hi @peer"
+    let body = "Hi @peer"
+    let numeric = e.prepare_text(chat, [body.clone()])?
+    let old = e.state.clone()
+    let wrong = LocalChat { session: room.session, target: .Direct(43) }
+    assert (try raw.review_member_message(mut e, room, 17, .None, body, line, list)) is .Err(_)
+    assert (try raw.review_member_message(mut e, room, 17, .Some(wrong), body, line, list)) is .Err(.Unauthorized)
+    let other = "@#Room @'Local Friend' Hi @peer"
+    assert (try raw.review_member_message(mut e, room, 17, .Some(chat), body, other, list)) is .Err(.InvalidRequest)
+    let .Direct(send) = raw.review_member_message(mut e, room, 17, .Some(chat), body, line, list)?
+        else { fail LocalError.InvalidItem }
+    assert send.command(e)? == numeric.command(e)? && e.state == old
+    let response = timed_entry(submission_result(text_entry(8, body)))
+    let full = response.replace(DIRECT, "{\"type\":\"direct\",\"contact\":$person}")
+    for bad in [full.replace("Local Friend", "Other"), full.replace("\"connId\":11", "\"connId\":29"),
+        full.replace("\"profileId\":19", "\"profileId\":23"), response.replace("Hi @peer", "Other"),
+        submission_result(text_entry(8, body)), timed_entry(item_batch(text_entry(8, body)))] {
+        assert (try e.apply_text(send, bad)) is .Err(_) && e.state == old
+    }
+    for failure in [NO_ACTIVE_USER, MUTATION_COMMAND_ERROR] {
+        let copy = e.clone()
+        assert copy.apply_text(send, failure)? == e.apply_text(numeric, failure)? && e.state == old
+    }
+    let typed = e.clone()
+    assert e.apply_text(send, full)? == .Accepted([8])
+    assert typed.apply_text(numeric, response)? == .Accepted([8]) && e.state == typed.state
+    assert e.apply_text(send, response)? == .Replay([8])
+    assert e.state.chats[0].rows.is_empty() && e.state.chats[1].rows.len() == 1
+    let changed = e.clone()
+    let replaced = list.replace("\"connId\":18", "\"connId\":22")
+    let _ = changed.record_roster(changed.prepare_roster(room)?, replaced)?
+    assert (try send.command(changed)) is .Err(.StaleSession)
+    assert (try changed.apply_text(send, response)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    assert (try e.apply_text(send, response)) is .Err(.InvalidReceiver)
+}
+
+test "the member shortcut cannot substitute another contact profile or an unready connection" {
+    let info = member_room_info()?
+    let list = peer_list(info, chat_peer(true))
+    for person in [invite_person(), peer_direct(false, false), peer_received(false)] {
+        let e = LocalEngine.new()
+        let room = peer_setup(mut e, info, chat_peer(true))?
+        let chat = text_chat(room.session)
+        if person == invite_person() {
+            e.register(chat, .None)?
+            record_initial(mut e, chat, peer_info(person))?
+        } else { let _ = peer_review(mut e, room, person)? }
+        let r = e.begin_receive(room.session)?
+        let raw = e.local_commands(r)?
+        let prior = e.state.clone()
+        assert (try raw.review_member_message(mut e, room, 17, .Some(chat), "Hi", "@#Room @local Hi", list)) is .Err(_)
+        assert (try named_peer_create(raw, mut e, room, info)) is .Err(_)
+        assert e.state == prior
+        e.end_receive(r)?
+    }
+}
+
+test "named acceptance uses the contact name independently of the peer and matches numeric acceptance" {
+    let info = member_room_info()?
+    for unprepared in [false, true] {
+        let person = if unprepared { unprepared_contact() } else { peer_received(false) }
+        let e = LocalEngine.new()
+        let room = peer_setup(mut e, info, chat_peer(true))?
+        let direct = text_chat(room.session)
+        let _ = peer_review(mut e, room, person.replace("\"local\"", "\"Peer 2\""))?
+        let control = e.clone()
+        let numeric = control.start_dispatch(room.session)?
+        let client = e.start_dispatch(room.session)?
+        let raw = e.local_commands(client.receiver())?
+        let original = e.state.clone()
+        let text = "/accept_member_contact @'Peer 2'"
+        for bad in ["/accept_member_contact @local", "/accept_member_contact @42", "/accept_member_contact @Peer 2",
+            "/accept_member_contact 'Peer 2'", "$text ", "$text\n/u", "/accept_member_contact @'peer 2'"] {
+            assert (try raw.review_member_acceptance(mut e, mut client, room, 17, direct, bad)) is .Err(.InvalidRequest)
+        }
+        assert (try raw.review_member_acceptance(mut e, mut client, room, 18, direct, text)) is .Err(_)
+        assert client.member_contacts.is_empty() && e.state == original
+        let typed = control.local_commands(numeric.receiver())?.review_member_acceptance(mut control, mut numeric, room, 17, direct, "/_accept member contact @42")?
+        let attempt = raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)?
+        let roster = e.saved_roster(room)?
+        assert attempt.command(client, e, roster)? == typed.command(numeric, control, roster)?
+        assert e.state == control.state
+        let result = acceptance_reply(peer_received(true).replace("\"local\"", "\"Peer 2\""))
+        assert (try e.apply_member_acceptance(mut client, attempt, acceptance_reply(peer_received(true)))) is .Err(.StaleSession)
+        assert e.apply_member_acceptance(mut client, attempt, result)? is .Success(_)
+        assert control.apply_member_acceptance(mut numeric, typed, result)? is .Success(_) && control.state == e.state
+        assert (try e.apply_member_acceptance(mut client, attempt, result)) is .Err(.UnknownItem)
+        assert (try raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)) is .Err(_)
+        let _ = client.finish(mut e)?
+        let _ = numeric.finish(mut control)?
+    }
+}
+
+test "the unique contact name must remain valid through acceptance, errors and failure events" {
+    let info = member_room_info()?
+    let text = "/accept_member_contact @local"
+    for conflict in [true, false] {
+        let e = LocalEngine.new()
+        let room = peer_setup(mut e, info, chat_peer(true))?
+        let direct = text_chat(room.session)
+        let _ = peer_review(mut e, room, peer_received(false))?
+        let client = e.start_dispatch(room.session)?
+        let raw = e.local_commands(client.receiver())?
+        let attempt = raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)?
+        if conflict {
+            let other = LocalChat { session: room.session, target: .Direct(43) }
+            e.register(other, .None)?
+            let roster = e.saved_roster(room)?
+            assert (try attempt.command(client, e, roster)) is .Err(.Unavailable)
+            let row = invite_person().replace("contactId\":42", "contactId\":43").replace("connId\":11", "connId\":12")
+                .replace("entityId\":42", "entityId\":43")
+            record_initial(mut e, other, peer_info(row))?
+            let prior = e.state.clone()
+            for reply in [NO_ACTIVE_USER, MUTATION_COMMAND_ERROR, acceptance_reply(peer_received(true))] {
+                assert (try e.apply_member_acceptance(mut client, attempt, reply)) is .Err(.AlreadyExists)
+            }
+            assert (try raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)) is .Err(.AlreadyExists)
+            assert client.member_contacts[0].phase == .Pending && e.state == prior
+        } else {
+            let frame = profile_frame("chatInfoUpdated", SIMPLE_PROFILE, ",\"chatInfo\":$DIRECT")
+            let wrong = frame.replace("contactId\":42", "contactId\":42,\"localDisplayName\":\"other\"")
+            assert (try client.member_contact_update(e, attempt, wrong)) is .Err(.StaleSession)
+            assert client.member_contacts[0].phase == .Pending
+            let _ = client.member_contact_update(e, attempt, frame)?
+            assert client.member_contacts[0].phase == .NeedsRefresh
+        }
+        let _ = client.finish_report(mut e)?
+        let later = e.start_dispatch(room.session)?
+        assert (try raw.review_member_acceptance(mut e, mut later, room, 17, direct, text)) is .Err(.InvalidReceiver)
+        assert (try e.apply_member_acceptance(mut later, attempt, NO_ACTIVE_USER)) is .Err(_)
+        let _ = later.finish(mut e)?
+    }
+}
+
+test "crossed invitations cannot authorize named acceptance until the replacement is confirmed" {
+    let info = member_room_info()?
+    let text = "/accept_member_contact @local"
+    for automatic in [false, true] {
+        let e = LocalEngine.new()
+        let room = crossed_setup(mut e, info)?
+        let direct = text_chat(room.session)
+        let client = e.start_dispatch(room.session)?
+        let raw = e.local_commands(client.receiver())?
+        let incoming = crossed_direct(automatic)
+        let review = deliver_crossing(mut e, mut client, info, incoming)?
+        refresh_crossing(mut e, room, info)?
+        assert (try raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)) is .Err(.PendingWork)
+        let read = e.inspect_member_invitation(review, direct)?
+        assert e.apply_member_chat(read, peer_info(incoming))? is .Success(_)
+        if automatic {
+            assert (try raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)) is .Err(.PendingWork)
+        } else {
+            let attempt = raw.review_member_acceptance(mut e, mut client, room, 17, direct, text)?
+            let stale = acceptance_reply(peer_received(true))
+            assert (try e.apply_member_acceptance(mut client, attempt, stale)) is .Err(.Unauthorized)
+            assert e.apply_member_acceptance(mut client, attempt, acceptance_reply(crossed_direct(true)))? is .Success(_)
+        }
+        let _ = client.finish(mut e)?
+    }
+}
+
+test "an existing direct contact does not need a separate group member connection" {
+    let info = member_room_info(GROUP_SIMPLE)?
+    let row = named_member_row(17, "Old Peer").replace("\"groupId\":42",
+        "\"groupId\":42,\"memberContactId\":42,\"memberContactProfileId\":19")
+    let list = peer_list(info, row)
+    let e = LocalEngine.new()
+    let room = peer_setup(mut e, info, row)?
+    let chat = text_chat(room.session)
+    e.register(chat, .None)?
+    record_initial(mut e, chat, peer_info(ready_member_person()))?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let line = "@#Room @'Old Peer' <- hello"
+    let body = "<- hello"
+    let mismatch = list.replace("\"memberContactProfileId\":19", "\"memberContactProfileId\":20")
+    assert (try raw.review_member_message(mut e, room, 17, .Some(chat), body, line, mismatch)) is .Err(.Unauthorized)
+    assert (try e.begin_member_chat(room, 17, .Inspect(chat))) is .Err(.Unauthorized)
+    let .Direct(pending) = raw.review_member_message(mut e, room, 17, .Some(chat), body, line, list)?
+        else { fail LocalError.InvalidItem }
+    assert pending.command(e)? == e.prepare_text(chat, [body.clone()])?.command(e)?
+    let reply = timed_entry(submission_result(text_entry(9, body)))
+    assert e.apply_text(pending, reply)? == .Accepted([9])
+    assert e.member_chat_state(room, 17)? is .None
+    e.end_receive(r)?
+}

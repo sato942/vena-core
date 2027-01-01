@@ -315,6 +315,8 @@ Returns [newMemberContact](messages.md#response-newmembercontact), [chatCmdError
 
 ChatApi · [`api_create_member_contact`](helpers.md#users-and-member-contacts)
 
+**Vena** reserves this numeric command for a [member message](../independent.md#member-contact-shortcuts) only when the chosen peer has no direct contact. An existing contact uses `APISendMessages`.
+
 **Vena** [reserves creation](../../src/groups/member_contacts/member_chat.blood) against the bound user, group and member. The [response](../../src/groups/member_contacts/member_chat_results.blood) contains the previous member record. Check the assignment against a fresh roster and direct inspection before sending.
 
 ## APISendMemberContactInvitation
@@ -326,6 +328,8 @@ ChatApi · [`api_create_member_contact`](helpers.md#users-and-member-contacts)
 Returns [newMemberContactSentInv](messages.md#response-newmembercontactsentinv), [chatCmdError](messages.md#response-chatcmderror)
 
 ChatApi · [`api_send_member_contact_invitation`](helpers.md#users-and-member-contacts)
+
+**Vena** checks the [new contact](../independent.md#member-contact-shortcuts) against a fresh roster and an independent inspection before continuing the named message.
 
 **Vena** [formats no message or structured content](../../src/groups/member_contacts/member_message.blood) and also accepts the helper's plain text form. [Separate raw review](../independent.md#member-invitation-cards) checks the chosen message before reservation. A sent result checks both chats and the member. It contains no message echo. The [core handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3433-L3447) sends before recording the flag, so a false flag cannot clear an unresolved attempt. A [crossed invitation](../independent.md#crossed-member-invitations) invalidates the outstanding reply and requires a separate inspection.
 

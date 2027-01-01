@@ -1,0 +1,186 @@
+namespace vena_core
+
+test "a pending named invitation survives reopen without its body or authority to repeat the send" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-member-message-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let info = member_room_info()?
+        let list = peer_list(info, chat_peer(true))
+        let first = LocalStore.open(dir, 986, key, .Create)?
+        let (proof, pending) = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, chat_peer(false)) }?
+            let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = first.engine.local_commands(r)?
+            let create = first.transaction { mut e => try named_peer_create(raw, mut e, room, info) }?
+            let .Success(report) = first.apply_member_chat(create, peer_creation(info, false))?
+                else { fail LocalError.InvalidItem }
+            let .Some(next) = report.next_invitation else { fail LocalError.InvalidItem }
+            let _ = first.record_roster(first.engine.prepare_roster(room)?, list)?
+            let direct = text_chat(room.session)
+            let read = first.begin_member_chat(room, 17, .Inspect(direct))?
+            let _ = first.apply_member_chat(read, peer_info(peer_direct(false, false)))?
+            let send = first.transaction { mut e => try raw.review_created_member_invitation(mut e, next, direct, list) }?
+            assert send.command(first.engine)? == "/_invite member contact @42 text private note"
+            first.end_receive(r)?
+            assert (try first.apply_member_chat(send, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+            (move next, move send)
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 986, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let r = opened.transaction { mut e => try e.begin_receive(s) }?
+            let raw = opened.engine.local_commands(r)?
+            let chat = text_chat(s)
+            let room = roster_room(s)
+            let .Some(saved) = opened.engine.member_chat_state(room, 17)? else { fail LocalError.InvalidItem }
+            assert saved.refresh && saved.phase == .Sending && !std.json.encode(opened.engine.state).contains("private note")
+            assert (try pending.command(opened.engine)) is .Err(_)
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try opened.transaction { mut e => try raw.review_created_member_invitation(mut e, proof, chat, list) })
+                is .Err(.InvalidReceiver)
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == before
+            let read = opened.begin_member_chat(room, 17, .Inspect(chat))?
+            let .Success(result) = opened.apply_member_chat(read, peer_info(peer_direct(false, false)))?
+                else { fail LocalError.InvalidItem }
+            assert result.phase == .Sending && result.next_invitation is .None
+            assert (try opened.begin_member_chat(room, 17, peer_invite(s, .Text("private note")))) is .Err(.PendingWork)
+            opened.end_receive(r)?
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "named acceptance error keeps its reservation across reopen and needs an independent inspection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-named-accept-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let info = member_room_info()?
+        let line = "/accept_member_contact @local"
+        let first = LocalStore.open(dir, 987, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try peer_setup(mut e, info, chat_peer(true)) }?
+            let _ = first.transaction { mut e => try peer_review(mut e, room, peer_received(false)) }?
+            let client = first.transaction { mut e => try e.start_dispatch(room.session) }?
+            let raw = first.engine.local_commands(client.receiver())?
+            let chat = text_chat(room.session)
+            let before = std.sys.Fs.read("$dir/vena.snapshot")?
+            assert (try first.review_member_acceptance(raw, mut client, room, 17, chat, "/accept_member_contact @test"))
+                is .Err(.InvalidRequest)
+            assert std.sys.Fs.read("$dir/vena.snapshot")? == before && client.member_contacts.is_empty()
+            let attempt = first.review_member_acceptance(raw, mut client, room, 17, chat, line)?
+            assert first.apply_member_acceptance(mut client, attempt, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+            assert client.member_contacts[0].phase == .NeedsRefresh
+            let _ = first.finish_dispatch(mut client)?
+            attempt
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 987, key, .Existing)?
+        {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let group = roster_room(s)
+            let client = opened.transaction { mut e => try e.start_dispatch(s) }?
+            let raw = opened.engine.local_commands(client.receiver())?
+            let .Some(saved) = opened.engine.member_chat_state(group, 17)? else { fail LocalError.InvalidItem }
+            assert saved.refresh && saved.phase == .Accepting
+            assert (try opened.apply_member_acceptance(mut client, prior, acceptance_reply(peer_received(true)))) is .Err(_)
+            let _ = opened.record_roster(opened.engine.prepare_roster(group)?, peer_list(info, chat_peer(true)))?
+            assert (try opened.review_member_acceptance(raw, mut client, group, 17, text_chat(s), line)) is .Err(.PendingWork)
+            let report = opened.transaction { mut e => try peer_review(mut e, group, peer_received(true)) }?
+            assert report.phase == .Started && client.member_contacts.is_empty()
+            let _ = opened.finish_dispatch(mut client)?
+        }
+        close_clean(move opened)?
+    }
+}
+
+test "interrupted named member reservations reopen at the old or complete new state without dispatch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = member_room_info()?
+        let list = peer_list(info, chat_peer(true))
+        for step in ["create", "invite", "accept"] {
+            let committed: u64 = 0
+            let uncertain: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 988, key, .Create)?
+                    let (old, expected) = {
+                        errdefer LocalStore.release(move store)
+                        let row = chat_peer(step == "accept")
+                        let room = store.transaction { mut e => try peer_setup(mut e, info, row) }?
+                        let chat = text_chat(room.session)
+                        let client = store.transaction { mut e => try e.start_dispatch(room.session) }?
+                        let raw = store.engine.local_commands(client.receiver())?
+                        let next: Option<MemberMessageInvitation> = .None
+                        if step == "accept" {
+                            let _ = store.transaction { mut e => try peer_review(mut e, room, peer_received(false)) }?
+                        } else if step == "invite" {
+                            let create = store.transaction { mut e => try named_peer_create(raw, mut e, room, info) }?
+                            let .Success(report) = store.apply_member_chat(create, peer_creation(info, false))?
+                                else { fail LocalError.InvalidStore }
+                            next = report.next_invitation.clone()
+                            let _ = store.record_roster(store.engine.prepare_roster(room)?, list)?
+                            let _ = store.transaction { mut e => try peer_review(mut e, room, peer_direct(false, false)) }?
+                        }
+                        let prior = store.engine.state.clone()
+                        let typed = store.engine.clone()
+                        if step == "create" { let _ = typed.begin_member_chat(room, 17, .Create)? }
+                        else if step == "accept" { let _ = reserve_acceptance(mut typed, client, room, 17, chat)? }
+                        else { let _ = typed.begin_member_chat(room, 17, peer_invite(room.session, .Text("private note")))? }
+                        assert prior != typed.state
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let failure = if next is .Some(proof) {
+                            let .Err(reason) = try store.transaction { mut e =>
+                                try raw.review_created_member_invitation(mut e, proof, chat, list)
+                            } else { fail LocalError.InvalidStore }
+                            reason
+                        } else if step == "accept" {
+                            let line = "/accept_member_contact @local"
+                            let .Err(reason) = try store.review_member_acceptance(raw, mut client, room, 17, chat, line)
+                                else { fail LocalError.InvalidStore }
+                            reason
+                        } else {
+                            let .Err(reason) = try store.transaction { mut e => try named_peer_create(raw, mut e, room, info) }
+                                else { fail LocalError.InvalidStore }
+                            reason
+                        }
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior && client.member_contacts.is_empty()
+                        if failure == .CommitUncertain { uncertain += 1 } else { assert failure == .StoreFailure }
+                        let _ = store.finish_dispatch(mut client)?
+                        (prior.chats.clone(), typed.state.chats.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 988, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let s = opened.transaction { mut e => try startup(mut e) }?
+                    let saved = std.json.encode(opened.engine.state)
+                    assert !saved.contains("private note") && !saved.contains("synthetic-inv") && !saved.contains("@#Room")
+                    if opened.engine.state.chats == expected {
+                        committed += 1
+                        let .Some(state) = opened.engine.member_chat_state(roster_room(s), 17)? else { fail LocalError.InvalidStore }
+                        assert state.refresh
+                        if step == "create" { assert state.phase == .Creating }
+                        else if step == "invite" { assert state.phase == .Sending }
+                        else { assert state.phase == .Accepting }
+                    } else { assert opened.engine.state.chats == old }
+                }
+            }
+            assert committed > 0 && committed < 10 && uncertain > 0
+        }
+    }
+}

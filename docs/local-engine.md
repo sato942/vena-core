@@ -35,6 +35,12 @@ The [user operations](independent.md#sdk-users) prepare local command text and v
 
 After a [profile change](independent.md#refreshing-inherited-permissions), compare each reviewed contact's inherited choices against the saved profile. Each refresh publishes one contact revision. Reopen reconstructs the outstanding work from the stored choices. No contact queue or migration is required. [Simulated interruptions](../src/chats/preference_refresh_store_tests.blood) preserved the profile and either complete contact revision.
 
+### Member contact shortcuts
+
+[Named messages](independent.md#member-contact-shortcuts) use the existing creation and invitation reservations. Use `transaction` to review them. The continuation with the approved message exists only in memory on the original receiver. A ready direct contact uses the ordinary text transaction. [Named acceptance](../src/commands/raw_member_chat.blood) registers an attempt with the dispatcher only after a successful save. Schema 49 stores no additional fields.
+
+[Recovery checks](../src/commands/raw_member_message_store_tests.blood) reopened a pending send and an acceptance after a command error. Both required inspection. Thirty interrupted writes covered the creation, invitation and acceptance reservations. Every reopen recovered the previous state or the complete reservation. No failed write exposed an acceptance to the dispatcher.
+
 ## Rows and previews
 
 `append` accepts a unique item ID in the exact chat. Repeating the same row returns false. Reusing an ID with different data returns `AlreadyExists`. Directions must match the target. Only received items can be unread and channel items require a public group. `item` looks up one row. `mark_read` validates all requested IDs before changing any markers. `delete_item` and `clear_history` refuse chats with pending work. These are local changes.

@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,099 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,061-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,111 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,073-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -56,7 +56,7 @@ The SDK is one Blood package, `vena_core`. Start in [src](../src) and look besid
 | Client | [Dispatch, events and bot helpers](../src/client) · [Raw commands and settings](../src/commands) |
 | Messages | [Shared batches](../src/messages) · [Direct chats](../src/messages/direct) · [Group messages](../src/messages/groups) · [Notes](../src/messages/notes) |
 | Message content | [Edits and history](../src/messages/edits) · [Rich links](../src/messages/links) · [Mentions](../src/messages/mentions) · [Forwarding](../src/messages/forwarding) · [Attachments, image resizing and transfers](../src/files) |
-| Group administration | [Profiles and rosters](../src/groups) · [Join links](../src/groups/links) · [Invitations](../src/groups/invitations) · [Member contacts](../src/groups/member_contacts) · [Private support](../src/groups/support) |
+| Group administration | [Profiles and rosters](../src/groups) · [Join links](../src/groups/links) · [Invitations](../src/groups/invitations) · [Member contacts](../src/groups/member_contacts) · [Member messages](independent.md#member-contact-shortcuts) · [Private support](../src/groups/support) |
 | Public conversations | [Channels, public posts and channel relay management](../src/channels) |
 | Transport | [Offline SMP and invitation parsing](../src/relay) · [Separate opt-in probes](../probes) |
 | Documentation | [Implementation guides](../docs) · [Pinned SDK reference](sdk-7.1.3) · [Development plan](../PLAN.md) · [Handover](../handover.md) |
@@ -478,6 +478,8 @@ For a new ordinary group, prepare [group creation](../src/groups/group_creation.
 To [compare a named command](independent.md#named-group-profile-commands), build `GroupProfile.for_named_creation(name, channel, short_description)` and prepare the ordinary or public creation. Pass the pending request and input text to `commands.review_named_group_creation` or `commands.review_named_public_group_creation` with the engine. For a rename or welcome change, pass the complete typed update to `commands.review_named_group_profile(engine, pending, text)`.
 
 For [group feature shortcuts](independent.md#group-feature-shortcuts), prepare the full owner update first. For example, `/set voice #Room on moderator` sets the minimum voice role. Start from `profile.effective_preferences()`, keep all 14 keys and replace only `voice` with `{"enable":"on","role":"moderator"}`. Omitting the role clears the previous threshold. Preserve the original sparse preferences for layout and admission edits. Pass the reviewed numeric request and its paired result to `apply_group_profile`, then refresh members after a change.
+
+For [member contact shortcuts](independent.md#member-contact-shortcuts), pass `@#Room @local hello` to `review_member_message` with a current roster, chosen member ID and approved body. Supply the exact direct chat for an existing contact and use `apply_text`. Supply `.None` for a new contact. Apply creation, refresh members and inspect the direct contact before passing `next_invitation` to `review_created_member_invitation`. Keep the original receiver throughout. Use `review_member_acceptance` with `/accept_member_contact @local` for a separately approved incoming invitation.
 
 For [ordinary group sends](independent.md#ordinary-group-sends), record a full member list for the active user. Call `prepare_group_text(chat, texts)` for plain text with group timing disabled, `prepare_messages` for mixed content or `prepare_attachments` for files alone. An active author or higher can prepare text and [links with supplied previews](independent.md#outgoing-group-link-previews). Voice and other files have separate role checks. A direct chat, note folder, ordinary group, public group or channel can also [forward into the group](../src/messages/forwarding/group_forward_tests.blood).
 

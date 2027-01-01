@@ -1,0 +1,155 @@
+namespace vena_core
+
+/// A member without a direct contact needs creation first. An existing
+/// contact uses the ordinary direct send and its separate result type.
+pub enum MemberMessagePlan {
+    Create(PendingMemberContact)
+    Direct(PendingTextBatch)
+}
+
+@derive(Eq)
+priv enum MemberShortcut {
+    Create { name: str, message: MemberMessage }
+    Invite { name: str }
+    Accept
+}
+
+/// A private continuation of a successful named creation. The message
+/// lives only on this receiver, never in the member contact reservation.
+@sealed
+pub struct MemberMessageInvitation {
+    priv owner: Receiver
+    priv group: LocalChat
+    priv group_name: str
+    priv entry: MemberContactEntry
+    priv name: str
+    priv message: MemberMessage
+}
+
+priv fn created_member_invitation(pending: PendingMemberContact, entry: MemberContactEntry)
+    -> Option<MemberMessageInvitation> fails { LocalError } {
+    let .Some(.Create { name, message }) = pending.shortcut else { return .None }
+    let .Some(owner) = pending.receiver else { fail .InvalidReceiver }
+    let .Some(group) = pending.group.reviewed else { fail .Unavailable }
+    if entry.phase != .Created { fail .InvalidItem }
+    .Some(MemberMessageInvitation { owner, group: pending.group.chat, group_name: group.local_name.clone(),
+        entry: entry.clone(), name: name.clone(), message: message.clone() })
+}
+
+priv fn member_shortcut_name(engine: LocalEngine, read: MetadataRead, member: MemberRecord, roster_envelope: str)
+    -> str fails { LocalError } {
+    check_group_lookup(engine, read)?
+    let names = member_command_names(engine, read.chat, roster_envelope, .Some(member.clone()))?
+    let .Some(name) = names.get_cloned(member.member_id) else { fail .Unauthorized }
+    name
+}
+
+// msgTextP tries a JSON string first. Keep the approved content literal,
+// including a leading @ or <- which has no special meaning on this route.
+priv fn member_shortcut_body(group: ChatMetadata, name: str, body: str, text: str) -> MemberMessage fails { LocalError } {
+    if body.is_empty() { fail .InvalidRequest }
+    if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    let room = command_name_token(group.local_name, text.starts_with("@#'"))?
+    let prefix = "@#$room @"
+    let member = command_name_token(name, text.starts_with("$prefix'"))?
+    let target = "$prefix$member "
+    let encoded = std.json.encode(body)
+    if text == "$target$encoded" {
+        // The raw text invitation syntax loses trailing whitespace.
+        return .Json("{\"type\":\"text\",\"text\":$encoded}")
+    }
+    if body.trim() != body || body.starts_with("\"") || text != "$target$body" { fail .InvalidRequest }
+    for c in body.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    .Text(body.clone())
+}
+
+priv struct MemberTextRoute {
+    group: MetadataRead
+    member: MemberRecord
+    contact: MetadataRead
+    entry: Option<MemberContactEntry>
+}
+
+priv fn check_member_text_route(engine: LocalEngine, route: MemberTextRoute) fails { LocalError } {
+    check_metadata_read(engine, route.group)?
+    check_metadata_read(engine, route.contact)?
+    let room = route.group.chat
+    let peer = route.member
+    let .Some(roster) = engine.state.chats[require_roster(engine, room)?].roster else { fail .Unavailable }
+    if member_chat_entry(roster, peer.member_id) != route.entry { fail .StaleSession }
+    let .Direct(id) = route.contact.chat.target else { fail .Unauthorized }
+    if peer.contact_id != .Some(id) { fail .Unauthorized }
+    let .Some(saved) = route.contact.reviewed else { fail .Unavailable }
+    let .Direct(person) = saved.subject else { fail .Unauthorized }
+    if person.profile_id != peer.profile_id { fail .Unauthorized }
+    if person.status != .Active || person.chat_deleted || person.connection_id is .None ||
+        !(person.connection_status is .Some(.SendReady | .Ready)) { fail .Unavailable }
+    if route.entry is .Some(entry) {
+        let .Some(link) = entry.direct else { fail .PendingWork }
+        if !(entry.phase is .Connected | .Started | .Sent) { fail .PendingWork }
+        if entry.fingerprint != peer.fingerprint || entry.profile_id != peer.profile_id ||
+            link.contact_id != id || link.connection_id != person.connection_id ||
+            link.created_at != saved.created_at { fail .StaleSession }
+    }
+}
+
+/// Compare @#group @member message against a separately approved target
+/// and body. Supply None only when the member has no contact yet.
+pub fn LocalCommands.review_member_message(commands: LocalCommands, mut engine: LocalEngine, group: LocalChat,
+    member_id: i64, contact: Option<LocalChat>, body: str, text: str, roster_envelope: str)
+    -> MemberMessagePlan fails { LocalError } {
+    raw_session_scope(commands, engine, group.session, text)?
+    if contact is .Some(chat) {
+        if chat.session != group.session { fail .StaleSession }
+        let .Direct(id) = chat.target else { fail .Unauthorized }
+        let peer = member_chat_authority(engine, group, member_id, .ExistingDirect)?
+        if peer.contact_id != .Some(id) { fail .Unauthorized }
+        let read = engine.prepare_metadata(group)?
+        read.raw_group_lookup = true
+        read.raw_owner = .Some(commands.owner)
+        let .Some(data) = read.reviewed else { fail .Unavailable }
+        let name = member_shortcut_name(engine, read, peer, roster_envelope)?
+        let _ = member_shortcut_body(data, name, body, text)?
+        let .Some(roster) = engine.state.chats[require_roster(engine, group)?].roster else { fail .Unavailable }
+        let route = MemberTextRoute { group: move read, member: move peer, contact: engine.prepare_metadata(chat)?,
+            entry: member_chat_entry(roster, member_id) }
+        check_member_text_route(engine, route)?
+        let batch = engine.prepare_text(chat, [body.clone()])?
+        batch.member_route = .Some(move route)
+        return .Direct(move batch)
+    }
+    let plan = member_plan(engine, group, member_id, .Create, false)?
+    let .Some(data) = plan.group.reviewed else { fail .Unavailable }
+    let name = member_shortcut_name(engine, plan.group, plan.member, roster_envelope)?
+    let message = member_shortcut_body(data, name, body, text)?
+    plan.receiver = .Some(commands.owner)
+    plan.group.raw_group_lookup = true
+    let _ = member_message_suffix(message)?
+    plan.shortcut = .Some(.Create { name: move name, message: move message })
+    .Create(reserve_member_chat(mut engine, move plan)?)
+}
+
+/// Continue only after applying newMemberContact, refreshing members and
+/// independently inspecting the new direct contact on the same receiver.
+pub fn LocalCommands.review_created_member_invitation(commands: LocalCommands, mut engine: LocalEngine,
+    invitation: MemberMessageInvitation, contact: LocalChat, roster_envelope: str)
+    -> PendingMemberContact fails { LocalError } {
+    local_scope(engine, commands.owner)?
+    if commands.owner != invitation.owner { fail .InvalidReceiver }
+    let old = invitation.entry
+    let action = MemberContactAction.Invite { contact, message: invitation.message.clone() }
+    let plan = member_plan(engine, invitation.group, old.member_id, action, false)?
+    let .Some(data) = plan.group.reviewed else { fail .Unavailable }
+    let name = member_shortcut_name(engine, plan.group, plan.member, roster_envelope)?
+    let .Some(current) = plan.entry else { fail .Unavailable }
+    let .Some(original) = old.direct else { fail .Unavailable }
+    let .Some(link) = current.direct else { fail .Unavailable }
+    if name != invitation.name || data.local_name != invitation.group_name || current.profile_id != old.profile_id ||
+        current.fingerprint != old.fingerprint || current.member_connection != old.member_connection ||
+        original.contact_id != link.contact_id || original.connection_id != link.connection_id ||
+        original.created_at != link.created_at || current.revision <= old.revision { fail .StaleSession }
+    plan.receiver = .Some(commands.owner)
+    plan.group.raw_group_lookup = true
+    plan.shortcut = .Some(.Invite(move name))
+    reserve_member_chat(mut engine, move plan)?
+}

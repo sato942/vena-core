@@ -106,7 +106,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6949 | Review | [Welcome display](independent.md#group-information-commands) requires a `groupDescription` reply. |
 | 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
 | 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. | [Named links](../src/commands/raw_group_prefix_tests.blood) require `#` and reject later ambiguity.
-| 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
+| 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires an inspected invitation and the original dispatcher. |
 | 6963–6964 | Review | [Ordinary group replies](../src/commands/raw_named_group_reply_tests.blood) accept `>#Room` or `> #Room`, an optional author with or without `@`, a literal prefix and an approved body. Supply the selected ID, source and any required roster. |
 | 6965 | Review | [Contact list](../src/commands/raw_lists.blood) checks the numeric user. |
 | 6966 | Review | [Bare `/contacts`](independent.md#raw-contact-and-group-lists) supports both reduced and complete observations. |
@@ -126,7 +126,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6982–6985 | Review | [Named forwards](../src/commands/raw_named_forward_tests.blood) check one independently selected item from a contact, group or notes. An explicit group author requires the matching member ID and roster. File approval remains separate. |
 | 6986–6987 | Review | [Named shares](../src/commands/raw_named_share.blood) check an address or public group against the selected destination. Only the content request is prepared. Sending a group card remains open. |
 | 6988 | Review | [Named text](../src/commands/raw_named_text_tests.blood) for a known direct contact, group, private support thread or unique note folder. No fallback to member contact creation. |
-| 6989–6990 | Gap | Member contact shortcuts and interactive acceptance. |
+| 6989–6990 | Review | [Member messages](independent.md#member-contact-shortcuts) compare the selected group, member and body. Create and inspect before inviting, or send to the approved existing direct chat. [Named acceptance](../src/commands/raw_member_message_tests.blood) uses the invited contact’s local name. |
 | 6991 | Review | [Live text](independent.md#named-text-sends) starts with nonempty direct or group text. Empty drafts and live support sends are unsupported. |
 | 6992–6993 | Review | [Received and sent replies](../src/commands/raw_named_reply_tests.blood) require an exact direction, independent source ID, literal prefix and approved body. |
 | 6994 | Review | [Direct](../src/commands/raw_named_changes_tests.blood) and [ordinary group](independent.md#deleting-sent-group-text) broadcasts require one independently selected sent item. A group prefix cannot search private support history. Notes and moderation have separate operations. |
@@ -189,6 +189,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [member contact shortcuts](../PLAN.md#next-change) at [6989–6990](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6989-L6990) with the [create, invite, send and accept handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2643-L2662). Check both names, the saved membership and any existing direct contact.
+1. Compare [feed broadcasts](../PLAN.md#next-change) at [6998](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6998) with the [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2668-L2707). Check eligibility and consent for every contact and validate the aggregate result separately.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

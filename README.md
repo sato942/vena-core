@@ -45,6 +45,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 49](docs/local-engine.md#conversion-to-schema-49) adds deletion roles for [group feature changes](docs/independent.md#group-feature-shortcuts). Keep a backup and open a copy of any schema 1–48 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
 
-**Next up** · [Review member contact shortcuts](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review feed broadcasts](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -43,7 +43,7 @@ Milestones vary in size. This shows how many planned outcomes have been demonstr
 - [x] Isolate [profiles, sessions and receive leases](src/engine/local_engine_tests.blood) by owner and generation.
 - [x] Execute [scoped history queries](src/engine/local_history_tests.blood) and persist read markers and support attention.
 - [x] Recover [history and both pending queues](src/engine/local_store_tests.blood) together after reopening or interrupted publication.
-- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-46) and reject damaged or incorrectly scoped stores.
+- [x] Require explicit [schema migration](docs/local-engine.md#conversion-to-schema-47) and reject damaged or incorrectly scoped stores. [Schema 46 upgrade tests](src/engine/schema_46_migration_tests.blood) cover both writers and interrupted migration to schema 47.
 - [x] Preserve confirmed [user changes](src/users/user_store_tests.blood) and [profile settings](src/profiles/profile_store_tests.blood) across restart.
 - [x] Reconcile [uncertain user changes after restart](src/users/user_change_store_tests.blood), including a [remaining roster of hidden users](src/users/user_change_tests.blood).
 - [x] Demonstrate [shutdown with active workers and outstanding writes](src/engine/worker_shutdown_tests.blood).

@@ -1,0 +1,163 @@
+namespace vena_core
+
+// The two schema 46 writers used the same fields. Only the later one could
+// record reactions on a new group preview. Include pending work in both.
+priv fn schema_46_group(reacted: bool) -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let info = mention_info()?
+    let chat = editable_room_link(mut e, info)?
+    let receiver = e.begin_receive(chat.session)?
+    let entry = room_preview(info, 11, "received", GROUP_UNKNOWN_PREVIEW)
+    let event = e.decode_event(receiver, support_batch(entry)) catch { _ => fail .InvalidItem }
+    let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+    if reacted {
+        let access = ReactionAccess { chat, enabled: true }
+        let p = e.prepare_reaction(access, 10, .Heart, true)?
+        let reply = room_heart(sent_room_link(info, 10, "look"), true, 1)
+        let _ = e.apply_reaction(access, p, reply)?
+        let peer = e.review_received_group_reaction(receiver, chat, 11, 18, WITHDRAW_TIME)?
+        let _ = e.apply_received_group_reaction(peer, WITHDRAW_TIME, room_heart(entry, false, 1, .Some(18)))?
+    }
+    e.end_receive(receiver)?
+    let _ = e.enqueue(chat, PendingItem { side: .Inbox, logical_id: 1, body: [1, 2] })?
+    let _ = e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 2, body: [3, 4] })?
+    validate_state(e.state)?
+    e.state.version = 46
+    e.state
+}
+
+test "explicit schema 46 upgrade keeps both preview formats and both queues through restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for reacted in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("vena-upgrade-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            let expected = schema_46_group(reacted)?
+            let plain = std.json.encode(expected)
+            // A difference in JSON whitespace does not change the saved data.
+            publish_snapshot(path, 961, key.expose_bytes(), if reacted { plain.clone() } else { " $plain" })?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+            assert cannot_open(dir, 961, key, .Create)? == LocalError.AlreadyExists
+            assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+            assert std.sys.Fs.read(path)? == before
+            let store = LocalStore.open(dir, 961, key, .Migrate)?
+            {
+                errdefer LocalStore.release(move store)
+                expected.version = LOCAL_SCHEMA
+                expected.generation += 1
+                assert store.engine.state == expected
+                assert cannot_open(dir, 961, key, .Migrate)? == LocalError.StoreBusy
+            }
+            close_clean(move store)?
+            let saved = std.sys.Fs.read(path)?
+            assert saved != before && open_snapshot(saved, 961, key.expose_bytes(), .Existing)? == expected
+            let reopened = LocalStore.open(dir, 961, key, .Existing)?
+            defer LocalStore.release(move reopened)
+            expected.generation += 1
+            assert reopened.engine.state == expected
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            let chat = roster_room(s)
+            let access = ReactionAccess { chat, enabled: true }
+            assert (try reopened.engine.prepare_reaction(access, 10, .Heart, !reacted)) is .Err(.Unavailable)
+            let info = mention_info()?
+            let _ = reopened.transaction { mut e => try refresh_support(mut e, s, info, mention_roster("New")) }?
+            let p = reopened.engine.prepare_reaction(access, 10, .Heart, !reacted)?
+            let count: u64 = if reacted { 0 } else { 1 }
+            let answer = room_heart(sent_room_link(info, 10, "look"), !reacted, count, .None, !reacted)
+            assert reopened.apply_reaction(access, p, answer)? is .Applied { .. }
+        }
+    }
+}
+
+test "schema 46 migration rejects loss of fields damaged choices and exhausted generations without replacement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-bad-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old = schema_46_group(true)?
+        let text = std.json.encode(old)
+        for bad in [text.replace("\"version\":46", "\"version\":46,\"extra\":true"),
+            text.replace("\"attention\":null,", ""), text.replace("\"group_reactions\":", "\"missing\":"),
+            text.replace("\"total\":1", "\"total\":2"), text.replace("\"queue\":", "\"lost\":")] {
+            assert bad != text
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert std.sys.Fs.read(path)? == before
+        }
+        old.generation = std.u64.MAX
+        save_state(path, 961, key.expose_bytes(), old)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Migrate)? == LocalError.LimitExceeded
+        assert std.sys.Fs.read(path)? == before
+        old.version = LOCAL_SCHEMA + 1
+        save_state(path, 961, key.expose_bytes(), old)?
+        let future = std.sys.Fs.read(path)?
+        for mode in [OpenMode.Existing, .Migrate] {
+            assert cannot_open(dir, 961, key, mode)? == LocalError.NewerSchema
+            assert std.sys.Fs.read(path)? == future
+        }
+    }
+}
+
+test "interrupted schema 46 upgrade retains the original or the whole next generation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old = schema_46_group(true)?
+        let next = old.clone()
+        next.version = LOCAL_SCHEMA
+        next.generation += 1
+        // Opening for migration also touches the owner file. Measure the
+        // entire operation rather than assuming the save alone has run.
+        let path = "./vena.snapshot"
+        let _ = std.sim.Disk.run(.Reset)?
+        save_state(path, 961, key.expose_bytes(), old)?
+        assert cannot_open(".", 961, key, .Existing)? == LocalError.MigrationRequired
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let clean = LocalStore.open(".", 961, key, .Migrate)?
+        let edges = {
+            defer LocalStore.release(move clean)
+            let .Cut { edges, hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+            assert !hit && clean.engine.state == next
+            edges
+        }
+        assert edges >= 5
+        let uncertain: u64 = 0
+        let published: u64 = 0
+        for edge in 1..=edges {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                save_state(path, 961, key.expose_bytes(), old)?
+                let prior = std.sys.Fs.read(path)?
+                assert cannot_open(".", 961, key, .Existing)? == LocalError.MigrationRequired
+                let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                let reason = cannot_open(".", 961, key, .Migrate)?
+                let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                assert hit
+                if reason == LocalError.CommitUncertain { uncertain += 1 }
+                else { assert reason == LocalError.StoreFailure }
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let bytes = std.sys.Fs.read(path)?
+                if bytes == prior {
+                    assert cannot_open(".", 961, key, .Existing)? == LocalError.MigrationRequired
+                    let retry = LocalStore.open(".", 961, key, .Migrate)?
+                    defer LocalStore.release(move retry)
+                    assert retry.engine.state == next
+                } else {
+                    assert reason == LocalError.CommitUncertain
+                    assert open_snapshot(bytes, 961, key.expose_bytes(), .Existing)? == next
+                    published += 1
+                }
+            }
+        }
+        assert uncertain > 0 && published > 0 && published < 2 * edges
+    }
+}

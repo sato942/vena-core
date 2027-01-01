@@ -1,0 +1,131 @@
+namespace vena_core
+
+priv fn cross_reply_limit(page: ChatPagination) -> u64 {
+    match page {
+        .Last(n) | .After { count: n, .. } | .Before { count: n, .. } => n
+        .Initial(n) | .Around { count: n, .. } => 2 * n + 1
+    }
+}
+
+priv fn check_cross_reply_window(items: Vec<ClientItem>, page: ChatPagination) fails { LocalError } {
+    match page {
+        .Last(_) | .After { .. } | .Before { .. } => return
+        .Around { item_id, count } => {
+            for i in 0..items.len() {
+                if items[i].item.item_id == item_id {
+                    if i > count || items.len() - 1 - i > count { fail .InvalidItem }
+                    return
+                }
+            }
+            fail .InvalidItem
+        }
+        .Initial(n) => {
+            // The anchor is the lowest unread ID, not the first unread
+            // timestamp. A page with no unread row uses the last-page cap.
+            let first: Option<u64> = .None
+            for i in 0..items.len() {
+                if items[i].item.status != "rcvNew" { continue }
+                if first is .Some(j) && items[j].item.item_id < items[i].item.item_id { continue }
+                first = .Some(i)
+            }
+            if first is .Some(i) {
+                if items[i].chat.target is .Local(_) || i > n || items.len() - 1 - i > n { fail .InvalidItem }
+            } else if items.len() > n { fail .InvalidItem }
+        }
+    }
+}
+
+priv fn cross_reply_item(engine: LocalEngine, session: HistorySession, user: std.json.DocNode,
+    entry: std.json.DocNode, complete: bool) -> ClientItem fails { LocalError } {
+    if entry.len() != 2 { fail .InvalidItem }
+    let item = client_item(engine, session, entry, .None) catch {
+        HistoryError.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidItem
+    }
+    let .Some(info) = entry.get("chatInfo") else { fail .InvalidItem }
+    if item.chat.target is .Direct(_) | .Group(_) { list_identity(engine, item.chat, info)? }
+    if complete {
+        let .Some(record) = entry.get("chatItem") else { fail .InvalidItem }
+        complete_history_chat(user, info, item.chat.target) catch { _ => fail .InvalidItem }
+        complete_history_item(record) catch { _ => fail .InvalidItem }
+    }
+    item
+}
+
+// Check the immutable local identity when available. A previously unseen
+// row is an observation only. Neither path can create a chat or write data.
+priv fn check_cross_position(engine: LocalEngine, index: CrossIndex, page: ChatPagination,
+    item: ClientItem, stamp: i64) fails { LocalError } {
+    let id = item.item.item_id
+    if index.positions.get_cloned(id) is .Some(i) {
+        let known = index.rows[i]
+        let stored = engine.state.chats[known.chat]
+        let row = stored.rows[known.row]
+        if stored.target != item.chat.target || stamp != known.time || row.direction != item.item.direction {
+            fail .InvalidItem
+        }
+        if row.shared_msg_id is .Some(_) {
+            let .Some(meta) = item.item.record.get_view("meta") else { fail .InvalidItem }
+            if shared_id(meta, "itemSharedMsgId")? != row.shared_msg_id { fail .InvalidItem }
+        }
+    }
+    match page {
+        .Before { item_id, .. } => {
+            let anchor = index.rows[cross_anchor(engine, index, item_id)?]
+            if !cross_before(stamp, id, anchor.time, anchor.id) { fail .InvalidItem }
+        }
+        .After { item_id, .. } => {
+            let anchor = index.rows[cross_anchor(engine, index, item_id)?]
+            if !cross_before(anchor.time, anchor.id, stamp, id) { fail .InvalidItem }
+        }
+        _ => return
+    }
+}
+
+/// Decode a paired chatItems response. A named result, a repeated global
+/// ID, or one malformed or inaccessible row rejects the whole page.
+pub fn CrossHistoryRead.decode(read: CrossHistoryRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<Vec<ClientItem>> fails { LocalError } {
+    check_cross_access(engine, read)?
+    let session = read.owner.session
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = direct_result(root, session, "chatItems") catch {
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, session, root, complete)?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    connection_user(engine, session, result, complete)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(list) = result.get("chatItems") else { fail .InvalidItem }
+    let page = read.request.page
+    if result.len() != 3 || !list.is_array() || list.len() > cross_reply_limit(page) { fail .InvalidItem }
+    let index = cross_index(engine, read)?
+    let _ = cross_window(engine, index, page)?
+    let pattern = cross_query(read.request)
+    let budget = HISTORY_SEARCH_WORK
+    let seen: std.BTreeSet<i64> = std.BTreeSet.new()
+    let items: Vec<ClientItem> = []
+    let previous: i64 = 0
+    let nodes = list.elems()
+    while nodes.next(list) is .Some(entry) {
+        let item = cross_reply_item(engine, session, user, entry, complete)?
+        let id = item.item.item_id
+        if !seen.insert(id) { fail .InvalidItem }
+        let stamp = text_micros(item.item.timestamp)?
+        if !items.is_empty() && !cross_before(previous, items[items.len() - 1].item.item_id, stamp, id) {
+            fail .InvalidItem
+        }
+        check_cross_position(engine, index, page, item, stamp)?
+        if !(page is .Around { item_id, .. } && id == item_id) &&
+            !search_matches(item.item.text, pattern, mut budget)? { fail .InvalidItem }
+        previous = stamp
+        items.push(move item)
+    }
+    check_cross_reply_window(items, page)?
+    .Success(move items)
+}

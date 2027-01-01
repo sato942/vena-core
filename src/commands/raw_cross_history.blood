@@ -1,0 +1,110 @@
+namespace vena_core
+
+/// The active user and approved targets never appear in the command text.
+pub fn CrossHistoryRead.command(read: CrossHistoryRead, engine: LocalEngine) -> str fails { LocalError } {
+    check_cross_access(engine, read)?
+    let index = cross_index(engine, read)?
+    let _ = cross_window(engine, index, read.request.page)?
+    let out = "/_get items ${pagination_argument(read.request.page)}"
+    if read.request.search is .Some(query) { out.push(" search=$query") }
+    out
+}
+
+// The parser tries an optional chat name before the count. An explicit
+// count is needed when the search could consume either token.
+priv fn cross_shortcut(request: CrossHistoryRequest, text: str) -> bool {
+    let .Last(n) = request.page else { return false }
+    if request.search is .Some(query) {
+        if query.is_empty() { return false }
+        let implicit = n == 10 && !leading_history_digit(query) && !query.starts_with("@") &&
+            !query.starts_with("#") && !query.starts_with("*") && !query.starts_with(":")
+        for verb in ["/search", "/?"] {
+            if text == "$verb $n $query" || (implicit && text == "$verb $query") { return true }
+        }
+        return false
+    }
+    text == "/tail $n" || text == "/t $n" || (n == 10 && (text == "/tail" || text == "/t"))
+}
+
+pub fn LocalCommands.review_cross_history(commands: LocalCommands, engine: LocalEngine,
+    request: CrossHistoryRequest, approved: Vec<LocalChat>, text: str) -> CrossHistoryRead fails { LocalError } {
+    raw_session_scope(commands, engine, request.session, text)?
+    let read = engine.prepare_cross_history(commands.owner, request, approved)?
+    if text != read.command(engine)? && !cross_shortcut(request, text) { fail .InvalidRequest }
+    read
+}
+
+pub struct CrossLastItemRead {
+    priv history: CrossHistoryRead
+}
+
+/// Match LastChatItemId Nothing. As with the named form, a short page
+/// returns the oldest available item rather than an out-of-range error.
+pub fn LocalCommands.review_cross_last_item_id(commands: LocalCommands, engine: LocalEngine,
+    approved: Vec<LocalChat>, index: u64, text: str) -> CrossLastItemRead fails { LocalError } {
+    let session = commands.owner.session
+    raw_session_scope(commands, engine, session, text)?
+    if index >= MAX_HISTORY_COUNT { fail .LimitExceeded }
+    if text != "/last_item_id $index" && !(text == "/last_item_id" && index == 0) { fail .InvalidRequest }
+    let request = CrossHistoryRequest { session, page: .Last(index + 1) }
+    CrossLastItemRead { history: engine.prepare_cross_history(commands.owner, request, approved)? }
+}
+
+pub fn CrossLastItemRead.command(read: CrossLastItemRead, engine: LocalEngine) -> str fails { LocalError } {
+    read.history.command(engine)?
+}
+
+pub fn CrossLastItemRead.read(read: CrossLastItemRead, engine: LocalEngine) -> Option<i64> fails { LocalError } {
+    check_cross_access(engine, read.history)?
+    let index = cross_index(engine, read.history)?
+    let selected = cross_selection(engine, read.history.request, index)?
+    if selected.is_empty() { .None } else { .Some(selected[0].id) }
+}
+
+/// Decode the numeric command's full chatItems response before selecting
+/// an ID. The shortcut's positional chatItemId reply is compared separately.
+pub fn CrossLastItemRead.decode(read: CrossLastItemRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<Option<i64>> fails { LocalError } {
+    match read.history.decode(engine, envelope, complete)? {
+        .ApiError(kind) => .ApiError(kind)
+        .CommandError(kind) => .CommandError(kind)
+        .Success(items) => {
+            let id: Option<i64> = if items.is_empty() { .None } else { .Some(items[0].item.item_id) }
+            .Success(id)
+        }
+    }
+}
+
+/// A positional reply carries the user but no chat. It can confirm only
+/// agreement with the selected local ID, never the existence of a new row.
+pub fn CrossLastItemRead.compare_id(read: CrossLastItemRead, engine: LocalEngine, envelope: str, complete: bool = false)
+    -> ConnectionResult<bool> fails { LocalError } {
+    check_cross_access(engine, read.history)?
+    let session = read.history.owner.session
+    let doc = direct_document(envelope)?
+    let root = doc.root()
+    if root.len() != 1 { fail .InvalidItem }
+    let result = user_result(root, read.history.users, "chatItemId") catch {
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        DirectFailure.Command(kind) => {
+            connection_refusal(engine, session, root, complete)?
+            return .CommandError(kind)
+        }
+        _ => fail .InvalidItem
+    }
+    let .Some(data) = result.get("data") else { fail .InvalidItem }
+    if !data.is_array() || data.len() != 2 { fail .InvalidItem }
+    let pair = data.elems()
+    let .Some(user) = pair.next(data) else { fail .InvalidItem }
+    let .Some(id) = pair.next(data) else { fail .InvalidItem }
+    check_history_user(user, session) catch { _ => fail .InvalidProfile }
+    if roster_identity(engine.state, session.user_id) is .Some(identity) && user_record(user)?.identity != identity {
+        fail .InvalidProfile
+    }
+    if complete { complete_user_fields(user) catch { _ => fail .InvalidItem } }
+    let local = read.read(engine)?
+    if id.is_null() { return .Success(local is .None) }
+    let .Some(number) = id.as_i64() else { fail .InvalidItem }
+    if number < 0 { fail .InvalidItem }
+    .Success(local == .Some(number))
+}

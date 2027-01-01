@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,000 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,962-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,019 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 1,981-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -129,6 +129,8 @@ test "read private support history in memory" {
 ```
 
 The [local query](local-engine.md#history-selection) rejects content filters on support threads and nonempty searches with initial pagination. The formatter can represent both. See the [typed](../src/engine/local_history_tests.blood) and [raw](../src/commands/raw_commands_tests.blood) query matrices.
+
+For [cross-chat history](independent.md#cross-chat-history), create a `CrossHistoryRequest` and call `engine.prepare_cross_history(receiver, request, approved)` with every approved chat. The returned review can read a local page or decode a paired response. Each row retains its own chat. Use `review_cross_history` for unnamed tail and search commands and `review_cross_last_item_id` for an indexed ID. Private threads require a current group review.
 
 To list [chat content types](independent.md#chat-content-types), call `prepare_content_types` with the active receiver and selected chat. Use `read` for the stored types or `compare` for a supplied list. For raw text, `review_content_types` checks the command against the same independently chosen chat. A reply carries no chat ID.
 

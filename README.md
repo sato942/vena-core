@@ -45,6 +45,6 @@ The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten s
 
 [Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 48](docs/local-engine.md#conversion-to-schema-48) adds [group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments). Keep a backup and open stores from schemas 1–47 with `.Migrate` once. Older SDKs cannot open the upgraded copy.
 
-**Next up** · [Review cross-chat history](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review item lookup by ID](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -1,0 +1,137 @@
+namespace vena_core
+
+test "global item commands round trip all five numeric forms with explicit limits and search" {
+    let e = LocalEngine.new()
+    let s = cross_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chats = cross_chats(s)
+    let cases: Vec<(ChatPagination, str)> = [
+        (.Last(0), "count=0"), (.Initial(1), "initial=1"),
+        (.Before { item_id: 30, count: 2 }, "before=30 count=2"),
+        (.After { item_id: 20, count: 1000 }, "after=20 count=1000"),
+        (.Around { item_id: 10, count: 3 }, "around=10 count=3")
+    ]
+    for (page, arg) in cases {
+        let queries: Vec<Option<str>> = [.None, .Some(""), .Some("A_b 4%")]
+        for query in queries {
+            if page is .Initial(_) && query == .Some("A_b 4%") { continue }
+            let req = cross_request(s, page, query)
+            let suffix = if query is .Some(term) { " search=$term" } else { "" }
+            let expected = "/_get items $arg$suffix"
+            let typed = e.prepare_cross_history(r, req, chats)?
+            let read = raw.review_cross_history(e, req, chats, expected)?
+            assert read.command(e)? == expected && read.read(e)? == typed.read(e)?
+            assert (try raw.execute(mut e, expected)) is .Err(_)
+        }
+    }
+}
+
+test "global tail and search shortcuts require explicit counts for ambiguous digits and chat markers" {
+    let e = LocalEngine.new()
+    let s = cross_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chats = cross_chats(s)
+    for n in [0u64, 1, 10, 1000] {
+        let req = cross_request(s, .Last(n))
+        for verb in ["/tail", "/t"] {
+            let p = raw.review_cross_history(e, req, chats, "$verb $n")?
+            assert p.command(e)? == "/_get items count=$n"
+            if n == 10 { assert raw.review_cross_history(e, req, chats, verb)?.read(e)? == p.read(e)? }
+            else { assert (try raw.review_cross_history(e, req, chats, verb)) is .Err(_) }
+        }
+        for verb in ["/search", "/?"] {
+            for term in ["A_b", "17 new", "123", "@joe", "#room", "*", ":pending"] {
+                let request = cross_request(s, .Last(n), .Some(term.clone()))
+                let p = raw.review_cross_history(e, request, chats, "$verb $n $term")?
+                assert p.command(e)? == "/_get items count=$n search=$term"
+                if n == 10 && term == "A_b" {
+                    let implicit = raw.review_cross_history(e, request, chats, "$verb $term")?
+                    assert cross_ids(implicit.read(e)?) == [50,20,40,60]
+                } else { assert (try raw.review_cross_history(e, request, chats, "$verb $term")) is .Err(_) }
+            }
+        }
+    }
+}
+
+test "global requests reject changes to the independently selected page, search, user or chat list" {
+    let e = LocalEngine.new()
+    let s = cross_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chats = cross_chats(s)
+    let req = cross_request(s, .Last(10))
+    for bad in ["/tail @demo", "/t *", "/tail 010", "/tail 9", "/tail 10 ", "/search", "/? a", "/last_item_id",
+        "/_get items 7 count=10", "/_get items count=10 search=", "/_get items count=10\n/t",
+        "/_get items initial=10", "/_get items count=10 count=10", "/_get chat @42 count=10"] {
+        assert (try raw.review_cross_history(e, req, chats, bad)) is .Err(.InvalidRequest)
+    }
+    let too_many = cross_request(s, .Last(1001))
+    assert (try raw.review_cross_history(e, too_many, chats, "/tail 1001")) is .Err(.LimitExceeded)
+    let wrong = cross_request(HistorySession { user_id: 8, generation: s.generation }, .Last(10))
+    assert (try raw.review_cross_history(e, wrong, chats, "/tail")) is .Err(.StaleSession)
+    let invalid = cross_request(s, .Around { item_id: -1, count: 1 })
+    assert (try e.prepare_cross_history(r, invalid, chats)) is .Err(.InvalidRequest)
+    for term in ["abc ", "a\nb", "a\tb", "a\u{0}b"] {
+        let query = cross_request(s, .Last(10), .Some(term.clone()))
+        assert (try raw.review_cross_history(e, query, chats, "/? $term")) is .Err(.InvalidRequest)
+    }
+    let long = ""
+    for _ in 0..4097 { long.push("a") }
+    let query = cross_request(s, .Last(10), .Some(long.clone()))
+    assert (try e.prepare_cross_history(r, query, chats)) is .Err(.LimitExceeded)
+}
+
+priv fn cross_id_result(id: str) -> str {
+    "{\"result\":{\"type\":\"chatItemId\",\"data\":[$OBSERVED_OWNER,$id]}}"
+}
+
+test "global last item ID selects the first row of a bounded chronological tail including short pages" {
+    let e = LocalEngine.new()
+    let s = cross_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let chats = cross_chats(s)
+    let cases: Vec<(u64, i64)> = [(0,60), (1,10), (2,40), (3,30), (4,20), (5,50), (999,50)]
+    for (n, id) in cases {
+        let p = raw.review_cross_last_item_id(e, chats, n, "/last_item_id $n")?
+        assert p.command(e)? == "/_get items count=${n + 1}" && p.read(e)? == .Some(id)
+        assert p.compare_id(e, cross_id_result("$id"))? is .Success(true)
+        assert p.compare_id(e, cross_id_result("null"))? is .Success(false)
+    }
+    let last = raw.review_cross_last_item_id(e, chats, 0, "/last_item_id")?
+    let entry = cross_entry(60, 40, LOCAL, "localSnd")
+    assert last.decode(e, cross_frame(entry))? is .Success(.Some(60))
+    assert last.decode(e, cross_frame(""))? is .Success(.None)
+    assert last.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+    for wrong in ["/last_item_id @demo", "/last_item_id 01", "/last_item_id", "/last_item_id 1 "] {
+        assert (try raw.review_cross_last_item_id(e, chats, 1, wrong)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_cross_last_item_id(e, chats, 1000, "/last_item_id 1000")) is .Err(.LimitExceeded)
+}
+
+test "global positional ID replies check both user and shape without creating rows or granting access" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let p = e.local_commands(r)?.review_cross_last_item_id(e, cross_chats(s), 0, "/last_item_id")?
+    let before = e.state.clone()
+    assert p.read(e)? is .None && p.compare_id(e, cross_id_result("null"))? is .Success(true)
+    assert p.compare_id(e, cross_id_result("17"))? is .Success(false)
+    let ok = cross_id_result("17")
+    for bad in [cross_id_result("-1"), cross_id_result("\"17\""), cross_id_result("true"), cross_id_result("[]"),
+        cross_id_result("1,2"), ok.replace("userId\":7", "userId\":8"), ok.replace("activeUser\":true", "activeUser\":false"),
+        ok.replace("data", "contents"), ok.replace("\"data\":", "\"other\":42,\"data\":"), cross_frame("")] {
+        assert (try p.compare_id(e, bad)) is .Err(_)
+    }
+    assert p.compare_id(e, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+    assert p.compare_id(e, NO_ACTIVE_USER)? is .ApiError(_)
+    assert (try p.compare_id(e, ok, true)) is .Err(_)
+    assert e.state == before
+    e.end_receive(r)?
+    let _ = e.begin_receive(s)?
+    assert (try p.compare_id(e, ok)) is .Err(.InvalidReceiver)
+    assert (try p.read(e)) is .Err(.InvalidReceiver)
+    assert (try p.decode(e, cross_frame(""))) is .Err(.InvalidReceiver)
+}

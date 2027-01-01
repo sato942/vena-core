@@ -1,0 +1,184 @@
+namespace vena_core
+
+/// The native item query spans one user. There is no chat filter on the
+/// command, so a caller supplies every approved conversation separately.
+pub struct CrossHistoryRequest {
+    pub session: HistorySession
+    pub page: ChatPagination
+    pub search: Option<str> = .None
+}
+
+pub struct CrossHistoryRead {
+    priv owner: Receiver
+    priv users: UserRead
+    priv request: CrossHistoryRequest
+    priv scopes: Vec<HistoryScope>
+}
+
+@derive(Eq)
+pub struct CrossHistoryItem {
+    pub chat: LocalChat
+    pub item: LocalItem
+}
+
+priv fn validate_cross_request(request: CrossHistoryRequest) fails { LocalError } {
+    validate_history_query(request.session, request.page, request.search) catch {
+        HistoryError.LimitExceeded => fail .LimitExceeded
+        _ => fail .InvalidRequest
+    }
+    if request.search is .Some(query) {
+        if request.page is .Initial(_) && !query.is_empty() { fail .Unsupported }
+        for c in query.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    }
+}
+
+priv fn cross_scope_count(engine: LocalEngine, session: HistorySession) -> u64 {
+    let count: u64 = 0
+    for stored in engine.state.chats {
+        if stored.user_id == session.user_id { count += 1 }
+    }
+    count
+}
+
+pub fn LocalEngine.prepare_cross_history(engine: LocalEngine, owner: Receiver, request: CrossHistoryRequest,
+    approved: Vec<LocalChat>) -> CrossHistoryRead fails { LocalError } {
+    local_scope(engine, owner)?
+    if request.session != owner.session { fail .StaleSession }
+    validate_cross_request(request)?
+    if approved.len() != cross_scope_count(engine, owner.session) { fail .Unauthorized }
+    let scopes: Vec<HistoryScope> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for chat in approved {
+        if !seen.insert(chat.target.command_arg()) { fail .InvalidRequest }
+        scopes.push(bind_history_scope(engine, owner.session, chat)?)
+    }
+    CrossHistoryRead { owner, users: engine.prepare_user_read()?, request: request.clone(), scopes: move scopes }
+}
+
+priv fn check_cross_access(engine: LocalEngine, read: CrossHistoryRead) fails { LocalError } {
+    local_scope(engine, read.owner)?
+    check_user_read(engine, read.users)?
+    if read.scopes.len() != cross_scope_count(engine, read.owner.session) { fail .StaleSession }
+    for scope in read.scopes { let _ = check_history_scope(engine, scope)? }
+}
+
+// Sort references rather than copying every message. Unlike scoped history,
+// even notes and direct chats use item_ts here. IDs must be unique for this
+// user because the native cursor has no chat component.
+@derive(Copy)
+priv struct CrossRow {
+    chat: u64
+    row: u64
+    id: i64
+    time: i64
+}
+
+priv struct CrossIndex {
+    rows: Vec<CrossRow>
+    positions: std.BTreeMap<i64, u64>
+    unread: Option<i64>
+}
+
+priv fn cross_before(time: i64, id: i64, other_time: i64, other_id: i64) -> bool {
+    time < other_time || (time == other_time && id < other_id)
+}
+
+priv fn cross_index(engine: LocalEngine, read: CrossHistoryRead) -> CrossIndex fails { LocalError } {
+    let rows: Vec<CrossRow> = []
+    let unread: Option<i64> = .None
+    for i in 0..engine.state.chats.len() {
+        let chat = engine.state.chats[i]
+        if chat.user_id != read.owner.session.user_id { continue }
+        if chat.rows.len() > MAX_CHAT_ROWS - rows.len() { fail .LimitExceeded }
+        for j in 0..chat.rows.len() {
+            let item = chat.rows[j]
+            let id = item.item_id
+            if item.unread {
+                if unread is .Some(first) {
+                    if id < first { unread = .Some(id) }
+                } else { unread = .Some(id) }
+            }
+            rows.push(CrossRow { chat: i, row: j, id, time: item.item_ts })
+        }
+    }
+    rows.sort_by { a, b =>
+        if cross_before(a.time, a.id, b.time, b.id) { .Less }
+        else if cross_before(b.time, b.id, a.time, a.id) { .Greater }
+        else { .Equal }
+    }
+    let positions: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    for i in 0..rows.len() {
+        let id = rows[i].id
+        if positions.contains(id) { fail .InvalidItem }
+        positions.insert(id, i)
+    }
+    CrossIndex { rows: move rows, positions: move positions, unread }
+}
+
+priv fn cross_anchor(engine: LocalEngine, index: CrossIndex, id: i64) -> u64 fails { LocalError } {
+    let .Some(position) = index.positions.get_cloned(id) else { fail .UnknownItem }
+    // getChatRefViaItemId reads only contact_id and group_id. Notes can
+    // appear in a page, but the pinned controller cannot anchor on one.
+    if engine.state.chats[index.rows[position].chat].target is .Local(_) { fail .Unsupported }
+    position
+}
+
+priv fn cross_window(engine: LocalEngine, index: CrossIndex, page: ChatPagination)
+    -> (u64, u64, u64, bool) fails { LocalError } {
+    let end = index.rows.len()
+    let zero: u64 = 0
+    match page {
+        .Last(n) => (end, n, zero, false)
+        .Before { item_id, count } => (cross_anchor(engine, index, item_id)?, count, zero, false)
+        .After { item_id, count } => (cross_anchor(engine, index, item_id)?, zero, count, false)
+        .Around { item_id, count } => (cross_anchor(engine, index, item_id)?, count, count, true)
+        .Initial(n) => match index.unread {
+            .None => (end, n, zero, false)
+            .Some(id) => (cross_anchor(engine, index, id)?, n, n, true)
+        }
+    }
+}
+
+priv fn cross_query(request: CrossHistoryRequest) -> str {
+    if request.search is .Some(query) { std.text.ascii_lower_str(query) } else { "" }
+}
+
+priv fn cross_selection(engine: LocalEngine, request: CrossHistoryRequest, index: CrossIndex)
+    -> Vec<CrossRow> fails { LocalError } {
+    let (pivot, before, after, include) = cross_window(engine, index, request.page)?
+    let pattern = cross_query(request)
+    let budget = HISTORY_SEARCH_WORK
+    let prior: Vec<CrossRow> = []
+    let at = pivot
+    while at > 0 && prior.len() < before {
+        at -= 1
+        let row = index.rows[at]
+        if search_matches(engine.state.chats[row.chat].rows[row.row].text, pattern, mut budget)? { prior.push(row) }
+    }
+    let selected: Vec<CrossRow> = []
+    for i in 0..prior.len() { selected.push(prior[prior.len() - 1 - i]) }
+    if include { selected.push(index.rows[pivot]) }
+    at = pivot + 1
+    let end = selected.len() + after
+    while at < index.rows.len() && selected.len() < end {
+        let row = index.rows[at]
+        if search_matches(engine.state.chats[row.chat].rows[row.row].text, pattern, mut budget)? { selected.push(row) }
+        at += 1
+    }
+    selected
+}
+
+/// Return a chronological local page without marking anything read or
+/// changing support attention. The chat stays attached to every item.
+pub fn CrossHistoryRead.read(read: CrossHistoryRead, engine: LocalEngine) -> Vec<CrossHistoryItem> fails { LocalError } {
+    check_cross_access(engine, read)?
+    let index = cross_index(engine, read)?
+    let selected = cross_selection(engine, read.request, index)?
+    let out: Vec<CrossHistoryItem> = []
+    for row in selected {
+        let stored = engine.state.chats[row.chat]
+        let chat = LocalChat { session: read.owner.session, target: stored.target }
+        out.push(CrossHistoryItem { chat, item: stored.rows[row.row].clone() })
+    }
+    out
+}

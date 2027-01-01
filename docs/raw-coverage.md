@@ -31,7 +31,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6755 | Local | [History](../src/commands/raw_commands_tests.blood) round-trips the scoped canonical command. [Supplied pages](../src/engine/history_tests.blood) are decoded separately. |
 | 6756–6757 | Gap | Content-type summaries and cross-chat items. |
 | 6758 | Local and review | [Stored item lookup](../src/commands/raw_commands_tests.blood) and [item detail requests](../src/commands/raw_item_info_tests.blood) have different results. |
-| 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. No free-form text fallback. |
+| 6759 | Review | [JSON batches](../src/commands/raw_messages.blood), [support](../src/groups/support/support_store_tests.blood) and [ordinary groups](../src/messages/groups/group_send_tests.blood) need independent target and input checks. [Quoted group text](independent.md#quoted-text-in-ordinary-groups) also requires the selected source observation. No free-form text fallback. |
 | 6760–6764 | Gap | Tag creation, assignment, deletion, changes and ordering. |
 | 6765 | Review | [Notes](../src/messages/notes/local_notes.blood) use the chosen local folder. [Attachment inputs](../src/messages/notes/note_media_tests.blood) require separate review. |
 | 6766–6767 | Gap | Numeric and named reports. |
@@ -106,7 +106,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6950 | Review | [Numeric public access](../src/commands/raw_group_profiles_tests.blood) checks a separate group selection. |
 | 6951–6959 | Review | [Group link commands](../src/commands/raw_group_links_tests.blood) support create, role, delete and inspect by ID or name. Short links require the numeric form. | [Named links](../src/commands/raw_group_prefix_tests.blood) require `#` and reject later ambiguity.
 | 6960–6962 | Review | [Member contacts](../src/commands/raw_member_chat_tests.blood) reserve creation and invitation. [Acceptance](../src/commands/raw_member_acceptance_tests.blood) requires a matching event and dispatcher. |
-| 6963–6964 | Gap | Interactive group quotes, including whitespace alternatives. |
+| 6963–6964 | Review | [Ordinary group replies](../src/commands/raw_named_group_reply_tests.blood) accept `>#Room` or `> #Room`, an optional author with or without `@`, a literal prefix and an approved body. Supply the selected ID, source and any required roster. |
 | 6965 | Review | [Contact list](../src/commands/raw_lists.blood) checks the numeric user. |
 | 6966 | Review | [Bare `/contacts`](independent.md#raw-contact-and-group-lists) supports both reduced and complete observations. |
 | 6967–6969 | Review | [Link and name plans and preparation](independent.md#raw-connection-commands) compare the exact typed command, including any signature and message. |
@@ -162,6 +162,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Support quoted text replies in ordinary groups. Compare the [two group forms](sdk-7.1.3/core-index.md#commands) with a typed send, including member identity, mentions, replay and recovery.
+1. Extend [group replies](independent.md#quoted-text-in-ordinary-groups) beyond non-live text as the corresponding typed operations become available. Keep quotes in mixed media, live drafts, public posts and support threads outside this review.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group card publication, group deletion and group reactions open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

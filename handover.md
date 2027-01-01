@@ -2,13 +2,13 @@
 
 1 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 44
 
-**Windows and Debian passed all 1,875 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 1,888 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Message shortcuts](docs/independent.md#message-shortcuts) now check independent selections on Blood 0.0.30.** The new APIs leave schema 44 unchanged. Next, implement [ordinary group quotations](#next-independent-task). Stage 4 live integration remains on hold.
+**[Ordinary group replies](docs/independent.md#quoted-text-in-ordinary-groups) now work with typed, numeric and named requests.** The SDK uses existing schema 44 fields. Next, [receive quoted group text](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 289 implementation files and 488 sibling test files. The previous storage schema is at `6fa296b`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 291 implementation files and 491 sibling test files. The previous storage schema is at `6fa296b`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4), [progress](PROGRESS.md) and the [source map](AGENTS.md#source-and-test-map). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 1,875 | 1,875 |
-| Isolated SDK without relay code and sender or recipient state | 1,837 | 1,837 |
+| Full offline SDK including relay files | 1,888 | 1,888 |
+| Isolated SDK without relay code and sender or recipient state | 1,850 | 1,850 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 1,855 cases from `6001503` and added 20 shortcut tests. The extra cases cover [direct replies](src/commands/raw_named_reply_tests.blood), [message changes](src/commands/raw_named_changes_tests.blood), [forwarding](src/commands/raw_named_forward_tests.blood) and [group operations and sharing](src/commands/raw_named_group_items_tests.blood). Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 1,875 cases from `31a6ba6` and added 13 group reply tests. [Eight typed and numeric cases](src/messages/groups/group_reply_tests.blood), [four shortcut cases](src/commands/raw_named_group_reply_tests.blood) and [one restart case](src/messages/groups/group_reply_store_tests.blood) cover both authors, mentions, timers, replay and removal. The [interruption suite](src/messages/groups/group_send_store_tests.blood) now includes ten cuts during a reply save. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 **[Official image comparison](docs/blood-adoption.md#comparison-with-the-official-core).** Both native modes on Windows and Debian reproduced all 120 saved results from the pinned Linux x86_64 core on Blood 0.0.30. The 107 outputs were byte-identical and both sides rejected the other 13 cases. The SDK now uses Catmull-Rom filtering, adaptive PNG compression and progressive JPEG encoding. Keep the official library outside the build. Additional decoder variants, other core builds and peer delivery remain unverified.
 
@@ -168,13 +168,13 @@ Discovery retained all 1,855 cases from `6001503` and added 20 shortcut tests. T
 
 ## Next independent task
 
-**Support quoted text replies in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
+**Receive quoted text in ordinary groups.** See the [next planned change](PLAN.md#remaining-work-independent-of-stage-4).
 
-The [reviewed direct shortcuts](src/commands/raw_named_items.blood) bind a separately selected message and direction. The controller takes the highest matching ID. Vena rejects competing prefixes. Typed direct quotes now also bind the [local removal revision](src/messages/direct/direct_quotes.blood), so removing and reinserting an identical source cannot revive a request. The accepted quote and reply deadline survived restart. The old review expired.
+[Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
-1. Trace the [group reply parser](docs/raw-coverage.md#groups-service-settings-and-identity), the group author and the projected quote. The existing [typed group send](src/messages/groups/group_send.blood) rejects quoted items.
-2. Implement the typed text path with exact membership, source, mentions, timing and replay checks. Preserve the quoted version through edits, removal and restart.
-3. Compare both named group forms against that typed operation. Keep private support outside public prefix searches. [Forwarding](src/commands/raw_named_forward.blood) and [moderation](src/commands/raw_named_changes.blood) share the member lookup. Do not infer identity from a displayed name alone.
+1. Trace the [pinned quote fields](docs/sdk-7.1.3/records.md) and current [decoder](src/engine/history.blood). A received quote can have fewer identifiers than a locally prepared reply.
+2. The [incoming group path](src/messages/groups/incoming_group_messages.blood) currently rejects quoted items. Keep the sender, quoted author and current receiver distinct. Preserve absent identities and avoid inferring a local source.
+3. Compare valid and malformed batches, edits, replay, changed membership, source removal and recovery with disposable data. Keep private threads, public posts and live integration separate.
 
 ## Keep Stage 4 separate
 
@@ -245,7 +245,7 @@ These notes describe earlier work. Use the [current audit](docs/compatibility.md
 
 [Incoming ordinary group previews](docs/independent.md#received-group-link-previews) use [the original JSON](src/messages/groups/incoming_group_messages.blood) to retain exact number tokens. Check the roster before decoding. A changed roster, metadata or local history revision invalidates that preview batch. [Sender checks](src/messages/links/received_group_link.blood) distinguish ordinary web content from possible SimpleX links. The local check may reject an incomplete connection path. [Eight behavior cases](src/messages/links/received_group_link_tests.blood), [three storage cases](src/messages/links/received_group_link_store_tests.blood) and [ten extra interruptions](src/messages/mentions/group_mention_store_tests.blood) cover capture, replay, schema 27 migration and restart.
 
-[Outgoing group previews](docs/independent.md#outgoing-group-link-previews) use `DirectLink` with optional explicit mentions. Group quotes remain unsupported. [Seven behavior cases](src/messages/links/outgoing_group_link_tests.blood) check typed and raw requests, the active actor, role changes, URL text, member identity and both ordered partial comparisons. [Two storage cases](src/messages/links/outgoing_group_link_store_tests.blood) and [twenty interruptions](src/messages/groups/group_send_store_tests.blood) cover saved identity, replay and atomic publication. The schema 28 preview origin distinguishes the local sender from a received author. A reported editable flag and shared ID preserve the original binding.
+[Outgoing group previews](docs/independent.md#outgoing-group-link-previews) use `DirectLink` with optional explicit mentions. These rich preview sends cannot carry quotes. [Seven behavior cases](src/messages/links/outgoing_group_link_tests.blood) check typed and raw requests, the active actor, role changes, URL text, member identity and both ordered partial comparisons. [Two storage cases](src/messages/links/outgoing_group_link_store_tests.blood) and [twenty interruptions](src/messages/groups/group_send_store_tests.blood) cover saved identity, replay and atomic publication. The schema 28 preview origin distinguishes the local sender from a received author. A reported editable flag and shared ID preserve the original binding.
 
 [Sent link edits](docs/independent.md#sent-group-link-edits) preserve the original actor, kind and link flag. [Seven behavior cases](src/messages/links/group_link_edit_tests.blood) cover typed and raw commands, the edit deadline, stale permissions, changed previews and versions with identical text. The original references survive a map-only request. A stale map after clearing mentions remains an uncertain remote outcome. [Three storage cases](src/messages/links/group_link_edit_store_tests.blood) and [forty interruptions](src/messages/groups/group_send_store_tests.blood) cover both conversions, a preview-only edit and stamp retention. Group removal revisions now last through receiver changes in the same session.
 

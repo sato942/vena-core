@@ -1,0 +1,75 @@
+namespace vena_core
+
+// A group quote must come from a reviewed observation of the same ordinary
+// chat. Keep only the visible text and stable local identity in the reply.
+priv fn group_quote_row(engine: LocalEngine, chat: LocalChat, id: i64) -> LocalItem fails { LocalError } {
+    if id < 0 { fail .InvalidRequest }
+    let row = engine.item(chat, id)?
+    if row.deleted_at is .Some(_) { fail .InvalidItem }
+    if row.public_post is .Some(_) || row.is_live() || row.content != .Some(.Text) ||
+        !(row.direction is .GroupSent | .GroupReceived(_)) { fail .Unsupported }
+    let _ = group_author(engine, chat, row)?
+    if row.group_edit_origin is .Some(_) { let _ = check_group_edit_origin(engine, chat, row)? }
+    normalize_quote_source(move row)
+}
+
+priv fn review_group_quote(engine: LocalEngine, chat: LocalChat, id: i64, envelope: str, policy: GroupSendPolicy)
+    -> QuoteReview fails { LocalError } {
+    let row = group_quote_row(engine, chat, id)?
+    let (observed, _) = group_observations(engine, chat, locate_chat(engine, chat)?, [id], envelope,
+        .None, ForwardLinks { connections: policy.links })?
+    let snapshot = text_snapshot(row)
+    if observed[0].mentions is .Some(plan) {
+        if plan.unresolved { fail .Unavailable }
+        snapshot.text = plan.body.clone()
+    }
+    if snapshot.text.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    check_group_content(policy, .Text, snapshot.text)?
+    QuoteReview { row, snapshot, file_id: .None, history: history_change(engine, chat) }
+}
+
+// Ordinary group replies use the group's default timer when present.
+// Exactly one message has a quote, even when other texts share this batch.
+pub fn LocalEngine.prepare_group_reply(engine: LocalEngine, chat: LocalChat, messages: Vec<DirectText>,
+    source_envelope: str, ttl: Option<i64> = .None) -> PendingTextBatch fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unauthorized }
+    if messages.len() > MAX_TEXT_BATCH_SIZE { fail .LimitExceeded }
+    let id: Option<i64> = .None
+    for message in messages {
+        if message.quoted_item_id is .Some(_) {
+            if id is .Some(_) { fail .InvalidRequest }
+            id = message.quoted_item_id
+        }
+    }
+    let .Some(selected) = id else { fail .InvalidRequest }
+    if ttl is .Some(seconds) {
+        let _ = direct_deadline(DirectTimer { ttl_seconds: seconds }, 0) catch { _ => fail .InvalidRequest }
+    }
+    let policy = group_send_policy(engine, chat, .None, true, ttl)?
+    let quote = review_group_quote(engine, chat, selected, source_envelope, policy)?
+    let batch = build_text(engine, chat, messages, ttl, .None, .None, false, .Some(move quote))?
+    finish_group_text(move batch, move policy)?
+}
+
+// The caller selects the source and approves every outgoing message
+// independently of the raw JSON. Compare the entire canonical command.
+pub fn LocalCommands.review_group_reply(commands: LocalCommands, engine: LocalEngine, chat: LocalChat,
+    messages: Vec<DirectText>, source_envelope: str, text: str, ttl: Option<i64> = .None)
+    -> PendingTextBatch fails { LocalError } {
+    let _ = raw_chat_body(commands, engine, chat, text, "/_send ", MAX_TEXT_COMMAND_BYTES)?
+    let batch = engine.prepare_group_reply(chat, messages, source_envelope, ttl)?
+    if batch.command(engine)? != text { fail .InvalidRequest }
+    batch.raw_owner = .Some(commands.owner)
+    batch
+}
+
+priv fn check_saved_group_quote(chat: StoredChat, quote: TextQuote, mut authors: std.BTreeMap<i64, str>)
+    fails { LocalError } {
+    let .Some(data) = chat.metadata else { fail .InvalidStore }
+    let .Group(actor) = data.subject else { fail .InvalidStore }
+    if actor.use_relays || data.public_group is .Some(_) || chat.roster is .None { fail .InvalidStore }
+    if quote.direction is .GroupReceived(id) {
+        if id == actor.member_id { fail .InvalidStore }
+        let _ = saved_author_direction(chat, quote.direction, mut authors)?
+    }
+}

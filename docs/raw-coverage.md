@@ -160,22 +160,22 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 7038 | Review | [Show profile](../src/commands/raw_profile_read_tests.blood) compares `/profile` or `/p` with `userProfile` on the selected receiver. |
 | 7039 | Gap | Badge addition. |
 | 7040–7041 | Review | [Bot command shortcuts](independent.md#bot-command-shortcuts) compare the ordered menu and bot type with the selected profile update. [Tests](../src/commands/raw_bot_commands_tests.blood) cover nested commands, explicit deletion, unchanged fields and recovery. |
-| 7042 | Gap | Group voice settings. |
+| 7042 | Review | [Group voice](independent.md#group-feature-shortcuts) accepts an optional role in regular groups. |
 | 7043 | Review | [Contact voice](independent.md#contact-feature-shortcuts) checks one explicit choice or removal. |
 | 7044 | Review | [Account voice choice](independent.md#user-feature-shortcuts) sets one explicit preference. |
-| 7045 | Gap | Group file settings. |
+| 7045 | Review | [Group files](independent.md#group-feature-shortcuts) compare the complete settings and optional role. |
 | 7046 | Review | [Contact files](independent.md#contact-feature-shortcuts) preserve all other overrides. |
 | 7047 | Review | [Account file choice](independent.md#user-feature-shortcuts) preserves other settings. |
-| 7048–7049 | Gap | Group history and reactions. |
+| 7048–7049 | Review | [History and reactions](independent.md#group-feature-shortcuts) accept `on` or `off` without a role. |
 | 7050 | Review | [Contact calls](independent.md#contact-feature-shortcuts) use the selected contact and unique local name. |
 | 7051 | Review | [Account calls](independent.md#user-feature-shortcuts) accept `always`, `yes` or `no`. |
-| 7052 | Gap | Group deletion settings. |
+| 7052 | Review | [Deletion](independent.md#group-feature-shortcuts) supports a minimum role in the expanded native record. |
 | 7053 | Review | [Contact deletion](independent.md#contact-feature-shortcuts) changes only the `fullDelete` override. |
 | 7054 | Review | [Account deletion preference](independent.md#user-feature-shortcuts) sets `fullDelete`. No message is removed. |
-| 7055–7056 | Gap | Direct messages in groups and group timers. |
+| 7055–7056 | Review | [Direct messages and timers](independent.md#group-feature-shortcuts) check the role or duration. Relayed groups support the timer only. |
 | 7057 | Review | [Contact timers](independent.md#contact-feature-shortcuts) clear, retain or replace the duration. Vena accepts seven names or canonical positive seconds through 2,147,483,647. |
 | 7058 | Review | [Account timing](../src/commands/raw_user_feature_tests.blood) accepts `yes` or `no` and clears the profile duration. Running deadlines remain intact. |
-| 7059–7064 | Gap | Group reports, signatures, support, links, admission review and layout. |
+| 7059–7064 | Review | [Group settings](independent.md#group-feature-shortcuts) cover regular reports, relayed signing, support, regular link roles, admission review and layout. Relayed groups can only disable admission review. |
 | 7065 | Outside | The incognito shortcut displays help. |
 | 7066–7073 | Outside | Device settings, remote host administration and file operations. |
 | 7074–7080 | Typed and held | The [pairing model](../src/client/remote_pairing_tests.blood) formats a connection and code check at 7074 and 7077 and handles supplied observations. No raw remote sessions, discovery, controller list or remote control. |
@@ -189,6 +189,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare the [group feature shortcuts](../PLAN.md#next-change) among [7042–7064](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7064) with reviewed group profile changes. Check optional roles, timer choices, admission review and layout.
+1. Compare [member contact shortcuts](../PLAN.md#next-change) at [6989–6990](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6989-L6990) with the [create, invite, send and accept handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2643-L2662). Check both names, the saved membership and any existing direct contact.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

@@ -1,0 +1,320 @@
+namespace vena_core
+
+priv fn feature_group_profile(prefs: str) -> str {
+    "{\"displayName\":\"Room\",\"fullName\":\"\",\"groupPreferences\":$prefs}"
+}
+
+priv fn switch_settings(key: str, setting: str) -> str {
+    let old = if key == "timedMessages" { r#"{"enable":"off","ttl":86400}"# }
+        else if key == "fullDelete" || key == "directMessages" || key == "history" || key == "signMessages" {
+            r#"{"enable":"off"}"#
+        } else { r#"{"enable":"on"}"# }
+    GROUP_DEFAULTS.replace("\"$key\":$old", "\"$key\":$setting")
+}
+
+priv fn compare_group_feature(e: LocalEngine, room: LocalChat, raw: LocalCommands, before: str,
+    prefs: str, text: str) fails { LocalError } {
+    let profile = feature_group_profile(prefs)
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(profile)?)?
+    let named = raw.review_named_group_profile(e, typed, text)?
+    assert named.command(e)? == typed.command(e)? && typed.command(e)?.starts_with("/_group_profile #42 ")
+    let result = group_update_frame(before, owned_group(profile, "Room_2", false)?, false)
+    let copy = e.clone()
+    let expected = e.clone()
+    assert expected.apply_group_profile(typed, result)? is .Success(_)
+    assert copy.apply_group_profile(named, result)? is .Success(GroupWriteReport { change: .Applied, .. })
+    assert copy.apply_group_profile(named, result)? is .Success(GroupWriteReport { change: .Replay, .. })
+    assert copy.state == expected.state
+    assert (try copy.saved_roster(room)) is .Err(.StaleSession)
+    validate_state(copy.state)?
+}
+
+test "regular group switches and all five optional roles expand sparse defaults into the numeric profile" {
+    let e = LocalEngine.new()
+    let before = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let room = link_setup(mut e, before)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    for (verb, key) in [("voice", "voice"), ("files", "files"), ("delete", "fullDelete"),
+        ("direct", "directMessages"), ("links", "simplexLinks")] {
+        for role in ["", "observer", "member", "moderator", "admin", "owner"] {
+            let suffix = if role.is_empty() { "" } else { " $role" }
+            let field = if role.is_empty() { "" } else { ",\"role\":\"$role\"" }
+            for toggle in ["on", "off"] {
+                let prefs = switch_settings(key, "{\"enable\":\"$toggle\"$field}")
+                compare_group_feature(e, room, raw, before, prefs, "/set $verb #Room_2 $toggle$suffix")?
+            }
+        }
+    }
+    for verb in ["history", "reactions", "reports", "support"] {
+        for toggle in ["on", "off"] {
+            let prefs = switch_settings(verb, "{\"enable\":\"$toggle\"}")
+            compare_group_feature(e, room, raw, before, prefs, "/set $verb #'Room_2' $toggle")?
+        }
+    }
+    e.end_receive(r)?
+}
+
+priv fn channel_switch(info: str, prefs: str) -> str {
+    info.replace(GROUP_DEFAULTS, prefs).replace("\"publicGroup\":", "\"groupPreferences\":$prefs,\"publicGroup\":")
+}
+
+test "channel switches match the relayed feature list and preserve the public identity and access" {
+    let e = LocalEngine.new()
+    let before = channel_info("owner")?
+    let room = peer_setup(mut e, before, channel_rows())?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    for (cmd, key, settings) in [
+        ("signatures #Room on", "signMessages", r#"{"enable":"on"}"#),
+        ("history #Room on", "history", r#"{"enable":"on"}"#),
+        ("delete #Room on admin", "fullDelete", r#"{"enable":"on","role":"admin"}"#),
+        ("reactions #Room off", "reactions", r#"{"enable":"off"}"#),
+        ("support #Room off", "support", r#"{"enable":"off"}"#),
+        ("disappear #Room 1h", "timedMessages", r#"{"enable":"on","ttl":3600}"#)] {
+        let after = channel_switch(before, switch_settings(key, settings))
+        let body = channel_profile_text(after)?
+        let typed = e.prepare_public_group_profile(room, PublicGroupProfile.parse(body)?)?
+        let p = raw.review_named_group_profile(e, typed, "/set $cmd")?
+        assert p.command(e)? == typed.command(e)?
+        let copy = e.clone()
+        let changed = body.replace("sample-proof", "other-proof")
+        let altered = e.prepare_public_group_profile(room, PublicGroupProfile.parse(changed)?)?
+        assert (try raw.review_named_group_profile(e, altered, "/set $cmd")) is .Err(.InvalidRequest)
+        let frame = group_update_frame(before, after, false)
+        assert (try copy.apply_group_profile(p, group_update_frame(before, after.replace(PUBLIC_ID_A, PUBLIC_ID_B), false))) is .Err(_)
+        assert copy.state == e.state
+        assert copy.apply_group_profile(p, frame)? is .Success(GroupWriteReport { change: .Applied, signed: .Some(false), .. })
+        assert copy.apply_group_profile(p, frame)? is .Success(GroupWriteReport { change: .Replay, .. })
+        validate_state(copy.state)?
+    }
+    let original = e.prepare_public_group_profile(room, PublicGroupProfile.parse(channel_profile_text(before)?)?)?
+    for verb in ["files", "voice", "direct", "reports", "links"] {
+        assert (try raw.review_named_group_profile(e, original, "/set $verb #Room on")) is .Err(.Unsupported)
+    }
+    let invalid = channel_profile_text(before)?.replace("\"Room\"", "\"Room\",\"memberAdmission\":{\"review\":\"all\"}")
+    assert (try PublicGroupProfile.parse(invalid)) is .Err(.Unsupported)
+    e.end_receive(r)?
+}
+
+test "business feature edits keep the business pair and its original default across expansion" {
+    let e = LocalEngine.new()
+    let room = business_owner_room(mut e)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let before = customer_group()?
+    let old = current_business(e, room)?.effective_preferences()?
+    let prefs = old.replace(r#""voice":{"enable":"off"}"#, r#""voice":{"enable":"on","role":"member"}"#)
+    let profile = feature_group_profile(prefs)
+    let typed = e.prepare_business_group_profile(room, BusinessProfileUpdate.parse(profile)?)?
+    let p = raw.review_named_group_profile(e, typed, "/set voice #Room_2 on member")?
+    let after = before.replace(customer_projection_fixture(), profile).replace(old, prefs)
+    let bad = after.replace("demo-token-8", "demo-token-9")
+    assert (try e.apply_group_profile(p, group_update_frame(before, bad, false))) is .Err(_)
+    assert e.apply_group_profile(p, group_update_frame(before, after, false))? is .Success(_)
+    let saved = current_business(e, room)?
+    assert saved.effective_preferences()?.contains(r#""fullDelete":{"enable":"on","role":"moderator"}"#)
+    let _ = refresh_support(mut e, room.session, after, customer_member())?
+    let chosen = prefs.replace("\"moderator\"", "\"admin\"")
+    let updated = feature_group_profile(chosen)
+    let req = e.prepare_business_group_profile(room, BusinessProfileUpdate.parse(updated)?)?
+    let change = raw.review_named_group_profile(e, req, "/set delete #Room_2 on admin")?
+    assert e.apply_group_profile(change, group_update_frame(after, after.replace(prefs, chosen), false))? is .Success(_)
+    let .Some(data) = e.chat_metadata(room)? else { fail LocalError.InvalidItem }
+    assert !group_full_delete(data, .Moderator)? && group_full_delete(data, .Admin)?
+    assert data.group_profile is .None
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "group shortcuts reject wrong scope, hidden edits, unsupported roles and unexpected tokens" {
+    let e = LocalEngine.new()
+    let before = owned_group(GROUP_SIMPLE, "Room", false)?
+    let room = link_setup(mut e, before)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let prefs = switch_settings("fullDelete", r#"{"enable":"on","role":"owner"}"#)
+    let desired = feature_group_profile(prefs)
+    let req = e.prepare_group_profile(room, GroupProfile.parse(desired)?)?
+    let text = "/set delete #Room on owner"
+    let state = e.state.clone()
+    for bad in ["/set delete #Room on", "/set delete #Room off owner", "/set delete @Room on owner",
+        "/set delete Room on owner", "/set delete #Room yes owner", "/set delete #Room on relay",
+        "/set delete #Room on author", "/set calls #Room on", "/set delete #Room on admin", "$text ",
+        "$text\n/u", "$text member", "/set delete #room on owner", "/set delete #Room_1 on owner"] {
+        assert (try raw.review_named_group_profile(e, req, bad)) is .Err(.InvalidRequest)
+    }
+    for role in ["relay", "author", "other"] {
+        assert (try GroupProfile.parse(desired.replace("\"owner\"", "\"$role\""))) is .Err(.Unsupported)
+    }
+    let sparse = send_profile(r#""voice":{"enable":"off"}"#)
+    let partial = e.prepare_group_profile(room, GroupProfile.parse(sparse)?)?
+    assert (try raw.review_named_group_profile(e, partial, "/set voice #Room off")) is .Err(.InvalidRequest)
+    for bad in [desired.replace("\"Room\"", "\"Other\""), desired.replace("86400", "30"),
+        desired.replace("\"Room\"", "\"Room\",\"chatLayout\":\"terminal\"")] {
+        let altered = e.prepare_group_profile(room, GroupProfile.parse(bad)?)?
+        assert (try raw.review_named_group_profile(e, altered, text)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_named_group_profile(e, req, "/set signatures #Room on")) is .Err(.Unsupported)
+    assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+    assert e.state == state
+    let review = raw.review_named_group_profile(e, req, text)?
+    let reply = group_update_frame(before, owned_group(desired, "Room", false)?, true)
+    let changed = e.clone()
+    let _ = refresh_support(mut changed, room.session, support_actor("admin", GROUP_SIMPLE)?, "")?
+    assert (try review.command(changed)) is .Err(.StaleSession)
+    assert (try changed.apply_group_profile(review, reply)) is .Err(_)
+    assert (try changed.prepare_group_profile(room, GroupProfile.parse(desired)?)) is .Err(.Unauthorized)
+    for bad in [reply.replace("profileId\":37", "profileId\":39"), reply.replace("\"result\":", "\"other\":0,\"result\":"),
+        reply.replace("\"owner\"", "\"member\""), group_update_frame(before, before, false)] {
+        assert (try e.apply_group_profile(review, bad)) is .Err(_)
+        assert e.state == state
+    }
+    for failure in [NO_ACTIVE_USER, MUTATION_COMMAND_ERROR] {
+        let failed = e.clone()
+        let result = failed.apply_group_profile(review, failure)?
+        assert !(result is .Success(_))
+        assert (try review.command(failed)) is .Err(.StaleSession)
+        assert (try failed.apply_group_profile(review, reply)) is .Err(.StaleSession)
+    }
+    let disputed = e.clone()
+    disputed.mark_group_profile_uncertain(review)?
+    assert (try review.command(disputed)) is .Err(.StaleSession)
+    let other = via_room(room.session)
+    let conflict = e.clone()
+    conflict.register(other, .None)?
+    assert (try conflict.apply_group_profile(review, reply)) is .Err(.Unavailable)
+    let duplicate = before.replace("groupId\":42", "groupId\":43").replace("demo-creator", "new-creator")
+    let _ = conflict.record_roster(conflict.prepare_roster(other)?, owned_roster_frame(duplicate))?
+    assert (try conflict.apply_group_profile(review, reply)) is .Err(.AlreadyExists)
+    assert conflict.apply_group_profile(req, reply)? is .Success(_)
+    assert (try conflict.apply_group_profile(review, reply)) is .Err(.AlreadyExists)
+    e.end_receive(r)?
+    let next = e.begin_receive(room.session)?
+    assert (try e.apply_group_profile(review, reply)) is .Err(.InvalidReceiver)
+    assert (try e.apply_group_profile(review, NO_ACTIVE_USER)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "omitting a role clears only that threshold and keeps a custom timer, menu and group details" {
+    let e = LocalEngine.new()
+    let prefs = switch_settings("voice", r#"{"enable":"on","role":"admin"}"#)
+        .replace("86400", "900").replace("[]", r#"[{"type":"command","keyword":"start","label":"Start"}]"#)
+    let initial = feature_group_profile(prefs).replace("\"Room\"", "\"Study Hall\",\"description\":\"Hello\"")
+    let before = owned_group(initial, "Study Hall", false)?
+    let room = peer_setup(mut e, before, "")?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let desired = initial.replace(",\"role\":\"admin\"", "")
+    let text = "/set voice #'Study Hall' on"
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(desired)?)?
+    let p = raw.review_named_group_profile(e, typed, text)?
+    for changed in [initial.clone(), desired.replace("900", "86400"), desired.replace("Hello", "Other"),
+        desired.replace("start", "other"), desired.replace(r#","sessions":{"enable":"off"}"#, "")] {
+        assert changed != desired
+        let q = e.prepare_group_profile(room, GroupProfile.parse(changed)?)?
+        assert (try raw.review_named_group_profile(e, q, text)) is .Err(.InvalidRequest)
+    }
+    for bad in ["/set voice #Study Hall on", "/set voice 'Study Hall' on", "/set voice #42 on", "$text admin",
+        "$text ", "$text\n/u", "/set voice #'Study Hall' yes", "/set voice #'Study Hall'  on"] {
+        assert (try raw.review_named_group_profile(e, typed, bad)) is .Err(.InvalidRequest)
+    }
+    let after = owned_group(desired, "Study Hall", false)?
+    assert e.apply_group_profile(p, group_update_frame(before, after, false))? is .Success(_)
+    let _ = refresh_support(mut e, room.session, after, "")?
+    let same = raw.review_named_group_profile(e, e.prepare_group_profile(room, GroupProfile.parse(desired)?)?, text)?
+    assert e.apply_group_profile(same, group_update_frame(after, after, false))? is .Success(GroupWriteReport { change: .Unchanged, .. })
+    e.end_receive(r)?
+}
+
+test "layout and admission preserve sparse preferences and distinguish clearing layout from disabling review" {
+    let e = LocalEngine.new()
+    let profile = send_profile(r#""support":{"enable":"off"}"#)
+    let before = owned_group(profile, "Room", false)?
+    let room = peer_setup(mut e, before, "")?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    for (text, field, command, cleared) in [
+        ("/set layout #Room terminal", r#""chatLayout":"terminal","#, "/set layout #Room default", ""),
+        ("/set layout #Room classic", r#""chatLayout":"classic","#, "/set layout #Room default", ""),
+        ("/set admission review #Room all", r#""memberAdmission":{"review":"all"},"#,
+            "/set admission review #Room off", r#""memberAdmission":{},"#)] {
+        let desired = profile.replace("\"displayName\":", "$field\"displayName\":")
+        let reply = owned_group(desired, "Room", false)?
+        let request = e.prepare_group_profile(room, GroupProfile.parse(desired)?)?
+        let named = raw.review_named_group_profile(e, request, text)?
+        let copy = e.clone()
+        assert copy.apply_group_profile(named, group_update_frame(before, reply, false))? is .Success(_)
+        let _ = refresh_support(mut copy, room.session, reply, "")?
+        let final_profile = desired.replace(field, cleared)
+        let next = copy.prepare_group_profile(room, GroupProfile.parse(final_profile)?)?
+        let clear = raw.review_named_group_profile(copy, next, command)?
+        if !cleared.is_empty() {
+            let missing = copy.prepare_group_profile(room, GroupProfile.parse(profile)?)?
+            assert (try raw.review_named_group_profile(copy, missing, command)) is .Err(.InvalidRequest)
+        }
+        let result = group_update_frame(reply, owned_group(final_profile, "Room", false)?, false)
+        assert copy.apply_group_profile(clear, result)? is .Success(_)
+        validate_state(copy.state)?
+    }
+    let empty = profile.replace("\"Room\"", "\"Room\",\"memberAdmission\":{}")
+    let off = e.prepare_group_profile(room, GroupProfile.parse(empty)?)?
+    let _ = raw.review_named_group_profile(e, off, "/set admission review #Room off")?
+    let extra = empty.replace("\"off\"", "\"on\"")
+    let bad = e.prepare_group_profile(room, GroupProfile.parse(extra)?)?
+    assert (try raw.review_named_group_profile(e, bad, "/set admission review #Room off")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+test "a group timer change preserves the existing item deadline and invalidates sends with the old settings" {
+    let e = LocalEngine.new()
+    let before = timed_room()?
+    let room = peer_setup(mut e, before, "")?
+    let r = e.begin_receive(room.session)?
+    let access = file_access(room)
+    let messages: Vec<MessageInput> = [.Text(DirectText { text: "soon" })]
+    let send = e.prepare_messages(access, messages, FILE_LIMIT, .None)?
+    let frame = ordinary_reply(before, item_batch(text_entry(11, "soon")))
+    assert e.apply_messages(access, send, timed_entry(frame))? is .Accepted(_)
+    let prior = e.prepare_messages(access, messages, FILE_LIMIT, .Some(30))?
+    let profile = feature_group_profile(GROUP_DEFAULTS)
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(profile)?)?
+    let named = e.local_commands(r)?.review_named_group_profile(e, typed, "/set disappear #Room off")?
+    let after = owned_group(profile, "Room", true)?
+    assert e.apply_group_profile(named, group_update_frame(before, after, false))? is .Success(_)
+    let _ = refresh_support(mut e, room.session, after, "")?
+    assert (try prior.command(e, access)) is .Err(.StaleSession)
+    assert (try e.prepare_messages(access, messages, FILE_LIMIT, .Some(30))) is .Err(.Unsupported)
+    assert e.next_group_expiry(room)? == .Some(GROUP_DUE)
+    assert e.expire_group(room, GROUP_DUE)? == [11]
+    e.end_receive(r)?
+}
+
+test "group timers use duration tokens, numeric seconds or an explicit one-day disabled value" {
+    let e = LocalEngine.new()
+    let before = owned_group(GROUP_SIMPLE, "Room_2", false)?
+    let room = link_setup(mut e, before)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let target = "/set disappear #Room_2"
+    for (token, value) in [("30s", 30i64), ("5min", 300), ("1h", 3600), ("8h", 28800), ("day", 86400),
+        ("week", 604800), ("month", 2592000), ("1", 1), ("2147483647", 2147483647)] {
+        let prefs = switch_settings("timedMessages", "{\"enable\":\"on\",\"ttl\":$value}")
+        for arg in [token.clone(), "on $token", "$value"] {
+            compare_group_feature(e, room, raw, before, prefs, "$target $arg")?
+        }
+    }
+    compare_group_feature(e, room, raw, before, GROUP_DEFAULTS, "$target off")?
+    let typed = e.prepare_group_profile(room, GroupProfile.parse(feature_group_profile(GROUP_DEFAULTS))?)?
+    for bad in ["", "on", "0", "yes day", "no", "off 30", "off ", "day", "on day", "off\n/u"] {
+        assert (try raw.review_named_group_profile(e, typed, "$target $bad")) is .Err(.InvalidRequest)
+    }
+    for invalid in [r#"{"enable":"off"}"#, r#"{"enable":"off","ttl":30}"#, r#"{"enable":"on","ttl":0}"#] {
+        let prefs = switch_settings("timedMessages", invalid)
+        let p = e.prepare_group_profile(room, GroupProfile.parse(feature_group_profile(prefs))?)?
+        for arg in ["off", "0", "on 0", "1", "00", "1d", "2147483648"] {
+            assert (try raw.review_named_group_profile(e, p, "$target $arg")) is .Err(.InvalidRequest)
+        }
+    }
+    e.end_receive(r)?
+}

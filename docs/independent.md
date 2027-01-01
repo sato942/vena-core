@@ -145,7 +145,7 @@ Apply the supplied result with the same receiver. An unchanged profile has no su
 
 ### User feature shortcuts
 
-Select the current receiver and a complete `.Update(profile)` independently from the [command text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058). Call [`commands.review_implicit_profile(engine, session, action, text)`](../src/commands/raw_implicit_profile.blood). Inspect the numeric `/_profile` request and use [`apply_profile`](../src/profiles/profile_results.blood) for its paired result. These shortcuts have no chat argument. Use the [contact review](#contact-feature-shortcuts) for an @ target. Group forms remain open.
+Select the current receiver and a complete `.Update(profile)` independently from the [command text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058). Call [`commands.review_implicit_profile(engine, session, action, text)`](../src/commands/raw_implicit_profile.blood). Inspect the numeric `/_profile` request and use [`apply_profile`](../src/profiles/profile_results.blood) for its paired result. These shortcuts have no chat argument. Use the [contact review](#contact-feature-shortcuts) for an @ target. For `#` targets, use the [group review](#group-feature-shortcuts).
 
 | Command | Field under `preferences` | Permitted `allow` |
 | --- | --- | --- |
@@ -483,7 +483,7 @@ An `Unresolved` [older observation](local-engine.md#conversion-to-schema-40) nee
 
 ### Business owner updates
 
-Use [`BusinessProfileUpdate.parse(json)`](../src/groups/business_update.blood) with a full group profile and call `prepare_business_group_profile(chat, update)` under the active owner. This accepts the native moderator-only deletion default. Ordinary profile parsing stays separate. The [raw reviewer](../src/commands/raw_group_profiles.blood) checks `/_group_profile #42 …` against the selected group. Review the exact command before use.
+Use [`BusinessProfileUpdate.parse(json)`](../src/groups/business_update.blood) with a full group profile and call `prepare_business_group_profile(chat, update)` under the active owner. This accepts the native moderator-only deletion default. [Group feature shortcuts](#group-feature-shortcuts) preserve the business identity while expanding settings. The [raw reviewer](../src/commands/raw_group_profiles.blood) checks `/_group_profile #42 …` against the selected group. Review the exact command before use.
 
 Pass the paired `groupUpdated` response to [`apply_group_profile`](../src/groups/group_update.blood). Both parties, the owner, domain claim and unrelated settings must match. A successful change expires the list. Errors also require a new list since the [core changes the local profile first](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4207-L4217). For a lost result call `mark_group_profile_uncertain(pending)`. See the [owner checks](../src/groups/business_update_tests.blood) and [storage and interruption cases](../src/groups/business_update_store_tests.blood).
 
@@ -1480,7 +1480,7 @@ The [group command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0f
 3. Call `apply_reaction` with the supplied result. The actor is `groupSnd` even for received text. Only the requested local choice can change. Each user can choose up to three of the [eight emoji](#direct-reactions). A result may refresh other members’ totals. When a peer total changes, the [saved choices](../src/messages/groups/group_reaction_state.blood) for that emoji lose their attribution.
 4. For an [ordered event](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2154-L2194), call `review_received_group_reaction` with the active receiver, selected chat, item ID, reacting member ID and current time. Then use `apply_received_group_reaction` with the review, current time and event. The `groupRcv` actor must match that member. Only the selected peer count can change, by one. The [event tests](../src/messages/groups/group_member_reaction_tests.blood) distinguish an exact replay from a duplicate addition or a changed actor.
 
-Incoming text, web links and attachments can carry peer totals before individual events arrive. No member is inferred and the unread timer stays idle. [Schema 48](local-engine.md#conversion-to-schema-48) keeps the last observed decisions through restart. This path excludes public and private scopes, forwards, missing originals and delayed reconciliation. A supplied result cannot establish delivery or the complete list of members who reacted.
+Incoming text, web links and attachments can carry peer totals before individual events arrive. No member is inferred and the unread timer stays idle. [Schema 49](local-engine.md#conversion-to-schema-49) keeps the last observed decisions through restart. This path excludes public and private scopes, forwards, missing originals and delayed reconciliation. A supplied result cannot establish delivery or the complete list of members who reacted.
 
 ### Reactions to ordinary group web links
 
@@ -1490,7 +1490,7 @@ The pinned core allows reactions to [undeleted messages](https://github.com/simp
 - Compare the returned text, preview, author, mentions and any quote with the saved item. A different URI, image or media detail fails. An unfamiliar preview can reorder object keys but must preserve number tokens, including the difference between `1.2500` and `1.25`. Check formatted connection links against the original author’s role, even when an administrator reacts.
 - A [new link](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L3105-L3113) starts with `hasLink` set. Changing a quoted reply from text to a link and back preserves its original flag, quote and reactions. A live edit or finalization also keeps the choices. Review the current version again after an edit. A non-editable sent preview with a unique shared ID and verified origin can receive reactions without becoming editable.
 - A new received preview may carry other members’ totals. This neither identifies them nor starts an unread timer. The [member list](#group-reaction-member-lists) checks the selected emoji separately. Once the timer starts, commands, member events and list reads must precede expiry.
-- Replaying the original [send result](../src/messages/direct/text_batch.blood) after a reaction preserves the newer choices and any separate file job. Every other saved field must still match. [Reopen tests](../src/messages/links/group_link_reaction_store_tests.blood) and [interrupted saves](../src/messages/groups/group_send_store_tests.blood) cover both directions. See the [schema 48 migration and downgrade instructions](local-engine.md#conversion-to-schema-48).
+- Replaying the original [send result](../src/messages/direct/text_batch.blood) after a reaction preserves the newer choices and any separate file job. Every other saved field must still match. [Reopen tests](../src/messages/links/group_link_reaction_store_tests.blood) and [interrupted saves](../src/messages/groups/group_send_store_tests.blood) cover both directions. See the [schema 49 migration and downgrade instructions](local-engine.md#conversion-to-schema-49).
 
 These checks use synthetic responses and events for ordinary groups. Forwarded items, missing originals, delayed reconciliation, public groups and private support remain outside this path.
 
@@ -1501,7 +1501,7 @@ The [pinned command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 1. Select the item ID in the ordinary group. For incoming files, use [group message intake](#receiving-ordinary-group-messages) to bind the sender, shared ID and transfer. A scoped offer can carry peer totals before any known member event. An old unbound offer or receipt stays unbound on replay. A reviewed read-only send can support reactions without permitting a caption edit.
 2. Compare the [typed, numeric or named choice](../src/messages/groups/group_attachment_reaction_tests.blood). For example, `+* #Room cap` adds a heart if only the chosen item starts with `cap`. Use the ID when the caption is empty or ambiguous. Voice text includes the displayed duration. The [ordered event](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Subscriber.hs#L2154-L2194) identifies the reacting member separately from the file’s author.
 3. The [item comparison](../src/messages/forwarding/forward_media_info.blood) checks the current caption, mentions, quote, preview or duration and file record. A change in the job, including progress, invalidates a pending choice, event or [member list](#group-reaction-member-lists). Wait for an outstanding receive request or cancellation to resolve. After a caption change, make a fresh selection. A reaction leaves the job, read marker, expiry and file consent unchanged.
-4. [Schema 48](local-engine.md#conversion-to-schema-48) keeps the choices across restart. Refresh the roster before acting again. [Recovery tests](../src/messages/groups/group_attachment_reaction_store_tests.blood) cover explicit migration, stale reviews and damaged records. [Interrupted saves](../src/messages/groups/group_send_store_tests.blood) cover a local choice on a stored image and a member event on a voice invitation. These checks use disposable data and never open the named file.
+4. [Schema 49](local-engine.md#conversion-to-schema-49) keeps the choices across restart. Refresh the roster before acting again. [Recovery tests](../src/messages/groups/group_attachment_reaction_store_tests.blood) cover explicit migration, stale reviews and damaged records. [Interrupted saves](../src/messages/groups/group_send_store_tests.blood) cover a local choice on a stored image and a member event on a voice invitation. These checks use disposable data and never open the named file.
 
 ### Group reaction member lists
 
@@ -1950,7 +1950,7 @@ The [six tests](../src/engine/history_complete_tests.blood) exercise empty and p
 
 ### Groups and members in history and events
 
-The [group reader](../src/engine/history_group.blood) checks supplied settings, profiles, dates, summaries, relay state, prepared links and business records. A native business projection can report moderator-only deletion. Ordinary profile commands retain their existing field limits. A prepared business membership can carry only the group ID and member token.
+The [group reader](../src/engine/history_group.blood) checks supplied settings, profiles, dates, summaries, relay state, prepared links and business records. A native business projection can report moderator-only deletion. An explicit [deletion threshold](#group-feature-shortcuts) requires a complete preference record outside that default. A prepared business membership can carry only the group ID and member token.
 
 The same member reader handles senders, quoted authors, moderators, support peers and event participants. Those roles require a numeric member ID and the expected group. The [event reader](../src/client/event_groups.blood) compares supplied local membership IDs, tokens and profile IDs with saved membership on item and reaction events. A reduced observation cannot establish roster authority. [Group tests](../src/engine/history_group_tests.blood) include all seven roles, 15 membership statuses and a bad second entry.
 
@@ -2135,6 +2135,33 @@ The [interactive parser](https://github.com/simplex-chat/simplex-chat/blob/97646
 | Remove a welcome | `/delete welcome #Room`, `/group_descr Room` | The new profile must omit the description. An empty string remains a value. |
 
 The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3355-L3365) update selected fields on the existing profile. Pass the complete typed request to `review_named_group_profile`. The [tests](../src/commands/raw_named_profiles_tests.blood) compare ordinary, business and public results, reject changed access claims and check the original receiver, owner and group name. A reported domain or signature remains unverified. [Creation recovery](#recovering-group-creation) needs the exact numeric command returned at staging.
+
+### Group feature shortcuts
+
+Choose a registered group by ID, read its complete profile and refresh the member list under the active owner. Prepare the intended update with `prepare_group_profile`, [`prepare_business_group_profile`](#business-group-profiles) or [`prepare_public_group_profile`](../src/channels/channel_profile.blood). Pass the pending request and exact text to [`commands.review_named_group_profile(engine, pending, text)`](../src/commands/raw_named_profiles.blood).
+
+The [named review](../src/commands/raw_group_feature.blood) matches the local name, including any numeric suffix. Use `#'Study Hall'` for spaces. It returns the original numeric `/_group_profile` request and checks the receiver, owner, group identity, membership and name again at confirmation. Changed public access or a different business pair fails the review or result check.
+
+| [Command family](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7064) | Regular and business groups | Relayed groups | Value after the group name |
+| --- | --- | --- | --- |
+| `/set voice`, `/set files`, `/set direct`, `/set links` | Yes | No | `on` or `off`, optional minimum role |
+| `/set delete` | Yes | Yes | `on` or `off`, optional minimum role |
+| `/set history`, `/set reactions`, `/set support` | Yes | Yes | `on` or `off` |
+| `/set reports` | Yes | No | `on` or `off` |
+| `/set signatures` | No | Yes | `on` or `off` |
+| `/set disappear` | Yes | Yes | `off`, a duration or `on` followed by a duration |
+| `/set admission review` | Yes | Only `off` | `all` or `off` |
+| `/set layout` | Yes | Yes | `classic`, `terminal` or `default` |
+
+**Build the intended profile.** For a switch or timer, start from the previous [effective preferences](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L1099-L1142). Include all 14 keys, even `commands` when it is an empty list. Change the selected entry and preserve every other profile field. For example, `/set direct #Room on admin` replaces `directMessages` with `{"enable":"on","role":"admin"}`. The other nonliteral key names are `fullDelete`, `simplexLinks`, `signMessages` and `timedMessages`. A sparse replacement fails even when it would produce the same defaults.
+
+The [core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4298-L4309) chooses the [applicable switches](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L300-L335) from the relay setting. The [role setter](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L432-L466) removes any old role when omitted. [Command roles](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7245-L7252) are `observer`, `member`, `moderator`, `admin` and `owner`. The [SDK record](sdk-7.1.3/records.md#grouppreferences) omits the role on deletion. Vena accepts the [native field](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L727-L729) in complete settings under [schema 49](local-engine.md#conversion-to-schema-49). Sparse profiles retain the existing business-only moderator default.
+
+The [timer setter](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3713-L3716) writes `{"enable":"off","ttl":86400}` for `/set disappear #Room off`. Enabling accepts [seven names](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7290-L7301) or 1 through 2,147,483,647 canonical decimal seconds. For example, `5min` and `on 300` both set 300 seconds. Changes leave existing deadlines intact.
+
+[Admission and layout edits](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3695-L3701) keep the original sparse preferences. `all` sets `memberAdmission` to `{"review":"all"}` and `off` leaves `{}`, even on first use. [Relayed groups reject enabled review](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4206-L4212). Layout `default` removes `chatLayout`.
+
+Use [`apply_group_profile`](../src/groups/group_update.blood) with the paired `groupUpdated` result. The boolean `msgSigned` describes that result. It cannot verify a signature or peer delivery. Refresh the roster after a change or error. Call `mark_group_profile_uncertain` when a submitted command has no usable result. [Review tests](../src/commands/raw_group_feature_tests.blood) and [recovery tests](../src/engine/schema_48_migration_tests.blood) exercise these boundaries.
 
 ### Group creation and profile updates
 
@@ -2818,7 +2845,7 @@ Use `review_named_group_item_info` with [group details](#ordinary-group-item-det
 
 For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
 
-For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type. For [account feature changes](#user-feature-shortcuts), the same operation reviews the full profile and one explicit setting. For [contact overrides](#contact-feature-shortcuts), use `review_contact_preferences` with the saved chat and complete desired settings.
+For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type. For [account feature changes](#user-feature-shortcuts), the same operation reviews the full profile and one explicit setting. For [contact overrides](#contact-feature-shortcuts), use `review_contact_preferences` with the saved chat and complete desired settings. For [group features](#group-feature-shortcuts), use `review_named_group_profile` with the full owner update.
 
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
@@ -2948,7 +2975,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,087 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,099 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

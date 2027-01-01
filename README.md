@@ -22,7 +22,7 @@ blood check
 blood lint
 ```
 
-For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [compiler upgrade](docs/blood-adoption.md#blood-0030) and [SDK store migration](docs/local-engine.md#conversion-to-schema-48) are separate steps.
+For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [compiler upgrade](docs/blood-adoption.md#blood-0030) and [SDK store migration](docs/local-engine.md#conversion-to-schema-49) are separate steps.
 
 ## Project progress
 
@@ -43,8 +43,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 48](docs/local-engine.md#conversion-to-schema-48) adds [group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments). Keep a backup and open stores from schemas 1–47 with `.Migrate` once. Older SDKs cannot open the upgraded copy.
+[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 49](docs/local-engine.md#conversion-to-schema-49) adds deletion roles for [group feature changes](docs/independent.md#group-feature-shortcuts). Keep a backup and open a copy of any schema 1–48 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
 
-**Next up** · [Review group feature shortcuts](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review member contact shortcuts](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

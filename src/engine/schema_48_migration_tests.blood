@@ -1,0 +1,177 @@
+namespace vena_core
+
+priv fn schema_48_group() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let info = mention_info()?
+    let chat = group_caption_setup(mut e, info)?
+    let access = ReactionAccess { chat, enabled: true }
+    let entry = group_caption_entry(info, .Video, "caption", false)
+    let p = e.prepare_reaction(access, 13, .Heart, true)?
+    let _ = e.apply_reaction(access, p, room_heart(entry, true, 1))?
+    let _ = e.enqueue(chat, PendingItem { side: .Inbox, logical_id: 1, body: [1, 2] })?
+    let _ = e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 2, body: [3, 4] })?
+    validate_state(e.state, 48)?
+    e.state.version = 48
+    e.state
+}
+
+test "schema 48 migration retains attachment decisions, jobs, queues and sparse business defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let b = LocalEngine.with_owner(961)
+        let _ = business_owner_room(mut b)?
+        b.state.version = 48
+        for old in [schema_48_group()?, b.state.clone()] {
+            let temp = std.r#test.TempDir.with_prefix("vena-before-roles-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let path = "$dir/vena.snapshot"
+            save_state(path, 961, key.expose_bytes(), old)?
+            let original = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+            assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+            assert original == std.sys.Fs.read(path)?
+            let first = LocalStore.open(dir, 961, key, .Migrate)?
+            let expected = old.clone()
+            expected.version = LOCAL_SCHEMA
+            expected.generation += 1
+            {
+                errdefer LocalStore.release(move first)
+                assert first.engine.state == expected
+            }
+            close_clean(move first)?
+            let next = LocalStore.open(dir, 961, key, .Existing)?
+            defer LocalStore.release(move next)
+            expected.generation += 1
+            assert next.engine.state == expected
+        }
+    }
+}
+
+priv fn admin_deletion_profile() -> str {
+    feature_group_profile(switch_settings("fullDelete", r#"{"enable":"on","role":"admin"}"#))
+}
+
+test "deletion threshold persists across reopen and an older schema cannot acquire it by relabeling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-role-change-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let before = owned_group(GROUP_SIMPLE, "Room", false)?
+        let desired = admin_deletion_profile()
+        let after = owned_group(desired, "Room", false)?
+        let frame = group_update_frame(before, after, false)
+        let store = LocalStore.open(dir, 984, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let room = store.transaction { mut e => try link_setup(mut e, before) }?
+            let r = store.transaction { mut e => try e.begin_receive(room.session) }?
+            let typed = store.engine.prepare_group_profile(room, GroupProfile.parse(desired)?)?
+            let raw = store.engine.local_commands(r)?
+            let review = raw.review_named_group_profile(store.engine, typed, "/set delete #Room on admin")?
+            let initial = std.sys.Fs.read(path)?
+            assert (try store.apply_group_profile(review, group_update_frame(before, before, false))) is .Err(_)
+            assert std.sys.Fs.read(path)? == initial
+            assert store.apply_group_profile(review, frame)? is .Success(GroupWriteReport { change: .Applied, .. })
+            let bytes = std.sys.Fs.read(path)?
+            assert store.apply_group_profile(review, frame)? is .Success(GroupWriteReport { change: .Replay, .. })
+            assert std.sys.Fs.read(path)? == bytes
+            store.end_receive(r)?
+            review
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 984, key, .Existing)?
+        let saved = {
+            errdefer LocalStore.release(move opened)
+            let s = opened.transaction { mut e => try startup(mut e) }?
+            let room = roster_room(s)
+            let .Some(data) = opened.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+            assert !group_full_delete(data, .Moderator)? && group_full_delete(data, .Admin)?
+            assert (try opened.apply_group_profile(old, frame)) is .Err(.StaleSession)
+            assert (try opened.engine.saved_roster(room)) is .Err(_)
+            let _ = opened.record_roster(opened.engine.prepare_roster(room)?, owned_roster_frame(after))?
+            assert opened.engine.saved_roster(room)?.actor.role == .Owner
+            opened.engine.state.clone()
+        }
+        close_clean(move opened)?
+        for version in [46u64, 47, 48] {
+            let forged = saved.clone()
+            forged.version = version
+            save_state(path, 984, key.expose_bytes(), forged)?
+            let prior = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 984, key, .Migrate)? == LocalError.InvalidStore
+            assert prior == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "interrupted schema 48 migration retains files and reactions on either side of the commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(schema_48_group()?)?
+    }
+}
+
+test "an interrupted deletion role update cannot separate group permissions from the roster revision" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old = owned_group(GROUP_SIMPLE, "Room", false)?
+        let desired = admin_deletion_profile()
+        let after = owned_group(desired, "Room", false)?
+        let frame = group_update_frame(old, after, false)
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 985, key, .Create)?
+                let (prior, next, pending) = {
+                    errdefer LocalStore.release(move first)
+                    let room = first.transaction { mut e => try link_setup(mut e, old) }?
+                    let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+                    let typed = first.engine.prepare_group_profile(room, GroupProfile.parse(desired)?)?
+                    let raw = first.engine.local_commands(r)?
+                    let p = raw.review_named_group_profile(first.engine, typed, "/set delete #Room on admin")?
+                    let expected = first.engine.clone()
+                    assert expected.apply_group_profile(p, frame)? is .Success(_)
+                    let original = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.apply_group_profile(p, frame)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == original
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.apply_group_profile(p, frame)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (original.chats.clone(), expected.state.chats.clone(), move p)
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 985, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let room = roster_room(s)
+                assert (try opened.apply_group_profile(pending, frame)) is .Err(.StaleSession)
+                let .Some(data) = opened.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+                if opened.engine.state.chats == next {
+                    committed += 1
+                    assert (try opened.engine.saved_roster(room)) is .Err(_)
+                    assert group_full_delete(data, .Admin)? && !group_full_delete(data, .Moderator)?
+                } else {
+                    assert opened.engine.state.chats == prior
+                    assert opened.engine.saved_roster(room)?.actor.role == .Owner
+                    assert !group_full_delete(data, .Owner)?
+                }
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

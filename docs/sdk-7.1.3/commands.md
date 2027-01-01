@@ -399,7 +399,7 @@ Returns [groupUpdated](messages.md#response-groupupdated), [chatCmdError](messag
 
 ChatApi · [`api_update_group_profile`](helpers.md#groups-and-links)
 
-**Vena** requires an active owner and [compares the requested profile](../../src/groups/group_update.blood) with `toGroup.groupProfile`, effective preferences and the reviewed original. The event of the same name uses a different signature field. [Public replacements](../independent.md#channel-profile-updates) require the same public identity and link. The separate access command is core-only.
+**Vena** requires an active owner and [compares the requested profile](../../src/groups/group_update.blood) with `toGroup.groupProfile`, effective preferences and the reviewed original. The event of the same name uses a different signature field. [Public replacements](../independent.md#channel-profile-updates) require the same public identity and link. The separate access command is core-only. [Group shortcuts](../independent.md#group-feature-shortcuts) submit this update after comparing the unique local name, owner and intended profile. Switches expand all 14 preferences. Layout and admission preserve existing omissions.
 
 ## APIVerifyGroupDomain
 

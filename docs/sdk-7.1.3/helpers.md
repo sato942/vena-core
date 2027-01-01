@@ -87,7 +87,7 @@ For [ordinary group creation and updates](../independent.md#group-creation-and-p
 | `api_leave_group` | [APILeaveGroup](commands.md#apileavegroup) | `leftMemberUser.groupInfo`. |
 | `api_list_members` | [APIListMembers](commands.md#apilistmembers) | `groupMembers.group.members`. |
 | `api_new_group` | [APINewGroup](commands.md#apinewgroup) | `groupCreated.groupInfo`. Forces incognito false. |
-| `api_update_group_profile` | [APIUpdateGroupProfile](commands.md#apiupdategroupprofile) | `groupUpdated.toGroup`. |
+| `api_update_group_profile` | [APIUpdateGroupProfile](commands.md#apiupdategroupprofile) | `groupUpdated.toGroup`. Vena checks both group records for [named settings](../independent.md#group-feature-shortcuts). |
 | `api_create_group_link` | [APICreateGroupLink](commands.md#apicreategrouplink) | `groupLinkCreated.groupLink.connLinkContact` → preferred link string. |
 | `api_set_group_link_member_role` | [APIGroupLinkMemberRole](commands.md#apigrouplinkmemberrole) | `groupLink` → no value. |
 | `api_delete_group_link` | [APIDeleteGroupLink](commands.md#apideletegrouplink) | `groupLinkDeleted` → no value. |

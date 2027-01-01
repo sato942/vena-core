@@ -1,0 +1,152 @@
+namespace vena_core
+
+// The actor of a reaction is independent of the original item's author.
+// The group and the author scope the shared ID, even on a sent item.
+priv struct GroupReactionReview {
+    read: MetadataRead
+    peer: Option<i64>
+}
+
+priv fn check_group_item_owner(read: MetadataRead, identity: UserIdentity, wrapper: std.json.DocNode)
+    -> std.json.DocNode from { wrapper } fails { LocalError } {
+    let .Some(info) = wrapper.get("chatInfo") else { fail .InvalidItem }
+    let .Some(group) = info.get("groupInfo") else { fail .InvalidItem }
+    let .Some(member) = group.get("membership") else { fail .InvalidItem }
+    direct_info(wrapper, read.chat)?
+    match_group_info(read, group)?
+    if contact_id_field(member, "memberContactId")? != identity.user_contact_id ||
+        contact_id_field(member, "memberContactProfileId")? != identity.profile_id { fail .InvalidProfile }
+    member
+}
+
+priv fn group_reaction_access(engine: LocalEngine, chat: LocalChat, data: ChatMetadata, peer: Option<i64>)
+    fails { LocalError } {
+    let role = ordinary_actor(engine, chat, .Observer)?
+    check_group_identity(data, .Some(group_writer(engine, chat.session)?))?
+    let prefs = direct_document(group_send_preferences(data)?)?
+    if !group_feature_allowed(prefs.root(), "reactions", role)? { fail .Unauthorized }
+    if peer is .Some(id) {
+        let .Group(actor) = data.subject else { fail .Unauthorized }
+        if actor.member_id == id { fail .Unauthorized }
+        let _ = group_author_for_reaction(engine, chat, id)?
+    }
+}
+
+priv fn group_author_for_reaction(engine: LocalEngine, chat: LocalChat, id: i64) -> str fails { LocalError } {
+    let .Some(token) = post_author(engine, chat, .GroupReceived(id), false)? else { fail .Unauthorized }
+    token
+}
+
+priv fn review_group_reaction(engine: LocalEngine, chat: LocalChat, id: i64, peer: Option<i64>, now: Option<i64>)
+    -> ReactionReview fails { LocalError } {
+    if !(chat.target is .Group(_)) { fail .Unsupported }
+    let read = engine.prepare_metadata(chat)?
+    let .Some(data) = read.reviewed else { fail .Unavailable }
+    group_reaction_access(engine, chat, data, peer)?
+    let contact_revision = data.revision
+    let users = read.users.clone()
+    let original = engine.item(chat, id)?
+    if original.deleted_at is .Some(_) || original.shared_msg_id is .None { fail .InvalidItem }
+    if original.reaction_revision == std.u64.MAX { fail .LimitExceeded }
+    if original.content != .Some(.Text) || original.forwarded is .Some(_) || original.public_post is .Some(_) ||
+        original.forward_media is .Some(_) || original.original_unseen { fail .Unsupported }
+    reaction_time(original, now)?
+    let _ = group_author(engine, chat, original)?
+    let _ = check_group_edit_origin(engine, chat, original)?
+    ReactionReview {
+        chat, original, file: .None, users, contact_revision
+        history_revision: .Some(history_change(engine, chat)), group: .Some(GroupReactionReview { read, peer })
+    }
+}
+
+priv fn check_group_reaction_review(engine: LocalEngine, review: ReactionReview, group: GroupReactionReview,
+    source: ReactionSource) -> (u64, u64) fails { LocalError } {
+    let chat = review.chat
+    if group.read.chat != chat || source == .PairedPeer ||
+        (group.peer is .Some(_)) != (source == .Peer) { fail .Unauthorized }
+    let i = metadata_index(engine, group.read, true)?
+    if review.history_revision != .Some(history_change(engine, chat)) { fail .StaleSession }
+    let .Some(data) = group.read.reviewed else { fail .Unavailable }
+    group_reaction_access(engine, chat, data, group.peer)?
+    let j = find_row(engine.state.chats[i], review.original.item_id)?
+    let _ = check_group_edit_origin(engine, chat, review.original)?
+    (i, j)
+}
+
+// The command refreshes group totals, but can change just one local
+// choice. An ordered member event instead changes exactly one peer count.
+priv fn apply_group_reaction(mut engine: LocalEngine, review: ReactionReview, group: GroupReactionReview,
+    indexes: (u64, u64), requested: Option<ReactionChoice>, result: std.json.DocNode, replay: bool)
+    -> DirectReactionResult fails { LocalError } {
+    let chat = review.chat
+    let identity = group_writer_result(engine, chat.session, result)?
+    if result.len() != 4 { fail .InvalidItem }
+    let .Some(wrapper) = result.get("reaction") else { fail .InvalidItem }
+    only_fields(wrapper, ["chatInfo", "chatReaction"])?
+    let _ = check_group_item_owner(group.read, identity, wrapper)?
+    let .Some(details) = wrapper.get("chatReaction") else { fail .InvalidItem }
+    let .Some(record) = details.get("chatItem") else { fail .InvalidItem }
+    let actor: HistoryDirection = if group.peer is .Some(id) { .GroupReceived(id) } else { .GroupSent }
+    let action = reaction_action(chat, result, details, actor)?
+    let choice = ReactionChoice { reaction: action.reaction, add: action.add }
+    if requested is .Some(wanted) {
+        if choice != wanted || group.peer is .Some(_) { fail .InvalidItem }
+        reaction_time(review.original, .Some(action.sent_at))?
+    } else {
+        let .Some(id) = group.peer else { fail .Unauthorized }
+        check_observed_member(engine, chat, id, details)?
+    }
+    let item = direct_record(details, chat)?
+    let updated = review.original.clone()
+    let _ = observed_group_author(engine, chat, updated, record)?
+    if item.direction is .GroupReceived(_) && item.record.get_view("meta") is .Some(meta) &&
+        meta.get_view("editable") is .Some(editable) && editable.as_bool() != .Some(false) { fail .InvalidItem }
+    updated.reactions = reaction_counts(item.record, true)?
+    updated.reaction_revision += 1
+    updated.last_reaction_at = .Some(action.sent_at)
+    check_stored_item(record, item, updated, .None)?
+    let _ = reviewed_group_mentions(engine, chat, updated, record, .Observe)?
+    let sent_at = action.sent_at
+    let (i, j) = indexes
+    let prior = group_reaction_index(engine.state.chats[i], updated.item_id)
+    if replay {
+        let .Some(index) = prior else { fail .InvalidItem }
+        let last = engine.state.chats[i].group_reactions[index]
+        if engine.state.chats[i].rows[j] != updated || last.peer != group.peer ||
+            last.reaction != choice.reaction || last.add != choice.add { fail .InvalidItem }
+        return .Replay { item: updated, sent_at }
+    }
+    validate_local_item(chat.target, updated)?
+    let next = group_reaction_state(engine, chat, engine.state.chats[i], prior, group.peer, choice, review.original, updated)?
+    if prior is .Some(index) { engine.state.chats[i].group_reactions[index] = move next }
+    else { engine.state.chats[i].group_reactions.push(move next) }
+    engine.state.chats[i].rows[j] = updated.clone()
+    .Applied { item: updated, sent_at }
+}
+
+/// Pair an ordered member event with the current receiver and two
+/// independently selected identities, the item and the reacting member.
+pub struct ReceivedGroupReaction {
+    priv receiver: Receiver
+    priv review: ReactionReview
+}
+
+pub fn LocalEngine.review_received_group_reaction(engine: LocalEngine, receiver: Receiver, chat: LocalChat,
+    item_id: i64, member_id: i64, now_us: i64) -> ReceivedGroupReaction fails { LocalError } {
+    partial_lease(engine, receiver, chat)?
+    let review = review_group_reaction(engine, chat, item_id, .Some(member_id), .Some(now_us))?
+    ReceivedGroupReaction { receiver, review }
+}
+
+pub fn LocalEngine.apply_received_group_reaction(mut engine: LocalEngine, change: ReceivedGroupReaction,
+    now_us: i64, envelope: str) -> DirectReactionResult fails { LocalError } {
+    partial_lease(engine, change.receiver, change.review.chat)?
+    reaction_time(change.review.original, .Some(now_us))?
+    let indexes = check_reaction_review(engine, change.review, .Peer)?
+    apply_reaction_result(mut engine, change.review, indexes, .None, envelope)?
+}
+
+pub fn LocalStore.apply_received_group_reaction(mut store: LocalStore, change: ReceivedGroupReaction,
+    now_us: i64, envelope: str) -> DirectReactionResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.apply_received_group_reaction(change, now_us, envelope) }?
+}

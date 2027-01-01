@@ -1,0 +1,109 @@
+namespace vena_core
+
+test "schema 45 upgrade retains group text and reopens with separate local and member choices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-react-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(957)
+        let info = sender_room(false)?
+        let original = group_edit_setup(mut e, info)?
+        let row = e.item(original, 8)?
+        let snapshot = std.json.encode(e.state).replace("\"version\":$LOCAL_SCHEMA", "\"version\":45")
+        publish_snapshot(path, 957, key.expose_bytes(), snapshot)?
+        assert cannot_open(dir, 957, key, .Migrate)? == LocalError.InvalidStore
+        publish_snapshot(path, 957, key.expose_bytes(), before_group_reactions(snapshot))?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 957, key, .Existing)? == LocalError.MigrationRequired
+        assert bytes == std.sys.Fs.read(path)?
+        let entry = group_edit_entry(info, "mine", false)
+        let frame = room_heart(entry, true, 4)
+        let peer = room_heart(entry, true, 5, .Some(17))
+        let now = GROUP_EDIT_TIME
+        let first = LocalStore.open(dir, 957, key, .Migrate)?
+        let pending = {
+            errdefer LocalStore.release(move first)
+            let s = first.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let a = ReactionAccess { chat, enabled: true }
+            assert first.engine.item(chat, 8)? == row
+            assert (try first.engine.prepare_reaction(a, 8, .Heart, true)) is .Err(_)
+            let _ = first.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let p = first.engine.prepare_reaction(a, 8, .Heart, true)?
+            let before = std.sys.Fs.read(path)?
+            assert (try first.apply_reaction(a, p, frame.replace("mine", "changed"))) is .Err(.InvalidItem)
+            assert first.apply_reaction(a, p, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+            assert before == std.sys.Fs.read(path)?
+            assert first.apply_reaction(a, p, frame)? is .Applied { .. }
+            let after = std.sys.Fs.read(path)?
+            assert before != after
+            assert first.apply_reaction(a, p, frame)? is .Replay { .. }
+            assert after == std.sys.Fs.read(path)?
+            let r = first.transaction { mut engine => try engine.begin_receive(s) }?
+            let change = first.engine.review_received_group_reaction(r, chat, 8, 17, now)?
+            assert first.apply_received_group_reaction(change, now, peer)? is .Applied { .. }
+            let saved = std.sys.Fs.read(path)?
+            assert after != saved
+            assert first.apply_received_group_reaction(change, now, peer)? is .Replay { .. }
+            assert saved == std.sys.Fs.read(path)?
+            first.end_receive(r)?
+            change
+        }
+        close_clean(move first)?
+        let second = LocalStore.open(dir, 957, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut engine => try startup(mut engine) }?
+            let chat = roster_room(s)
+            let item = second.engine.item(chat, 8)?
+            assert item.reaction_revision == 2 && item.reactions[0].total == 5 && item.reactions[0].user_reacted
+            let _ = second.transaction { mut engine => try refresh_support(mut engine, s, info, mention_roster("New")) }?
+            let r = second.transaction { mut engine => try engine.begin_receive(s) }?
+            assert (try second.apply_received_group_reaction(pending, now, peer)) is .Err(_)
+            let change = second.engine.review_received_group_reaction(r, chat, 8, 17, now)?
+            let duplicate = room_heart(entry, true, 6, .Some(17))
+            assert (try second.apply_received_group_reaction(change, now, duplicate)) is .Err(.InvalidItem)
+            let removal = room_heart(entry, true, 4, .Some(17), false)
+            assert second.apply_received_group_reaction(change, now, removal)? is .Applied { .. }
+            second.end_receive(r)?
+            second.transaction { mut engine => try engine.delete_item(chat, 8) }?
+            validate_state(second.engine.state)?
+        }
+        close_clean(move second)?
+    }
+}
+
+test "group reaction evidence cannot be stripped duplicated retargeted or detached from its counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-group-choices-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(958)
+        let info = sender_room(false)?
+        let chat = group_edit_setup(mut e, info)?
+        let r = e.begin_receive(chat.session)?
+        let p = e.review_received_group_reaction(r, chat, 8, 17, GROUP_EDIT_TIME)?
+        let peer = room_heart(group_edit_entry(info, "mine", false), false, 1, .Some(17))
+        let _ = e.apply_received_group_reaction(p, GROUP_EDIT_TIME, peer)?
+        e.end_receive(r)?
+        let encoded = std.json.encode(e.state)
+        let i = locate_chat(e, chat)?
+        let record = std.json.encode(e.state.chats[i].group_reactions[0])
+        for bad in [encoded.replace("group_reactions", "other"), encoded.replace(record, ""),
+            encoded.replace(record, "$record,$record"), encoded.replace("\"total\":1", "\"total\":2"),
+            encoded.replace(record, record.replace("item_id\":8", "item_id\":9")),
+            encoded.replace(record, record.replace("member_id\":17", "member_id\":18")),
+            encoded.replace(record, record.replace("added\":true", "added\":false"))] {
+            assert bad != encoded
+            publish_snapshot("$dir/vena.snapshot", 958, key.expose_bytes(), bad)?
+            assert cannot_open(dir, 958, key, .Existing)? == LocalError.InvalidStore
+        }
+        e.clear_history(chat)?
+        validate_state(e.state)?
+    }
+}

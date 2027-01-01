@@ -1,0 +1,140 @@
+namespace vena_core
+
+test "ordered group member reactions separate reactor from original author and bind exact replay" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let (chat, r) = received_group_setup(mut e, info)?
+    let now = GROUP_EDIT_TIME
+    let entry = origin_text(info, false)
+    let event = room_heart(entry, false, 1, .Some(18))
+    let p = e.review_received_group_reaction(r, chat, 7, 18, now)?
+    let other = e.review_received_group_reaction(r, chat, 7, 19, now)?
+    let decoded = e.decode_event(r, event)?
+    assert decoded.targets() == [chat.target]
+    let keep = e.state.clone()
+    for bad in [room_heart(entry, false, 1), room_heart(entry, false, 2, .Some(18)), room_heart(entry, true, 1, .Some(18)),
+        room_heart(entry, false, 1, .Some(17)), room_heart(entry, false, 1, .Some(18), false),
+        event.replace("demo-token-18", "other"), event.replace("demo-token-17", "other"),
+        event.replace("groupMemberId\":18", "groupMemberId\":19"), event.replace("file-7", "other"),
+        event.replace("memberRole\":\"member", "memberRole\":\"observer"), MUTATION_COMMAND_ERROR, MUTATION_API_ERROR] {
+        assert bad != event && (try e.apply_received_group_reaction(p, now, bad)) is .Err(_)
+        assert e.state == keep
+    }
+    assert (try e.review_received_group_reaction(r, chat, 7, 3, now)) is .Err(.Unauthorized)
+    assert e.apply_received_group_reaction(p, now, event)? is .Applied { .. }
+    assert e.apply_received_group_reaction(p, now, event)? is .Replay { .. }
+    let wrong_actor = room_heart(entry, false, 1, .Some(19))
+    assert (try e.apply_received_group_reaction(other, now, wrong_actor)) is .Err(.InvalidItem)
+    let again = e.review_received_group_reaction(r, chat, 7, 18, now)?
+    assert (try e.apply_received_group_reaction(again, now, room_heart(entry, false, 2, .Some(18)))) is .Err(.InvalidItem)
+    let second = e.review_received_group_reaction(r, chat, 7, 19, now)?
+    let remove = room_heart(entry, false, 0, .Some(19), false)
+    assert (try e.apply_received_group_reaction(second, now, remove)) is .Err(.InvalidItem)
+    assert e.apply_received_group_reaction(second, now, room_heart(entry, false, 2, .Some(19)))? is .Applied { .. }
+    let drop = e.review_received_group_reaction(r, chat, 7, 18, now)?
+    assert e.apply_received_group_reaction(drop, now, room_heart(entry, false, 1, .Some(18), false))? is .Applied { .. }
+    e.end_receive(r)?
+    assert (try e.apply_received_group_reaction(p, now, event)) is .Err(.InvalidReceiver)
+    validate_state(e.state)?
+}
+
+test "group reactions cap choices per member and retain peer evidence through a local choice" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let chat = group_edit_setup(mut e, info)?
+    let r = e.begin_receive(chat.session)?
+    let a = ReactionAccess { chat, enabled: true }
+    let now = GROUP_EDIT_TIME
+    let entry = group_edit_entry(info, "mine", false)
+    let counts = ""
+    for emoji in ["😂","👍","🚀"] {
+        if !counts.is_empty() { counts.push(",") }
+        counts.push(reaction_count(emoji, false, 1))
+        let p = e.review_received_group_reaction(r, chat, 8, 17, now)?
+        assert e.apply_received_group_reaction(p, now, room_reaction(entry, emoji, true, counts, .Some(17)))? is .Applied { .. }
+    }
+    let q = e.prepare_reaction(a, 8, .Heart, true)?
+    let mine = reaction_count("❤", true, 1)
+    assert e.apply_reaction(a, q, room_reaction(entry, "❤", true, "$mine,$counts"))? is .Applied { .. }
+    let same = e.review_received_group_reaction(r, chat, 8, 17, now)?
+    let added = "${reaction_count("❤", true, 2)},$counts"
+    assert (try e.apply_received_group_reaction(same, now, room_reaction(entry, "❤", true, added, .Some(17)))) is .Err(.LimitExceeded)
+    let other = e.review_received_group_reaction(r, chat, 8, 18, now)?
+    assert e.apply_received_group_reaction(other, now, room_reaction(entry, "❤", true, added, .Some(18)))? is .Applied { .. }
+    // A command can refresh intervening peer counts. Unchanged totals
+    // keep their evidence and changed totals never name new members.
+    let clear = e.prepare_reaction(a, 8, .Heart, false)?
+    let refresh = "${reaction_count("❤", false, 1)},${reaction_count("👍", false, 3)}"
+    assert e.apply_reaction(a, clear, room_reaction(entry, "❤", false, refresh))? is .Applied { .. }
+    let kept = e.state.chats[locate_chat(e, chat)?].group_reactions[0].choices
+    assert kept.len() == 1 && kept[0].member_id == 18 && kept[0].reaction == .Heart
+    validate_state(e.state)?
+}
+
+test "early group counts preserve attribution gaps and the independent read deadline" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let raw = e.local_commands(r)?
+    let a = ReactionAccess { chat, enabled: true }
+    let entry = incoming_group_timer(origin_text(info, false))
+    let peer = reaction_count("❤", false, 4)
+    let original = e.decode_event(r, support_batch(with_counts(entry, peer)))?
+    let bad = e.decode_event(r, support_batch(with_counts(entry, reaction_count("❤", true, 1))))?
+    assert (try e.record_group_messages(chat, bad, FILE_LIMIT)) is .Err(_)
+    assert e.record_group_messages(chat, original, FILE_LIMIT)?.inserted == [7]
+    let changed = e.decode_event(r, support_batch(with_counts(entry, reaction_count("❤", false, 3))))?
+    assert (try e.record_group_messages(chat, changed, FILE_LIMIT)) is .Err(.AlreadyExists)
+    let row = e.item(chat, 7)?
+    assert row.unread && row.last_reaction_at is .None && row.reaction_revision == 0
+    let p = e.prepare_reaction(a, 7, .Heart, true)?
+    assert e.apply_reaction(a, p, room_heart(entry, true, 5))? is .Applied { .. }
+    assert e.next_group_expiry(chat)? is .None
+    assert e.record_group_messages(chat, original, FILE_LIMIT)?.replayed == [7]
+    assert e.item(chat, 7)?.reactions[0].total == 5
+    assert e.mark_read_at(chat, [7], GROUP_EDIT_TIME)? == 1
+    assert e.next_group_expiry(chat)? == .Some(GROUP_DUE)
+    assert (try e.prepare_reaction(a, 7, .Heart, false)) is .Err(.InvalidRequest)
+    let q = e.prepare_reaction_at(a, 7, .Heart, false, GROUP_DUE - 1)?
+    let line = q.command_at(e, a, GROUP_DUE - 1)?
+    let checked = raw.prepare_reaction_at(e, a, line, GROUP_DUE - 1)?
+    assert (try checked.command_at(e, a, GROUP_DUE)) is .Err(.Unauthorized)
+    let answer = room_heart(already_read_timer(origin_text(info, false)), false, 4, .None, false)
+    let late = answer.replace("2026-01-01T00:00:01Z", "2026-01-01T00:00:30Z")
+    assert (try e.apply_reaction(a, checked, late)) is .Err(.Unauthorized)
+    assert e.apply_reaction(a, q, answer)? is .Applied { .. }
+    let review = e.review_received_group_reaction(r, chat, 7, 17, GROUP_DUE - 1)?
+    assert (try e.apply_received_group_reaction(review, GROUP_DUE, answer)) is .Err(.Unauthorized)
+    assert e.expire_group(chat, GROUP_DUE)? == [7]
+    validate_state(e.state)?
+}
+
+test "group reactions follow the original through edits and stop at sender deletion" {
+    for full in [true, false] {
+        let e = LocalEngine.new()
+        let info = sender_room(full)?
+        let chat = group_edit_setup(mut e, info)?
+        let a = ReactionAccess { chat, enabled: true }
+        let p = e.prepare_reaction(a, 8, .Heart, true)?
+        let old = group_edit_entry(info, "mine", false)
+        let counts = reaction_count("❤", true, 4)
+        assert e.apply_reaction(a, p, room_heart(old, true, 4))? is .Applied { .. }
+        let stale = e.prepare_reaction(a, 8, .Heart, false)?
+        let edit = e.prepare_group_edit(chat, 8, "changed", [], GROUP_EDIT_TIME)?
+        let next = group_edit_entry(info, "changed", true)
+        assert e.apply_edit(edit, group_change(with_counts(next, counts)))? is .Updated(_)
+        assert (try e.apply_reaction(a, stale, room_heart(old, false, 3, .None, false))) is .Err(.InvalidItem)
+        assert e.item(chat, 8)?.reactions[0].total == 4
+        let pending = e.prepare_reaction(a, 8, .Heart, false)?
+        let delete = e.prepare_delete(chat, [8], .Broadcast, GROUP_EDIT_TIME)?
+        let frame = moderation_response(sender_pair(with_counts(next, counts), full))
+        assert e.apply_delete(delete, frame)? is .Applied(_)
+        assert (try pending.command(e, a)) is .Err(_)
+        assert (try e.prepare_reaction(a, 8, .Heart, false)) is .Err(_)
+        if !full {
+            assert e.item(chat, 8)?.reactions[0].total == 4
+            e.clear_history(chat)?
+        }
+        validate_state(e.state)?
+    }
+}

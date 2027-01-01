@@ -1,0 +1,169 @@
+namespace vena_core
+
+// An aggregate count identifies no member. Keep only the latest observed
+// decision per (member, emoji), including removals, while totals agree.
+@derive(Eq, std.Json)
+priv struct MemberChoice {
+    member_id: i64
+    fingerprint: str
+    reaction: DirectReaction
+    added: bool
+}
+
+@derive(Eq, std.Json)
+priv struct StoredGroupReactions {
+    item_id: i64
+    peer: Option<i64>
+    reaction: DirectReaction
+    add: bool
+    choices: Vec<MemberChoice>
+    binding: str
+}
+
+priv fn group_reaction_index(chat: StoredChat, id: i64) -> Option<u64> {
+    for i in 0..chat.group_reactions.len() {
+        if chat.group_reactions[i].item_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn other_reactions(counts: Vec<DirectReactionCount>, reaction: DirectReaction) -> u64 {
+    for count in counts {
+        if count.reaction == reaction {
+            if count.user_reacted { return count.total - 1 }
+            return count.total
+        }
+    }
+    0
+}
+
+priv fn validate_group_reaction_row(row: LocalItem) fails { LocalError } {
+    // A later edit can turn the reacted text into a link. Neither the
+    // edit nor marking the message resets the existing reactions.
+    if !(row.direction is .GroupSent | .GroupReceived(_)) || row.group_edit_origin is .None ||
+        row.public_post is .Some(_) || row.original_unseen || !row.reaction_batch.is_empty() ||
+        (row.content != .Some(.Text) && !(row.content == .Some(.Link) && row.edit_revision > 0)) {
+        fail .InvalidItem
+    }
+    validate_reactions(row.reactions, true)?
+    if row.reaction_revision == 0 && !(row.direction is .GroupReceived(_)) { fail .InvalidItem }
+    let own: u64 = 0
+    for i in 0..row.reactions.len() {
+        if row.reactions[i].user_reacted { own += 1 }
+        if i > 0 && row.reactions[i-1].reaction.emoji().cmp(row.reactions[i].reaction.emoji()) != .Less {
+            fail .InvalidItem
+        }
+    }
+    if own > row.reaction_revision { fail .InvalidItem }
+}
+
+priv fn reaction_binding(row: LocalItem, state: StoredGroupReactions) -> str fails { LocalError } {
+    let .Some(origin) = row.group_edit_origin else { fail .InvalidItem }
+    let .Some(stamp) = row.last_reaction_at else { fail .InvalidItem }
+    let actor = if state.peer is .Some(id) { "$id" } else { "local" }
+    let scope = "vena/group-reaction/1/$origin/${row.reaction_revision}/$stamp/$actor/${state.reaction.emoji()}/${state.add}"
+    file_digest("$scope/${std.json.encode(row.reactions)}/${std.json.encode(state.choices)}")
+}
+
+priv fn group_reaction_state(engine: LocalEngine, chat: LocalChat, stored: StoredChat, prior: Option<u64>,
+    peer: Option<i64>, choice: ReactionChoice, old: LocalItem, updated: LocalItem) -> StoredGroupReactions fails { LocalError } {
+    let reaction = choice.reaction
+    let add = choice.add
+    let choices: Vec<MemberChoice> = []
+    if prior is .Some(index) { choices = stored.group_reactions[index].choices.clone() }
+    if peer is .Some(member_id) {
+        let fingerprint = group_author_for_reaction(engine, chat, member_id)?
+        for kind in [DirectReaction.ThumbsUp, .ThumbsDown, .Smile, .Laugh, .Sad, .Heart, .Rocket, .Check] {
+            if user_reacted(old.reactions, kind) != user_reacted(updated.reactions, kind) { fail .InvalidItem }
+            let before = other_reactions(old.reactions, kind)
+            let after = other_reactions(updated.reactions, kind)
+            if kind == reaction {
+                if (add && after != before + 1) || (!add && before != after + 1) { fail .InvalidItem }
+            } else if before != after { fail .InvalidItem }
+        }
+        let own: u64 = 0
+        let known: u64 = 0
+        for saved in choices {
+            if saved.member_id == member_id && saved.reaction == reaction {
+                if saved.added == add { fail .InvalidItem }
+                continue
+            }
+            if saved.added && saved.member_id == member_id { own += 1 }
+            if saved.added && saved.reaction == reaction { known += 1 }
+        }
+        if add && own >= 3 { fail .LimitExceeded }
+        if known > other_reactions(updated.reactions, reaction) { fail .InvalidItem }
+        choices.retain { entry => entry.member_id != member_id || entry.reaction != reaction }
+        if choices.len() >= MAX_CHAT_ROWS { fail .LimitExceeded }
+        choices.push(MemberChoice { member_id, fingerprint, reaction, added: add })
+    } else {
+        check_reaction_change(old.reactions, updated.reactions, choice, true)?
+        // A command can refresh a peer total without the intervening
+        // events. Discard old attribution only for the affected emoji.
+        choices.retain { entry =>
+            other_reactions(old.reactions, entry.reaction) == other_reactions(updated.reactions, entry.reaction)
+        }
+    }
+    let state = StoredGroupReactions { item_id: old.item_id, peer, reaction, add, choices, binding: "" }
+    state.binding = reaction_binding(updated, state)?
+    state
+}
+
+priv fn check_group_reaction_layout(chat: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 46 {
+        if chat.get("group_reactions") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(states) = chat.get("group_reactions") else { fail .InvalidStore }
+    if !states.is_array() || states.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+    let it = states.elems()
+    while it.next(states) is .Some(raw) {
+        let .Some(choices) = raw.get("choices") else { fail .InvalidStore }
+        if !choices.is_array() || choices.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        let state = std.json.decode<StoredGroupReactions>(raw.to_value().encode()) catch { _ => fail .InvalidStore }
+        let check = std.json.Doc.parse(std.json.encode(state)) catch { _ => fail .InvalidStore }
+        if !equal_custom_node(check.root(), raw) { fail .InvalidStore }
+    }
+}
+
+priv fn validate_group_reaction_state(chat: StoredChat, schema: u64) fails { LocalError } {
+    if !(chat.target is .Group(_)) {
+        if !chat.group_reactions.is_empty() { fail .InvalidStore }
+        return
+    }
+    if chat.group_reactions.len() > chat.rows.len() { fail .InvalidStore }
+    let indexes: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    for i in 0..chat.group_reactions.len() {
+        if indexes.replace(chat.group_reactions[i].item_id, i) is .Some(_) { fail .InvalidStore }
+    }
+    let members: std.BTreeMap<i64, str> = std.BTreeMap.new()
+    let found: u64 = 0
+    for row in chat.rows {
+        if schema < 46 && (!row.reactions.is_empty() || row.reaction_revision != 0) { fail .InvalidStore }
+        if row.reaction_revision == 0 { continue }
+        validate_group_reaction_row(row)?
+        let .Some(i) = indexes.get_cloned(row.item_id) else { fail .InvalidStore }
+        let state = chat.group_reactions[i]
+        if state.binding != reaction_binding(row, state)? || state.choices.len() > row.reaction_revision { fail .InvalidStore }
+        let known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let by_member: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+        let matched = state.peer is .None && user_reacted(row.reactions, state.reaction) == state.add
+        for entry in state.choices {
+            let id = entry.member_id
+            let emoji = entry.reaction.emoji()
+            if !seen.insert("$id/$emoji") || saved_author_direction(chat, .GroupReceived(id), mut members)? !=
+                .Some(entry.fingerprint.clone()) { fail .InvalidStore }
+            if state.peer == .Some(id) && entry.reaction == state.reaction && state.add == entry.added { matched = true }
+            if !entry.added { continue }
+            let own = by_member.get_cloned(id).unwrap_or(0) + 1
+            let total = known.get_cloned(emoji).unwrap_or(0) + 1
+            if own > 3 || total > other_reactions(row.reactions, entry.reaction) { fail .InvalidStore }
+            by_member.insert(id, own)
+            known.insert(move emoji, total)
+        }
+        if !matched { fail .InvalidStore }
+        found += 1
+    }
+    if found != indexes.len() { fail .InvalidStore }
+}

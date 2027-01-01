@@ -6,6 +6,8 @@ The [73 response](#responses) and [54 event](#events) headings give the exact `t
 
 **Choose the consumer by origin.** Vena requires the caller to distinguish a synchronous result from an event. Outer error handling is separate from the generated tags. The following paths read selected fields from supplied envelopes.
 
+The native [`CRBroadcastSent`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L868) is outside the generated response union. [FeedReview.decode](../../src/commands/raw_feed.blood) checks a supplied `broadcastSent` against the approved text and recipient count. It cannot associate an outcome with any one contact.
+
 | Supplied result | Blood consumer and output |
 | --- | --- |
 | `activeUser` and `usersList` | [User reads](../../src/users/user_reads.blood) check the active profile, optional fields and complete roster. [Creation](../../src/users/user_creation.blood) and [selection](../../src/users/user_activation.blood) each validate a different expected user. A bare `cmdOk` for [removal](../../src/users/user_removal.blood) needs a second list. |

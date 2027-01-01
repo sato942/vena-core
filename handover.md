@@ -2,13 +2,13 @@
 
 2 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 49
 
-**Windows and Debian passed all 2,111 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 2,120 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Schema 49](docs/local-engine.md#conversion-to-schema-49) is the current store format.** Schemas 1–48 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [feed broadcasts](#next-independent-task). Stage 4 live integration remains on hold.
+**[Schema 49](docs/local-engine.md#conversion-to-schema-49) is the current store format.** Schemas 1–48 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [deferred file receipt](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 314 implementation files and 525 sibling test files. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 315 implementation files and 526 sibling test files. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4) and [progress](PROGRESS.md). Follow the [project instructions](AGENTS.md#source-and-test-map) to review the [source and test map](SOURCE_MAP.md). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 2,111 | 2,111 |
-| Isolated SDK without relay code and sender or recipient state | 2,073 | 2,073 |
+| Full offline SDK including relay files | 2,120 | 2,120 |
+| Isolated SDK without relay code and sender or recipient state | 2,082 | 2,082 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 2,099 SDK tests from [d11e7be](https://github.com/sato942/vena-core/commit/d11e7beb4d717268370fb411886f13518df8754f). Nine [member shortcut tests](src/commands/raw_member_message_tests.blood) and three [storage cases](src/commands/raw_member_message_store_tests.blood) covered the new paths. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 2,111 SDK tests from [0daf1e8](https://github.com/sato942/vena-core/commit/0daf1e81ec360c0a6a29abca826952f9ab3a5d42). Nine [feed tests](src/commands/raw_feed_tests.blood) cover selection, response counts, errors, replay and reopening a protected store. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
 
@@ -121,6 +121,7 @@ For the [schema 49 comparison](docs/local-engine.md#conversion-to-schema-49), th
 - [Attachment reservations](src/files/submission_tests.blood) protect source sizes, paths, media limits, quotes and roster scope. [Recovery checks](docs/local-engine.md#conversion-to-schema-43) cover a previous upload job and the next batch. Forty interruptions exercised staging, complete and partial acceptance and abandonment.
 - [Later invitation tests](src/groups/member_contacts/later_invitation_tests.blood) cover established connections and repeated replacements. [Recovery](docs/local-engine.md#conversion-to-schema-42) preserved the original contact and refused reuse of its displaced ID. Forty interrupted writes covered prepared and started replacements.
 - [Member contact shortcuts](docs/independent.md#member-contact-shortcuts) use the current receiver and a full roster. A successful creation returns `next_invitation`. Refresh the roster and inspect the new contact before using it. Reopening expires the message. A ready contact instead uses `apply_text`. Named acceptance checks the contact’s unique local name. [Thirty interruptions](src/commands/raw_member_message_store_tests.blood) covered the three reservation writes. Schema 49 is unchanged.
+- [Feed broadcasts](docs/independent.md#feed-broadcasts) require a complete contact list at review and formatting. The caller approves each recipient independently. A supplied `broadcastSent` can report zero, partial or full success. It leaves the outbox, history and protected snapshot unchanged. Reopen requires fresh approval.
 - [Member detail tests](src/groups/member_info_tests.blood) cover typed and raw reads, self and other members, queues, channel visibility, receiver changes, stale roles and reopening. No queue report enters the snapshot.
 - [Moderation saves](src/groups/moderation_store_tests.blood) cover marking and redaction, twenty interrupted writes and [schema 40 migration](docs/local-engine.md#conversion-to-schema-41). Both platforms reopened the migrated store with the omitted message intact.
 - [Moderation results](src/groups/moderation_results_tests.blood) check the actor, original and replacement for each successful item in request order. Decoding leaves both history and file state unchanged, including across restart.
@@ -191,7 +192,7 @@ For the [schema 49 comparison](docs/local-engine.md#conversion-to-schema-49), th
 
 ## Next independent task
 
-**Review feed broadcasts.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
+**Review deferred file receipt.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
 
 [Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
@@ -199,8 +200,8 @@ For the [schema 49 comparison](docs/local-engine.md#conversion-to-schema-49), th
 
 [Ordinary group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments) check the latest file and caption, including changes to a transfer in progress. A fresh roster is required after reopen. Legacy unbound receipts stay unbound on replay.
 
-1. Compare [`/feed`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6998) with [contact selection and result counts](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2668-L2707). Require approval of the exact body and audience before any command is exposed.
-2. Check empty and partial results, a changed contact set, errors and replay. Keep individual delivery, history and peer behavior unverified.
+1. Compare [`/_set_file_to_receive`](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7012) with the [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3575-L3580). Check the selected incoming file, relay approval and encryption choice independently.
+2. Check failure, restart and replay. The [write](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Files.hs#L781-L792) selects by file ID and the [acknowledgment](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3812) omits the user. The [later lookup](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Files.hs#L809-L824) filters by user, status and age. Keep deferred consent separate from immediate receipt, destination selection and transfer progress.
 
 ## Keep Stage 4 separate
 

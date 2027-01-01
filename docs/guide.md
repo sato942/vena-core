@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,111 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,073-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,120 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,082-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -418,6 +418,8 @@ For [address auto-replies](independent.md#address-auto-replies), put one structu
 Use [`engine.decode_complete_connection(session, intent, envelope)`](independent.md#prepared-connections) for full invitation, confirmation, address and existing-contact records. `decode_connection` also accepts reduced observations. Both check any supplied pending connection, the active profile and available link echoes. A response cannot register a chat.
 
 For [contact and group lists](independent.md#raw-contact-and-group-lists), use `commands.review_contacts(engine, session, text)` or `commands.review_groups(engine, session, contact_id, search, text)`. Inspect `read.command(engine)` before pairing a reply with `read.decode(engine, envelope)`. The contact list also accepts `complete: true`. The group list cannot establish common membership.
+
+For [feed broadcasts](independent.md#feed-broadcasts), supply a complete `contactsList` envelope and an independently approved `Vec<LocalChat>` of direct chats. Use `engine.prepare_feed(receiver, body, approved, contacts)` or `commands.review_feed(engine, session, body, approved, contacts, text)`. Call `review.command(engine, current_contacts)` with a current list. Pair the supplied response with `review.decode(engine, envelope)`. A successful `FeedReport` contains `text`, `successes`, `failures` and the original `timestamp`. Partial failures identify no specific contact. Avoid automatic retries.
 
 Use [contact detail and metadata commands](independent.md#raw-metadata-commands) for a registered chat. `commands.review_contact_info(engine, chat, text)` returns a read. `review_contact_preferences`, `review_custom_data` and `review_custom_merge` take the approved values separately. Pair the initial custom data acknowledgement with a matching contact or group observation before trusting the result.
 

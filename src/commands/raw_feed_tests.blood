@@ -1,0 +1,318 @@
+namespace vena_core
+
+priv fn feed_list(rows: str) -> str {
+    connection_answer("contactsList", "\"contacts\":[$rows]")
+}
+
+priv fn feed_reply(body: str, successes: i64, failures: i64) -> str {
+    let message = "{\"type\":\"text\",\"text\":${std.json.encode(body)}}"
+    let fields = "\"msgContent\":$message,\"successes\":$successes,\"failures\":$failures"
+    connection_answer("broadcastSent", "$fields,\"timestamp\":\"1970-01-01T00:00:02.123456789Z\"")
+}
+
+priv fn second_feed_contact(row: str) -> str {
+    row.replace(":42,", ":49,").replace(":42}", ":49}").replace("connId\":11", "connId\":12")
+        .replace("profileId\":5", "profileId\":9").replace("\"local\"", "\"other\"")
+        .replace("\"example\"", "\"second\"")
+}
+
+priv fn feed_setup(mut e: LocalEngine, row: str, second: str = "") -> Receiver fails { LocalError } {
+    let s = profile_setup(mut e)?
+    if !row.is_empty() {
+        let chat = text_chat(s)
+        e.register(chat, .None)?
+        record_initial(mut e, chat, connection_answer("contactInfo", "\"contact\":$row"))?
+    }
+    if !second.is_empty() {
+        let other = LocalChat { session: s, target: .Direct(49) }
+        e.register(other, .None)?
+        record_initial(mut e, other, connection_answer("contactInfo", "\"contact\":$second"))?
+    }
+    e.begin_receive(s)?
+}
+
+test "feed matches an approved set in either order and reports partial failures without writing history" {
+    let e = LocalEngine.new()
+    let one = read_contact_example()?
+    let two = second_feed_contact(one).replace("\"ready\"", "\"sndReady\"")
+    let r = feed_setup(mut e, one, two)?
+    let approved: Vec<LocalChat> = [text_chat(r.session), LocalChat { session: r.session, target: .Direct(49) }]
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let list = feed_list("$two,$one")
+    let body = "<- @first مرحبا"
+    let text = "/feed $body"
+    let encoded = "/feed ${std.json.encode(body)}"
+    let typed = e.prepare_feed(r, body, approved, list)?
+    assert typed.command(e, feed_list("$one,$two"))? == encoded
+    for command in [text, encoded.clone()] {
+        let review = raw.review_feed(e, r.session, body, approved, list, command)?
+        assert review.command(e, list)? == encoded
+        assert (try raw.execute(mut e, command)) is .Err(.Unsupported)
+        for successes in 0..3 {
+            let good = successes.to_i64()
+            let reply = feed_reply(body, good, 2 - good)
+            let .Success(report) = review.decode(e, reply)? else { fail LocalError.InvalidItem }
+            assert report.text == body && report.successes == good && report.failures == 2 - good
+            assert report.timestamp == "1970-01-01T00:00:02.123456789Z"
+            let .Success(again) = review.decode(e, reply)? else { fail LocalError.InvalidItem }
+            let .Success(other) = typed.decode(e, reply)? else { fail LocalError.InvalidItem }
+            assert report == again && report == other && e.state == before
+        }
+    }
+    e.end_receive(r)?
+}
+
+test "feed distinguishes used contacts and direct connections from unused group links" {
+    let row = read_contact_example()?
+    let unused = row.replace("contactUsed\":true", "contactUsed\":false")
+    let indirect = unused.replace("connLevel\":0", "connLevel\":1")
+    let link = unused.replace("viaGroupLink\":false", "viaGroupLink\":true")
+    let cases: Vec<(str, bool)> = [
+        (unused, true), (indirect.clone(), false), (link.clone(), false),
+        (indirect.replace("contactUsed\":false", "contactUsed\":true"), true),
+        (link.replace("contactUsed\":false", "contactUsed\":true"), true),
+        (row.replace("authErrCounter\":0", "authErrCounter\":9").replace("quotaErrCounter\":0", "quotaErrCounter\":999"), true),
+        (row.replace("authErrCounter\":0", "authErrCounter\":10"), false),
+        (row.replace("\"ready\"", "\"accepted\""), false),
+        (row.replace("\"active\"", "\"deletedByUser\""), false),
+        (row.replace("\"active\"", "\"rejected\""), false)
+    ]
+    for (contact, eligible) in cases {
+        let e = LocalEngine.new()
+        let r = feed_setup(mut e, contact)?
+        let chat = text_chat(r.session)
+        let list = feed_list(contact)
+        let approved: Vec<LocalChat> = []
+        let wrong: Vec<LocalChat> = []
+        if eligible { approved.push(chat) } else { wrong.push(chat) }
+        let review = e.prepare_feed(r, "test", approved, list)?
+        assert review.command(e, list)? == "/feed \"test\""
+        assert (try e.prepare_feed(r, "test", wrong, list)) is .Err(.Unauthorized)
+        let count: i64 = if eligible { 1 } else { 0 }
+        assert review.decode(e, feed_reply("test", count, 0))? is .Success(_)
+        e.end_receive(r)?
+    }
+}
+
+test "feed refuses missing contacts, duplicated connections, extra recipients and unregistered targets" {
+    let e = LocalEngine.new()
+    let one = read_contact_example()?
+    let two = second_feed_contact(one)
+    let r = feed_setup(mut e, one, two)?
+    let chat = text_chat(r.session)
+    let other = LocalChat { session: r.session, target: .Direct(49) }
+    let approved: Vec<LocalChat> = [chat, other]
+    let list = feed_list("$one,$two")
+    let before = e.state.clone()
+    assert (try e.prepare_feed(r, "a", [chat], list)) is .Err(.Unauthorized)
+    assert (try e.prepare_feed(r, "a", [chat, chat], list)) is .Err(.InvalidRequest)
+    assert (try e.prepare_feed(r, "a", [chat], feed_list(one))) is .Err(.Unavailable)
+    assert (try e.prepare_feed(r, "a", [], feed_list(""))) is .Err(.Unavailable)
+    let group = LocalChat { session: r.session, target: .Group(42) }
+    assert (try e.prepare_feed(r, "a", [chat, group], list)) is .Err(.Unauthorized)
+    for bad in [feed_list("$one,$one"), list.replace("connId\":12", "connId\":11"),
+        list.replace("\"second\"", "\"example\""), list.replace("\"example\"", "\"\""),
+        list.replace("entityId\":49", "entityId\":42"), list.replace("\"viaGroupLink\":false,", ""),
+        list.replace("profileId\":5", "profileId\":6"), list.replace("connId\":11", "connId\":17"),
+        list.replace("\"authErrCounter\":0,", ""), list.replace("\"contactUsed\":true,", ""),
+        list.replace("profileId\":37", "profileId\":44"), list.replace("\"first\"", "\"changed\""),
+        list.replace("activeUser\":true", "activeUser\":false"), list.replace("userId\":7", "userId\":9"),
+        list.replace("authErrCounter\":0", "authErrCounter\":-1"), MUTATION_COMMAND_ERROR] {
+        assert bad != list && (try e.prepare_feed(r, "a", approved, bad)) is .Err(_)
+    }
+    assert before == e.state
+    e.end_receive(r)?
+    let copy = LocalEngine.new()
+    let rr = feed_setup(mut copy, one)?
+    assert (try copy.prepare_feed(rr, "a", [text_chat(rr.session)], list)) is .Err(.Unauthorized)
+    let excluded = two.replace("\"ready\"", "\"new\"")
+    let mixed = feed_list("$one,$excluded")
+    let review = copy.prepare_feed(rr, "a", [text_chat(rr.session)], mixed)?
+    assert review.command(copy, mixed)? == "/feed \"a\""
+    assert (try review.command(copy, list)) is .Err(.Unauthorized)
+    copy.end_receive(rr)?
+}
+
+test "feed accepts zero recipients and keeps ambiguous or multiline bodies in JSON" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, "")?
+    let raw = e.local_commands(r)?
+    let list = feed_list("")
+    let before = e.state.clone()
+    for body in ["\"literal\"", "first\n/feed second", " trailing ", "a\tb", "a\r\nb"] {
+        let json = "/feed ${std.json.encode(body)}"
+        let review = raw.review_feed(e, r.session, body, [], list, json)?
+        assert review.command(e, list)? == json
+        assert (try raw.review_feed(e, r.session, body, [], list, "/feed $body")) is .Err(.InvalidRequest)
+        assert review.decode(e, feed_reply(body, 0, 0))? is .Success(_)
+        assert (try review.decode(e, feed_reply(body, 1, 0))) is .Err(.InvalidItem)
+    }
+    for bad in ["/feed", "/feed  a", "/feed b", "/feed a ", "/feed a\n/u", "/feed \"b\"", "/f a"] {
+        assert (try raw.review_feed(e, r.session, "a", [], list, bad)) is .Err(.InvalidRequest)
+    }
+    assert (try e.prepare_feed(r, "", [], list)) is .Err(.InvalidRequest)
+    assert before == e.state
+    e.end_receive(r)?
+}
+
+test "feed checks nested content, timestamp and the exact nonnegative total without summing untrusted counts" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let r = feed_setup(mut e, row)?
+    let review = e.prepare_feed(r, "a", [text_chat(r.session)], feed_list(row))?
+    let before = e.state.clone()
+    let reply = feed_reply("a", 1, 0)
+    for bad in [feed_reply("b", 1, 0), feed_reply("a", 0, 0), feed_reply("a", 1, 1),
+        feed_reply("a", -1, 2), feed_reply("a", 2, -1), feed_reply("a", 9223372036854775807, 9223372036854775807),
+        reply.replace("successes\":1", "successes\":1.5"), reply.replace("failures\":0", "failures\":\"0\""),
+        reply.replace("\"failures\":0", "\"failures\":0,\"failures\":0"),
+        reply.replace("\"text\":\"a\"", "\"text\":\"a\",\"extra\":true"),
+        reply.replace("\"type\":\"text\"", "\"type\":\"link\""),
+        reply.replace("\"timestamp\":", "\"chatItems\":[],\"timestamp\":"),
+        reply.replace("1970-01-01", "bad-date"), reply.replace("\"timestamp\"", "\"time\""),
+        reply.replace("\"broadcastSent\"", "\"newChatItems\""), reply.replace("userId\":7", "userId\":8"),
+        reply.replace("profileId\":37", "profileId\":99"), reply.replace("\"first\"", "\"second\""),
+        reply.replace("activeUser\":true", "activeUser\":false")] {
+        assert bad != reply && (try review.decode(e, bad)) is .Err(_)
+    }
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${complete_connection_user()},\"chatError\":")
+    assert review.decode(e, refusal)? is .CommandError(.Store)
+    assert review.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert review.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    assert (try review.decode(e, refusal.replace("profileId\":37", "profileId\":99"))) is .Err(.InvalidProfile)
+    assert review.decode(e, reply)? is .Success(_) && before == e.state
+    e.end_receive(r)?
+}
+
+test "feed rechecks current connections, including eligibility changes with the same recipient count" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let second = second_feed_contact(row).replace("authErrCounter\":0", "authErrCounter\":10")
+    let list = feed_list("$row,$second")
+    let r = feed_setup(mut e, row, second)?
+    let approved: Vec<LocalChat> = [text_chat(r.session)]
+    let review = e.prepare_feed(r, "a", approved, list)?
+    for bad in [list.replace("authErrCounter\":0", "authErrCounter\":10"), list.replace("authErrCounter\":10", "authErrCounter\":9"),
+        list.replace("authErrCounter\":0", "authErrCounter\":11").replace("authErrCounter\":10", "authErrCounter\":0"),
+        list.replace("authErrCounter\":0", "authErrCounter\":1"), list.replace("\"example\"", "\"different\""),
+        list.replace("viaGroupLink\":false", "viaGroupLink\":true"), list.replace("connId\":11", "connId\":18"),
+        list.replace("profileId\":5", "profileId\":11"), feed_list(row)] {
+        assert bad != list && (try review.command(e, bad)) is .Err(_)
+    }
+    let changed = row.replace("connId\":11", "connId\":18")
+    record_initial(mut e, approved[0], connection_answer("contactInfo", "\"contact\":$changed"))?
+    assert (try review.command(e, list)) is .Err(.StaleSession)
+    assert (try review.decode(e, feed_reply("a", 1, 0))) is .Err(.StaleSession)
+    assert (try review.decode(e, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "feed binds receiver, profile and direct registrations through replay" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let list = feed_list(row)
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let review = raw.review_feed(e, r.session, "a", [chat], list, "/feed a")?
+    let reply = feed_reply("a", 1, 0)
+    let wrong = HistorySession { user_id: 8, generation: r.session.generation }
+    assert (try raw.review_feed(e, wrong, "a", [chat], list, "/feed a")) is .Err(.StaleSession)
+    assert (try e.prepare_feed(r, "a", [text_chat(wrong)], list)) is .Err(.StaleSession)
+    let disabled = e.clone()
+    disabled.set_available(chat, false)?
+    assert (try review.command(disabled, list)) is .Err(.Unavailable)
+    disabled.set_available(chat, true)?
+    assert (try review.decode(disabled, reply)) is .Err(.StaleSession)
+    let added = e.clone()
+    added.register(LocalChat { session: r.session, target: .Direct(50) }, .None)?
+    assert (try review.command(added, list)) is .Err(.StaleSession)
+    assert (try review.decode(added, reply)) is .Err(.StaleSession)
+    let changed = e.clone()
+    let _ = changed.record_active_user(changed.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))?
+    assert (try review.command(changed, list)) is .Err(.StaleSession)
+    assert (try review.decode(changed, reply)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    let next = e.begin_receive(r.session)?
+    assert (try review.command(e, list)) is .Err(.InvalidReceiver)
+    assert (try review.decode(e, reply)) is .Err(.InvalidReceiver)
+    assert (try review.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    assert (try raw.review_feed(e, r.session, "a", [chat], list, "/feed a")) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "feed refuses unavailable identities and checks body limits before JSON expansion" {
+    let row = read_contact_example()?
+    let list = feed_list(row)
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    assert (try e.prepare_feed(r, "a", [text_chat(s)], list)) is .Err(.Unavailable)
+    e.end_receive(r)?
+    let other = LocalEngine.new()
+    let rr = feed_setup(mut other, "")?
+    let body = ""
+    for _ in 0..65536 { body.push("\u{1}") }
+    let empty = feed_list("")
+    let review = other.prepare_feed(rr, body, [], empty)?
+    assert review.command(other, empty)? == "/feed ${std.json.encode(body)}"
+    body.push("a")
+    assert (try other.prepare_feed(rr, body, [], empty)) is .Err(.LimitExceeded)
+    assert (try other.local_commands(rr)?.review_feed(other, rr.session, body, [], empty, "/feed a")) is .Err(.LimitExceeded)
+    other.end_receive(rr)?
+    let deleted = LocalEngine.new()
+    let hidden = row.replace("chatDeleted\":false", "chatDeleted\":true")
+    let owner = feed_setup(mut deleted, hidden)?
+    for approved in [false, true] {
+        let chats: Vec<LocalChat> = []
+        if approved { chats.push(text_chat(owner.session)) }
+        assert (try deleted.prepare_feed(owner, "a", chats, feed_list(hidden))) is .Err(.Unavailable)
+    }
+    deleted.end_receive(owner)?
+}
+
+test "feed leaves protected bytes unchanged and a reopened store needs a new review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-feed-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let row = read_contact_example()?
+        let list = feed_list(row)
+        let reply = feed_reply("local", 0, 1)
+        let store = LocalStore.open(dir, 1113, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try feed_setup(mut e, row) }?
+            let raw = store.engine.local_commands(r)?
+            let before = std.sys.Fs.read(path)?
+            let chat = text_chat(r.session)
+            let review = store.transaction { mut e => try raw.review_feed(e, r.session, "local", [chat], list, "/feed local") }?
+            assert review.command(store.engine, list)? == "/feed \"local\""
+            assert review.decode(store.engine, reply)? is .Success(_)
+            assert review.decode(store.engine, reply)? is .Success(_)
+            assert (try review.decode(store.engine, feed_reply("local", 1, 1))) is .Err(.InvalidItem)
+            assert before == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            review
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 1113, key, .Existing)?
+        {
+            errdefer LocalStore.release(move reopened)
+            let s = reopened.transaction { mut e => try startup(mut e) }?
+            let r = reopened.transaction { mut e => try e.begin_receive(s) }?
+            let before = std.sys.Fs.read(path)?
+            assert (try old.command(reopened.engine, list)) is .Err(.InvalidReceiver)
+            assert (try old.decode(reopened.engine, reply)) is .Err(.InvalidReceiver)
+            let fresh = reopened.engine.prepare_feed(r, "local", [text_chat(s)], list)?
+            assert fresh.command(reopened.engine, list)? == "/feed \"local\""
+            assert before == std.sys.Fs.read(path)?
+            reopened.end_receive(r)?
+        }
+        close_clean(move reopened)?
+    }
+}

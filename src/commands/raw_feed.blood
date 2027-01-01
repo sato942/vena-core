@@ -1,0 +1,195 @@
+namespace vena_core
+
+// A local revision alone cannot establish eligibility. The contact list
+// also carries the group-link flag, actual use and authentication counter.
+@derive(Eq)
+priv struct FeedRoute {
+    chat: LocalChat
+    connection_id: i64
+    agent_id: str
+    custom_profile: Option<i64>
+    level: i64
+    group_link: bool
+    used: bool
+    auth_errors: i64
+}
+
+/// In-memory consent for one account, exact body and set of direct chats.
+/// The native command has no recipient argument.
+@sealed
+pub struct FeedReview {
+    priv profile: ProfileRead
+    priv users: UserRead
+    priv scopes: Vec<HistoryScope>
+    priv routes: Vec<FeedRoute>
+    priv body: str
+}
+
+/// Aggregate controller observation. No member of the audience is named
+/// in the response, even if every submission succeeded.
+@derive(Eq)
+pub struct FeedReport {
+    pub text: str
+    pub successes: i64
+    pub failures: i64
+    pub timestamp: str
+}
+
+priv fn feed_user(profile: ProfileRead, result: std.json.DocNode) fails { LocalError } {
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let saved = direct_document(profile.reviewed.profile)?
+    let _ = display_user(profile, saved.root(), user, true)?
+}
+
+priv fn feed_route(contact: ContactRecord, node: std.json.DocNode) -> Option<FeedRoute> fails { LocalError } {
+    let .Some(conn) = node.get("activeConn") else { return .None }
+    let .Some(connection_id) = contact.connection_id else { fail .InvalidItem }
+    let .Some(status) = contact.connection_status else { fail .InvalidItem }
+    if contact.status != .Active || (status != .Ready && status != .SendReady) { return .None }
+    let auth_errors = contact_id_field(conn, "authErrCounter")?
+    let level = contact_id_field(conn, "connLevel")?
+    let group_link = contact_flag(conn, "viaGroupLink")?
+    let used = contact_flag(node, "contactUsed")?
+    // The ordinary invitation check allows any level-zero connection.
+    // Broadcast uses the narrower directOrUsed and ignores quota errors.
+    if auth_errors >= 10 || (!used && (level != 0 || group_link)) { return .None }
+    let agent_id = contact_string(conn, "agentConnId")?
+    if agent_id.is_empty() { fail .InvalidItem }
+    .Some(FeedRoute { chat: contact.chat, connection_id, agent_id, level, group_link, used, auth_errors,
+        custom_profile: optional_contact_id(conn, "customUserProfileId")? })
+}
+
+priv fn feed_routes(engine: LocalEngine, profile: ProfileRead, approved: Vec<LocalChat>, contacts: str)
+    -> Vec<FeedRoute> fails { LocalError } {
+    let session = profile.owner.session
+    let doc = direct_document(contacts)?
+    let result = direct_result(doc.root(), session, "contactsList") catch { _ => fail .InvalidItem }
+    only_fields(result, ["type", "user", "contacts"])?
+    feed_user(profile, result)?
+    let .Some(values) = result.get("contacts") else { fail .InvalidItem }
+    let rows = contact_list_rows(session, values, true)?
+    let entries = values.elems()
+    let listed: std.BTreeSet<i64> = std.BTreeSet.new()
+    let agents: std.BTreeSet<str> = std.BTreeSet.new()
+    let eligible: std.BTreeMap<i64, FeedRoute> = std.BTreeMap.new()
+    for contact in rows {
+        let .Some(node) = entries.next(values) else { fail .InvalidItem }
+        let .Direct(id) = contact.chat.target else { fail .InvalidItem }
+        let _ = listed.insert(id)
+        let route = feed_route(contact, node)?
+        let i = locate_chat(engine, contact.chat) catch {
+            LocalError.Unauthorized => {
+                if route is .Some(_) { fail .Unauthorized }
+                continue
+            }
+            other => fail other
+        }
+        let .Some(saved) = engine.state.chats[i].metadata else { fail .Unavailable }
+        let current = direct_metadata(contact.chat, node)?
+        reconcile_metadata(mut current, saved)?
+        if current != saved { fail .StaleSession }
+        if route is .Some(target) {
+            // Never silently subtract a locally deleted but eligible chat.
+            if contact.chat_deleted { fail .Unavailable }
+            if !agents.insert(target.agent_id.clone()) { fail .InvalidItem }
+            eligible.insert(id, target.clone())
+        }
+    }
+    // getUserContacts skips failed loads and contacts without a connection.
+    // Refuse to guess whether an absent known connection could receive.
+    for stored in engine.state.chats {
+        if stored.user_id != session.user_id { continue }
+        let .Direct(id) = stored.target else { continue }
+        let .Some(saved) = stored.metadata else { fail .Unavailable }
+        let .Direct(peer) = saved.subject else { fail .InvalidItem }
+        if peer.connection_id is .Some(_) && !listed.contains(id) { fail .Unavailable }
+    }
+    let routes: Vec<FeedRoute> = []
+    let seen: std.BTreeSet<i64> = std.BTreeSet.new()
+    for chat in approved {
+        if chat.session != session { fail .StaleSession }
+        let .Direct(id) = chat.target else { fail .Unauthorized }
+        if !seen.insert(id) { fail .InvalidRequest }
+        let .Some(route) = eligible.get_cloned(id) else { fail .Unauthorized }
+        routes.push(move route)
+    }
+    if routes.len() != eligible.len() { fail .Unauthorized }
+    routes
+}
+
+pub fn LocalEngine.prepare_feed(engine: LocalEngine, owner: Receiver, body: str, approved: Vec<LocalChat>,
+    contacts: str) -> FeedReview fails { LocalError } {
+    local_scope(engine, owner)?
+    if body.is_empty() { fail .InvalidRequest }
+    if body.len() > MAX_LOCAL_TEXT_BYTES || approved.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let profile = engine.prepare_profile_read(owner, .Profile)?
+    let users = engine.prepare_user_read()?
+    let routes = feed_routes(engine, profile, approved, contacts)?
+    let scopes: Vec<HistoryScope> = []
+    for stored in engine.state.chats {
+        if stored.user_id != owner.session.user_id || !(stored.target is .Direct(_)) { continue }
+        let chat = LocalChat { session: owner.session, target: stored.target }
+        scopes.push(bind_history_scope(engine, owner.session, chat)?)
+    }
+    FeedReview { profile, users, scopes: move scopes, routes: move routes, body: body.clone() }
+}
+
+pub fn LocalCommands.review_feed(commands: LocalCommands, engine: LocalEngine, session: HistorySession,
+    body: str, approved: Vec<LocalChat>, contacts: str, text: str) -> FeedReview fails { LocalError } {
+    raw_session_scope(commands, engine, session, text)?
+    if body.len() > MAX_LOCAL_TEXT_BYTES { fail .LimitExceeded }
+    if text != "/feed ${std.json.encode(body)}" {
+        if body.starts_with("\"") || body.trim() != body || text != "/feed $body" { fail .InvalidRequest }
+        for c in body.chars() { if c < 32 || c == 127 { fail .InvalidRequest } }
+    }
+    engine.prepare_feed(commands.owner, body, approved, contacts)?
+}
+
+priv fn check_feed(review: FeedReview, engine: LocalEngine) fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_user_read(engine, review.users)?
+    let count: u64 = 0
+    for stored in engine.state.chats {
+        if stored.user_id == review.profile.owner.session.user_id && stored.target is .Direct(_) { count += 1 }
+    }
+    if count != review.scopes.len() { fail .StaleSession }
+    for scope in review.scopes { let _ = check_history_scope(engine, scope)? }
+}
+
+/// Supply a current contactsList again before formatting. The caller owns
+/// pairing and freshness. Local text cannot lock the controller's roster.
+pub fn FeedReview.command(review: FeedReview, engine: LocalEngine, contacts: str) -> str fails { LocalError } {
+    check_feed(review, engine)?
+    let approved: Vec<LocalChat> = []
+    for route in review.routes { approved.push(route.chat) }
+    if feed_routes(engine, review.profile, approved, contacts)? != review.routes { fail .StaleSession }
+    "/feed ${std.json.encode(review.body)}"
+}
+
+pub fn FeedReview.decode(review: FeedReview, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<FeedReport> fails { LocalError } {
+    check_feed(review, engine)?
+    let doc = direct_document(envelope)?
+    let result = direct_result(doc.root(), review.profile.owner.session, "broadcastSent") catch {
+        DirectFailure.Command(kind) => {
+            let .Some(error) = doc.root().get("result") else { fail .InvalidItem }
+            only_fields(error, ["type", "user", "chatError"])?
+            if error.get("user") is .Some(_) { feed_user(review.profile, error)? }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    feed_user(review.profile, result)?
+    if result.len() != 6 { fail .InvalidItem }
+    let .Some(content) = result.get("msgContent") else { fail .InvalidItem }
+    if content.len() != 2 || contact_string(content, "type")? != "text" ||
+        contact_string(content, "text")? != review.body { fail .InvalidItem }
+    let successes = contact_id_field(result, "successes")?
+    let failures = contact_id_field(result, "failures")?
+    let count = review.routes.len().to_i64()
+    if successes > count || failures != count - successes { fail .InvalidItem }
+    let timestamp = contact_string(result, "timestamp")?
+    let _ = text_micros(timestamp)?
+    .Success(FeedReport { text: review.body.clone(), successes, failures, timestamp })
+}

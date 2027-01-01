@@ -35,6 +35,10 @@ The [user operations](independent.md#sdk-users) prepare local command text and v
 
 After a [profile change](independent.md#refreshing-inherited-permissions), compare each reviewed contact's inherited choices against the saved profile. Each refresh publishes one contact revision. Reopen reconstructs the outstanding work from the stored choices. No contact queue or migration is required. [Simulated interruptions](../src/chats/preference_refresh_store_tests.blood) preserved the profile and either complete contact revision.
 
+### Feed broadcasts
+
+A [feed review](independent.md#feed-broadcasts) holds the body, eligible connections and approval in memory on one receiver. Formatting rechecks the current contact list. The aggregate response carries no per-contact item IDs. Decoding and replay leave queues and history untouched. The [restart test](../src/commands/raw_feed_tests.blood) compares protected bytes and rejects the old review on reopen. Schema 49 needs no additional fields.
+
 ### Member contact shortcuts
 
 [Named messages](independent.md#member-contact-shortcuts) use the existing creation and invitation reservations. Use `transaction` to review them. The continuation with the approved message exists only in memory on the original receiver. A ready direct contact uses the ordinary text transaction. [Named acceptance](../src/commands/raw_member_chat.blood) registers an attempt with the dispatcher only after a successful save. Schema 49 stores no additional fields.

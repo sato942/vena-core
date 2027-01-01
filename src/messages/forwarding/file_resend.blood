@@ -1,0 +1,109 @@
+namespace vena_core
+
+// The file-ID shortcut reuses one existing source in a new send. Neither
+// the old message body nor its forwarding metadata belongs on the new row.
+priv struct ResendSource {
+    file_id: i64
+    sent_id: Option<str>
+    binding: str
+}
+
+pub struct PendingFileResend {
+    priv access: ForwardAccess
+    priv history: ForwardHistory
+    priv original: LocalItem
+    priv upload: PendingAttachments
+}
+
+priv fn resend_original(engine: LocalEngine, access: ForwardAccess, now_us: i64)
+    -> LocalItem fails { LocalError } {
+    let _ = forward_pair(engine, access)?
+    if !(access.destination.target is .Direct(_) | .Group(_)) ||
+        access.group is .Some(GroupSendPolicy { post: .Some(_), .. }) { fail .Unsupported }
+    let .Some(policy) = access.files else { fail .Unauthorized }
+    if policy.files.len() != 1 { fail .InvalidRequest }
+    let source = policy.files[0]
+    // The pinned transfer lookup rejects the LOCAL protocol.
+    if source.job.protocol == .Local { fail .Unsupported }
+    if source.problem is .Some(_) || source.path_hash is .None { fail .Unavailable }
+    if source.path_hash != source.job.path_hash { fail .Unauthorized }
+    let row = engine.item(access.source, source.job.item_id)?
+    if row.public_post is .Some(_) || row.is_live() { fail .Unsupported }
+    if row.deleted_at is .Some(_) { fail .InvalidItem }
+    if row.timer is .Some(timer) && timer.delete_at is .Some(deadline) && now_us >= deadline { fail .Unauthorized }
+    if access.source.target is .Group(_) {
+        let .Some(group) = access.origin_group else { fail .Unavailable }
+        if group.history != .Some(forward_history(engine, access.source, access.destination)) { fail .StaleSession }
+        check_source_row(access, row)?
+    }
+    validate_transfer(source.job, row)?
+    if forward_file_problem(row, source.job)? is .Some(_) { fail .Unavailable }
+    row
+}
+
+// Stable across a clean reopen. Session, receiver and roster freshness
+// are reviewed again rather than saved as authority in the reservation.
+priv fn resend_binding(engine: LocalEngine, access: ForwardAccess, row: LocalItem, job: FileTransfer)
+    -> ResendSource fails { LocalError } {
+    let scope = "${std.json.encode(access.source.target)}/${access.revision}/${access.contact_revision}"
+    if access.source.target is .Group(_) { scope.push("/${submission_group(engine, access.source)?}") }
+    if access.profile_id is .Some(profile) { scope.push("/contact/$profile") }
+    let item = file_digest(std.json.encode(row))
+    let transfer = file_digest(std.json.encode(job))
+    let same_sender = access.source == access.destination && row.direction is .DirectSent | .GroupSent
+    let sent_id: Option<str> = if same_sender { row.shared_msg_id.clone() } else { .None }
+    ResendSource { file_id: job.file_id, sent_id, binding: file_digest("vena/resend/$scope/$item/$transfer") }
+}
+
+/// Supply a pair extended with forward_file_access for exactly one
+/// original location. The caller separately reviews the new file or image.
+pub fn LocalEngine.prepare_file_resend(engine: LocalEngine, access: ForwardAccess, file: AttachmentInput, now_us: i64)
+    -> PendingFileResend fails { LocalError } {
+    let row = resend_original(engine, access, now_us)?
+    let .Some(policy) = access.files else { fail .Unauthorized }
+    let job = policy.files[0].job
+    check_upload_shortcut(file, file.content is .Image(_))?
+    if file.size != job.size || job.path_hash != .Some(file_digest(file.file_path)) { fail .Unauthorized }
+    let pending = engine.prepare_attachments(policy.permission, [file.clone()], policy.limits)?
+    pending.batch.resend = .Some(resend_binding(engine, access, row, job)?)
+    PendingFileResend { access: access.clone(), history: forward_history(engine, access.source, access.destination),
+        original: move row, upload: move pending }
+}
+
+priv fn check_resend(engine: LocalEngine, access: ForwardAccess, pending: PendingFileResend, now_us: i64)
+    -> AttachmentAccess fails { LocalError } {
+    if pending.access != access || pending.history != forward_history(engine, access.source, access.destination) {
+        fail .StaleSession
+    }
+    if resend_original(engine, access, now_us)? != pending.original { fail .StaleSession }
+    let .Some(policy) = access.files else { fail .Unauthorized }
+    policy.permission.clone()
+}
+
+pub fn PendingFileResend.command(pending: PendingFileResend, engine: LocalEngine, access: ForwardAccess, now_us: i64)
+    -> str fails { LocalError } {
+    pending.upload.command(engine, check_resend(engine, access, pending, now_us)?)?
+}
+
+pub fn LocalEngine.apply_file_resend(mut engine: LocalEngine, access: ForwardAccess, pending: PendingFileResend,
+    now_us: i64, response: str) -> AttachmentResult fails { LocalError } {
+    let permission = check_resend(engine, access, pending, now_us)?
+    engine.apply_attachments(permission, pending.upload, response)?
+}
+
+pub fn LocalStore.apply_file_resend(mut store: LocalStore, access: ForwardAccess, pending: PendingFileResend,
+    now_us: i64, response: str) -> AttachmentResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_file_resend(access, pending, now_us, response) }?
+}
+
+pub fn LocalStore.stage_file_resend(mut store: LocalStore, access: ForwardAccess, pending: PendingFileResend,
+    now_us: i64) -> (AttachmentSubmission, str) needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    let permission = check_resend(store.engine, access, pending, now_us)?
+    store.stage_attachments(permission, pending.upload)?
+}
+
+pub fn PendingFileResend.for_recovery(pending: PendingFileResend, review: AttachmentSubmission) -> PendingFileResend {
+    let copy = pending.clone()
+    copy.upload = pending.upload.for_recovery(review)
+    move copy
+}

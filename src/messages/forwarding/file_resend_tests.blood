@@ -1,0 +1,174 @@
+namespace vena_core
+
+priv fn resend_direct_pair(mut e: LocalEngine, image: bool) -> ForwardAccess fails { LocalError } {
+    let pair = named_forward_pair(mut e)?
+    let a = file_access(pair.source)
+    let input = shortcut_upload(image)
+    let p = e.prepare_attachments(a, [input.clone()], FILE_LIMIT)?
+    let reply = timed_entry(item_batch(shortcut_media(image)))
+    let _ = e.apply_attachments(a, p, reply)?
+    e.forward_file_access(pair, file_access(pair.destination), FILE_LIMIT,
+        [forward_file_input(11, .Original(input.file_path.clone()))])?
+}
+
+priv fn destination_upload(image: bool) -> str {
+    shortcut_media(image).replace("itemId\":11", "itemId\":21").replace("fileId\":101", "fileId\":201")
+        .replace("file-11", "file-21")
+}
+
+test "transfer IDs prepare new direct sends with both aliases and match typed results and replay" {
+    let due = GROUP_DUE
+    for image in [true, false] {
+        let e = LocalEngine.new()
+        let pair = resend_direct_pair(mut e, image)?
+        let r = e.begin_receive(pair.source.session)?
+        let raw = e.local_commands(r)?
+        let file = shortcut_upload(image)
+        let a = file_access(pair.destination)
+        let normal = e.prepare_attachments(a, [file.clone()], FILE_LIMIT)?
+        let typed = e.prepare_file_resend(pair, file, 0)?
+        let numeric = normal.command(e, a)?
+        assert typed.command(e, pair, 0)? == numeric && numeric.starts_with("/_send @43 ")
+        let reply = timed_entry(item_batch(destination_upload(image).replace("contactId\":42", "contactId\":43")))
+        let compare = e.clone()
+        let .Accepted(ids) = compare.apply_attachments(a, normal, reply)? else { fail LocalError.InvalidItem }
+        let verbs = if image { ["/imgf", "/image_forward"] } else { ["/ff", "/fforward"] }
+        for verb in verbs {
+            let line = "$verb @'Other Name' 101"
+            let p = raw.review_file_resend(e, pair, file, line, due - 1)?
+            assert p.command(e, pair, due - 1)? == numeric
+            assert (try e.prepare_file_resend(pair, file, due)) is .Err(.Unauthorized)
+            assert (try p.command(e, pair, due)) is .Err(.Unauthorized)
+            let copy = e.clone()
+            assert (try copy.apply_file_resend(pair, p, due, reply)) is .Err(.Unauthorized)
+            assert copy.apply_file_resend(pair, p, 0, MUTATION_COMMAND_ERROR)? is .CommandError(_)
+            assert copy.apply_file_resend(pair, p, 0, MUTATION_API_ERROR)? is .ApiError(_)
+            for bad in [reply.replace("fileId\":201", "fileId\":101"), reply.replace("folder/", "other/"),
+                reply.replace("fileSize\":33", "fileSize\":31"), reply.replace("contactId\":43", "contactId\":42"),
+                reply.replace("hasLink\":false", "hasLink\":false,\"itemForwarded\":{\"type\":\"unknown\"}")] {
+                assert bad != reply && (try copy.apply_file_resend(pair, p, 0, bad)) is .Err(_)
+                assert copy.state == e.state
+            }
+            assert copy.apply_file_resend(pair, p, 0, reply)? == .Accepted(ids.clone())
+            assert copy.apply_file_resend(pair, p, 0, reply)? == .Replay(ids.clone())
+            assert copy.state == compare.state && copy.file_jobs(pair.source)? == e.file_jobs(pair.source)?
+            assert copy.item(pair.destination, 21)?.forwarded is .None
+            for bad in [line.replace("101", "11"), line.replace("101", "0101"), line.replace("101", "-101"),
+                line.replace("101", "101 102"), line.replace("@'Other Name'", "@local"), line.replace("101", "101\n/quit"),
+                line.replace(verb, if image { "/ff" } else { "/imgf" })] {
+                assert (try raw.review_file_resend(e, pair, file, bad, 0)) is .Err(_)
+            }
+        }
+        let p = raw.review_file_resend(e, pair, file, "${verbs[0]} 'Other Name' 101", 0)?
+        e.end_receive(r)?
+        assert (try p.command(e, pair, 0)) is .Err(.InvalidReceiver)
+        assert (try e.apply_file_resend(pair, p, 0, reply)) is .Err(.InvalidReceiver)
+        assert typed.command(e, pair, 0)? == numeric
+    }
+}
+
+test "file ID sends to a group discard source captions and reject a changed job or review" {
+    let e = LocalEngine.new()
+    let info = mention_info()?
+    let room = group_forward_setup(mut e, info)?
+    let base = group_pair(e, room)?
+    let r = e.begin_receive(room.session)?
+    let raw = e.local_commands(r)?
+    let file = shortcut_upload(false)
+    let pair = media_pair(e, base, [11], true)?
+    let p = raw.review_file_resend(e, pair, file, "/ff #Room 101", 0)?
+    let a = file_access(room)
+    assert p.command(e, pair, 0)? == e.prepare_attachments(a, [file.clone()], FILE_LIMIT)?.command(e, a)?
+    assert (try e.prepare_file_resend(base, file, 0)) is .Err(.Unauthorized)
+    assert (try e.prepare_file_resend(media_pair(e, base, [11], false)?, file, 0)) is .Err(.Unavailable)
+    assert (try e.prepare_file_resend(media_pair(e, base, [11, 14], true)?, file, 0)) is .Err(.InvalidRequest)
+    let copied = forward_file_input(11, .Copy { path: file.file_path.clone(), leaf: "new.bin" })
+    let copy = e.forward_file_access(base, a, FILE_LIMIT, [copied])?
+    assert (try e.prepare_file_resend(copy, file, 0)) is .Err(.Unauthorized)
+    let changed = file.clone()
+    changed.file_path = "other/demo.bin"
+    assert (try e.prepare_file_resend(pair, changed, 0)) is .Err(.Unauthorized)
+    changed.file_path = file.file_path.clone()
+    changed.size -= 1
+    assert (try e.prepare_file_resend(pair, changed, 0)) is .Err(.Unauthorized)
+    assert (try e.prepare_file_resend(pair, media_input(.File), 0)) is .Err(.InvalidRequest)
+    let other = pair.clone()
+    other.revision += 1
+    assert (try p.command(e, other, 0)) is .Err(.StaleSession)
+    let prior = e.item(pair.source, 11)?
+    let response = support_batch(ordinary_reply(info, destination_upload(false)))
+    let bad = support_batch(ordinary_reply(info, media_entry(21, 201, "sndStored")))
+    assert (try e.apply_file_resend(pair, p, 0, bad)) is .Err(.InvalidItem)
+    let sent = e.clone()
+    assert sent.apply_file_resend(pair, p, 0, response)? is .Accepted(_)
+    assert prior.text == "caption" && sent.item(pair.source, 11)? == prior && sent.item(room, 21)?.text.is_empty()
+    let progress = profile_observation(send_progress(9, 33).replace("fileId\":91", "fileId\":101"))
+    assert e.observe_file(r, pair.source, 11, .Event, progress)?
+    let before = e.state.clone()
+    assert (try p.command(e, pair, 0)) is .Err(.StaleSession)
+    assert (try e.apply_file_resend(pair, p, 0, response)) is .Err(.StaleSession)
+    assert e.state == before
+    let _ = e.cancel_file(r, pair.source, 11)?
+    assert (try media_pair(e, base, [11], true)) is .Err(.PendingWork)
+    e.end_receive(r)?
+}
+
+test "receiving a file must complete before a transfer ID can reuse the selected local path" {
+    let e = LocalEngine.new()
+    let base = forward_media_fixture(mut e)?
+    let r = e.begin_receive(base.source.session)?
+    offer_forward(mut e, r, 61, 161)?
+    let file = shortcut_upload(false)
+    file.file_path = "private/selected.bin"
+    let a = file_access(base.destination)
+    let original = ForwardFileInput { item_id: 61, file_id: 161, location: .Original(file.file_path.clone()) }
+    assert (try e.forward_file_access(base, a, FILE_LIMIT, [original.clone()])) is .Err(.Unavailable)
+    let slot = check_receipt(e, r, base.source, 61, .Approve)?
+    let _ = request_receipt(mut e, slot, file.file_path, .None)?
+    assert (try e.forward_file_access(base, a, FILE_LIMIT, [original.clone()])) is .Err(.PendingWork)
+    let progress = receive_progress(1, 33).replace("fileId\":91", "fileId\":161")
+    assert e.observe_file(r, base.source, 61, .Event, progress)?
+    assert (try e.forward_file_access(base, a, FILE_LIMIT, [original.clone()])) is .Err(.Unavailable)
+    let complete = inbound_media("rcvComplete").replace("itemId\":8", "itemId\":61").replace("fileId\":91", "fileId\":161")
+    assert e.observe_file(r, base.source, 61, .Event, transfer_frame("rcvFileComplete", "\"chatItem\":$complete"))?
+    let pair = e.forward_file_access(base, a, FILE_LIMIT, [original])?
+    let p = e.prepare_file_resend(pair, file, 0)?
+    let response = item_batch(destination_upload(false).replace("folder/demo.bin", "private/selected.bin")
+        .replace("demo.bin", "selected.bin").replace("contactId\":42", "contactId\":43"))
+    let prior = e.file_transfer(base.source, 61)?
+    assert e.apply_file_resend(pair, p, 0, response)? is .Accepted(_)
+    assert e.file_transfer(base.source, 61)? == prior && e.file_transfer(base.destination, 21)?.name == "selected.bin"
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "an ordinary group transfer can be sent afresh in the same room but a local note has no transfer" {
+    let info = owned_group(GROUP_SIMPLE, "Room", true)?
+    let e = LocalEngine.new()
+    let group = group_media_source(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let observed = support_batch(ordinary_reply(info, source_media_entry(11, .File)))
+    let base = e.group_forward_access(group, group, 7, true, [11], observed)?
+    let pair = media_pair(e, base, [11], true)?
+    let file = shortcut_upload(false)
+    let p = raw.review_file_resend(e, pair, file, "/fforward #Room 101", 0)?
+    let reply = support_batch(ordinary_reply(info, destination_upload(false)))
+    let prior = e.state.clone()
+    assert (try e.apply_file_resend(pair, p, 0, reply.replace("fileId\":201", "fileId\":101"))) is .Err(.AlreadyExists)
+    assert (try e.apply_file_resend(pair, p, 0, reply.replace("file-21", "file-11"))) is .Err(.AlreadyExists)
+    assert e.state == prior
+    assert e.apply_file_resend(pair, p, 0, reply)? is .Accepted(_)
+    assert e.apply_file_resend(pair, p, 0, reply)? is .Replay(_)
+    assert e.file_jobs(group)?.len() == 3 && e.item(group, 11)?.text == "caption"
+    e.end_receive(r)?
+    let notes = LocalEngine.new()
+    let s = client_fixture(mut notes)?
+    let folder = note_folder(s)
+    let a = file_access(folder)
+    let create = notes.prepare_attachments(a, [media_input(.File)], FILE_LIMIT)?
+    let _ = notes.apply_attachments(a, create, item_batch(note_file_entry(11, 101, .File)))?
+    let direct = notes.note_forward_access(folder, text_chat(s), 1, true)?
+    let access = media_pair(notes, direct, [11], true)?
+    assert (try notes.prepare_file_resend(access, file, 0)) is .Err(.Unsupported)
+}

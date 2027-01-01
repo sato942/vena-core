@@ -1,0 +1,127 @@
+namespace vena_core
+
+priv fn resend_group_access(e: LocalEngine, room: LocalChat) -> ForwardAccess fails { LocalError } {
+    media_pair(e, group_pair(e, room)?, [11], true)?
+}
+
+test "staged transfer ID recovery binds the source and both approvals without duplicating a send" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-resend-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let file = shortcut_upload(false)
+        let first = LocalStore.open(dir, 1073, key, .Create)?
+        let (old, jobs) = {
+            errdefer LocalStore.release(move first)
+            let room = first.transaction { mut e => try group_forward_setup(mut e, info) }?
+            let r = first.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = first.engine.local_commands(r)?
+            let pair = resend_group_access(first.engine, room)?
+            let pending = raw.review_file_resend(first.engine, pair, file, "/ff #Room 101", 0)?
+            let expected = pending.command(first.engine, pair, 0)?
+            let (_, command) = first.stage_file_resend(pair, pending, 0)?
+            assert command == expected && !command.contains("/ff")
+            assert (try first.stage_file_resend(pair, pending, 0)) is .Err(.PendingWork)
+            assert !std.json.encode(first.engine.state).contains(file.file_path)
+            first.end_receive(r)?
+            (pending, first.engine.file_jobs(pair.source)?)
+        }
+        close_clean(move first)?
+        let store = LocalStore.open(dir, 1073, key, .Existing)?
+        {
+            errdefer LocalStore.release(move store)
+            let room = roster_room(store.transaction { mut e => try startup(mut e) }?)
+            let list = store.engine.prepare_roster(room)?
+            let _ = store.transaction { mut e => try e.record_roster(list, peer_list(info, roster_row(17))) }?
+            let r = store.transaction { mut e => try e.begin_receive(room.session) }?
+            let raw = store.engine.local_commands(r)?
+            let pair = resend_group_access(store.engine, room)?
+            let .Some(saved) = store.pending_attachment_submission(room)? else { fail LocalError.InvalidStore }
+            let reply = support_batch(ordinary_reply(info, destination_upload(false)))
+            let before = std.sys.Fs.read(path)?
+            assert (try store.apply_file_resend(pair, old.for_recovery(saved), 0, reply)) is .Err(.StaleSession)
+            let a = file_access(room)
+            let plain = raw.review_named_attachment(store.engine, a, file, FILE_LIMIT, "/file #Room folder/demo.bin")?
+            assert (try store.apply_attachments(a, plain.for_recovery(saved), reply)) is .Err(.InvalidRequest)
+            let changed = pair.clone()
+            changed.revision += 1
+            let other = raw.review_file_resend(store.engine, changed, file, "/ff #Room 101", 0)?
+            assert (try store.apply_file_resend(changed, other.for_recovery(saved), 0, reply)) is .Err(.InvalidRequest)
+            let same_path = media_pair(store.engine, group_pair(store.engine, room)?, [14], true)?
+            let other_file = raw.review_file_resend(store.engine, same_path, file, "/ff #Room 104", 0)?
+            assert (try store.apply_file_resend(same_path, other_file.for_recovery(saved), 0, reply)) is .Err(.InvalidRequest)
+            let fresh = raw.review_file_resend(store.engine, pair, file, "/fforward #Room 101", 0)?
+            let p = fresh.for_recovery(saved)
+            assert (try p.command(store.engine, pair, 0)) is .Err(.PendingWork)
+            assert (try store.stage_file_resend(pair, p, 0)) is .Err(.InvalidRequest)
+            assert std.sys.Fs.read(path)? == before && store.engine.file_jobs(room)?.is_empty()
+            assert store.apply_file_resend(pair, p, 0, reply)? is .Accepted(_)
+            assert (try store.apply_file_resend(pair, p, 0, reply)) is .Err(.StaleSession)
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let last = LocalStore.open(dir, 1073, key, .Existing)?
+        defer LocalStore.release(move last)
+        let s = last.transaction { mut e => try startup(mut e) }?
+        let room = roster_room(s)
+        assert last.pending_attachment_submission(room)? is .None && last.engine.file_jobs(room)?.len() == 1
+        assert last.engine.file_jobs(text_chat(s))? == jobs && last.engine.file_transfer(room, 21)?.file_id == 201
+    }
+}
+
+test "interrupted transfer ID confirmation leaves one pending reservation or the complete destination" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = mention_info()?
+        let advanced: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [false, true] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 1074, key, .Create)?
+                let jobs = {
+                    errdefer LocalStore.release(move first)
+                    let room = first.transaction { mut e => try group_forward_setup(mut e, info) }?
+                    let pair = resend_group_access(first.engine, room)?
+                    let pending = first.engine.prepare_file_resend(pair, shortcut_upload(false), 0)?
+                    let (review, _) = first.stage_file_resend(pair, pending, 0)?
+                    let reply = support_batch(ordinary_reply(info, destination_upload(false)))
+                    let prior = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let outcome = try first.apply_file_resend(pair, pending.for_recovery(review), 0, reply)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == prior
+                    match outcome {
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.pending_attachment_submission(room)) is .Err(.CommitUncertain)
+                        }
+                        .Err(.StoreFailure) => {}
+                        _ => fail LocalError.InvalidStore
+                    }
+                    first.engine.file_jobs(pair.source)?
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let next = LocalStore.open(".", 1074, key, .Existing)?
+                defer LocalStore.release(move next)
+                let s = next.transaction { mut e => try startup(mut e) }?
+                let room = roster_room(s)
+                assert next.engine.file_jobs(text_chat(s))? == jobs
+                if next.pending_attachment_submission(room)? is .Some(_) {
+                    assert next.engine.file_jobs(room)?.is_empty() && (try next.engine.item(room, 21)) is .Err(.UnknownItem)
+                } else {
+                    advanced += 1
+                    assert next.engine.file_jobs(room)?.len() == 1 && next.engine.file_transfer(room, 21)?.file_id == 201
+                    assert next.engine.item(room, 21)?.text.is_empty()
+                }
+            }
+        }
+        assert advanced > 0 && advanced < 10 && uncertain > 0
+    }
+}

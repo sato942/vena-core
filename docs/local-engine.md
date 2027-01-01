@@ -147,6 +147,8 @@ Each chat gains a completed submission counter and an optional [file reservation
 
 [File and image shortcuts](independent.md#file-and-image-shortcuts) use the existing reservation fields in schema 48. Their digest also covers the named review and destination name. Use a build that supports these shortcuts to reconcile a pending named upload. A numeric review cannot resolve that reservation. Existing typed and numeric reservations keep their prior format.
 
+[File ID sends](independent.md#forwarding-by-file-id) also use the schema 48 reservation. `stage_file_resend` binds the reviewed source item, transfer, scope and approval revisions in the [fingerprint](../src/files/submission_state.blood). The stored record adds no path or command text. Review afresh after reopen and pass `pending.for_recovery(saved)` to `apply_file_resend`. A different transfer at the same path cannot resolve it. The [interruption tests](../src/messages/forwarding/file_resend_store_tests.blood) verify both possible outcomes after a crash.
+
 Windows and Debian each read a copy of a 2,042-byte schema 42 store from `e32b325`. `Existing` required migration and left both copies unchanged. `Migrate` retained file 91 with no reservation. After staging another upload and reopening, a matching result added file 92. A final reopen found both jobs and no outstanding submission. [Interruption tests](../src/files/submission_interruption_tests.blood) cover 40 publication points.
 
 ### Conversion to schema 42

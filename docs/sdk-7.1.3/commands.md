@@ -813,7 +813,7 @@ Returns [contactPrefsUpdated](messages.md#response-contactprefsupdated), [chatCm
 
 ChatApi · [`api_set_contact_prefs`](helpers.md#users-and-member-contacts)
 
-**Vena** checks [the old contact and new preferences](../../src/chats/metadata_changes.blood) before updating the local projection.
+**Vena** checks [the old contact and new preferences](../../src/chats/metadata_changes.blood) before updating the local projection. [Contact feature shortcuts](../independent.md#contact-feature-shortcuts) use the same numeric request. A local change preserves peer preferences and existing deadlines.
 
 ## APISendServiceResponse
 

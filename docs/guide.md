@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,076 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,038-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,087 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,049-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -448,6 +448,8 @@ Use [`pending.reply_card(engine, limits)`](independent.md#welcome-chat-cards) be
 Inspect [`ObservedPlan.link_domain`](independent.md#contact-domain-claims) for an advertised contact domain. `decode_prepared_chat_details` returns the same link observation alongside the prepared page. `has_proof()` only reports the presence of proof fields. The domain, owner and badge remain unverified.
 
 Use [prepare_metadata](../src/chats/metadata_reads.blood) for a registered direct chat or public group. [Chat metadata](independent.md#chat-metadata-and-custom-data) covers contact preferences, group membership and custom data. After a generic success, confirm the target and value with a fresh read before saving custom data.
+
+For a [contact feature shortcut](independent.md#contact-feature-shortcuts), pass the complete intended overrides and the exact text to `commands.review_contact_preferences(engine, chat, preferences, text)`. With only a 30-second timer saved, `/set disappear @local no` requires `{"timedMessages":{"allow":"no","ttl":30}}`. The bare `/set disappear @local` requires `{}` in that example. Preserve any other settings. Check `pending.command(engine)` for the numeric target and pass the paired reply to `apply_metadata_change`. Existing message deadlines stay in place.
 
 For a complete [`contactUpdated` event](independent.md#contact-preference-refresh), call `record_contact_update(chat, event)` under the same receiver. Read `saved_contact(chat)` again before preparing the next send. A changed timer default leaves existing message deadlines intact. A reduced notification requires a fresh contact read.
 

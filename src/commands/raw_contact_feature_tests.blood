@@ -1,0 +1,394 @@
+namespace vena_core
+
+priv fn feature_chat(mut e: LocalEngine, row: str) -> LocalChat fails { LocalError } {
+    let chat = text_chat(profile_setup(mut e)?)
+    e.register(chat, .None)?
+    record_initial(mut e, chat, inherited_reply(SIMPLE_PROFILE, row))?
+    chat
+}
+
+priv fn feature_reply(before: str, after: str) -> str {
+    changed_prefs(before, after).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+}
+
+priv fn contact_choice(key: str, allow: str) -> str {
+    "{\"$key\":{\"allow\":\"$allow\"}}"
+}
+
+test "contact features match numeric requests, release each override and distinguish a repeated choice" {
+    for (verb, key, initial, peer, active) in [("voice", "voice", "yes", "yes", true),
+        ("files", "files", "always", "always", true), ("calls", "calls", "yes", "yes", true),
+        ("delete", "fullDelete", "no", "no", false)] {
+        let e = LocalEngine.new()
+        let before = inherited_contact(42, false, true)
+        let chat = feature_chat(mut e, before)?
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let base = "/set $verb @local"
+        let original = inherited_field(key, initial, peer, active, active)
+        for allow in ["yes", "no", "always"] {
+            let prefs = contact_choice(key, allow)
+            let on = allow != "no" && peer != "no"
+            let field = inherited_field(key, allow, peer, on || peer == "always", on || allow == "always")
+                .replace(r#""type":"user""#, r#""type":"contact""#)
+            let after = before.replace(original, field).replace(r#""userPreferences":{}"#, "\"userPreferences\":$prefs")
+            let named = raw.review_contact_preferences(e, chat, prefs, "$base $allow")?
+            let typed = e.prepare_contact_preferences(chat, prefs)?
+            assert named.command(e)? == typed.command(e)?
+            let copy = e.clone()
+            let frame = feature_reply(before, after)
+            assert copy.apply_metadata_change(typed, frame)? == .Applied
+            assert e.apply_metadata_change(named, frame)? == .Applied
+            assert e.state == copy.state && e.apply_metadata_change(named, frame)? == .Replay
+            let again = raw.review_contact_preferences(e, chat, prefs, "/set $verb @'local' $allow")?
+            assert e.apply_metadata_change(again, feature_reply(after, after))? == .Unchanged
+            let reset = raw.review_contact_preferences(e, chat, "{}", base)?
+            assert e.apply_metadata_change(reset, feature_reply(after, before))? == .Applied
+            assert (try e.apply_metadata_change(named, frame)) is .Err(.StaleSession)
+        }
+        let empty = raw.review_contact_preferences(e, chat, "{}", base)?
+        let newer = before.replace("00:00:01Z", "00:00:02Z")
+        assert (try e.apply_metadata_change(empty, feature_reply(before, newer))) is .Err(.InvalidItem)
+        assert e.apply_metadata_change(empty, feature_reply(before, before))? == .Unchanged
+        e.end_receive(r)?
+        validate_state(e.state)?
+    }
+}
+
+test "a duration change cannot also change the peer, add commands or lose observations" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let start = metadata_direct(30, "")
+    record_initial(mut e, chat, direct_info_frame(start))?
+    let change = e.prepare_contact_preferences(chat, TIMING_30.replace("30", "60"))?
+    let valid = metadata_direct(60, "")
+    let forged = valid.replace(r#""contactPreference":{"allow":"yes"}"#, r#""contactPreference":{"allow":"no"}"#)
+        .replace("true", "false")
+    let state = e.state.clone()
+    for bad in [forged, valid.replace(r#""mergedPreferences":{"#, r#""mergedPreferences":{"commands":[],"#),
+        valid.replace(r#""profileId":5"#, r#""profileId":5,"preferences":{"timedMessages":{"allow":"no"}}"#),
+        valid.replace(r#""connId":11"#, r#""connId":11,"customUserProfileId":4"#)] {
+        assert (try e.apply_metadata_change(change, changed_prefs(start, bad))) is .Err(.InvalidItem)
+    }
+    assert e.state == state
+    assert e.apply_metadata_change(change, changed_prefs(start, valid))? == .Applied
+}
+
+test "direct timer shortcuts compare named and numeric durations with the chosen seconds" {
+    let e = LocalEngine.new()
+    let before = metadata_direct(30, "").replace("\"local\"", "\"two words\"")
+    let chat = feature_chat(mut e, before)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let base = "/set disappear @'two words'"
+    for (token, seconds) in [("30s", 30i64), ("5min", 300), ("1h", 3600), ("8h", 28800),
+        ("day", 86400), ("week", 604800), ("month", 2592000), ("1", 1), ("2147483647", 2147483647)] {
+        let prefs = TIMING_30.replace("30", "$seconds")
+        let typed = e.prepare_contact_preferences(chat, prefs)?
+        let after = metadata_direct(seconds, "").replace("\"local\"", "\"two words\"")
+        for argument in [token.clone(), "yes $token", "$seconds", "yes $seconds"] {
+            let next = e.clone()
+            let pending = raw.review_contact_preferences(next, chat, prefs, "$base $argument")?
+            assert pending.command(next)? == typed.command(e)?
+            let expected = if seconds == 30 { MetadataResult.Unchanged } else { MetadataResult.Applied }
+            assert next.apply_metadata_change(pending, feature_reply(before, after))? == expected
+            let .Some(timer) = next.saved_contact(chat)?.timing else { fail LocalError.InvalidItem }
+            assert timer.enabled() && timer.ttl_seconds == .Some(seconds)
+        }
+    }
+    for bad in ["0", "030", "+30", "-30", "1min", "30S", "day", "2147483648", "on 30s", "always", "off", "no",
+        "no 30", "yes yes", "yes  30s", "yes 30s ", "30s\n/u", "30 seconds", "30s extra", ""] {
+        assert (try raw.review_contact_preferences(e, chat, TIMING_30, "$base $bad")) is .Err(.InvalidRequest)
+    }
+    assert (try e.prepare_contact_preferences(chat, TIMING_30.replace("30", "0"))) is .Err(.InvalidRequest)
+    assert (try e.prepare_contact_preferences(chat, TIMING_30.replace("30", "2147483648"))) is .Err(.LimitExceeded)
+    assert (try raw.review_contact_preferences(e, chat, TIMING_30, "/set disappear @two words 30")) is .Err(.InvalidRequest)
+    e.end_receive(r)?
+}
+
+priv fn stopped_timer_row() -> str {
+    metadata_direct(30, "").replace(r#""allow":"yes","ttl":30"#, r#""allow":"no","ttl":30"#)
+        .replace(r#""forUser":true,"forContact":true"#, r#""forUser":false,"forContact":false"#)
+}
+
+test "a contact switch preserves the old duration and running deadline until explicit reset" {
+    let e = LocalEngine.new()
+    let before = metadata_direct(30, "")
+    let chat = feature_chat(mut e, before)?
+    let r = e.begin_receive(chat.session)?
+    running_feature_timer(mut e, r)?
+    let raw = e.local_commands(r)?
+    let base = "/set disappear @local"
+    let messages: Vec<DirectText> = [DirectText { text: "new" }]
+    let send = e.prepare_contact_text(e.saved_contact(chat)?, messages, .Some(8))?
+    let off = TIMING_30.replace("yes", "no")
+    let after = stopped_timer_row()
+    for bad in [contact_choice("timedMessages", "no"), off.replace("30", "60"), "{}"] {
+        assert (try raw.review_contact_preferences(e, chat, bad, "$base no")) is .Err(.InvalidRequest)
+    }
+    let disable = raw.review_contact_preferences(e, chat, off, "$base no")?
+    assert e.apply_metadata_change(disable, feature_reply(before, after))? == .Applied
+    assert (try send.command(e)) is .Err(.StaleSession)
+    assert (try e.prepare_contact_text(e.saved_contact(chat)?, messages, .Some(8))) is .Err(.Unauthorized)
+    let enable = raw.review_contact_preferences(e, chat, TIMING_30, "$base yes")?
+    assert e.apply_metadata_change(enable, feature_reply(after, before))? == .Applied
+    let reset = raw.review_contact_preferences(e, chat, "{}", base)?
+    let inherited = inherited_contact(42, false, false).replace("\"profileId\":5", "\"profileId\":5,\"localAlias\":\"alias\"")
+    let wrong = inherited.replace(inherited_field("timedMessages", "yes", "yes", true, true),
+        inherited_field("timedMessages", "no", "yes", false, false))
+    assert (try e.apply_metadata_change(reset, feature_reply(before, wrong))) is .Err(.InvalidItem)
+    assert e.apply_metadata_change(reset, feature_reply(before, inherited))? == .Applied
+    assert e.saved_contact(chat)?.timing is .Some(DirectTiming { source: .User, ttl_seconds: .None, .. })
+    assert e.next_direct_expiry(chat)? == .Some(30000020)
+    assert e.expire_direct(chat, 30000019)?.is_empty()
+    assert e.expire_direct(chat, 30000020)? == [8]
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "a named contact review rejects other scopes, changed sibling fields and stale receivers" {
+    let e = LocalEngine.new()
+    let row = inherited_contact(42, false, true)
+    let chat = feature_chat(mut e, row)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let prefs = contact_choice("voice", "no")
+    let text = "/set voice @local no"
+    let before = e.state.clone()
+    for bad in ["/set voice no", "/set voice @42 no", "/set voice #local no", "/set voice @test no",
+        "/set reactions @local no", "/set calls @local no", "/set voice @local", "/set voice @local yes",
+        "/set voice @local no ", "/set voice @local no\n/u", "/set voice @local no extra", "/set voice @'local no"] {
+        assert (try raw.review_contact_preferences(e, chat, prefs, bad)) is .Err(.InvalidRequest)
+    }
+    for bad in ["{}", r#"{"voice":{"allow":"no"},"files":{"allow":"yes"}}"#,
+        r#"{"voice":{"allow":"no"},"commands":[]}"#] {
+        assert (try raw.review_contact_preferences(e, chat, bad, text)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+    let pending = raw.review_contact_preferences(e, chat, prefs, text)?
+    assert e.apply_metadata_change(pending, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.apply_metadata_change(pending, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert before == e.state
+    let renamed = e.clone()
+    record_initial(mut renamed, chat, inherited_reply(SIMPLE_PROFILE, row.replace("\"local\"", "\"new\"")))?
+    assert (try pending.command(renamed)) is .Err(.StaleSession)
+    assert (try renamed.apply_metadata_change(pending, MUTATION_API_ERROR)) is .Err(.StaleSession)
+    let edited = e.clone()
+    let _ = change_permissions(mut edited, chat.session)?
+    assert (try pending.command(edited)) is .Err(.StaleSession)
+    assert (try edited.apply_metadata_change(pending, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    assert (try raw.review_contact_preferences(edited, chat, prefs, text)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    let next = e.begin_receive(chat.session)?
+    assert (try pending.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.apply_metadata_change(pending, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "name conflicts block an in-flight request and exact replay only on the named route" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let before = metadata_direct(30, "")
+    record_initial(mut e, chat, direct_info_frame(before))?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let fields = TIMING_30.replace("30", "60")
+    let frame = changed_prefs(before, metadata_direct(60, ""))
+    let text = "/set disappear @local 60"
+    let named = raw.review_contact_preferences(e, chat, fields, text)?
+    let numeric = raw.review_contact_preferences(e, chat, fields, named.command(e)?)?
+    let other = LocalChat { session: s, target: .Direct(44) }
+    e.register(other, .None)?
+    assert (try named.command(e)) is .Err(.Unavailable)
+    assert (try e.apply_metadata_change(named, frame)) is .Err(.Unavailable)
+    record_initial(mut e, other, direct_info_frame(duplicate_named_contact()))?
+    assert (try raw.review_contact_preferences(e, chat, fields, text)) is .Err(.AlreadyExists)
+    assert (try e.apply_metadata_change(named, MUTATION_COMMAND_ERROR)) is .Err(.AlreadyExists)
+    assert (try e.apply_metadata_change(named, frame)) is .Err(.AlreadyExists)
+    assert e.apply_metadata_change(numeric, frame)? == .Applied
+    assert (try e.apply_metadata_change(named, frame)) is .Err(.AlreadyExists)
+    assert e.apply_metadata_change(numeric, frame)? == .Replay
+    e.end_receive(r)?
+}
+
+test "contact preferences preserve existing overrides, peer choices and all inherited features" {
+    let e = LocalEngine.new()
+    let base = inherited_contact(42, false, true)
+    let prefs = contact_choice("voice", "no")
+    let voice = inherited_field("voice", "yes", "yes", true, true)
+    let quiet = inherited_field("voice", "no", "yes", false, false).replace(r#""type":"user""#, r#""type":"contact""#)
+    let before = base.replace(voice, quiet).replace(r#""userPreferences":{}"#, "\"userPreferences\":$prefs")
+    let chat = feature_chat(mut e, before)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let text = "/set calls @local no"
+    let calls = inherited_field("calls", "yes", "yes", true, true)
+    let disabled = quiet.replace("voice", "calls")
+    let both = r#"{"calls":{"allow":"no"},"voice":{"allow":"no"}}"#
+    let after = before.replace(calls, disabled).replace(prefs, both)
+    assert (try raw.review_contact_preferences(e, chat, contact_choice("calls", "no"), text)) is .Err(.InvalidRequest)
+    let request = raw.review_contact_preferences(e, chat, both, text)?
+    let reactions = inherited_field("reactions", "yes", "yes", true, true)
+    let changed = inherited_field("reactions", "no", "yes", false, false)
+    let state = e.state.clone()
+    for bad in [after.replace("$reactions,", ""), after.replace(reactions, changed),
+        after.replace(disabled, disabled.replace(r#""contactPreference":{"allow":"yes"}"#, r#""contactPreference":{"allow":"no"}"#)),
+        after.replace(both, prefs), after.replace("\"local\"", "\"new\"")] {
+        assert (try e.apply_metadata_change(request, feature_reply(before, bad))) is .Err(_)
+    }
+    let good = feature_reply(before, after)
+    let stale = good.replace(profile_user(SIMPLE_PROFILE), profile_user(feature_profile("voice", "no")))
+    assert (try e.apply_metadata_change(request, stale)) is .Err(.StaleSession)
+    assert (try e.apply_metadata_change(request, good.replace("\"result\":", "\"other\":{},\"result\":"))) is .Err(.InvalidItem)
+    assert (try e.apply_metadata_change(request, good.replace("profileId\":37", "profileId\":39"))) is .Err(.InvalidProfile)
+    assert e.state == state
+    assert e.apply_metadata_change(request, good)? == .Applied
+    e.end_receive(r)?
+}
+
+test "inheriting ordinary settings requires account evidence while incognito uses its own default" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let before = metadata_direct(30, "")
+    record_initial(mut e, chat, direct_info_frame(before))?
+    assert (try e.prepare_contact_preferences(chat, "{}")) is .Err(.Unavailable)
+    assert (try e.prepare_contact_preferences(chat, contact_choice("calls", "no"))) is .Err(.Unavailable)
+    let hidden = before.replace("\"activeConn\":{", "\"contactUsed\":true,\"activeConn\":{\"connLevel\":0,\"customUserProfileId\":27,")
+    record_initial(mut e, chat, direct_info_frame(hidden))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let reset = raw.review_contact_preferences(e, chat, "{}", "/set disappear @local")?
+    let after = hidden.replace(TIMING_30, "{}").replace(",\"ttl\":30", "")
+    assert (try e.apply_metadata_change(reset, changed_prefs(hidden, after.replace(r#""type":"contact""#, r#""type":"user""#)))) is .Err(.InvalidItem)
+    assert e.apply_metadata_change(reset, changed_prefs(hidden, after))? == .Applied
+    assert e.saved_contact(chat)?.timing is .Some(DirectTiming { source: .Contact, ttl_seconds: .None, .. })
+    e.end_receive(r)?
+    validate_state(e.state)?
+}
+
+test "contact timer yes never copies the account duration into a new override" {
+    let e = LocalEngine.new()
+    let before = inherited_contact(42, false, false)
+    let chat = feature_chat(mut e, before)?
+    let profile = r#"{"displayName":"first","fullName":"","preferences":{"timedMessages":{"allow":"yes","ttl":30}}}"#
+    let change = e.prepare_profile(chat.session, .Update(profile.clone()))?
+    let _ = e.apply_profile(change, changed_frame(SIMPLE_PROFILE, profile, ""))?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let text = "/set disappear @local yes"
+    assert (try raw.review_contact_preferences(e, chat, TIMING_30, text)) is .Err(.InvalidRequest)
+    let prefs = contact_choice("timedMessages", "yes")
+    let pending = raw.review_contact_preferences(e, chat, prefs, text)?
+    let after = before.replace(r#""type":"user""#, r#""type":"contact""#).replace(r#""userPreferences":{}"#, "\"userPreferences\":$prefs")
+    let frame = changed_prefs(before, after).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(profile))
+    assert e.apply_metadata_change(pending, frame)? == .Applied
+    assert e.saved_contact(chat)?.timing is .Some(DirectTiming { source: .Contact, ttl_seconds: .None, .. })
+    e.end_receive(r)?
+}
+
+priv fn pending_timer_stop(e: LocalEngine, r: Receiver) -> PendingMetadataChange fails { LocalError } {
+    e.local_commands(r)?.review_contact_preferences(e, text_chat(r.session), TIMING_30.replace("yes", "no"),
+        "/set disappear @local no")?
+}
+
+test "protected reopen preserves contact choice and old deadline while invalidating the original review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-contact-feature-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let first = LocalStore.open(dir, 802, key, .Create)?
+        let row = metadata_direct(30, "")
+        let frame = feature_reply(row, stopped_timer_row())
+        let old = {
+            errdefer LocalStore.release(move first)
+            let chat = first.transaction { mut e => try feature_chat(mut e, row) }?
+            let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+            first.transaction { mut e => try running_feature_timer(mut e, r) }?
+            let p = pending_timer_stop(first.engine, r)?
+            let start = std.sys.Fs.read(path)?
+            assert first.apply_metadata_change(p, MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert (try first.apply_metadata_change(p, feature_reply(row, row))) is .Err(.InvalidItem)
+            assert std.sys.Fs.read(path)? == start
+            assert first.apply_metadata_change(p, frame)? == .Applied
+            let saved = std.sys.Fs.read(path)?
+            assert first.apply_metadata_change(p, frame)? == .Replay
+            assert std.sys.Fs.read(path)? == saved
+            first.end_receive(r)?
+            p
+        }
+        close_clean(move first)?
+        let opened = LocalStore.open(dir, 802, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let s = opened.transaction { mut e => try startup(mut e) }?
+        let r = opened.transaction { mut e => try e.begin_receive(s) }?
+        let chat = text_chat(s)
+        assert (try opened.apply_metadata_change(old, frame)) is .Err(.StaleSession)
+        assert opened.engine.next_direct_expiry(chat)? == .Some(30000020)
+        let .Some(timer) = opened.engine.saved_contact(chat)?.timing else { fail LocalError.InvalidStore }
+        assert !timer.enabled() && timer.ttl_seconds == .Some(30)
+        let enable = opened.engine.local_commands(r)?.review_contact_preferences(opened.engine, chat, TIMING_30, "/set disappear @local yes")?
+        assert opened.apply_metadata_change(enable, feature_reply(stopped_timer_row(), row))? == .Applied
+        assert opened.engine.next_direct_expiry(chat)? == .Some(30000020)
+        opened.end_receive(r)?
+    }
+}
+
+test "interrupted contact changes recover one complete revision and require a new review" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let row = metadata_direct(30, "")
+        let frame = feature_reply(row, stopped_timer_row())
+        let committed: u64 = 0
+        let uncertain: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let first = LocalStore.open(".", 803, key, .Create)?
+                let (prior, next, pending) = {
+                    errdefer LocalStore.release(move first)
+                    let chat = first.transaction { mut e => try feature_chat(mut e, row) }?
+                    let r = first.transaction { mut e => try e.begin_receive(chat.session) }?
+                    let p = pending_timer_stop(first.engine, r)?
+                    let expected = first.engine.clone()
+                    assert expected.apply_metadata_change(p, frame)? == .Applied
+                    let old = first.engine.state.clone()
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try first.apply_metadata_change(p, frame)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && first.engine.state == old
+                    match result {
+                        .Err(.StoreFailure) => {}
+                        .Err(.CommitUncertain) => {
+                            uncertain += 1
+                            assert (try first.apply_metadata_change(p, frame)) is .Err(.CommitUncertain)
+                        }
+                        _ => fail LocalError.InvalidStore
+                    }
+                    (old.chats.clone(), expected.state.chats.clone(), move p)
+                }
+                first.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 803, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let s = opened.transaction { mut e => try startup(mut e) }?
+                let r = opened.transaction { mut e => try e.begin_receive(s) }?
+                assert (try opened.apply_metadata_change(pending, frame)) is .Err(.StaleSession)
+                if opened.engine.state.chats == next {
+                    committed += 1
+                } else {
+                    assert opened.engine.state.chats == prior
+                    let retry = pending_timer_stop(opened.engine, r)?
+                    assert opened.apply_metadata_change(retry, frame)? == .Applied
+                    assert opened.engine.state.chats == next
+                }
+                opened.end_receive(r)?
+            }
+        }
+        assert committed > 0 && committed < 10 && uncertain > 0
+    }
+}

@@ -145,7 +145,7 @@ Apply the supplied result with the same receiver. An unchanged profile has no su
 
 ### User feature shortcuts
 
-Select the current receiver and a complete `.Update(profile)` independently from the [command text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058). Call [`commands.review_implicit_profile(engine, session, action, text)`](../src/commands/raw_implicit_profile.blood). Inspect the numeric `/_profile` request and use [`apply_profile`](../src/profiles/profile_results.blood) for its paired result. These shortcuts have no chat argument. Contact and group forms have separate handlers.
+Select the current receiver and a complete `.Update(profile)` independently from the [command text](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058). Call [`commands.review_implicit_profile(engine, session, action, text)`](../src/commands/raw_implicit_profile.blood). Inspect the numeric `/_profile` request and use [`apply_profile`](../src/profiles/profile_results.blood) for its paired result. These shortcuts have no chat argument. Use the [contact review](#contact-feature-shortcuts) for an @ target. Group forms remain open.
 
 | Command | Field under `preferences` | Permitted `allow` |
 | --- | --- | --- |
@@ -226,10 +226,28 @@ On a reviewed contact read, the [source of each choice](https://github.com/simpl
 [These reviews](../src/commands/raw_metadata.blood) bind the receiver and the independently selected registered chat. They return a read or a pending change. The local executor never forwards the text.
 
 - `review_contact_info` accepts `/_info @42`, `/info @local` and `/i local`. A name must uniquely match the saved contact. Use `read.decode(engine, envelope, true)` for full statistics checks. A changed connection may be observed. A different contact profile or a redirected name fails. Decoding does not save the contact.
-- `review_contact_preferences` compares `/_set prefs @42` and the exact settings with the approved contact preferences. Use `apply_metadata_change` to check both supplied records.
+- `review_contact_preferences` compares `/_set prefs @42` and the exact settings with the approved contact preferences. It also reviews [named contact feature shortcuts](#contact-feature-shortcuts). Use `apply_metadata_change` to check both supplied records.
 - `review_custom_data` and `review_custom_merge` compare the entire `/_set custom` command for `@42` or `#42`. A bare command clears the field. An explicit `{}` saves an empty object. Use `confirmation_command` after the acknowledgement, then pass both observations to `confirm_custom_data`.
 
 [Tests](../src/commands/raw_metadata_tests.blood) compare typed requests, reject stale receivers and mismatched account details on command errors, check exact digits and distinguish replay from a new write. After reopening, a direct chat retained an empty object and a group with the same numeric ID retained the integer 9007199254740993.
+
+### Contact feature shortcuts
+
+Use [`commands.review_contact_preferences(engine, chat, preferences, text)`](../src/commands/raw_metadata.blood) with an independently selected direct chat and the **complete desired contact overrides**. Start from the latest saved contact settings. A command that changes one preference must preserve every other key, including an existing menu. The [review](../src/commands/raw_contact_feature.blood) returns the same numeric `/_set prefs @42` request as the typed operation. It checks the current receiver, account, saved contact and unique local name again when the result arrives, including on replay. If another registered contact has no saved name, read its metadata first.
+
+| [Command](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7042-L7058) | Effect on `userPreferences` |
+| --- | --- |
+| `/set voice @local no` | Set `voice.allow` to `no`. Voice, files, calls and deletion each accept `always`, `yes` or `no`. The deletion key is `fullDelete`. |
+| `/set files @'two words'` | Remove only the `files` override. All five commands accept a bare target to restore the default. |
+| `/set disappear @local no` or `yes` | Change the allow choice and retain the existing contact duration, if any. The account duration never supplies a missing contact duration. |
+| `/set disappear @local 5min` or `/set disappear @local yes 300` | Enable disappearing messages and set the contact duration to 300 seconds. |
+| `/set disappear @local` | Remove the whole timing override, including its duration. Existing items retain their scheduled deadlines. |
+
+The [ordinary forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3685-L3688) set or remove one [preference](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types/Preferences.hs#L133-L152). The [timer form](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3707-L3712) uses the [prior contact duration](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L1449-L1459). The [duration names](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7290-L7305) are `30s`, `5min`, `1h`, `8h`, `day`, `week` and `month` (30 days). Vena accepts canonical decimal seconds from 1 through 2,147,483,647. Contact timers reject `always`, `on` and `off`.
+
+Read missing merged settings first. Before clearing an override on an ordinary contact, record the active account profile. If its inherited settings have changed, [refresh the contact](#refreshing-inherited-permissions). An identified incognito connection uses the [built-in defaults](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Types.hs#L705-L734).
+
+Pass the [paired result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4190-L4205) to [`apply_metadata_change`](../src/chats/metadata_changes.blood). The core [recomputes merged permissions](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L604-L612) against the same peer. Both records must preserve the peer profile, active connection, observed features, peer choices and unrelated settings. A repeated choice returns the same contact twice. Peer changes have a [separate event path](#contact-preference-refresh). The [tests](../src/commands/raw_contact_feature_tests.blood) cover name conflicts, missing and unrelated choices, errors, timer retention, reopen and interrupted saves. These local results establish no peer delivery.
 
 ### Contact preference refresh
 
@@ -2800,7 +2818,7 @@ Use `review_named_group_item_info` with [group details](#ordinary-group-item-det
 
 For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
 
-For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type. For [account feature changes](#user-feature-shortcuts), the same operation reviews the full profile and one explicit setting.
+For [bot command shortcuts](#bot-command-shortcuts), use `review_implicit_profile` with the approved replacement. Deleting commands retains the bot type. For [account feature changes](#user-feature-shortcuts), the same operation reviews the full profile and one explicit setting. For [contact overrides](#contact-feature-shortcuts), use `review_contact_preferences` with the saved chat and complete desired settings.
 
 For [direct requests](#contact-requests-by-name), compare the numeric ID or local request name with the selected review and action through `review_contact_decision`. This reserves a decision without sending it.
 
@@ -2930,7 +2948,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,076 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,087 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

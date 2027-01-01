@@ -136,7 +136,7 @@ Vena implements [preferred link and connection results](../../src/connections/co
 | `api_set_active_user` | [APISetActiveUser](commands.md#apisetactiveuser) | `activeUser.user`. Omits an absent view password. |
 | `api_delete_user` | [APIDeleteUser](commands.md#apideleteuser) | `cmdOk` → no value. Explicit queue deletion flag and optional view password. |
 | `api_update_profile` | [APIUpdateProfile](commands.md#apiupdateprofile) | `userProfileUpdated.updateSummary` or `None` on `userProfileNoChange`. Differs from `api_set_profile_address`. |
-| `api_set_contact_prefs` | [APISetContactPrefs](commands.md#apisetcontactprefs) | `contactPrefsUpdated` → no value. |
+| `api_set_contact_prefs` | [APISetContactPrefs](commands.md#apisetcontactprefs) | `contactPrefsUpdated` → no value. Vena checks the paired contacts for [numeric and named changes](../independent.md#contact-feature-shortcuts). |
 | `api_create_member_contact` | Hand-built [APICreateMemberContact](commands.md#apicreatemembercontact) | `newMemberContact.contact` from group and member IDs. |
 | `api_send_member_contact_invitation` | Hand-built [APISendMemberContactInvitation](commands.md#apisendmembercontactinvitation) | `newMemberContactSentInv.contact`. Absent message adds nothing. A string uses `text`, a structured message uses `json`. The generated serializer has only the JSON option. |
 | `api_accept_member_contact` | [Raw accept](raw.md#member-contact-acceptance) | `/_accept member contact @{contact_id}` → `memberContactAccepted.contact`. Neither this command nor its result is in the generated lists. |

@@ -19,6 +19,28 @@ priv fn editable_metadata(read: MetadataRead) fails { LocalError } {
     }
 }
 
+// A local edit cannot supply missing peer permissions. Releasing an
+// override also needs the account choice it will inherit, except when
+// the connection uses the built-in incognito defaults.
+priv fn check_preference_request(engine: LocalEngine, chat: LocalChat, saved: ChatMetadata, contact: DirectMetadata,
+    prefs: std.json.DocNode) fails { LocalError } {
+    let prior = direct_document(contact.preferences)?
+    let merged = direct_document(contact.merged_preferences)?
+    let hidden = saved.invitation is .Some(.Direct { incognito: true, .. })
+    let account = engine.profile_snapshot(chat.session)?
+    checked_merged_fields(merged.root(), prior.root(), hidden)?
+    if !hidden && account is .Some(profile) {
+        let full = direct_document(profile.effective_preferences()?)?
+        if !inherited_changes(saved, full.root())?.is_empty() { fail .StaleSession }
+    }
+    for key in ["timedMessages", "fullDelete", "reactions", "voice", "files", "calls", "sessions"] {
+        if prefs.get(key) is .Some(choice) {
+            if key == "timedMessages" && optional_contact_id(choice, "ttl")? == .Some(0) { fail .InvalidRequest }
+            if merged.root().get(key) is .None { fail .Unavailable }
+        } else if prior.root().get(key) is .Some(_) && !hidden && account is .None { fail .Unavailable }
+    }
+}
+
 pub fn LocalEngine.prepare_contact_preferences(engine: LocalEngine, chat: LocalChat, preferences: str)
     -> PendingMetadataChange fails { LocalError } {
     let read = engine.prepare_metadata(chat)?
@@ -28,6 +50,7 @@ pub fn LocalEngine.prepare_contact_preferences(engine: LocalEngine, chat: LocalC
     if contact.connection_id is .None { fail .Unavailable }
     let doc = direct_document(preferences)?
     validate_preferences(doc.root(), false)?
+    check_preference_request(engine, chat, old, contact, doc.root())?
     let fields = settings_json(doc.root())?
     let command_text = "/_set prefs ${chat.target.command_arg()} $fields"
     if command_text.len() > MAX_TEXT_COMMAND_BYTES { fail .LimitExceeded }
@@ -104,6 +127,27 @@ pub fn PendingMetadataChange.confirmation_command(pending: PendingMetadataChange
     command
 }
 
+// The core recomputes the merged fields from the same peer profile.
+// Preserve the observed feature set, peer choices and unrelated defaults.
+priv fn check_preference_reply(from: std.json.DocNode, to: std.json.DocNode) fails { LocalError } {
+    let .Some(prior) = from.get("mergedPreferences") else { fail .InvalidItem }
+    let .Some(current) = to.get("mergedPreferences") else { fail .InvalidItem }
+    let .Some(old) = from.get("userPreferences") else { fail .InvalidItem }
+    let .Some(next) = to.get("userPreferences") else { fail .InvalidItem }
+    if !same_preference_entry(from, to, "profile") || !same_preference_entry(from, to, "activeConn") { fail .InvalidItem }
+    check_peer_settings(from, prior)?
+    check_peer_settings(to, current)?
+    if prior.len() != current.len() { fail .InvalidItem }
+    let fields = prior.fields()
+    while fields.next(prior) is .Some(entry) {
+        let key = entry.key_str()
+        let .Some(feature) = current.get(key) else { fail .InvalidItem }
+        if key == "commands" || same_preference_entry(old, next, key) {
+            if !same_fields(entry.value.to_value(), feature.to_value()) { fail .InvalidItem }
+        } else if !same_preference_entry(entry.value, feature, "contactPreference") { fail .InvalidItem }
+    }
+}
+
 pub fn LocalEngine.apply_metadata_change(mut engine: LocalEngine, pending: PendingMetadataChange, envelope: str)
     -> MetadataResult fails { LocalError } {
     let read = pending.read
@@ -114,6 +158,7 @@ pub fn LocalEngine.apply_metadata_change(mut engine: LocalEngine, pending: Pendi
         return metadata_ack(engine, pending, envelope)?
     }
     let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
     let result = direct_result(doc.root(), read.chat.session, "contactPrefsUpdated") catch {
         DirectFailure.Command(kind) => {
             if !current { fail .StaleSession }
@@ -138,8 +183,16 @@ pub fn LocalEngine.apply_metadata_change(mut engine: LocalEngine, pending: Pendi
     reconcile_metadata(mut after, old)?
     let .Direct(data) = after.subject else { fail .InvalidItem }
     if !equal_settings(data.preferences, preferences)? { fail .InvalidItem }
+    check_preference_reply(from, to)?
+    if engine.profile_snapshot(read.chat.session)? is .Some(profile) {
+        check_preference_account(profile, result)?
+        let full = direct_document(profile.effective_preferences()?)?
+        if !inherited_changes(after, full.root())?.is_empty() { fail .InvalidItem }
+    }
     let expected = old.clone()
     let .Direct(contact) = old.subject else { fail .InvalidItem }
+    // For a no-op the core returns the same contact twice.
+    if data.preferences == contact.preferences && after != old { fail .InvalidItem }
     let changed = contact.clone()
     changed.preferences = data.preferences.clone()
     changed.merged_preferences = data.merged_preferences.clone()

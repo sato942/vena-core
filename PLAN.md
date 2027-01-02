@@ -14,7 +14,9 @@ Build a Blood SDK that can create a profile, communicate with an official Simple
 
 The SDK checks commands and supplied responses against the active profile, receiver and chat. It can update local history and reopen protected snapshots. No live relay or peer delivery was tested.
 
-[Receipt defaults](docs/independent.md#receipt-defaults) now cover all five command forms. A scoped `cmdOk.user_` identifies the acting account. Confirmation also requires a fresh `/users` result. A reset requires a single-profile store and the complete affected chat list. [Chat notification settings](docs/independent.md#chat-notification-settings) and [personal member filters](docs/independent.md#personal-member-settings) remain separate. The [next task](#next-change) concerns account notifications.
+[Mute and unmute](docs/guide.md#mute-or-unmute-a-user) work for the active account or a selected visible user. Both forms verify the two users in the supplied `userPrivacy` result. A confirmed change preserves the rest of the profile. [User visibility](#next-change) is next.
+
+[Receipt defaults](docs/independent.md#receipt-defaults) now cover all five command forms. A scoped `cmdOk.user_` identifies the acting account. Confirmation also requires a fresh `/users` result. A reset requires a single-profile store and the complete affected chat list. [Chat notification settings](docs/independent.md#chat-notification-settings) and [personal member filters](docs/independent.md#personal-member-settings) remain separate.
 
 The [schema 54 writer](docs/local-engine.md#conversion-to-schema-54) accepts explicit migrations from schemas 1–53. Receipt defaults use existing fields.
 
@@ -35,15 +37,15 @@ The [SDK](package.blood) and [probes](probes/package.blood) pin Blood 0.0.30. Th
 
 The [0.0.27 through 0.0.30 review](docs/blood-adoption.md) now includes implemented image conversion, named options, filter budgets and [verified package boundaries](docs/blood-adoption.md#other-release-decisions). The [official core comparison](docs/blood-adoption.md#comparison-with-the-official-core) matched all 120 image cases.
 
-The [implementation audit](docs/compatibility.md#implementation-audit) records results for [SDK revision `a317356`](https://github.com/sato942/vena-core/commit/a317356438c964bc8ccf8f5c3ab0483fd2500762) on Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
+The [implementation audit](docs/compatibility.md#implementation-audit) covers the SDK with user notification settings on Windows x64 and Debian x64 under WSL. Counts apply to each platform unless indicated.
 
 | Suite | Native development | Native release |
 | --- | ---: | ---: |
-| Offline SDK including relay files | 2,228 | 2,228 |
-| Isolated SDK without relay code or sender/recipient state | 2,190 | 2,190 |
+| Offline SDK including relay files | 2,241 | 2,241 |
+| Isolated SDK without relay code or sender/recipient state | 2,203 | 2,203 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 
-Check and lint passed on both platforms. All six [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.29 and 0.0.30. Debian also passed all 2,228 SDK tests with AddressSanitizer.
+Check and lint passed on both platforms. All six [guide examples](docs/guide.md#examples) passed on each. The [compiler comparison](handover.md#compiler-upgrade) reopened a schema 44 store across 0.0.29 and 0.0.30. Debian also passed all 2,241 SDK tests with AddressSanitizer.
 
 <details>
 <summary>Store migration and interruption evidence</summary>
@@ -62,11 +64,11 @@ The [schema 36 checks](src/messages/links/direct_card_edit_store_tests.blood) co
 
 ### Next change
 
-**Review user notification settings.** Compare [numeric mute and unmute](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6699-L6700) with the [current-user forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6703-L6704).
+**Review user visibility changes.** Compare the [numeric and current-user forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6697-L6704) of hide and unhide.
 
-1. Check [acting and selected profiles](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L590-L595) independently. Keep the user’s notification flag separate from chat settings, personal blocks and receipt defaults.
-2. Verify [hidden-user refusal and both copies of the user](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4475-L4489) in `userPrivacy`. Preserve inactive profile privacy and unrelated account choices.
-3. Compare typed and raw forms with replacement, refusal, interrupted publication and restart. Keep device delivery and live integration outside the local result.
+1. Compare [controller checks](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L567-L589) for the last visible account, an already hidden user and an unknown ID. Keep password material out of saved state, logs and test output.
+2. Verify both identities in [the result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4481-L4489), including the visibility and notification changes. Distinguish supplied observations from authentication.
+3. Check stale replies, interruption and recovery for both account roles. Keep inactive hidden details private.
 
 ### Later local work
 
@@ -200,6 +202,8 @@ Stage numbers correspond to the [capability map](docs/compatibility.md#capabilit
 [User operations](docs/independent.md#sdk-users), [profile and address changes](src/profiles/profile_results.blood), [auto-replies](docs/independent.md#address-auto-replies) and [chat metadata](src/chats/metadata_changes.blood) use caller-supplied observations. [Complete results](src/profiles/complete_profile_tests.blood) check changed contacts, acknowledgements, confirmation rosters and diagnostics before saving changes. Bot, typed and raw settings check caller-reviewed preview objects. Address rereads preserve number spelling after a restart. [Direct](docs/independent.md#preparing-direct-chat-shares) and [group share preparation](docs/independent.md#preparing-cards-for-groups), [welcome previews](docs/independent.md#prepared-welcome-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims) cover selected variants. [Complete prepared chat tests](src/connections/complete_preparation_tests.blood) cover sender identity, initial timers and restart. [User domain changes](src/profiles/user_domain_tests.blood) distinguish setting a name, clearing it and hiding the public address. Domain ownership remains unverified.
 
 [Account receipt defaults](docs/guide.md#change-receipt-defaults) update the selected contact or small-group setting, or both settings for all non-hidden users. The global acknowledgment has no user. A per-user acknowledgment identifies the acting account even if the selected account is different. The [store tests](src/users/receipt_defaults_store_tests.blood) cover restart and atomic changes to defaults and overrides.
+
+[User notifications](docs/independent.md#user-notification-settings) use a committed active profile and a complete supplied directory. The [raw forms](src/commands/raw_user_notifications.blood) and typed reviews require independent choices. Hidden targets reject both operations. [Recovery](src/users/user_notifications_store_tests.blood) uses the existing snapshot field. The SDK never changes device settings.
 
 [Utility results](src/client/utility_results_tests.blood) cover the [eleven pinned helpers](docs/sdk-7.1.3/client.md#utilities). [Callback comparisons](src/client/callback_order_tests.blood) follow a batch through four delivery paths. [Startup and shutdown](docs/independent.md#client-startup-and-profile-sync) use explicit profile reads, cancellation and close retry. [Service reservations](src/client/service_recovery.blood) survive reopen. A new receiver can record a late, paired acceptance. Only the original receiver can match the sent notice. [Service identity tests](src/client/service_identity_tests.blood) reject mismatched requests and incomplete acceptances when full checks are selected. Unpaired submissions and independent requester receipt remain open.
 

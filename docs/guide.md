@@ -19,7 +19,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | Operation | What you can verify locally |
 | --- | --- |
 | [History and storage](local-engine.md) | Query five chat targets with five pagination modes, [search by chat name](independent.md#scoped-history-shortcuts), switch profiles and reopen protected snapshots. |
-| Settings | Verify [receipt defaults](#change-receipt-defaults), [per-chat overrides](#change-chat-settings) and [personal member filters](#change-member-message-settings) against supplied responses and fresh lists or detail reads. |
+| Settings | [Mute or unmute a user](#mute-or-unmute-a-user), verify [receipt defaults](#change-receipt-defaults), change [per-chat settings](#change-chat-settings) and check [personal member filters](#change-member-message-settings) using supplied responses. |
 | [Messages](independent.md#direct-text-batches) | Prepare sends, apply supplied results, detect replay and reconcile partial batches. Inspect [edits](independent.md#direct-text-edits), [reactions](independent.md#direct-reactions), [forwarded links](independent.md#forwarding-direct-links-into-ordinary-groups) and [local notes](#local-notes). |
 | [Contacts](independent.md#connection-plans) | Inspect connection plans and supplied contact requests. Registration requires explicit approval and a matching observation. |
 | [Groups and channels](#groups-and-channels) | Check membership, mentions, private support scope and public post attribution. |
@@ -28,7 +28,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,228 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,190-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,241 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,203-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -401,6 +401,17 @@ Use `engine.apply_read_action(receiver, .User)` to mark new messages read across
 For one chat, pass `.Chat(chat)` and supply the current UTC time in microseconds when a new timed message needs a deadline. This keeps the manual flag. To change only that flag, use `.Unread { chat, enabled: true }` or set `enabled` to `false`. The flag overrides the chat list setting even when explicitly cleared. It cannot mark individual messages unread.
 
 The [raw commands](independent.md#account-and-chat-read-state) return `.Marked(changes)` with counts of changed items and manual flags. Include this variant when matching local results. Selected item reads still return `.Read`. To check a supplied reply separately, use `prepare_read_action` or `review_read_action` and pair the review with the response before calling `decode`. A matching `cmdOk.user_` confirms the account only and makes no local changes.
+
+## Mute or unmute a user
+
+Use this [account setting](independent.md#user-notification-settings) to review notifications for a visible profile. It leaves per-chat filters, receipt preferences and member blocks intact. The caller supplies all controller responses.
+
+1. Start with the active receiver, its saved profile and a fresh, complete `/users` result. Choose `UserNotifications { user_id: 7, enabled: false }` to mute user 7. Set `enabled` to `true` to unmute.
+2. Call `engine.prepare_user_notifications(receiver, change, users)?`. For raw input, use `commands.review_user_notifications(engine, change, text, users)?` with the same independent choice. The short forms `/mute user` and `/unmute user` always refer to the active account.
+3. Inspect `review.command(engine)?`. It returns `/_mute user 7` or `/_unmute user 7`. A different visible user needs the numeric form. Both operations reject a hidden target.
+4. Supply the matching `userPrivacy` reply to `engine.confirm_user_notifications(review, reply)?` or `store.confirm_user_notifications(review, reply)?`. On `.Success(user)`, inspect `user.show_notifications` on the returned selected account. Handle `.CommandError`, `.ApiError` and validation failures before proceeding.
+
+An existing snapshot retains the new choice across restart. A user who has never had a saved active profile appears in the result only. After an uncertain write, reopen the store, refresh the active profile and read the directory again. No device notification is sent or suppressed by these calls.
 
 ## Change receipt defaults
 

@@ -43,10 +43,10 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [pinned SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including 13 expected rejections. [Receipt defaults](docs/guide.md#change-receipt-defaults) preserve individual [chat settings](docs/guide.md#change-chat-settings) unless you explicitly request a reset. Resets require a single-profile store. [Personal member filters](docs/guide.md#change-member-message-settings) control new messages and leave prior history intact.
+[Image resizing](docs/guide.md#resize-an-image) matched the [pinned SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including 13 expected rejections. [Mute or unmute a user](docs/guide.md#mute-or-unmute-a-user) without changing chat filters. [Receipt defaults](docs/guide.md#change-receipt-defaults) preserve individual [chat settings](docs/guide.md#change-chat-settings) unless you explicitly request a reset. Resets require a single-profile store. [Personal member filters](docs/guide.md#change-member-message-settings) control new messages and leave prior history intact.
 
 **Local storage** · For [schema 54](docs/local-engine.md#conversion-to-schema-54), back up any schema 1–53 store and open a copy once with `.Migrate` using the original owner ID and key. Reopen with `.Existing`.
 
-**Next up** · [Review user notification settings](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review user visibility changes](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

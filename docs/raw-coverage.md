@@ -20,7 +20,11 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6685–6687 | Review | [User list and selection](../src/commands/raw_users_tests.blood) use a current read, numeric ID or visible local name and a separately supplied optional JSON credential. [User reads](independent.md#read-users) check optional fields and the exact roster entry shape. |
 | 6688–6692 | Review | [Receipt defaults](independent.md#receipt-defaults) compare all five forms with an independent scope and choice. [Clearing a table](../src/chats/receipt_overrides_tests.blood) requires one registered profile and complete list evidence. |
 | 6693–6696 | Review | [Explicit](../src/commands/raw_profile_tests.blood) and [implicit acceptance](independent.md#implicit-profile-commands) require the selected setting and a confirmation read. |
-| 6697–6705 | Gap | Hide, unhide, mute and client service changes. Reading a hidden profile does not implement these commands. |
+| 6697–6698 | Gap | Numeric hide and unhide. |
+| 6699–6700 | Review | [Numeric mute and unmute](independent.md#user-notification-settings) require an independently selected visible account. Check the actor and the changed account in `userPrivacy`. |
+| 6701–6702 | Gap | Current-user hide and unhide. |
+| 6703–6704 | Review | [Active-user mute and unmute](../src/commands/raw_user_notifications.blood) produce the corresponding numeric command. [Tests](../src/users/user_notifications_tests.blood) reject another target and stale receipts. |
+| 6705 | Gap | Changing the client service. |
 | 6706–6708 | Review | [Removal and active user](independent.md#raw-user-commands) check explicit consent, the SMP flag and survivor identities. `/user` and `/u` decode active-user results. |
 | 6709–6716 | Typed | [Local lifecycle](../src/engine/local_engine.blood) only. The two native starts use different defaults. There is no raw controller start or stop. |
 | 6717–6721 | Held | App activation, suspension, connection changes and resubscription. |
@@ -194,6 +198,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [user notification settings](../PLAN.md#next-change) at [6699–6700](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6699-L6700) and [6703–6704](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6703-L6704). Verify hidden-user refusal and both identities on success.
+1. Compare numeric and current-user hide and unhide at 6697–6698 and 6701–6702. Check the last visible profile, credential handling, both returned identities and effects on the notification choice.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

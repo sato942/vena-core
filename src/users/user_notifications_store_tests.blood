@@ -1,0 +1,141 @@
+namespace vena_core
+
+test "account mute and unmute survive separate reopens without changing chat overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-ntfs-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let actor = complete_connection_user()
+        let muted = muted_user(actor)
+        let reply = privacy_reply(muted, muted)
+        let store = LocalStore.open(dir, 967, key, .Create)?
+        let (expired, chats) = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try two_receipt_contacts(mut e) }?
+            let saved = store.engine.state.chats.clone()
+            let change = UserNotifications { user_id: 7, enabled: false }
+            let p = store.engine.prepare_user_notifications(r, change, receipt_users())?
+            let before = std.sys.Fs.read(path)?
+            assert store.confirm_user_notifications(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+            assert store.confirm_user_notifications(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert (try store.confirm_user_notifications(p, privacy_reply(actor, muted))) is .Err(_)
+            assert before == std.sys.Fs.read(path)?
+            assert store.confirm_user_notifications(p, reply)? is .Success(_)
+            let after = std.sys.Fs.read(path)?
+            assert after != before
+            let q = store.engine.prepare_user_notifications(r, change, notification_roster(muted))?
+            assert store.confirm_user_notifications(q, reply)? is .Success(_)
+            assert after == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            (q, saved)
+        }
+        close_clean(move store)?
+        let second = LocalStore.open(dir, 967, key, .Existing)?
+        {
+            errdefer LocalStore.release(move second)
+            let s = second.transaction { mut e => try startup(mut e) }?
+            assert !profile_data(second.engine, s)?.user.show_notifications
+            let r = second.transaction { mut e => try e.begin_receive(s) }?
+            assert (try second.confirm_user_notifications(expired, reply)) is .Err(_)
+            let change = UserNotifications { user_id: 7, enabled: true }
+            let raw = second.engine.local_commands(r)?
+            let p = raw.review_user_notifications(second.engine, change, "/unmute user", notification_roster(muted))?
+            assert second.confirm_user_notifications(p, privacy_reply(actor, actor))? is .Success(_)
+            second.end_receive(r)?
+        }
+        close_clean(move second)?
+        let opened = LocalStore.open(dir, 967, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let s = opened.transaction { mut e => try startup(mut e) }?
+        let current = profile_data(opened.engine, s)?
+        assert current.user.show_notifications && current.user.send_receipts_contacts
+        assert !current.user.send_receipts_small_groups && opened.engine.state.chats == chats
+    }
+}
+
+test "inactive notification confirmation is private through restart and available on later activation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-ntfs-other-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let dir = temp.path()
+        let store = LocalStore.open(dir, 968, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try initialize_receipt_profiles(mut e) }?
+            let change = UserNotifications { user_id: 9, enabled: false }
+            let p = store.engine.prepare_user_notifications(r, change, three_receipt_users(false))?
+            let reply = privacy_reply(complete_connection_user(), muted_user(receipt_other(9, false)))
+            assert store.confirm_user_notifications(p, reply)? is .Success(_)
+            assert !std.json.encode(store.engine.state).contains("viewPwdHash")
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 968, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let active = opened.transaction { mut e => try startup(mut e) }?
+        assert active.user_id == 7 && profile_data(opened.engine, active)?.user.show_notifications
+        let other = opened.transaction { mut e => try e.activate(9) }?
+        let saved = profile_data(opened.engine, other)?
+        assert !saved.user.show_notifications && saved.user.active && !saved.user.hidden
+        let .Some(i) = profile_index(opened.engine.state, 11) else { fail LocalError.InvalidProfile }
+        assert opened.engine.state.profiles[i].revision == 1 && opened.engine.state.profiles[i].user.hidden
+    }
+}
+
+test "interrupted notification writes recover exactly the old or new choice without rewriting other profiles" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let actor = complete_connection_user()
+        let other = receipt_other(9, false)
+        for id in [7i64, 9] {
+            let change = UserNotifications { user_id: id, enabled: false }
+            let reply = if id == 7 { privacy_reply(muted_user(actor), muted_user(actor)) }
+                else { privacy_reply(actor, muted_user(other)) }
+            let uncertain: u64 = 0
+            let changed: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 969, key, .Create)?
+                    let (old, complete) = {
+                        errdefer LocalStore.release(move store)
+                        let r = store.transaction { mut e => try receipt_other_setup(mut e) }?
+                        let prior = store.engine.state.clone()
+                        let p = store.engine.prepare_user_notifications(r, change, receipt_pair(actor, other))?
+                        let next = prior.clone()
+                        let .Some(slot) = profile_index(next, id) else { fail LocalError.InvalidProfile }
+                        next.profiles[slot].user.show_notifications = false
+                        next.profiles[slot].revision += 1
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try store.confirm_user_notifications(p, reply)
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == prior
+                        if result is .Err(.CommitUncertain) {
+                            uncertain += 1
+                            assert (try store.confirm_user_notifications(p, reply)) is .Err(.CommitUncertain)
+                        } else { assert result is .Err(.StoreFailure) }
+                        (move prior, move next)
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 969, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let current = opened.engine.state.clone()
+                    assert current.generation == old.generation + 1
+                    current.generation = old.generation
+                    if current != old {
+                        assert current == complete
+                        changed += 1
+                    }
+                }
+            }
+            assert uncertain > 0 && changed > 0 && changed < 10
+        }
+    }
+}

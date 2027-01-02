@@ -2785,6 +2785,8 @@ The [stored LocalItem](../../src/engine/local_history.blood) uses signed microse
 
 **Vena** verifies `sendRcptsContacts` and `sendRcptsSmallGroups` with a [fresh directory](../independent.md#receipt-defaults). The optional [per-chat setting](#chatsettings) can override the account default.
 
+[User notifications](../independent.md#user-notification-settings) map `showNtfs` to `UserRecord.show_notifications`. Muting sets it to `false`. Unmuting sets it to `true`. Both operations refuse a hidden target. The review never saves `viewPwdHash`.
+
 ### UserChatRelay
 
 [L4031](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L4031) · `chatRelayId: int` (int64) · `address: str` · `relayProfile: RelayProfile` → [RelayProfile](records.md#relayprofile) · `domains: list[str]` · `preset: bool` · `tested?: bool` · `enabled: bool` · `deleted: bool`

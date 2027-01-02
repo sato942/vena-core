@@ -1,0 +1,280 @@
+namespace vena_core
+
+priv fn muted_user(user: str) -> str {
+    user.replace("\"showNtfs\":true", "\"showNtfs\":false")
+}
+
+priv fn privacy_reply(actor: str, updated: str) -> str {
+    "{\"result\":{\"type\":\"userPrivacy\",\"user\":$actor,\"updatedUser\":$updated}}"
+}
+
+priv fn notification_roster(user: str) -> str {
+    roster_result(roster_entry(user, 5))
+}
+
+test "self mute and unmute accept both command forms and require two identical new users" {
+    let e = LocalEngine.new()
+    let r = two_receipt_contacts(mut e)?
+    let raw = e.local_commands(r)?
+    let original = profile_data(e, r.session)?
+    let chats = e.state.chats.clone()
+    let user = complete_connection_user()
+    let muted = muted_user(user)
+    for (enabled, before, after) in [(false, user.clone(), muted.clone()), (true, move muted, move user)] {
+        let change = UserNotifications { user_id: 7, enabled }
+        let users = notification_roster(before)
+        let shortcut = if enabled { "/unmute user" } else { "/mute user" }
+        let numeric = if enabled { "/_unmute user 7" } else { "/_mute user 7" }
+        let p = e.prepare_user_notifications(r, change, users)?
+        let q = raw.review_user_notifications(e, change, shortcut, users)?
+        let numeric_review = raw.review_user_notifications(e, change, numeric, users)?
+        assert p.command(e)? == numeric && q.command(e)? == numeric && numeric_review.command(e)? == numeric
+        assert (try raw.execute(mut e, shortcut)) is .Err(.Unsupported)
+        let prior = e.state.clone()
+        for bad in [privacy_reply(before, after), privacy_reply(after, before), privacy_reply(before, before)] {
+            assert (try e.confirm_user_notifications(q, bad)) is .Err(_)
+        }
+        assert e.state == prior
+        let reply = privacy_reply(after, after)
+        let copy = e.clone()
+        let .Success(changed) = e.confirm_user_notifications(q, reply)? else { fail LocalError.InvalidProfile }
+        assert changed.show_notifications == enabled && changed.active
+        let .Success(typed) = copy.confirm_user_notifications(p, reply)? else { fail LocalError.InvalidProfile }
+        assert typed == changed && copy.state == e.state
+        assert (try p.command(e)) is .Err(.StaleSession)
+        assert (try e.confirm_user_notifications(numeric_review, reply)) is .Err(.StaleSession)
+        let saved = profile_data(e, r.session)?
+        assert saved.user == changed && e.state.chats == chats
+        let same = e.prepare_user_notifications(r, change, notification_roster(after))?
+        let .Success(repeated) = e.confirm_user_notifications(same, reply)? else { fail LocalError.InvalidProfile }
+        assert repeated == changed
+        assert profile_data(e, r.session)? == saved
+    }
+    let final = profile_data(e, r.session)?
+    original.revision += 2
+    assert final == original
+}
+
+test "numeric mute updates a different visible user and preserves the acting profile" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let actor = complete_connection_user()
+    let other = receipt_other(9, false)
+    let old = profile_data(e, r.session)?
+    let raw = e.local_commands(r)?
+    let muted = muted_user(other)
+    for (enabled, before, after) in [(false, other.clone(), muted.clone()), (true, move muted, move other)] {
+        let change = UserNotifications { user_id: 9, enabled }
+        let users = receipt_pair(actor, before)
+        let text = if enabled { "/_unmute user 9" } else { "/_mute user 9" }
+        let p = raw.review_user_notifications(e, change, text, users)?
+        assert p.command(e)? == text
+        let copy = e.state.clone()
+        for wrong in [privacy_reply(actor, before), privacy_reply(muted_user(actor), after), privacy_reply(after, after),
+            privacy_reply(after, actor), privacy_reply(actor, muted_user(actor)), privacy_reply(actor, receipt_other(9, true))] {
+            assert (try e.confirm_user_notifications(p, wrong)) is .Err(_)
+        }
+        assert e.state == copy
+        let .Success(changed) = e.confirm_user_notifications(p, privacy_reply(actor, after))?
+            else { fail LocalError.InvalidProfile }
+        assert !changed.active && changed.identity.user_id == 9 && changed.show_notifications == enabled
+        assert profile_data(e, r.session)? == old && e.state.active == .Some(7)
+        assert (try p.command(e)) is .Err(.StaleSession)
+        let .Some(i) = profile_index(e.state, 9) else { fail LocalError.InvalidProfile }
+        let expected = copy.profiles[i].clone()
+        expected.user.show_notifications = enabled
+        expected.revision += 1
+        assert e.state.profiles[i] == expected && expected.user.active
+    }
+}
+
+test "user notification text never infers another account, chat scope or inverted choice" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let users = receipt_pair(complete_connection_user(), receipt_other(9, false))
+    let raw = e.local_commands(r)?
+    let change = UserNotifications { user_id: 9, enabled: false }
+    for text in ["/mute user", "/unmute user", "/_mute user 7", "/_unmute user 9", "/_mute user 09",
+        "/_mute user +9", "/_mute user 9 ", "/_mute  user 9", "/_mute user 9\n", "/_mute user 9 off",
+        "/mute @user", "/mute #user", "/mute user 9", "/_mute user", "/mute USER"] {
+        assert (try raw.review_user_notifications(e, change, text, users)) is .Err(.InvalidRequest)
+    }
+    let negative = UserNotifications { user_id: -1, enabled: true }
+    assert (try e.prepare_user_notifications(r, negative, users)) is .Err(.InvalidRequest)
+    let p = e.prepare_user_notifications(r, change, users)?
+    e.end_receive(r)?
+    let _ = e.begin_receive(r.session)?
+    assert (try raw.review_user_notifications(e, change, "/_mute user 9", users)) is .Err(.InvalidReceiver)
+    assert (try p.command(e)) is .Err(.InvalidReceiver)
+    assert (try e.confirm_user_notifications(p, MUTATION_API_ERROR)) is .Err(.InvalidReceiver)
+}
+
+test "active and inactive hidden users reject both choices without exposing the hidden profile" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e, true)?
+    let prior = receipt_pair(complete_connection_user(), receipt_other(9, false, true))
+    let visible = receipt_pair(complete_connection_user(), receipt_other(9, false))
+    let h = LocalEngine.new()
+    let s = h.create_profile(7)?
+    let actor = receipt_other(7, true, true)
+    let _ = h.record_active_user(h.prepare_user_read()?, active_result(actor))?
+    let _ = h.start(s, StartOptions {})?
+    let local = h.begin_receive(s)?
+    for enabled in [true, false] {
+        let change = UserNotifications { user_id: 9, enabled }
+        let own = UserNotifications { user_id: 7, enabled }
+        assert (try e.prepare_user_notifications(r, change, prior)) is .Err(.Unauthorized)
+        assert (try e.prepare_user_notifications(r, change, visible)) is .Err(.Unauthorized)
+        assert (try h.prepare_user_notifications(local, own, notification_roster(actor))) is .Err(.Unauthorized)
+        let unknown = UserNotifications { user_id: 10, enabled }
+        assert (try e.prepare_user_notifications(r, unknown, prior)) is .Err(.Unauthorized)
+    }
+    assert !std.json.encode(e.state).contains("viewPwdHash") && !std.json.encode(h.state).contains("viewPwdHash")
+}
+
+test "complete notification responses bind both identities, preferences, order and optional observations" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let actor = complete_connection_user()
+    let other = receipt_other(9, false)
+    let updated = muted_user(other)
+    let p = e.prepare_user_notifications(r, UserNotifications { user_id: 9, enabled: false }, receipt_pair(actor, other))?
+    let old = e.state.clone()
+    for bad in [updated.replace("profileId\":39", "profileId\":37"), updated.replace("agentUserId\":19", "agentUserId\":17"),
+        updated.replace("userContactId\":29", "userContactId\":27"), updated.replace("userId\":9", "userId\":7"),
+        updated.replace("activeOrder\":0", "activeOrder\":-1"), updated.replace("activeUser\":false", "activeUser\":true"),
+        updated.replace("example", "changed"), updated.replace("sendRcptsContacts\":true", "sendRcptsContacts\":false"),
+        updated.replace("showNtfs\":false", "showNtfs\":1"), updated.replace("showNtfs\":false", "showNtfs\":false,\"showNtfs\":true"),
+        updated.replace("activeOrder\":", "uiThemes\":{},\"activeOrder\":"), updated.replace("\"fullPreferences\":$SHARE_PREFS,", ""),
+        updated.replace("\"files\":{\"allow\":\"always\"}", "\"files\":{\"allow\":\"no\"}"), receipt_other(9, false, true)] {
+        assert bad != updated
+        assert (try e.confirm_user_notifications(p, privacy_reply(actor, bad))) is .Err(_)
+    }
+    for bad in [actor.replace("first", "second"), actor.replace("activeOrder\":", "uiThemes\":{},\"activeOrder\":"),
+        actor.replace("agentUserId\":17", "agentUserId\":18"), muted_user(actor)] {
+        assert bad != actor
+        assert (try e.confirm_user_notifications(p, privacy_reply(bad, updated))) is .Err(_)
+    }
+    assert e.state == old
+    let reordered = updated.replace("\"userId\":9,\"agentUserId\":19", "\"agentUserId\":19,\"userId\":9")
+    assert updated != reordered
+    assert e.confirm_user_notifications(p, privacy_reply(actor, reordered))? is .Success(_)
+}
+
+test "privacy errors, foreign envelopes and unscoped success cannot change notification settings" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let p = e.prepare_user_notifications(r, UserNotifications { user_id: 7, enabled: false }, receipt_users())?
+    let old = e.state.clone()
+    let actor = complete_connection_user()
+    let updated = muted_user(actor)
+    let good = privacy_reply(updated, updated)
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":$actor,\"chatError\":")
+    assert e.confirm_user_notifications(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.confirm_user_notifications(p, refusal)? is .CommandError(.Store)
+    assert e.confirm_user_notifications(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [refusal.replace("first", "other"), mark_ok(), RECEIPT_ALL_OK, active_result(updated),
+        good.replace("userPrivacy", "usersList"), good.replace("updatedUser", "user_"),
+        good.replace("\"result\":", "\"remoteHostId\":3,\"result\":"), good.replace("\"user\":", "\"extra\":1,\"user\":"),
+        good.replace("\"updatedUser\":", "\"updatedUser\":$updated,\"updatedUser\":")] {
+        assert (try e.confirm_user_notifications(p, bad)) is .Err(_)
+    }
+    assert e.state == old
+    e.state.profiles[0].revision = std.u64.MAX
+    assert (try e.confirm_user_notifications(p, good)) is .Err(.StaleSession)
+    let q = e.prepare_user_notifications(r, UserNotifications { user_id: 7, enabled: false }, receipt_users())?
+    assert (try e.confirm_user_notifications(q, good)) is .Err(.LimitExceeded)
+    assert e.state.profiles[0].user.show_notifications
+}
+
+test "a visible user without a snapshot can be muted without fabricating an active observation" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(9)?
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let actor = complete_connection_user()
+    let other = receipt_other(9, false)
+    let prior = receipt_pair(actor, other)
+    let change = UserNotifications { user_id: 9, enabled: false }
+    let p = e.prepare_user_notifications(r, change, prior)?
+    let before = e.state.clone()
+    let reply = privacy_reply(actor, muted_user(other))
+    let .Success(target) = e.confirm_user_notifications(p, reply)? else { fail LocalError.InvalidProfile }
+    assert !target.show_notifications && !target.active && target.identity.user_id == 9
+    assert before == e.state && profile_index(e.state, 9) is .None
+    assert (try e.confirm_user_notifications(p, reply)) is .Err(.StaleSession)
+    e.end_receive(r)?
+    let selected = e.activate(9)?
+    assert e.profile_snapshot(selected)? is .None
+}
+
+test "directory validation and stale notification reviews protect replacement users and unrelated changes" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let actor = complete_connection_user()
+    let other = receipt_other(9, false)
+    let users = receipt_pair(actor, other)
+    let change = UserNotifications { user_id: 9, enabled: false }
+    for bad in [notification_roster(actor), receipt_pair(actor, actor), receipt_pair(actor, receipt_other(9, true)),
+        receipt_pair(actor, demo_user(9, false, 0)), receipt_pair(muted_user(actor), other),
+        users.replace("profileId\":39", "profileId\":99"), users.replace("userContactId\":29", "userContactId\":27"),
+        users.replace("agentUserId\":19", "agentUserId\":47"), MUTATION_COMMAND_ERROR] {
+        assert (try e.prepare_user_notifications(r, change, bad)) is .Err(_)
+    }
+    let p = e.prepare_user_notifications(r, change, users)?
+    let stale = e.clone()
+    stale.state.profiles[0].user.identity.profile_id = 99
+    assert (try p.command(stale)) is .Err(.StaleSession)
+    let q = e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .Contacts(9), enabled: false }, users)?
+    let fresh = receipt_pair(actor, receipt_switches(other, false, false))
+    assert e.confirm_receipt_defaults(q, mark_ok(), fresh)? is .Listed(_)
+    let state = e.state.clone()
+    assert (try e.confirm_user_notifications(p, privacy_reply(actor, muted_user(other)))) is .Err(.StaleSession)
+    assert state == e.state
+}
+
+test "only a self privacy result refreshes the active receipt cache and invalidates earlier account echoes" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let actor = complete_connection_user()
+    let other = receipt_other(9, false)
+    let prior = receipt_pair(actor, other)
+    let fresh = receipt_switches(actor, false, false)
+    let current = receipt_pair(fresh, other)
+    let receipts = e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .Contacts(7), enabled: false }, prior)?
+    assert e.confirm_receipt_defaults(receipts, mark_ok(), current)? is .Listed(_)
+    let p = e.prepare_user_notifications(r, UserNotifications { user_id: 9, enabled: false }, current)?
+    let wrong = receipt_switches(actor, false, true)
+    assert (try e.confirm_user_notifications(p, privacy_reply(wrong, muted_user(other)))) is .Err(_)
+    assert e.confirm_user_notifications(p, privacy_reply(actor, muted_user(other)))? is .Success(_)
+    let read = e.prepare_read_action(r, .User)?
+    assert read.decode(e, mark_ok())? is .Success(7)
+    let q = e.prepare_user_notifications(r, UserNotifications { user_id: 7, enabled: true }, receipt_pair(fresh, muted_user(other)))?
+    assert (try e.confirm_user_notifications(q, privacy_reply(actor, actor))) is .Err(.InvalidProfile)
+    assert read.decode(e, mark_ok())? is .Success(7)
+    assert e.confirm_user_notifications(q, privacy_reply(fresh, fresh))? is .Success(_)
+    assert e.receipt_echoes.is_empty()
+    assert (try read.decode(e, mark_ok())) is .Err(.StaleSession)
+    let now = e.prepare_read_action(r, .User)?
+    assert (try now.decode(e, mark_ok())) is .Err(.InvalidProfile)
+    assert now.decode(e, mark_ok().replace(actor, fresh))? is .Success(7)
+}
+
+test "an active hidden actor can change a visible user without exporting its own credentials" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(9)?
+    let s = e.create_profile(7)?
+    let actor = receipt_other(7, true, true)
+    let other = receipt_other(9, false)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(actor))?
+    let _ = e.start(s, StartOptions {})?
+    let r = e.begin_receive(s)?
+    let p = e.prepare_user_notifications(r, UserNotifications { user_id: 9, enabled: false }, receipt_pair(actor, other))?
+    let .Some(details) = p.actor_details else { fail LocalError.InvalidProfile }
+    assert !details.contains("viewPwdHash")
+    let .Success(user) = e.confirm_user_notifications(p, privacy_reply(actor, muted_user(other)))?
+        else { fail LocalError.InvalidProfile }
+    assert user.identity.user_id == 9 && !user.hidden && !user.show_notifications
+    assert !std.json.encode(e.state).contains("viewPwdHash")
+}

@@ -1,0 +1,149 @@
+namespace vena_core
+
+/// The account's showNtfs choice. Chat filters and receipts are separate.
+@derive(Copy, Eq)
+pub struct UserNotifications {
+    pub user_id: i64
+    pub enabled: bool
+}
+
+@sealed
+pub struct UserNotificationsReview {
+    priv account: ProfileRead
+    priv read: UserRead
+    priv change: UserNotifications
+    priv selected: UserRecord
+    priv details: str
+    priv actor_details: Option<str>
+    priv epoch: u64
+}
+
+// Preserve optional observations and number tokens for comparison only.
+// The user record checks identity, visibility, order and all switches.
+// Never copy a password verifier into a review.
+priv fn notification_details(user: std.json.DocNode) -> str fails { LocalError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let separator = ""
+    for name in ["profile", "fullPreferences", "userMemberProfileUpdatedAt", "uiThemes"] {
+        let .Some(value) = user.get(name) else { continue }
+        out.push_str(separator)
+        out.push_str("\"$name\":")
+        out.push_bytes(value.raw_bytes())
+        separator = ","
+    }
+    out.push_str("}")
+    out.to_str() catch { _ => fail .InvalidItem }
+}
+
+priv fn notification_target(engine: LocalEngine, directory: UserDirectory, users: str, id: i64)
+    -> (UserRecord, str, Option<str>) fails { LocalError } {
+    let doc = direct_document(users)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(rows) = result.get("users") else { fail .InvalidItem }
+    let selected: Option<(UserRecord, str)> = .None
+    let actor: Option<str> = .None
+    for i in 0..directory.entries.len() {
+        let .Visible { user, .. } = directory.entries[i] else { continue }
+        let target = user.identity.user_id == id
+        if !target && !user.active { continue }
+        let .Some(row) = rows.at(i) else { fail .InvalidItem }
+        let .Some(value) = row.get("user") else { fail .InvalidItem }
+        if target {
+            if user.hidden { fail .Unauthorized }
+            if profile_index(engine.state, id) is .Some(slot) && engine.state.profiles[slot].user.hidden {
+                fail .Unauthorized
+            }
+            selected = .Some((user.clone(), notification_details(value)?))
+        } else { actor = .Some(notification_details(value)?) }
+    }
+    // A missing user and a hidden inactive user give the same refusal.
+    let .Some((user, details)) = move selected else { fail .Unauthorized }
+    (move user, move details, move actor)
+}
+
+/// Supply a fresh complete /users result for this receiver.
+pub fn LocalEngine.prepare_user_notifications(engine: LocalEngine, owner: Receiver, change: UserNotifications,
+    users: str) -> UserNotificationsReview fails { LocalError } {
+    if change.user_id < 0 { fail .InvalidRequest }
+    let account = engine.prepare_profile_read(owner, .Profile)?
+    let read = engine.prepare_user_read()?
+    let .Listed(directory) = read_directory(read, users, .Some(account.reviewed.clone()), true)?
+        else { fail .Unavailable }
+    let (selected, details, actor_details) = notification_target(engine, directory, users, change.user_id)?
+    UserNotificationsReview { account, read, change, selected, details, actor_details, epoch: engine.notification_epoch }
+}
+
+priv fn check_notification_review(review: UserNotificationsReview, engine: LocalEngine) fails { LocalError } {
+    check_profile_read(review.account, engine)?
+    check_user_read(engine, review.read)?
+    if review.epoch != engine.notification_epoch { fail .StaleSession }
+}
+
+pub fn UserNotificationsReview.command(review: UserNotificationsReview, engine: LocalEngine) -> str fails { LocalError } {
+    check_notification_review(review, engine)?
+    user_notification_command(review.change)
+}
+
+priv fn notification_result(review: UserNotificationsReview, envelope: str)
+    -> ConnectionResult<UserRecord> fails { LocalError } {
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), review.account.owner.session, "userPrivacy") catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.account, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 3 { fail .InvalidItem }
+    let .Some(actor) = result.get("user") else { fail .InvalidItem }
+    let .Some(updated) = result.get("updatedUser") else { fail .InvalidItem }
+    observed_user_fields(updated) catch { _ => fail .InvalidItem }
+    complete_user_fields(updated) catch { _ => fail .InvalidItem }
+    let expected = review.selected.clone()
+    expected.show_notifications = review.change.enabled
+    if user_record(updated)? != expected ||
+        !equal_custom(.Some(review.details.clone()), .Some(notification_details(updated)?))? { fail .InvalidProfile }
+    if review.actor_details is .Some(details) {
+        // A different account's update leaves the acting user's cache alone.
+        check_account_echo(review.account, actor)?
+        if !equal_custom(.Some(details.clone()), .Some(notification_details(actor)?))? { fail .InvalidProfile }
+    } else if !equal_custom_node(actor, updated) { fail .InvalidProfile }
+    .Success(move expected)
+}
+
+/// Return the selected visible record. Patch only a previously observed
+/// profile, keeping an inactive snapshot private and its activation intact.
+pub fn LocalEngine.confirm_user_notifications(mut engine: LocalEngine, review: UserNotificationsReview, envelope: str)
+    -> ConnectionResult<UserRecord> fails { LocalError } {
+    check_notification_review(review, engine)?
+    let result = notification_result(review, envelope)?
+    let .Success(user) = result else { return result }
+    let revised = false
+    if profile_index(engine.state, user.identity.user_id) is .Some(slot) {
+        let saved = engine.state.profiles[slot]
+        if saved.user.show_notifications != user.show_notifications {
+            let next = saved.clone()
+            next.revision = next_epoch(saved.revision)?
+            next.user.show_notifications = user.show_notifications
+            save_observation(mut engine.state, move next)
+            revised = true
+        }
+    }
+    if !revised && review.selected.show_notifications != user.show_notifications {
+        // An inactive profile can lack a snapshot or already hold the new
+        // value. Invalidate older reviews even without a durable revision.
+        engine.notification_epoch = next_epoch(engine.notification_epoch)?
+    }
+    // The controller replaces currentUser with a fresh database row on
+    // self updates, even if the notification flag was already correct.
+    if user.active { engine.receipt_echoes.clear() }
+    result
+}
+
+pub fn LocalStore.confirm_user_notifications(mut store: LocalStore, review: UserNotificationsReview, envelope: str)
+    -> ConnectionResult<UserRecord> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.confirm_user_notifications(review, envelope) }?
+}

@@ -8,6 +8,8 @@ This index preserves 625 native constructors at the [pinned core revision](READM
 
 The five native [receipt default forms](../independent.md#receipt-defaults) use `ListUsers` for verification. `SetAllContactReceipts` affects both defaults on all non-hidden accounts. The contact and group forms can reset overrides across their entire table. Their `CRCmdOk` identifies the actor, even for another visible target.
 
+The four native [account notification commands](../independent.md#user-notification-settings) have no generated Python counterparts. `MuteUser` and `UnmuteUser` resolve the active ID. `APIMuteUser` and `APIUnmuteUser` take an explicit ID. The [local review](../../src/users/user_notifications.blood) verifies the two records in `CRUserPrivacy`.
+
 The native `APISetChatSettings`, `SetShowMessages` and `SetSendReceipts` entries have no generated Python command. See Vena’s [review and paired read](../independent.md#chat-notification-settings) for the supported contact and group forms.
 
 `APISetMemberSettings` and `SetShowMemberMessages` are also native only. Vena checks [personal blocks](../independent.md#personal-member-settings) with the generated [member list](commands.md#apilistmembers).

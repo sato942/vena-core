@@ -116,7 +116,7 @@ Declared by [APIStopChat](commands.md#apistopchat)
 
 ### Response cmdOk
 
-The [native constructor](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L869) and Python record name the optional field `user_`. The [controller helpers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3812-L3813) distinguish a bare success from one carrying a user. Vena requires `user_` on scoped read acknowledgments, chat settings, [personal member settings](../independent.md#personal-member-settings) and single-user [receipt defaults](../independent.md#receipt-defaults). A supplied `user` is invalid here. Other response types such as `groupMembers` still use `user`.
+The [native constructor](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L869) and Python record name the optional field `user_`. The [controller helpers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3812-L3813) distinguish a bare success from one carrying a user. Vena requires `user_` on scoped read acknowledgments, chat settings, [personal member settings](../independent.md#personal-member-settings) and single-user [receipt defaults](../independent.md#receipt-defaults). A supplied `user` is invalid here. Other response types such as `groupMembers` still use `user`. Account mute and unmute use a separate [native privacy result](../independent.md#user-notification-settings).
 
 The global receipt command returns a bare success. The other receipt commands identify the acting account, which may differ from the selected user. Verify both defaults with a new [user list](#response-userslist) and any override reset with the affected chat list.
 
@@ -511,6 +511,8 @@ Declared by [APIGetUserServers](commands.md#apigetuserservers)
 Declared by [ListUsers](commands.md#listusers)
 
 **Vena** verifies [receipt changes](../independent.md#receipt-defaults) against the complete directory. An active-user echo cannot establish the current database settings.
+
+**Native account notifications.** The [controller response](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L903) is `userPrivacy` with `user` and `updatedUser`. It has no generated Python response entry. For a [self change](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4481-L4489), both are the updated account. Otherwise the first is the unchanged actor and the second is the selected user. Vena checks both records against the reviewed directory.
 
 ### Response apiChats
 

@@ -4,7 +4,7 @@
 
 This directory describes the 15 Python modules in `simplex-chat==7.1.3` and their boundary with `core-7.1.3.0`. Source links, signatures, formats and tag lists belong to those pinned versions. The [implementation comparison](#implementation-boundaries) and [command-by-command map](../compatibility.md#capability-map) identify what the Blood library actually does.
 
-For a working example, start with [request and response decoding](../guide.md#request-and-decode-history), [local execution](../guide.md#execute-a-local-history-query) [direct text and replay](../guide.md#prepare-and-apply-direct-text) or [image resizing](../guide.md#resize-an-image). For the next implementation task see the [independent plan](../../PLAN.md#remaining-work-independent-of-stage-4). Live relay work remains on hold.
+For a working example, start with [request and response decoding](../guide.md#request-and-decode-history), [local execution](../guide.md#execute-a-local-history-query), [direct text and replay](../guide.md#prepare-and-apply-direct-text) or [image resizing](../guide.md#resize-an-image). For the next implementation task see the [independent plan](../../PLAN.md#remaining-work-independent-of-stage-4). Live relay work remains on hold.
 
 ## Find an operation
 

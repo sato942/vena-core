@@ -2,7 +2,7 @@
 
 [Stage 4](../PLAN.md#4-relay-and-agent) · [Evidence](compatibility.md#relay-work) · [Provider decisions](feasibility.md#provider-decisions)
 
-**Stage 4 is on hold.** This page covers the experimental relay files in the working tree. The [pinned core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/cabal.project#L21-L24) selects SimpleXMQ revision `71179c4d4e96893fbddc25770d279a0f52fc41f7`. The [audit](compatibility.md#implementation-audit) exercised 38 synthetic relay cases and a separate schema migration. No official relay, live queue or authenticated peer participated.
+**Stage 4 is on hold.** This page covers the [experimental relay code](../src/relay) in the full offline SDK. The [pinned core](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/cabal.project#L21-L24) selects SimpleXMQ revision `71179c4d4e96893fbddc25770d279a0f52fc41f7`. The [audit](compatibility.md#implementation-audit) exercised 38 synthetic relay cases and a separate schema migration. No official relay, live queue or authenticated peer participated.
 
 ## Public inspection and private state
 
@@ -13,7 +13,7 @@
 | Library user | [`inspect_invitation`](../src/relay/invitation_uri.blood) parses a full link. `common_versions` and `public_endpoint` consider the first queue. [`InvitationOffer`](../src/relay/smp_invitation.blood) also accepts already extracted version ranges. | No link resolution, invitation acceptance, verified identity or end-to-end session. |
 | Internal tests | [Signed exchange](../src/relay/smp_exchange.blood), [queue creation](../src/relay/smp_queue.blood), [recipient framing](../src/relay/smp_recipient.blood), [sender](../src/relay/smp_sender.blood), [receiver](../src/relay/smp_receiver.blood), [subscription](../src/relay/smp_subscription.blood) and [receipts](../src/relay/smp_receipts.blood) handle supplied state. | These private functions have no live transport caller. Restoring pending work does not send it. |
 
-The regular [connection command builder](../src/connections/connections.blood) only prepares controller text. It never calls the invitation inspector or the queue state machine. [Schema 17](local-engine.md#conversion-to-schema-17) retains the protected sender and recipient fields introduced in schema 3. See [queue ownership](local-engine.md#limits-and-queue-ownership) before migrating an older snapshot.
+The regular [connection command builder](../src/connections/connections.blood) only prepares controller text. It never calls the invitation inspector or the queue state machine. The full [schema 54 store](local-engine.md#conversion-to-schema-54) retains the protected `sender` and `recipient` records introduced in schema 3. The isolated test build omits both records. Keep the two builds’ snapshots separate. See [queue ownership](local-engine.md#limits-and-queue-ownership) before migrating an older snapshot.
 
 ## Endpoint and handshake
 

@@ -79,8 +79,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6868 | Gap | Interactive network options. |
 | 6869 | Local | [Bare `/network` or `/net`](../src/commands/raw_commands_tests.blood) reads the saved snapshot. |
 | 6870–6871 | Held | Reconnect one server or all servers. |
-| 6872 | Review | [Chat settings](../src/commands/raw_chat_settings.blood) compare a complete object to the selected contact or group and intended change. [Confirmation](../src/chats/chat_settings_tests.blood) requires a fresh read. |
-| 6873 | Review | [Numeric member settings](../src/commands/raw_member_settings.blood) require one boolean and a [verified roster](../src/groups/member_settings_tests.blood). |
+| 6872 | Review | [Chat settings](../src/commands/raw_chat_settings.blood) compare a complete object to the selected contact or group and intended change. [Confirmation](../src/chats/chat_settings_tests.blood) requires `cmdOk.user_` and a fresh `contactInfo` or `groupsList`. |
+| 6873 | Review | [Numeric member settings](../src/commands/raw_member_settings.blood) require one boolean and a [verified roster](../src/groups/member_settings_tests.blood). After `cmdOk.user_`, confirm the choice with a fresh `groupMembers` result. |
 | 6874 | Review | [Group member details](../src/groups/member_info_tests.blood) require both group and member ID. |
 | 6875 | Review | [Single group information](independent.md#group-information-commands) checks `groupInfo` against the registered group. |
 | 6876 | Held | Updating group data from a link requires an independent remote lookup. |

@@ -85,7 +85,7 @@ For [ordinary group creation and updates](../independent.md#group-creation-and-p
 | `api_block_members_for_all` | [APIBlockMembersForAll](commands.md#apiblockmembersforall) | `membersBlockedForAllUser` → no value. Boolean controls block or unblock. |
 | `api_remove_members` | [APIRemoveMembers](commands.md#apiremovemembers) | `userDeletedMembers.members`. Maps `member_ids` to `groupMemberIds`. Defaults to keeping messages. |
 | `api_leave_group` | [APILeaveGroup](commands.md#apileavegroup) | `leftMemberUser.groupInfo`. |
-| `api_list_members` | [APIListMembers](commands.md#apilistmembers) | `groupMembers.group.members`. |
+| `api_list_members` | [APIListMembers](commands.md#apilistmembers) | `groupMembers.group.members`. Vena verifies the full response, including the separate membership, for [personal member settings](../independent.md#personal-member-settings). |
 | `api_new_group` | [APINewGroup](commands.md#apinewgroup) | `groupCreated.groupInfo`. Forces incognito false. |
 | `api_update_group_profile` | [APIUpdateGroupProfile](commands.md#apiupdategroupprofile) | `groupUpdated.toGroup`. Vena checks both group records for [named settings](../independent.md#group-feature-shortcuts). |
 | `api_create_group_link` | [APICreateGroupLink](commands.md#apicreategrouplink) | `groupLinkCreated.groupLink.connLinkContact` → preferred link string. |

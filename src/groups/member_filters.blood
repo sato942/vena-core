@@ -1,0 +1,123 @@
+namespace vena_core
+
+// The actor is returned separately from the peers. A reduced list can
+// omit a choice, so absence is distinct from either true or false.
+@derive(Copy, Eq, std.Json)
+priv struct MemberFilter {
+    member_id: i64
+    show_messages: bool
+    updated_at: i64
+}
+
+priv fn member_choice(node: std.json.DocNode) -> Option<bool> fails { LocalError } {
+    let .Some(settings) = node.get("memberSettings") else { return .None }
+    if !settings.is_object() || settings.len() != 1 { fail .InvalidItem }
+    .Some(contact_flag(settings, "showMessages")?)
+}
+
+priv fn collect_member_filter(mut filters: Vec<MemberFilter>, node: std.json.DocNode) fails { LocalError } {
+    let .Some(show_messages) = member_choice(node)? else { return }
+    filters.push(MemberFilter {
+        member_id: contact_id_field(node, "groupMemberId")?, show_messages
+        updated_at: text_micros(contact_string(node, "updatedAt")?)?
+    })
+}
+
+priv fn filter_index(filters: Vec<MemberFilter>, member_id: i64) -> Option<u64> {
+    let first: u64 = 0
+    let last = filters.len()
+    while first < last {
+        let middle = first + (last - first) / 2
+        let id = filters[middle].member_id
+        if id == member_id { return .Some(middle) }
+        if id < member_id { first = middle + 1 } else { last = middle }
+    }
+    .None
+}
+
+priv fn validate_member_filters(roster: StoredRoster, metadata: Option<ChatMetadata>) fails { LocalError } {
+    if roster.message_filters.is_empty() { return }
+    if roster.message_filters.len() > roster.members.len() + 1 { fail .InvalidItem }
+    let .Some(data) = metadata else { fail .InvalidItem }
+    let .Group(actor) = data.subject else { fail .InvalidItem }
+    let previous: i64 = -1
+    let at: u64 = 0
+    for row in roster.message_filters {
+        if row.member_id <= previous { fail .InvalidItem }
+        previous = row.member_id
+        if row.member_id == actor.member_id { continue }
+        while at < roster.members.len() && roster.members[at].member_id < row.member_id { at += 1 }
+        if at == roster.members.len() || roster.members[at].member_id != row.member_id ||
+            roster.members[at].updated_at < row.updated_at { fail .InvalidItem }
+    }
+}
+
+// Never let a reduced roster turn a known block into permission.
+// A retired ID loses its choice and cannot return under a new identity.
+priv fn keep_member_filters(mut next: StoredRoster, prior: StoredRoster, actor: i64) fails { LocalError } {
+    let at: u64 = 0
+    let kept: Vec<MemberFilter> = []
+    for row in prior.message_filters {
+        if filter_index(next.message_filters, row.member_id) is .Some(i) {
+            if next.message_filters[i].updated_at < row.updated_at { fail .StaleSession }
+            continue
+        }
+        while at < next.members.len() && next.members[at].member_id < row.member_id { at += 1 }
+        if row.member_id == actor || (at < next.members.len() && next.members[at].member_id == row.member_id) {
+            kept.push(row)
+        }
+    }
+    if kept.is_empty() { return }
+    for row in kept { next.message_filters.push(row) }
+    next.message_filters = std.Vec.sorted_by_key(std.mem.take(mut next.message_filters)) { row => row.member_id }
+}
+
+priv fn member_filter(engine: LocalEngine, chat: LocalChat, member_id: i64) -> Option<MemberFilter> fails { LocalError } {
+    if member_id < 0 { fail .InvalidRequest }
+    let i = require_roster(engine, chat)?
+    let .Some(data) = engine.state.chats[i].metadata else { fail .Unavailable }
+    let .Group(actor) = data.subject else { fail .Unauthorized }
+    if actor.member_id != member_id { let _ = listed_member(engine, chat, member_id)? }
+    let .Some(roster) = engine.state.chats[i].roster else { fail .Unavailable }
+    let .Some(index) = filter_index(roster.message_filters, member_id) else { return .None }
+    .Some(roster.message_filters[index])
+}
+
+/// The local user's personal choice. A separate administrator block
+/// still applies when the choice is true. None means unobserved.
+pub fn LocalEngine.member_show_messages(engine: LocalEngine, chat: LocalChat, member_id: i64)
+    -> Option<bool> fails { LocalError } {
+    let .Some(row) = member_filter(engine, chat, member_id)? else { return .None }
+    .Some(row.show_messages)
+}
+
+priv fn check_member_intake(engine: LocalEngine, chat: LocalChat, member_id: i64, node: std.json.DocNode)
+    fails { LocalError } {
+    if member_choice(node)? == .Some(false) ||
+        (node.get("blockedByAdmin") is .Some(flag) && flag.as_bool() != .Some(false)) { fail .Unauthorized }
+    // A transient file can be observed before a roster refresh. A known
+    // personal block still applies even while that roster is stale.
+    let i = locate_chat(engine, chat)?
+    if engine.state.chats[i].roster is .Some(roster) {
+        if filter_index(roster.message_filters, member_id) is .Some(index) &&
+            !roster.message_filters[index].show_messages { fail .Unauthorized }
+        for row in roster.members {
+            if row.member_id > member_id { break }
+            if row.member_id == member_id && row.blocked { fail .Unauthorized }
+        }
+    }
+}
+
+priv fn check_message_filter(engine: LocalEngine, chat: LocalChat, direction: HistoryDirection,
+    record: std.json.DocNode) fails { LocalError } {
+    if direction is .GroupReceived(id) {
+        let .Some(dir) = record.get("chatDir") else { fail .InvalidItem }
+        let .Some(member) = dir.get("groupMember") else { fail .InvalidItem }
+        let group = match chat.target {
+            .GroupSupport(group_id) | .MemberSupport { group_id, .. } =>
+                LocalChat { session: chat.session, target: .Group(group_id) }
+            _ => chat
+        }
+        check_member_intake(engine, group, id, member)?
+    }
+}

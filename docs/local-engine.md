@@ -116,42 +116,49 @@ A [whole-thread read or named deletion](independent.md#private-support-results) 
 
 ## Protected recovery
 
-Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 53](#conversion-to-schema-53). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
+Use a trusted local directory, an application-managed 32-byte secret and the same unique owner ID for each reopen. The working tree writes [schema 54](#conversion-to-schema-54). Earlier readers reject it. Keep directories separate for the full build, the isolated build without relay records and the [probe package](feasibility.md#stage-2-results).
 
 The [receive loop and iterator](independent.md#polling-a-supplied-source) use the dispatcher's existing lease. [Shutdown with active workers](../src/engine/worker_shutdown_tests.blood) exercises a stored file observation, expiry and a staged outbox write. Cancellation stops polling and expiry. The writer resolves its transaction before the owner closes the store. Reopening retains exactly the committed work. The dispatcher, held input and subscriber backlog are transient.
 
 A `LocalStore` is a linear value. The application must close it, retry a refused close or use emergency release. Keep external side effects outside a transaction callback because rollback covers only the candidate engine.
 
-1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–52 to schema 53. A newer schema returns `.NewerSchema` even in migration mode.
+1. Acquire the advisory lock on `vena.owner` before reading `vena.snapshot`. `Create` requires absence and `Existing` requires a current snapshot. `Migrate` permits conversion from schemas 1–53 to schema 54. A newer schema returns `.NewerSchema` even in migration mode.
 2. Bound the file to 16 MiB. Authenticate the encrypted snapshot before decoding its schema, profiles, rows or queue. AES-256-GCM uses a fresh 12-byte nonce per write and binds the format domain and store ID as associated data. Validate the decoded state. Persist a new generation on reopen.
 3. Apply the callback to a candidate copy. An error discards its changes. For a changed durable state, validate and publish one staged snapshot covering both chat and agent data before releasing the result. An ambiguous rename or directory sync failure suspends transactions. End any lease, close, reopen and inspect pending IDs before retrying.
 4. Close stops the engine first. `Retry` returns ownership on a refused stop or unlock failure. `CloseFailed` reports an error after the descriptor was consumed. Never reuse that descriptor. `release` is emergency cleanup. The store wipes its secret and temporary plaintext buffers. Decoded fields and allocator copies can remain in memory.
 
+### Conversion to schema 54
+
+1. Stop the writer. Keep a closed backup and open a separate copy with the original owner ID and key. For schemas 1 through 53, `.Existing` reports `.MigrationRequired`. Open the copy once with `.Migrate`, then use `.Existing`. After an uncertain publication try `.Existing` first. To downgrade, use the untouched backup in its own directory.
+2. Every saved roster now requires a `message_filters` array. The [reader](../src/engine/local_store.blood) rejects this field in older layouts. Conversion starts the array empty. A saved administrator block or chat notification setting says nothing about the user’s [personal choice](independent.md#personal-member-settings).
+3. The [roster checks](../src/groups/member_filters.blood) require strictly increasing member IDs from that group, including the separate actor when present. Each row holds a boolean and the observed update time. A partial refresh retains known settings. A retired member loses its row. Refresh the roster before changing any unobserved choice.
+4. Schemas 46 through 53 undergo an additional comparison against the original fields. Conversion preserves history, chat settings, timers, file jobs and retirements. See [interruption and invalid record tests](../src/groups/member_settings_store_tests.blood) and the [five previous-writer cases](compatibility.md#implementation-audit) on each platform.
+
 ### Conversion to schema 53
 
-1. Stop the writer and retain a closed backup. Use a separate copy with the original owner ID and key. For schemas 1 through 52, `.Existing` reports `.MigrationRequired`. Open the copy once with `.Migrate`, then use `.Existing`. If publication was uncertain, try `.Existing` first. To return to the old reader, use the untouched backup in its own directory.
+1. The schema 53 writer accepted schemas 1 through 52 with `.Migrate`. For the current writer, follow the [schema 54 steps](#conversion-to-schema-54).
 2. Each non-null metadata record now requires a nullable `chat_settings` field. The [reader](../src/engine/local_store.blood) rejects this field in older layouts. Migration leaves the complete settings unknown while preserving any saved group notification filter. A fresh contact, group or roster read can supply all three [chat choices](independent.md#chat-notification-settings).
 3. In a saved record, `send_receipts: null` means inherit. In a command, omit `sendRcpts` to inherit. The [metadata checks](../src/chats/chat_metadata.blood) reject disagreement between a stored group filter and the complete settings. A missing settings record cannot supply a favorite for a list filter.
 4. For schemas 46 through 52, conversion compares the original fields with the decoded state, allowing only the additions for the relevant schema. Existing retired IDs, manual flags and file decisions remain intact. [Tests](../src/chats/chat_settings_store_tests.blood) cover corrupt fields and interrupted saves. The [previous writer comparison](compatibility.md#implementation-audit) covers four stores per host and refusal by the older reader.
 
 ### Conversion to schema 52
 
-1. The schema 52 writer accepted schemas 1 through 51 with `.Migrate`. For the current writer, follow the [schema 53 steps](#conversion-to-schema-53).
+1. The schema 52 writer accepted schemas 1 through 51 with `.Migrate`. For the current writer, follow the [schema 54 steps](#conversion-to-schema-54).
 2. Starting with schema 52 the [reader](../src/engine/local_store.blood) requires a top-level `retired_chats` array. Earlier versions must omit it and start with an empty list on conversion. There is no way to recover IDs removed before this journal existed. The schema 52 reader compared all prior fields for schemas 46 through 51, allowing only the new empty list, absent read marks before 51 and absent deferred choices before 50. Earlier conversions still apply.
 3. A [retirement](../src/engine/chat_retirement.blood) records the user, target kind, ID and file IDs from both live and retired journal rows. Direct chats, groups and pending connections use distinct ID spaces. A group entry also covers its private threads. A pending connection entry cannot contain files. No message, name, path or connection token is copied into the list. Removing the owning user removes the corresponding entries.
 4. The list is limited to 4,096 entries per store and each file list to the chat row limit. A full list blocks another retirement. Duplicate targets, active registrations under retired IDs and duplicate file IDs within one user fail validation. [Recovery tests](../src/engine/chat_delete_store_tests.blood) cover interrupted migration, a full group deletion, a pending connection and a completed direct file. The [prior writer comparison](compatibility.md#implementation-audit) records the evidence on both hosts.
 
 ### Conversion to schema 51
 
-1. The schema 51 writer accepted schemas 1 through 50 via `.Migrate`. For the current writer, follow the [schema 53 steps](#conversion-to-schema-53).
-2. From schema 51 each chat requires a nullable `read_marks` field. The [reader](../src/engine/local_store.blood) rejects this field in older layouts and initializes it to null during conversion. Earlier conversions still apply. Existing read statuses, deadlines, deferred receipt decisions and queues survive. Schemas 46 through 52 also undergo a comparison against the original fields before publication.
+1. The schema 51 writer accepted schemas 1 through 50 via `.Migrate`. For the current writer, follow the [schema 54 steps](#conversion-to-schema-54).
+2. From schema 51 each chat requires a nullable `read_marks` field. The [reader](../src/engine/local_store.blood) rejects this field in older layouts and initializes it to null during conversion. Earlier conversions still apply. Existing read statuses, deadlines, deferred receipt decisions and queues survive. Schemas 46 through 53 also undergo a comparison against the original fields before publication.
 3. [Read state](../src/engine/read_marks.blood) stores a manual override and a sorted list of local item IDs in `unscheduled`. The list must match exactly the viewed timed messages received without a deadline. An account read can create such entries. Removing those items must remove the entries too. The [recovery tests](../src/engine/read_marks_store_tests.blood) exercise malformed records and interrupted writes.
 
 ### Conversion to schema 50
 
 Schema 50 adds a required, nullable `deferred` field to each [file job](../src/files/file_journal.blood). It holds the latest [local request for later receipt](independent.md#deferred-file-receipt), including its revision, relay approval and optional encryption override. Older offers have no saved decision. A migrated offer never authorizes a download.
 
-1. The schema 50 writer accepted schemas 1 through 49 with `.Migrate`. For the current writer, follow the [schema 53 steps](#conversion-to-schema-53).
+1. The schema 50 writer accepted schemas 1 through 49 with `.Migrate`. For the current writer, follow the [schema 54 steps](#conversion-to-schema-54).
 2. The [reader](../src/engine/local_store.blood) validates each older layout before publication. For schemas 46 through 49 it compares all existing fields and permits only the new null field on file jobs. A schema 49 upgrade changes the version and generation and initializes those fields. It preserves both queues and every existing transfer. Earlier conversions still apply where needed.
 3. [Edit origins](../src/messages/edits/group_edit.blood) and [pending resends](../src/messages/forwarding/file_resend.blood) use the same serialized attachment fields as the prior writer. Adding a choice cannot change the original attachment identity. Refresh the roster and review pending work again after reopen.
 4. [Upgrade and interruption tests](../src/files/deferred_file_store_tests.blood) check the original and converted states. The [previous reader](compatibility.md#implementation-audit) returns `.NewerSchema` for the upgraded copy in both modes. To return to it, restore the matching backup in another directory. Later decisions remain only in the upgraded copy.
@@ -160,7 +167,7 @@ Schema 50 adds a required, nullable `deferred` field to each [file job](../src/f
 
 Schema 49 can retain a minimum role for full deletion in [expanded group preferences](independent.md#group-feature-shortcuts). It retained the schema 48 fields. The [schema 50 writer](#conversion-to-schema-50) also adds a field to each file job. Older readers can reject the version before interpreting a role they cannot represent. A sparse business record keeps its existing moderator default.
 
-1. Stop the writer and keep a closed backup. Work on a separate copy with the same owner ID and key. The schema 49 writer accepted schemas 1 through 48 via `.Migrate`. For the current writer, follow the [schema 53 steps](#conversion-to-schema-53). If publication was uncertain, try `.Existing` first to see whether the upgrade took effect.
+1. Stop the writer and keep a closed backup. Work on a separate copy with the same owner ID and key. The schema 49 writer accepted schemas 1 through 48 via `.Migrate`. For the current writer, follow the [schema 54 steps](#conversion-to-schema-54). If publication was uncertain, try `.Existing` first to see whether the upgrade took effect.
 2. The [reader](../src/engine/local_store.blood) checks the original schema. Versions 46 through 48 must round-trip without losing fields. The [legacy preference check](../src/groups/group_profile.blood) rejects a deletion role the original version could not store. A schema 48 upgrade advances the version and generation without expanding the stored profile or granting new permissions.
 3. Reopen with `.Existing` and refresh the group roster before another edit. [Tests](../src/engine/schema_48_migration_tests.blood) cover both queues, file jobs, attachment reactions, sparse business settings and interruption recovery. The [previous build](compatibility.md#implementation-audit) reports `.NewerSchema` after conversion. To return to it, restore its matching backup in a separate directory. Later edits remain in the upgraded copy.
 
@@ -168,7 +175,7 @@ Schema 49 can retain a minimum role for full deletion in [expanded group prefere
 
 Schema 47 cannot represent [reactions to ordinary group attachments](independent.md#reactions-to-ordinary-group-attachments). Schema 48 uses the same fields, with an explicit version change so an earlier reader can report `.NewerSchema` before interpreting the new rows. Keep the original closed store, owner ID and key for rollback.
 
-1. Stop the writer. Work on a disposable copy. If `.Existing` returns `.MigrationRequired`, open that copy once with `.Migrate` and the same owner and key. The schema 48 writer accepted versions 1 through 47. The [current writer](#conversion-to-schema-53) also accepts versions 48 through 52. After an uncertain save, check with `.Existing` again before retrying.
+1. Stop the writer. Work on a disposable copy. If `.Existing` returns `.MigrationRequired`, open that copy once with `.Migrate` and the same owner and key. The schema 48 writer accepted versions 1 through 47. The [current writer](#conversion-to-schema-54) also accepts versions 48 through 53. After an uncertain save, check with `.Existing` again before retrying.
 2. The [reader](../src/engine/local_store.blood) authenticates the source, checks the original schema and validates the resulting state before publication. For 46 and 47 it also compares the complete decoded record with the original JSON. Object order and whitespace may differ. The upgrade preserves the fields, including group web link decisions, queues, captions and file jobs. Only the version and normal reopen generation change. A source claiming to be version 47 cannot already contain attachment reactions.
 3. Close normally and reopen with `.Existing`. Refresh group membership before reviewing reactions. An unbound file remains unbound, even after a repeated receipt. New read-only sends can bind the file without acquiring caption edit rights. [Store tests](../src/messages/groups/group_attachment_reaction_store_tests.blood) and the [cross-platform comparison](compatibility.md#implementation-audit) cover migration and restart. To return to an older SDK, restore its matching backup in a separate directory. Changes since that backup stay in the upgraded store.
 
@@ -186,7 +193,7 @@ The [reader](../src/engine/local_store.blood) authenticates the snapshot before 
 
 ### Conversion to schema 46
 
-Schema 46 added `group_reactions` to each stored chat. During [migration to schema 53](#conversion-to-schema-53), the reader requires this field from schemas 46 through 52 and rejects it in schemas 1–45. Earlier groups start with no reaction records. The migration preserves [sender marks](#conversion-to-schema-45), replies and direct reaction history. It cannot infer a member choice from a count.
+Schema 46 added `group_reactions` to each stored chat. During [migration to schema 54](#conversion-to-schema-54), the reader requires this field from schemas 46 through 53 and rejects it in schemas 1–45. Earlier groups start with no reaction records. The migration preserves [sender marks](#conversion-to-schema-45), replies and direct reaction history. It cannot infer a member choice from a count.
 
 An [ordered group event](independent.md#reactions-to-ordinary-group-text) records the latest observed choice for that member and emoji. The [store checks](../src/messages/groups/group_reaction_state.blood) bind the record to the original, revision, timestamp and totals. A first received item can carry peer totals without any decisions. Marking a message keeps its record. Removing or redacting the body clears it.
 
@@ -324,7 +331,7 @@ Open earlier disposable stores once with `LocalStore.open(dir, owner, key, .Migr
 
 ### Conversion to schema 28
 
-The [current migration](#conversion-to-schema-53) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
+The [current migration](#conversion-to-schema-54) also applies these changes to schemas 1–27, following [earlier conversions](#conversion-to-schema-27) as needed.
 
 Each row gains a nullable `group_preview_origin`. It is present on [sent](independent.md#outgoing-group-link-previews) and [received](independent.md#received-group-link-previews) ordinary group previews. It binds the user, group, local membership, author, item, timestamps, optional shared ID, visible text, preview, mention references and any reported origin. A sent preview also binds the observed edit permission. Read markers stay independent. A retired member fingerprint can validate saved history. Only a fresh roster can authorize a new observation.
 

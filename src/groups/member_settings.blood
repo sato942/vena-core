@@ -1,0 +1,143 @@
+namespace vena_core
+
+/// The numeric group member command changes only the user's personal
+/// choice. A group-wide block is a different operation and still applies.
+@sealed
+pub struct MemberSettingsReview {
+    priv roster: RosterRead
+    priv account: ProfileRead
+    priv previous: MemberFilter
+    priv show_messages: bool
+    priv local_name: Option<str> = .None
+}
+
+pub fn LocalEngine.prepare_member_settings(engine: LocalEngine, owner: Receiver, group: LocalChat,
+    member_id: i64, show_messages: bool) -> MemberSettingsReview fails { LocalError } {
+    if owner.session != group.session { fail .StaleSession }
+    let account = engine.prepare_profile_read(owner, .Profile)?
+    let roster = engine.prepare_roster(group)?
+    let .Some(previous) = member_filter(engine, group, member_id)? else { fail .Unavailable }
+    MemberSettingsReview { roster, account, previous, show_messages }
+}
+
+priv fn check_member_settings(review: MemberSettingsReview, engine: LocalEngine) fails { LocalError } {
+    check_profile_read(review.account, engine)?
+    check_metadata_read(engine, review.roster.read)?
+    let group = review.roster.read.chat
+    if member_filter(engine, group, review.previous.member_id)? != .Some(review.previous) { fail .StaleSession }
+}
+
+pub fn MemberSettingsReview.command(review: MemberSettingsReview, engine: LocalEngine) -> str fails { LocalError } {
+    check_member_settings(review, engine)?
+    let target = review.roster.read.chat.target.command_arg()
+    "/_member settings $target ${review.previous.member_id} {\"showMessages\":${review.show_messages}}"
+}
+
+pub fn MemberSettingsReview.verification_command(review: MemberSettingsReview, engine: LocalEngine, receipt: str)
+    -> ConnectionResult<str> fails { LocalError } {
+    check_member_settings(review, engine)?
+    match account_ack(review.account, receipt)? {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Success(_) => .Success(review.roster.command(engine)?)
+    }
+}
+
+// A cmdOk has no group or member ID. Verify the selected row in a new
+// APIListMembers result, including the separate membership for self.
+priv fn check_filter_row(review: MemberSettingsReview, row: std.json.DocNode, expected: bool) fails { LocalError } {
+    let selected = contact_id_field(row, "groupMemberId")? == review.previous.member_id
+    if review.local_name is .Some(name) && (contact_string(row, "localDisplayName")? == name) != selected {
+        fail .StaleSession
+    }
+    if selected && member_choice(row)? != .Some(expected) { fail .StaleSession }
+}
+
+priv fn check_filter_reply(review: MemberSettingsReview, result: std.json.DocNode, expected: bool) fails { LocalError } {
+    checked_display_user(review.account, result)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(group) = result.get("group") else { fail .InvalidItem }
+    let .Some(info) = group.get("groupInfo") else { fail .InvalidItem }
+    let .Some(actor) = info.get("membership") else { fail .InvalidItem }
+    let .Some(rows) = group.get("members") else { fail .InvalidItem }
+    if !rows.is_array() || rows.len() > MAX_GROUP_MEMBERS { fail .InvalidItem }
+    let _ = observed_group_info(info) catch { _ => fail .InvalidItem }
+    complete_group_fields(user, info) catch { _ => fail .InvalidItem }
+    check_filter_row(review, actor, expected)?
+    let id = contact_id_field(info, "groupId")?
+    let entries = rows.elems()
+    while entries.next(rows) is .Some(node) {
+        let _ = observed_member(node, id) catch { _ => fail .InvalidItem }
+        complete_history_member(node) catch { _ => fail .InvalidItem }
+        check_filter_row(review, node, expected)?
+    }
+}
+
+// The core updates show_messages and updated_at, even if the requested
+// value is unchanged. No other member, role or connection may change.
+priv fn check_filter_change(review: MemberSettingsReview, before: StoredRoster, after: StoredRoster)
+    fails { LocalError } {
+    if before.members.len() != after.members.len() || before.versions != after.versions ||
+        before.identity != after.identity || before.channel_generation != after.channel_generation ||
+        before.message_filters.len() != after.message_filters.len() { fail .StaleSession }
+    let id = review.previous.member_id
+    let .Some(index) = filter_index(after.message_filters, id) else { fail .StaleSession }
+    let actual = after.message_filters[index]
+    if actual.show_messages != review.show_messages || actual.updated_at < review.previous.updated_at {
+        fail .StaleSession
+    }
+    for i in 0..before.message_filters.len() {
+        if i != index && before.message_filters[i] != after.message_filters[i] { fail .StaleSession }
+    }
+    for i in 0..before.members.len() {
+        if before.members[i].member_id != id {
+            if before.members[i] != after.members[i] { fail .StaleSession }
+            continue
+        }
+        let expected = before.members[i].clone()
+        if actual.updated_at < expected.updated_at { fail .StaleSession }
+        expected.updated_at = actual.updated_at
+        if expected != after.members[i] { fail .StaleSession }
+    }
+}
+
+pub fn LocalEngine.confirm_member_settings(mut engine: LocalEngine, review: MemberSettingsReview,
+    receipt: str, observation: str) -> MetadataResult fails { LocalError } {
+    match review.verification_command(engine, receipt)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(_) => {}
+    }
+    let doc = direct_document(observation)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let read = review.roster
+    let group = read.read.chat
+    let result = direct_result(doc.root(), group.session, "groupMembers") catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.account, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    check_filter_reply(review, result, review.show_messages)?
+    let .Success(pair) = read_members(engine, read, observation)? else { fail .InvalidItem }
+    let (data, roster, support, names) = move pair
+    let i = require_roster(engine, group)?
+    let .Some(saved) = engine.state.chats[i].metadata else { fail .Unavailable }
+    if saved != data ||
+        !same_support(engine, group, support) || !same_public_names(engine, group, names) { fail .StaleSession }
+    let .Some(before) = engine.state.chats[i].roster else { fail .Unavailable }
+    check_filter_change(review, before, roster)?
+    let outcome = commit_roster(mut engine.state.chats[i], read, move data, move roster, true)?
+    if outcome == .Applied {
+        install_support(mut engine, group, move support)
+        install_public_names(mut engine, group, move names)
+    }
+    outcome
+}
+
+pub fn LocalStore.confirm_member_settings(mut store: LocalStore, review: MemberSettingsReview, receipt: str,
+    observation: str) -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut engine => try engine.confirm_member_settings(review, receipt, observation) }?
+}

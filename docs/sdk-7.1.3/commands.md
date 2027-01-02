@@ -303,7 +303,7 @@ Returns [groupMembers](messages.md#response-groupmembers), [chatCmdError](messag
 
 ChatApi · [`api_list_members`](helpers.md#groups-and-links)
 
-**Vena** [reviews a supplied list](../../src/groups/roster_reads.blood) against an existing public group. The local [raw executor](../../src/commands/raw_commands.blood) reads only the saved review. A complete list under a bound user can also populate [session-only support summaries](../../src/groups/support/support_review.blood).
+**Vena** [reviews a supplied list](../../src/groups/roster_reads.blood) against an existing public group. The local [raw executor](../../src/commands/raw_commands.blood) reads only the saved review. A complete list under a bound user can also populate [session-only support summaries](../../src/groups/support/support_review.blood). Vena uses a fresh list to confirm [personal member settings](../independent.md#personal-member-settings). The setting command belongs to the native parser.
 
 ## APICreateMemberContact
 

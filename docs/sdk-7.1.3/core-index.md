@@ -8,6 +8,8 @@ This index preserves 625 native constructors at the [pinned core revision](READM
 
 The native `APISetChatSettings`, `SetShowMessages` and `SetSendReceipts` entries have no generated Python command. See Vena’s [review and paired read](../independent.md#chat-notification-settings) for the supported contact and group forms.
 
+`APISetMemberSettings` and `SetShowMemberMessages` are also native only. Vena checks [personal blocks](../independent.md#personal-member-settings) with the generated [member list](commands.md#apilistmembers).
+
 Each row's first link opens the native declaration. Links at the right of command rows open the parser branches. Prefixes omit trailing spaces. Use the linked branch for exact operands, defaults and order. A bullet pairs a field name with its native type. Positional types keep their declaration order. SQLite marks a non-PostgreSQL conditional.
 
 The Python column links matching generated names after removing the native response or event prefix. A dash in this column means no exact generated class match. A match does not imply equal fields, a wrapper method, event delivery or successful execution. A dash in the type column means no payload. Native-only types remain native names. For the Python schema follow the generated links.

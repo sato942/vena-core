@@ -1,0 +1,193 @@
+namespace vena_core
+
+priv fn member_filter_fixture(mut engine: LocalEngine, info: str) -> Receiver fails { LocalError } {
+    let room = peer_setup(mut engine, info, full_page_peer())?
+    let r = engine.begin_receive(room.session)?
+    let event = engine.decode_event(r, support_batch(origin_text(info, false))) catch { _ => fail .InvalidItem }
+    let _ = engine.record_group_messages(room, event, FILE_LIMIT)?
+    r
+}
+
+priv fn old_member_store() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let r = member_filter_fixture(mut e, filter_group()?)?
+    e.end_receive(r)?
+    validate_state(e.state)?
+    e.state.version = 53
+    legacy_member_filters(mut e.state)
+    e.state
+}
+
+test "schema 53 upgrade preserves group history and chat settings without assuming a personal choice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-personal-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let old = old_member_store()?
+        publish_snapshot(path, 961, key.expose_bytes(), before_member_filters(std.json.encode(old)))?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+        assert bytes == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 961, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            old.version = LOCAL_SCHEMA
+            old.generation += 1
+            assert store.engine.state == old
+        }
+        close_clean(move store)?
+        let reopened = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let s = reopened.transaction { mut e => try startup(mut e) }?
+        let room = roster_room(s)
+        let r = reopened.transaction { mut e => try e.begin_receive(s) }?
+        assert reopened.engine.item(room, 7)?.text == "theirs"
+        assert saved_options(reopened.engine, room)? == selected_settings(.All, .None, false)
+        for id in [3i64, 17] {
+            assert reopened.engine.member_show_messages(room, id)? is .None
+            assert (try reopened.engine.prepare_member_settings(r, room, id, false)) is .Err(.Unavailable)
+        }
+        let roster = filter_list(filter_group()?, hidden_peer())
+        assert reopened.record_roster(reopened.engine.prepare_roster(room)?, roster)? == .Applied
+        assert reopened.engine.member_show_messages(room, 3)? == .Some(true)
+        assert reopened.engine.member_show_messages(room, 17)? == .Some(false)
+        reopened.end_receive(r)?
+    }
+}
+
+test "schema 54 rejects orphaned duplicated and malformed filters and premature old fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-bad-filter-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(961)
+        let r = member_filter_fixture(mut e, filter_group()?)?
+        e.end_receive(r)?
+        let text = std.json.encode(e.state)
+        let .Some(roster) = e.state.chats[0].roster else { fail LocalError.InvalidStore }
+        let actor = std.json.encode(roster.message_filters[0])
+        let choice = std.json.encode(roster.message_filters[1])
+        let list = std.json.encode(roster.message_filters)
+        let old = std.json.encode(old_member_store()?)
+        for bad in [old.clone(), text.replace(",\"message_filters\":$list", ""), text.replace(list, "null"),
+            text.replace(choice, actor), text.replace(list, "[$choice,$actor]"),
+            text.replace(choice, choice.replace("member_id\":17", "member_id\":33")),
+            text.replace(choice, choice.replace("updated_at\":2000000", "updated_at\":3000000")),
+            text.replace(choice, choice.replace("show_messages\":true", "show_messages\":null")),
+            text.replace(choice, choice.replace("show_messages\":true", "show_messages\":true,\"extra\":1"))] {
+            assert bad != text
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let before = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert before == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "a confirmed filter survives restart with history and invalidates old handles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-filter-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = filter_group()?
+        let reply = filter_list(info, hidden_peer())
+        let store = LocalStore.open(dir, 961, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try member_filter_fixture(mut e, info) }?
+            let room = roster_room(r.session)
+            let p = store.engine.prepare_member_settings(r, room, 17, false)?
+            let before = std.sys.Fs.read(path)?
+            assert store.confirm_member_settings(p, MUTATION_API_ERROR, reply)? == .ApiError(.Agent)
+            assert (try store.confirm_member_settings(p, mark_ok(), filter_list(info, full_page_peer()))) is .Err(_)
+            assert store.confirm_member_settings(p, mark_ok(), MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+            assert before == std.sys.Fs.read(path)?
+            assert store.confirm_member_settings(p, mark_ok(), reply)? == .Applied
+            let next = store.engine.prepare_member_settings(r, room, 17, false)?
+            let bytes = std.sys.Fs.read(path)?
+            assert store.confirm_member_settings(next, mark_ok(), reply)? == .Unchanged
+            assert bytes == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            next
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        let room = roster_room(s)
+        let r = again.transaction { mut e => try e.begin_receive(s) }?
+        assert (try old.command(again.engine)) is .Err(_)
+        assert again.engine.member_show_messages(room, 17)? == .Some(false)
+        assert again.engine.item(room, 7)?.text == "theirs"
+        let input = support_batch(group_edit_offer(info, .File, "caption"))
+        let event = again.engine.decode_event(r, input)?
+        assert (try again.transaction { mut e => try e.record_file_offer(event, 0, FILE_LIMIT) }) is .Err(.Unauthorized)
+        let _ = again.record_roster(again.engine.prepare_roster(room)?, reply)?
+        let p = again.engine.prepare_member_settings(r, room, 17, true)?
+        assert again.confirm_member_settings(p, mark_ok(), filter_list(info, full_page_peer()))? == .Applied
+        assert again.engine.member_show_messages(room, 17)? == .Some(true)
+        again.end_receive(r)?
+    }
+}
+
+test "interrupted schema 53 migration never guesses a personal block" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(old_member_store()?)?
+    }
+}
+
+test "interrupted member filter publication preserves a complete roster and prior history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = filter_group()?
+        let ok = filter_list(info, changed_filter_time(hidden_peer()))
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 962, key, .Create)?
+                let (prior, updated) = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try member_filter_fixture(mut e, info) }?
+                    let original = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    let p = next.prepare_member_settings(r, roster_room(r.session), 17, false)?
+                    assert next.confirm_member_settings(p, mark_ok(), ok)? == .Applied
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.confirm_member_settings(p, mark_ok(), ok)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == original
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.confirm_member_settings(p, mark_ok(), ok)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    (original, next.state.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 962, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let actual = opened.engine.state.clone()
+                assert actual.generation == prior.generation + 1
+                actual.generation = prior.generation
+                if actual != prior {
+                    assert actual == updated
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}

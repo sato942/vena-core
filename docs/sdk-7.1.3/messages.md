@@ -272,6 +272,8 @@ Declared by [APIAllowRelayGroup](commands.md#apiallowrelaygroup)
 
 Declared by [APIListMembers](commands.md#apilistmembers)
 
+**Vena** uses this response to verify [personal member settings](../independent.md#personal-member-settings) against the same account, group, actor and selected member. The [acknowledgment](#response-cmdok) alone cannot verify the target.
+
 ### Response groupUpdated
 
 [L189](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L189) · `GroupUpdated` · `user: User` → [User](records.md#user) · `fromGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `toGroup: GroupInfo` → [GroupInfo](records.md#groupinfo) · `member_?: GroupMember` → [GroupMember](records.md#groupmember) · `msgSigned: bool`

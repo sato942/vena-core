@@ -10,6 +10,8 @@ The [account and chat read commands](../independent.md#account-and-chat-read-sta
 
 The native [chat settings command](../independent.md#chat-notification-settings) takes a [ChatSettings](records.md#chatsettings) object. `ChatSettings.json()` emits `enableNtfs`, optional `sendRcpts` and `favorite`. An omitted receipt override inherits the account choice. Explicit `false` disables receipts.
 
+The native [member command](../independent.md#personal-member-settings) carries the numeric group, numeric member ID and a [GroupMemberSettings](records.md#groupmembersettings) object. `MemberSettingsReview.command(engine)` emits a single `showMessages` boolean. The named forms require both `#` and `@`.
+
 For [chat deletion](../independent.md#chat-deletion-modes), `review_chat_delete` compares the omitted and explicit forms. The numeric command always includes `full`, `entity` or `messages`. Only `full` and `entity` can include `notify=off`. An explicit `notify=on` normalizes to the default. A named group accepts no mode suffix.
 
 For [chat clearing](../independent.md#clearing-chat-history), `review_chat_clear` compares the exact name or numeric form with a selected chat. `ChatClearReview.command` produces `/_clear chat` with a numeric chat reference. The command has no delete mode or notification argument.

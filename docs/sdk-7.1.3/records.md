@@ -1545,6 +1545,8 @@ The [stored LocalItem](../../src/engine/local_history.blood) uses signed microse
 
 [L2222](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L2222) · `showMessages: bool`
 
+**Vena** saves an observed [personal choice](../independent.md#personal-member-settings) independently of `blockedByAdmin`. A missing setting in an older store remains unknown.
+
 ### GroupOwnerContact
 
 [L2227](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L2227) · `contactId: int` (int64) · `memberId: str`

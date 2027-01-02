@@ -1,0 +1,357 @@
+namespace vena_core
+
+priv fn filter_group(role: str = "member") -> str fails { LocalError } {
+    full_page_group()?.replace("\"memberRole\":\"owner\"", "\"memberRole\":\"$role\"")
+        .replace("\"memberStatus\":\"creator\"", "\"memberStatus\":\"connected\"")
+}
+
+priv fn filter_list(info: str, rows: str) -> str {
+    connection_answer("groupMembers", "\"group\":{\"groupInfo\":$info,\"members\":[$rows]}")
+}
+
+priv fn hidden_peer() -> str {
+    full_page_peer().replace("showMessages\":true", "showMessages\":false")
+}
+
+priv fn changed_filter_time(peer: str) -> str {
+    peer.replace("updatedAt\":\"1970-01-01T00:00:02Z", "updatedAt\":\"1970-01-01T00:00:03Z")
+}
+
+test "named personal blocking checks the actor role while the numeric branch accepts an explicit choice" {
+    for role in ["observer", "author", "member", "moderator", "admin", "owner"] {
+        let e = LocalEngine.new()
+        let info = filter_group(role)?
+        let peer = full_page_peer()
+        let chat = peer_setup(mut e, info, peer)?
+        let r = e.begin_receive(chat.session)?
+        let raw = e.local_commands(r)?
+        let roster = filter_list(info, peer)
+        let before = e.state.clone()
+        let numeric = r#"/_member settings #42 17 {"showMessages":false}"#
+        let typed = e.prepare_member_settings(r, chat, 17, false)?
+        let parsed = raw.review_member_settings(e, chat, 17, false, numeric)?
+        assert typed.command(e)? == numeric && parsed.command(e)? == numeric
+        assert typed.verification_command(e, mark_ok())? is .Success(read) && read == "/_members #42"
+        assert (try raw.execute(mut e, numeric)) is .Err(.Unsupported)
+        let named = "/block #Room @peer"
+        assert (try raw.execute(mut e, named)) is .Err(.Unsupported)
+        let hidden = filter_list(info, changed_filter_time(hidden_peer()))
+        let copy = e.clone()
+        if role == "moderator" || role == "admin" || role == "owner" {
+            assert (try raw.review_named_member_settings(e, chat, 17, false, named, roster)) is .Err(.Unauthorized)
+            assert (try raw.review_named_member_settings(e, chat, 17, true, "/unblock #Room @peer", roster)) is .Err(.Unauthorized)
+        } else {
+            let p = raw.review_named_member_settings(e, chat, 17, false, named, roster)?
+            assert p.command(e)? == numeric
+            assert copy.confirm_member_settings(p, mark_ok(), hidden)? == .Applied
+        }
+        assert e.state == before && e.member_show_messages(chat, 17)? == .Some(true)
+        assert e.confirm_member_settings(parsed, mark_ok(), hidden)? == .Applied
+        if role == "observer" || role == "author" || role == "member" {
+            assert e.state == copy.state
+        }
+        assert !e.saved_member(chat, 17)?.blocked && e.member_show_messages(chat, 17)? == .Some(false)
+        assert e.saved_member(chat, 17)?.updated_at == 3000000
+        assert (try typed.command(e)) is .Err(.StaleSession)
+        assert (try e.confirm_member_settings(parsed, mark_ok(), hidden)) is .Err(.StaleSession)
+        let no_change = e.prepare_member_settings(r, chat, 17, false)?
+        assert e.confirm_member_settings(no_change, mark_ok(), hidden)? == .Unchanged
+        validate_state(e.state)?
+    }
+}
+
+test "member setting names must be unique and both names require their own prefix" {
+    let info = filter_group()?.replace("\"Room\"", "\"Study Hall\"")
+    let peer = full_page_peer().replace("\"peer\"", "\"Two Words\"")
+    let e = LocalEngine.new()
+    let chat = peer_setup(mut e, info, peer)?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let roster = filter_list(info, peer)
+    let line = "/block #'Study Hall' @'Two Words'"
+    let p = raw.review_named_member_settings(e, chat, 17, false, line, roster)?
+    for wrong in ["/block 'Study Hall' @'Two Words'", "/block #'Study Hall' 'Two Words'", "/block #Study Hall @'Two Words'",
+        "/block #'Study Hall' @Two Words", "/block #'Study Hall' @alias", "$line ", "$line\n",
+        line.replace("/block", "/block for all"), line.replace("/block", "/unblock")] {
+        assert (try raw.review_named_member_settings(e, chat, 17, false, wrong, roster)) is .Err(_)
+    }
+    assert (try raw.review_named_member_settings(e, chat, 17, false, line, roster.replace("demo-token-17", "other"))) is .Err(_)
+    let hidden = peer.replace("showMessages\":true", "showMessages\":false")
+    assert (try e.confirm_member_settings(p, mark_ok(), filter_list(info, hidden.replace("Two Words", "other")))) is .Err(_)
+    assert e.confirm_member_settings(p, mark_ok(), filter_list(info, hidden))? == .Applied
+    let allow = raw.review_named_member_settings(e, chat, 17, true, "/unblock #'Study Hall' @'Two Words'", filter_list(info, hidden))?
+    assert e.confirm_member_settings(allow, mark_ok(), roster)? == .Applied
+    assert e.member_show_messages(chat, 17)? == .Some(true)
+    let fresh = raw.review_named_member_settings(e, chat, 17, false, line, roster)?
+    let other = LocalChat { session: chat.session, target: .Group(49) }
+    e.register(other, .None)?
+    assert (try fresh.command(e)) is .Err(.Unavailable)
+    record_initial(mut e, other, settings_list(info.replace("groupId\":42", "groupId\":49")))?
+    assert (try fresh.command(e)) is .Err(.AlreadyExists)
+}
+
+test "personal setting commands reject cross-target text aliases malformed bodies and missing evidence" {
+    let info = filter_group()?
+    let e = LocalEngine.new()
+    let chat = peer_setup(mut e, info, full_page_peer())?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let valid = r#"/_member settings #42 17 {"showMessages":false}"#
+    let spaced = valid.replace(":false", ": false")
+    assert raw.review_member_settings(e, chat, 17, false, spaced)?.command(e)? == valid
+    for bad in [valid.replace("42", "042"), valid.replace("17", "017"), valid.replace("17", "18"), valid.replace("42", "43"),
+        valid.replace("#42", "@42"), valid.replace("false", "null"), valid.replace("false", "0"), valid.replace("false", "true"),
+        valid.replace("false", "false,\"more\":true"), valid.replace("false", "false,\"showMessages\":false"),
+        valid.replace("false", "\nfalse"), valid.replace("{", " {"), valid.replace("showMessages", "blockedByAdmin"),
+        "$valid\n", "$valid ", "/block #Room @peer", "/_member settings #42 17 {}"] {
+        assert (try raw.review_member_settings(e, chat, 17, false, bad)) is .Err(.InvalidRequest)
+    }
+    for target in [text_chat(chat.session), private_thread(chat.session), own_thread(chat.session)] {
+        assert (try e.prepare_member_settings(r, target, 17, false)) is .Err(.Unauthorized)
+    }
+    assert (try e.prepare_member_settings(r, chat, 18, false)) is .Err(.UnknownItem)
+    assert (try e.prepare_member_settings(r, chat, -1, false)) is .Err(.InvalidRequest)
+    let reduced = LocalEngine.new()
+    let room = peer_setup(mut reduced, info, roster_row(17))?
+    let lease = reduced.begin_receive(room.session)?
+    assert reduced.member_show_messages(room, 17)? is .None
+    assert (try reduced.prepare_member_settings(lease, room, 17, false)) is .Err(.Unavailable)
+}
+
+test "member filter confirmation pairs the current user with one unchanged group and selected member" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let chat = peer_setup(mut e, info, full_page_peer())?
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_member_settings(r, chat, 17, false)?
+    let ack = mark_ok()
+    let peer = changed_filter_time(hidden_peer())
+    let reply = filter_list(info, peer)
+    let before = e.state.clone()
+    for bad in [reply.clone(), ack.replace("userId\":7", "userId\":8"), ack.replace("profileId\":37", "profileId\":39"),
+        ack.replace("\"user\":", "\"memberId\":17,\"user\":"), ack.replace("\"result\":", "\"remoteHostId\":4,\"result\":")] {
+        assert bad != ack && (try e.confirm_member_settings(p, bad, reply)) is .Err(_)
+    }
+    for bad in [ack.clone(), filter_list(info, ""), filter_list(info, "$peer,$peer"), filter_list(info, full_page_peer()),
+        reply.replace("userId\":7", "userId\":8"), reply.replace("profileId\":37", "profileId\":38"),
+        reply.replace("demo-creator", "impostor"), reply.replace("demo-token-17", "other"),
+        reply.replace("memberRole\":\"member", "memberRole\":\"observer"), reply.replace("groupId\":42", "groupId\":44"),
+        reply.replace("groupMemberId\":17", "groupMemberId\":18"), reply.replace("profileId\":19", "profileId\":21"),
+        reply.replace("blockedByAdmin\":false", "blockedByAdmin\":true"), reply.replace("favorite\":false", "favorite\":true"),
+        reply.replace("00:00:03Z", "00:00:01Z"), reply.replace("showMessages\":false", "showMessages\":null"),
+        reply.replace("showMessages\":true", "showMessages\":false"), reply.replace("indexInGroup\":2,", ""),
+        reply.replace("\"memberSettings\":", "\"memberSettings\":{},\"memberSettings\":"),
+        reply.replace("\"result\":", "\"remoteHostId\":1,\"result\":")] {
+        assert bad != reply && (try e.confirm_member_settings(p, ack, bad)) is .Err(_)
+    }
+    assert e.confirm_member_settings(p, MUTATION_COMMAND_ERROR, reply)? == .CommandError(.Store)
+    assert e.confirm_member_settings(p, MUTATION_API_ERROR, reply)? == .ApiError(.Agent)
+    assert e.confirm_member_settings(p, ack, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.confirm_member_settings(p, ack, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.state == before
+    e.end_receive(r)?
+    let _ = e.begin_receive(chat.session)?
+    assert (try e.confirm_member_settings(p, ack, reply)) is .Err(.InvalidReceiver)
+}
+
+test "personal unblocking keeps the administrator block and self uses the membership row" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let peer = hidden_peer().replace("blockedByAdmin\":false", "blockedByAdmin\":true")
+    let chat = peer_setup(mut e, info, peer)?
+    let r = e.begin_receive(chat.session)?
+    let allow = e.prepare_member_settings(r, chat, 17, true)?
+    let changed = peer.replace("showMessages\":false", "showMessages\":true")
+    assert e.confirm_member_settings(allow, mark_ok(), filter_list(info, changed))? == .Applied
+    assert e.saved_member(chat, 17)?.blocked && e.member_show_messages(chat, 17)? == .Some(true)
+    let raw = e.local_commands(r)?
+    let own = raw.review_named_member_settings(e, chat, 3, false, "/block #Room @alias", filter_list(info, changed))?
+    let hidden = info.replace("showMessages\":true", "showMessages\":false")
+    assert e.confirm_member_settings(own, mark_ok(), filter_list(hidden, changed))? == .Applied
+    assert e.member_show_messages(chat, 3)? == .Some(false) && e.member_show_messages(chat, 17)? == .Some(true)
+}
+
+test "channel visibility also applies to personal settings and replacement invalidates pending reviews" {
+    let e = LocalEngine.new()
+    let info = detailed_channel("member")?
+    let peer = detailed_peer()
+    let hidden = channel_peer(16, "observer")
+    let room = peer_setup(mut e, info, "$peer,$hidden")?
+    let r = e.begin_receive(room.session)?
+    assert (try e.prepare_member_settings(r, room, 16, true)) is .Err(.UnknownItem)
+    assert (try e.member_show_messages(room, 16)) is .Err(.UnknownItem)
+    let pending = e.prepare_member_settings(r, room, 17, true)?
+    let _ = e.record_roster(e.prepare_roster(room)?, peer_list(info, hidden))?
+    assert (try pending.command(e)) is .Err(.StaleSession)
+    assert (try e.record_roster(e.prepare_roster(room)?, peer_list(info, peer))) is .Err(_)
+    validate_state(e.state)?
+}
+
+test "filtering incoming group messages keeps history and rejects text edits offers and mixed batches until unblocked" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let chat = peer_setup(mut e, info, full_page_peer())?
+    let r = e.begin_receive(chat.session)?
+    let first = e.decode_event(r, support_batch(origin_text(info, false)))?
+    assert e.record_group_messages(chat, first, FILE_LIMIT)?.inserted == [7]
+    let original = e.item(chat, 7)?
+    let offered = group_edit_offer(info, .File, "caption")
+    let offer = e.decode_event(r, support_batch(offered))?
+    let p = e.prepare_member_settings(r, chat, 17, false)?
+    assert e.confirm_member_settings(p, mark_ok(), filter_list(info, hidden_peer()))? == .Applied
+    let before = e.state.clone()
+    let entry = origin_text(info, false).replace("itemId\":7", "itemId\":19")
+    let message = e.decode_event(r, support_batch(entry))?
+    let batch = e.decode_event(r, support_batch("$offered,$entry"))?
+    let edit = e.decode_event(r, incoming_group_update(info, "hidden edit"))?
+    assert (try e.record_group_messages(chat, message, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_group_messages(chat, batch, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try e.record_group_edit(chat, 7, edit)) is .Err(.Unauthorized)
+    assert (try e.record_file_offer(offer, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert (try offer.file_offer(e, 0)) is .Err(.Unauthorized)
+    assert e.state == before && e.item(chat, 7)? == original
+    let allow = e.prepare_member_settings(r, chat, 17, true)?
+    assert e.confirm_member_settings(allow, mark_ok(), filter_list(info, full_page_peer()))? == .Applied
+    let update = e.decode_event(r, incoming_group_update(info, "visible edit"))?
+    assert e.record_group_edit(chat, 7, update)? is .Updated(_)
+    assert e.item(chat, 7)?.text == "visible edit"
+    let hidden = e.decode_event(r, support_batch(offered.replace(roster_row(17), hidden_peer())))?
+    assert (try e.record_file_offer(hidden, 0, FILE_LIMIT)) is .Err(.Unauthorized)
+    let fresh = e.decode_event(r, support_batch(offered))?
+    assert e.record_group_messages(chat, fresh, FILE_LIMIT)?.inserted == [11]
+}
+
+test "a reduced roster keeps personal blocks while an older full observation cannot reverse a choice" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let chat = peer_setup(mut e, info, changed_filter_time(hidden_peer()))?
+    let r = e.begin_receive(chat.session)?
+    let before = e.state.clone()
+    let read = e.prepare_roster(chat)?
+    assert (try e.record_roster(read, filter_list(info, full_page_peer()))) is .Err(.StaleSession)
+    let changed = changed_filter_time(full_page_peer())
+    for bad in [changed.replace("showMessages\":true", "showMessages\":1"),
+        changed.replace("showMessages\":true", "showMessages\":true,\"unknown\":1"),
+        changed.replace("showMessages\":true", "other\":true")] {
+        assert (try e.record_roster(read, filter_list(info, bad))) is .Err(_)
+    }
+    assert before == e.state
+    let partial = changed.replace("\"memberSettings\":{\"showMessages\":true},", "")
+    assert e.record_roster(read, filter_list(info, partial))? == .Unchanged
+    assert e.member_show_messages(chat, 17)? == .Some(false)
+    let p = e.prepare_member_settings(r, chat, 17, false)?
+    assert (try e.confirm_member_settings(p, mark_ok(), filter_list(info, partial))) is .Err(_)
+    let _ = e.record_roster(read, filter_list(info, changed))?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    assert e.member_show_messages(chat, 17)? == .Some(true)
+}
+
+test "the personal choice covers support authors without granting or revoking access to the thread" {
+    let e = LocalEngine.new()
+    let info = filter_group("moderator")?
+    let row = with_summary(full_page_peer())
+    let s = support_setup(mut e, info, row)?
+    let chat = roster_room(s)
+    let r = e.begin_receive(s)?
+    let p = e.prepare_member_settings(r, chat, 17, false)?
+    let hidden = with_summary(hidden_peer())
+    assert e.confirm_member_settings(p, mark_ok(), filter_list(info, hidden))? == .Applied
+    let before = e.state.clone()
+    let event = e.decode_event(r, private_frame(info, row))?
+    assert (try e.record_support_messages(private_thread(s), event, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert before == e.state
+    let show = e.prepare_member_settings(r, chat, 17, true)?
+    assert e.confirm_member_settings(show, mark_ok(), filter_list(info, row))? == .Applied
+    let fresh = e.decode_event(r, private_frame(info, row))?
+    assert e.record_support_messages(private_thread(s), fresh, FILE_LIMIT)?.inserted == [7, 8]
+    let block = e.prepare_member_settings(r, chat, 17, false)?
+    assert e.confirm_member_settings(block, mark_ok(), filter_list(info, hidden))? == .Applied
+    assert e.item(private_thread(s), 7)?.text == "private"
+}
+
+test "personal blocks prevent new group invitations via a member and new direct invitations" {
+    let e = LocalEngine.new()
+    let s = invite_setup(mut e)?
+    let via = via_room(s)
+    let row = via_row().replace("\"groupId\":", "\"memberSettings\":{\"showMessages\":false},\"groupId\":")
+    invite_roster(mut e, via, invite_info(43), row)?
+    let r = e.begin_receive(s)?
+    assert (try e.review_group_invitation(r, incoming_invitation(false))) is .Err(.Unauthorized)
+    assert e.review_group_invitation(r, incoming_invitation(true))?.chat() == incoming_room(s)
+    let guest = LocalEngine.new()
+    let info = owned_group(MEMBER_DM, "Room", false)?
+    let hidden = chat_peer(false).replace("\"groupId\":", "\"memberSettings\":{\"showMessages\":false},\"groupId\":")
+    let group = peer_setup(mut guest, info, hidden)?
+    let client = guest.start_dispatch(group.session)?
+    let frame = peer_frame("newMemberContactReceivedInv", info, chat_peer(true), peer_received(false))
+    let before = guest.state.clone()
+    let input = delivery_input(client.receiver(), frame, 1)
+    assert (try deliver_sample(mut client, mut guest, input)) is .Err(.Unauthorized)
+    assert guest.state == before
+    let _ = client.finish(mut guest)?
+}
+
+test "personal filters check the named public sender independently of channel posts" {
+    let e = LocalEngine.new()
+    let info = channel_info("admin")?.replace("channel\"", "group\"")
+    let rows = channel_rows().replace(chat_peer(true), detailed_peer())
+    let room = peer_setup(mut e, info, rows)?
+    let r = e.begin_receive(room.session)?
+    let member = origin_text(info, false).replace(roster_row(17), chat_peer(true))
+    let sent = origin_text(info, true)
+    let batch = support_batch("$sent,$member")
+    let before = e.state.clone()
+    assert e.member_show_messages(room, 17)? == .Some(false)
+    assert (try e.record_public_posts(r, room, [7, 8], batch, FILE_LIMIT)) is .Err(.Unauthorized)
+    assert e.state == before
+    assert e.record_public_posts(r, room, [8], batch, FILE_LIMIT)?.inserted == [8]
+    let _ = e.record_roster(e.prepare_roster(room)?, peer_list(info, rows.replace("showMessages\":false", "showMessages\":true")))?
+    assert e.record_public_posts(r, room, [7], batch, FILE_LIMIT)?.inserted == [7]
+}
+
+test "named personal settings require a complete prior row and reject duplicate names and unrelated changes" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let peer = full_page_peer()
+    let other = peer.replace("groupMemberId\":17", "groupMemberId\":18").replace("demo-token-17", "demo-token-18")
+        .replace(":19", ":20").replace("\"peer\"", "\"second\"").replace("indexInGroup\":2", "indexInGroup\":3")
+    let chat = peer_setup(mut e, info, "$peer,$other")?
+    let r = e.begin_receive(chat.session)?
+    let raw = e.local_commands(r)?
+    let prior = filter_list(info, "$peer,$other")
+    let line = "/block #Room @peer"
+    let partial = peer.replace("\"memberSettings\":{\"showMessages\":true},", "")
+    for bad in [filter_list(info, "$partial,$other"),
+        prior.replace("localDisplayName\":\"second", "localDisplayName\":\"peer"), prior.replace("profileId\":37", "profileId\":38"),
+        prior.replace("\"result\":", "\"remoteHostId\":1,\"result\":")] {
+        assert bad != prior && (try raw.review_named_member_settings(e, chat, 17, false, line, bad)) is .Err(_)
+    }
+    let p = raw.review_named_member_settings(e, chat, 17, false, line, prior)?
+    let before = e.state.clone()
+    let hidden = hidden_peer()
+    for changed in [changed_filter_time(other), other.replace("showMessages\":true", "showMessages\":false"),
+        other.replace("memberRole\":\"member", "memberRole\":\"observer"), other.replace("localDisplayName\":\"second", "localDisplayName\":\"peer")] {
+        assert changed != other && (try e.confirm_member_settings(p, mark_ok(), filter_list(info, "$changed,$hidden"))) is .Err(_)
+    }
+    assert e.state == before
+    assert e.confirm_member_settings(p, mark_ok(), filter_list(info, "$other,$hidden"))? == .Applied
+    assert e.member_show_messages(chat, 17)? == .Some(false) && e.member_show_messages(chat, 18)? == .Some(true)
+}
+
+test "personal member confirmation rechecks the associated contact and member connection" {
+    let e = LocalEngine.new()
+    let info = filter_group()?
+    let peer = detailed_peer()
+    let chat = peer_setup(mut e, info, peer)?
+    let r = e.begin_receive(chat.session)?
+    let p = e.prepare_member_settings(r, chat, 17, true)?
+    let visible = peer.replace("showMessages\":false", "showMessages\":true")
+    let before = e.state.clone()
+    for changed in [visible.replace("connId\":18", "connId\":19"), visible.replace("memberContactId\":42", "memberContactId\":43"),
+        visible.replace("entityId\":17", "entityId\":18")] {
+        assert changed != visible && (try e.confirm_member_settings(p, mark_ok(), filter_list(info, changed))) is .Err(_)
+    }
+    assert e.state == before
+    assert e.confirm_member_settings(p, mark_ok(), filter_list(info, visible))? == .Applied
+    assert e.member_show_messages(chat, 17)? == .Some(true)
+}

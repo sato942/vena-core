@@ -41,10 +41,11 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6773 | Review | [Direct reactions](../src/commands/raw_direct_tests.blood), [ordinary group text](../src/messages/groups/group_reaction_tests.blood), [group web links](../src/messages/links/group_link_reaction_tests.blood) and [group attachments](../src/messages/groups/group_attachment_reaction_tests.blood) require a supported original and current permission. |
 | 6774 | Review | [Reaction member lists](independent.md#group-reaction-member-lists) require the independently selected account, ordinary group, item (text, [web link](independent.md#reactions-to-ordinary-group-web-links) or [attachment](independent.md#reactions-to-ordinary-group-attachments)) and emoji. The response lacks the item ID and emoji. |
 | 6775–6778 | Review | [Forward plans and copies](../src/commands/raw_forward.blood), [group sources](../src/messages/forwarding/group_forward_tests.blood) and [sharing](../src/messages/links/chat_share.blood) require reviewed scopes. |
-| 6779–6780 | Gap | Mark an entire user read. |
-| 6781 | Review | [Private support](../src/groups/support/support_receiver_tests.blood) only. A generic group result cannot confirm a private read. |
+| 6779–6780 | Local | [Account read](independent.md#account-and-chat-read-state) checks the active user and all registered scopes. No new deadline or support counter reset. |
+| 6781 | Local | [Whole-chat reads](independent.md#account-and-chat-read-state) cover contacts, groups and notes. [Private support](../src/groups/support/support_receiver_tests.blood) requires a separate review with the member result. |
 | 6782 | Local | [Selected items](../src/commands/raw_commands_tests.blood) use scoped local IDs. Timed items require a clock. |
-| 6783–6785 | Gap | Mark unread, delete or clear an entire chat. |
+| 6783 | Local | [Manual unread markers](independent.md#account-and-chat-read-state) update the chat flag for contacts, groups and notes separately from individual items. |
+| 6784–6785 | Gap | Delete or clear an entire chat. |
 | 6786–6787 | Review | [Numeric acceptance and rejection](../src/commands/raw_contact_decision.blood) check an independently reviewed request and decision. Explicit `incognito=off` and `notify=off` match the SDK defaults. Enabled options are unsupported. |
 | 6788–6796 | Gap | Service requests and badge operations. |
 | 6797 | Typed | [Service replies](../src/client/client_services.blood) use a saved request and [submission recovery](../src/client/service_recovery.blood). |
@@ -189,6 +190,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [account-wide read commands](../PLAN.md#next-change) at [6779–6780](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6779-L6780) with the [store update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L672-L678). Check user scope, unread markers, viewed status and timer behavior.
+1. Compare [chat clearing commands](../PLAN.md#next-change) at [6785](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6785) and [6935–6937](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6935-L6937) with the [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1442-L1464). Check scope, file effects, pending work and member expiration.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

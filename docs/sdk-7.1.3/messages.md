@@ -116,6 +116,8 @@ Declared by [APIStopChat](commands.md#apistopchat)
 
 ### Response cmdOk
 
+The native [account and chat read commands](../independent.md#account-and-chat-read-state) require a matching active user for a successful review. The result carries no chat, item list or change count.
+
 The separate native [deferred receipt command](../independent.md#deferred-file-receipt) returns this tag without a user, file ID or row count. Vena treats it as an unscoped acknowledgment.
 
 [L65](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L65) · `CmdOk` · `user_?: User` → [User](records.md#user)

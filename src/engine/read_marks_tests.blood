@@ -1,0 +1,354 @@
+namespace vena_core
+
+priv fn mark_fixture(mut e: LocalEngine) -> Receiver fails { LocalError } {
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let directions: Vec<HistoryDirection> = [.DirectReceived, .GroupReceived(17), .LocalReceived, .GroupReceived(3), .GroupReceived(17)]
+    let refs = targets()
+    for i in 0..refs.len() {
+        let chat = LocalChat { session: s, target: refs[i] }
+        let _ = e.append(chat, local_row(1, directions[i], true))?
+        let born = local_row(2, directions[i], false)
+        born.viewed = false
+        let _ = e.append(chat, born)?
+        if !is_support(chat.target) { let _ = e.apply_read_action(r, .Unread { chat, enabled: true })? }
+    }
+    let _ = e.append(text_chat(s), local_row(3, .DirectSent, false))?
+    r
+}
+
+priv fn mark_ok() -> str {
+    "{\"result\":{\"type\":\"cmdOk\",\"user\":${complete_connection_user()}}}"
+}
+
+test "account reads cover five scopes and three markers without crossing profiles or changing born read items" {
+    let e = LocalEngine.new()
+    let other = e.create_profile(8)?
+    let _ = e.start(other, StartOptions {})?
+    let prior = text_chat(other)
+    e.register(prior, .None)?
+    let _ = e.append(prior, local_row(1, .DirectReceived, true))?
+    let first = e.begin_receive(other)?
+    let _ = e.apply_read_action(first, .Unread { chat: prior, enabled: true })?
+    let before = e.state.chats[0].clone()
+    e.end_receive(first)?
+    e.stop()?
+    let r = mark_fixture(mut e)?
+    let raw = e.local_commands(r)?
+    let typed = e.clone()
+    let count = ReadChanges { items: 5, markers: 3 }
+    assert typed.apply_read_action(r, .User)? == count
+    for text in ["/read user", "/_read user 7"] {
+        let copy = e.clone()
+        assert raw.execute(mut copy, text)? is .Marked(result) && result == count
+        assert typed.state == copy.state && copy.state.chats[0] == before
+        for target in targets() {
+            let chat = LocalChat { session: r.session, target }
+            let row = copy.item(chat, 1)?
+            assert !row.unread && row.viewed
+            assert copy.item(chat, 2)? == e.item(chat, 2)? && !copy.item(chat, 2)?.viewed
+        }
+        assert copy.item(text_chat(r.session), 3)? == e.item(text_chat(r.session), 3)?
+        assert raw.execute_at(mut copy, text, std.i64.MAX)? is .Marked(again) && again == ReadChanges {}
+        assert typed.state == copy.state
+        validate_state(copy.state)?
+    }
+    e.end_receive(r)?
+}
+
+test "manual unread flags drive local previews and filters independently of reading a chat" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    let settings: Vec<ChatListSettings> = []
+    let req = ChatListRequest { session: s, count: 10, query: .Filters { favorite: false, unread: true } }
+    let read = e.prepare_chat_list(r, req)?
+    let chats = [text_chat(s), roster_room(s), note_folder(s)]
+    let dirs: Vec<HistoryDirection> = [.DirectReceived, .GroupReceived(17), .LocalReceived]
+    for i in 0..chats.len() {
+        let chat = chats[i]
+        let target = chat.target.command_arg()
+        let _ = e.append(chat, local_row(1, dirs[i], true))?
+        settings.push(ChatListSettings { chat, chat_ts: 1, favorite: false, unread_chat: false })
+        let typed = e.clone()
+        assert typed.apply_read_action(r, .Unread { chat, enabled: true })? == ReadChanges { markers: 1 }
+        assert raw.execute(mut e, "/_unread chat $target on")? is .Marked(a) && a.markers == 1 && a.items == 0
+        assert e.state == typed.state && e.item(chat, 1)?.unread
+        assert raw.execute(mut e, "/_read chat $target")? is .Marked(b) && b.items == 1 && b.markers == 0
+        assert typed.apply_read_action(r, .Chat(chat))? == ReadChanges { items: 1 } && e.state == typed.state
+    }
+    let page = read.read(mut e, settings)?
+    assert page.chats.len() == 3 && page == e.previews(s, 10)?
+    for preview in page.chats { assert preview.stats.unread_chat && preview.stats.unread_count == 0 }
+    assert raw.execute(mut e, "/_unread chat @42 off")? is .Marked(c) && c.markers == 1
+    assert raw.execute(mut e, "/_unread chat @42 off")? is .Marked(d) && d.markers == 0
+    assert read.read(mut e, settings)?.chats.len() == 2
+    assert e.apply_read_action(r, .User)? == ReadChanges { markers: 2 }
+    for flags in mut settings { flags.unread_chat = true }
+    assert read.read(mut e, settings)?.chats.is_empty()
+    let _ = e.append(note_folder(s), local_row(2, .LocalReceived, true))?
+    let fresh = read.read(mut e, settings)?
+    assert fresh.chats.len() == 1 && !fresh.chats[0].stats.unread_chat && fresh.chats[0].stats.unread_count == 1
+    e.end_receive(r)?
+}
+
+test "account read checks the last private scope before changing any earlier chat" {
+    let e = LocalEngine.new()
+    let r = mark_fixture(mut e)?
+    let raw = e.local_commands(r)?
+    let thread = private_thread(r.session)
+    e.set_available(thread, false)?
+    let before = e.state.clone()
+    assert (try raw.execute(mut e, "/read user")) is .Err(.Unavailable)
+    assert (try e.apply_read_action(r, .User)) is .Err(.Unavailable)
+    assert e.state == before
+    e.set_available(thread, true)?
+    let ready = e.state.clone()
+    for text in ["/_read user 8", "/_read user 07", "/_read user +7", "/read user 7", "/_read user 7 ",
+        "/read user\n/u", "/_unread chat #42(_support) on", "/_read chat #42(_support:17)",
+        "/_unread chat *42 true", "/_unread chat @42 on off", "/_read chat @042", "/_read chat #99"] {
+        assert (try raw.execute(mut e, text)) is .Err(_)
+        assert e.state == ready
+    }
+    e.end_receive(r)?
+    let second = e.begin_receive(r.session)?
+    assert (try raw.execute(mut e, "/read user")) is .Err(.InvalidReceiver)
+    assert (try e.apply_read_action(r, .User)) is .Err(.InvalidReceiver)
+    assert e.state == ready
+    e.end_receive(second)?
+}
+
+test "account read retains private support statistics and refuses revoked membership" {
+    let e = LocalEngine.new()
+    let info = support_case()?
+    let s = support_setup(mut e, info, with_summary(roster_row(17)))?
+    let thread = private_thread(s)
+    let _ = e.append(thread, local_row(1, .GroupReceived(17), true))?
+    let _ = e.append(roster_room(s), local_row(1, .GroupReceived(17), true))?
+    let r = e.begin_receive(s)?
+    let summary = e.support_summary(thread)?
+    assert summary is .Some(stats) && stats.unread == 2 && stats.member_attention == 3
+    let review = e.prepare_read_action(r, .User)?
+    let blocked = e.clone()
+    let _ = refresh_support(mut blocked, s, info, roster_row(18))?
+    let before = blocked.state.clone()
+    assert (try blocked.apply_read_action(r, .User)) is .Err(_)
+    assert (try review.command(blocked)) is .Err(_)
+    assert blocked.state == before
+    assert e.apply_read_action(r, .User)? == ReadChanges { items: 2 }
+    assert e.support_summary(thread)? == summary && !e.item(thread, 1)?.unread
+    assert (try review.decode(e, mark_ok())) is .Err(.StaleSession)
+    let local = LocalEngine.new()
+    let session = initialize_local(mut local)?
+    let receiver = local.begin_receive(session)?
+    let index = locate_chat(local, private_thread(session))?
+    let attention = local.state.chats[index].attention
+    let _ = local.apply_read_action(receiver, .User)?
+    assert attention == .Some(7) && local.state.chats[index].attention == attention
+    local.end_receive(receiver)?
+    e.end_receive(r)?
+}
+
+test "account reads preserve running deadlines and never start idle direct timers even on replay" {
+    let e = LocalEngine.new()
+    let s = list_scope(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let raw = e.local_commands(r)?
+    for id in [9i64, 7, 8] {
+        let row = local_row(id, .DirectReceived, true)
+        row.timer = .Some(DirectTimer { ttl_seconds: 5 })
+        let _ = e.append(chat, row)?
+    }
+    assert e.mark_read_at(chat, [9], 100)? == 1
+    let active = e.item(chat, 9)?
+    let due: i64 = 5000100
+    assert raw.execute_at(mut e, "/read user", std.i64.MAX)? is .Marked(n) && n.items == 2
+    assert e.next_direct_expiry(chat)? == .Some(due) && e.item(chat, 9)? == active
+    let old = e.item(chat, 7)?
+    assert old.viewed && !old.unread && old.timer == .Some(DirectTimer { ttl_seconds: 5 })
+    let forged = old.clone()
+    forged.item_id = 22
+    assert (try e.append(chat, forged)) is .Err(.InvalidItem)
+    assert e.mark_read_at(chat, [7, 8], 500)? == 0
+    assert raw.execute_at(mut e, "/_read chat @42", 700)? is .Marked(b) && b.items == 0
+    assert e.expire_direct(chat, due)? == [9]
+    assert e.expire_direct(chat, std.i64.MAX)?.is_empty()
+    assert e.item(chat, 7)? == old
+    let copy = e.clone()
+    retire_rows(mut copy.state.chats[locate_chat(e, chat)?], [7], true)?
+    validate_state(copy.state)?
+    e.delete_item(chat, 7)?
+    validate_state(e.state)?
+    e.clear_history(chat)?
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "whole chat deadlines are atomic on overflow and distinct from the account operation" {
+    let e = LocalEngine.new()
+    let info = timed_room()?
+    let (chat, r) = missing_group_setup(mut e, info)?
+    let event = e.decode_event(r, group_timer_frame(info))?
+    let _ = e.record_group_messages(chat, event, FILE_LIMIT)?
+    let raw = e.local_commands(r)?
+    let initial = e.state.clone()
+    let line = "/_read chat #42"
+    assert (try raw.execute(mut e, line)) is .Err(.InvalidRequest)
+    assert (try raw.execute_at(mut e, line, std.i64.MAX - 20000000)) is .Err(.LimitExceeded)
+    assert e.state == initial
+    let copy = e.clone()
+    let items = e.clone()
+    assert raw.execute_at(mut copy, line, GROUP_EDIT_TIME)? is .Marked(a) && a.items == 3
+    assert items.mark_read_at(chat, [7, 11, 10], GROUP_EDIT_TIME)? == 3 && items.state == copy.state
+    assert copy.next_group_expiry(chat)? == .Some(GROUP_EDIT_TIME + 10000000)
+    let job = e.file_transfer(chat, 11)?
+    assert e.apply_read_action(r, .User)? == ReadChanges { items: 3 }
+    assert e.next_group_expiry(chat)? is .None
+    assert e.expire_group(chat, std.i64.MAX)?.is_empty()
+    for id in [7i64, 10, 11] { assert account_read_timer(e.item(chat, id)?) }
+    assert e.record_group_messages(chat, event, FILE_LIMIT)?.replayed == [7, 11, 10]
+    assert e.record_file_offer(event, 1, FILE_LIMIT)? is .Replay(_)
+    assert e.file_transfer(chat, 11)? == job
+    assert e.apply_read_action(r, .Chat(chat), .Some(99))? == ReadChanges {}
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "deferred timed file decisions remain attached through account read and subsequent file events" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let chat = text_chat(s)
+    let r = e.begin_receive(s)?
+    let event = timed_file_event(e, r)?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let p = e.defer_file(r, chat, 8, later_choice(), .Some(9))?
+    let job = e.file_transfer(chat, 8)?
+    assert e.apply_read_action(r, .User)? == ReadChanges { items: 1 }
+    assert (try p.command(e, .Some(10))) is .Err(.StaleSession)
+    assert e.record_file_offer(event, 0, FILE_LIMIT)? is .Replay(_)
+    assert e.file_transfer(chat, 8)? == job
+    let slot = check_receipt_time(e, r, chat, 8, .Approve, .Some(10))?
+    let _ = request_receipt(mut e, slot, "private/incoming.bin", .None)?
+    let accepted = timed_invitation("rcvAccepted").replace("rcvNew", "rcvRead")
+    let result = transfer_frame("rcvFileAccepted", "\"chatItem\":$accepted")
+    assert (try e.observe_file(r, chat, 8, .ReceiveResult, result.replace("ttl\":30", "ttl\":31"))) is .Err(_)
+    assert e.observe_file(r, chat, 8, .ReceiveResult, result)?
+    assert e.file_transfer(chat, 8)?.phase == .Accepted && e.next_direct_expiry(chat)? is .None
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "read acknowledgments require the reviewed full active user and do not mutate history" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    let raw = e.local_commands(r)?
+    let before = e.state.clone()
+    let ok = mark_ok()
+    let cases: Vec<(ReadAction, str)> = [(.User, "/_read user 7"), (.Chat(chat), "/_read chat @42"),
+        (.Unread { chat, enabled: true }, "/_unread chat @42 on"), (.Unread { chat, enabled: false }, "/_unread chat @42 off")]
+    for (action, command) in cases {
+        let typed = e.prepare_read_action(r, action)?
+        let review = raw.review_read_action(e, action, command)?
+        assert review.command(e)? == command && typed.command(e)? == command
+        assert typed.decode(e, ok)? is .Success(7) && review.decode(e, ok)? is .Success(7)
+        assert review.decode(e, ok)? is .Success(7)
+        assert review.decode(e, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+        assert review.decode(e, MUTATION_API_ERROR)? is .ApiError(.Agent)
+        let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${complete_connection_user()},\"chatError\":")
+        assert review.decode(e, refusal)? is .CommandError(.Store)
+        for bad in [DEFER_OK, ok.replace("cmdOk", "chatItemsRead"), ok.replace("userId\":7", "userId\":8"),
+            ok.replace("\"result\":", "\"id\":1,\"result\":"), ok.replace("\"type\":", "\"itemId\":1,\"type\":"),
+            ok.replace("activeUser\":true", "activeUser\":false"), ok.replace("profileId\":37", "profileId\":5"),
+            refusal.replace("profileId\":37", "profileId\":5"), refusal.replace("\"chatError\":", "\"count\":1,\"chatError\":")] {
+            assert bad != ok && bad != refusal && (try review.decode(e, bad)) is .Err(_)
+        }
+        assert e.state == before
+    }
+    let alias = raw.review_read_action(e, .User, "/read user")?
+    assert alias.command(e)? == "/_read user 7"
+    assert (try raw.review_read_action(e, .Chat(chat), "/read user")) is .Err(.InvalidRequest)
+    assert (try raw.review_read_action(e, .Unread { chat, enabled: true }, "/_unread chat @42 off")) is .Err(.InvalidRequest)
+    assert e.state == before && e.item(chat, 1)?.unread
+    e.end_receive(r)?
+}
+
+test "account reviews expire on chat set changes, history, profile, markers and receiver replacement" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let p = raw.review_read_action(e, .User, "/read user")?
+    let ok = mark_ok()
+    for case in 0..5 {
+        let copy = e.clone()
+        match case {
+            0 => copy.register(note_folder(r.session), .None)?
+            1 => { let _ = copy.append(chat, local_row(1, .DirectReceived, true))? }
+            2 => { let _ = copy.apply_read_action(r, .Unread { chat, enabled: true })? }
+            3 => {
+                copy.set_available(chat, false)?
+                copy.set_available(chat, true)?
+            }
+            _ => { let _ = copy.record_active_user(copy.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))? }
+        }
+        assert (try p.command(copy)) is .Err(.StaleSession)
+        assert (try p.decode(copy, ok)) is .Err(.StaleSession)
+        assert (try p.decode(copy, MUTATION_COMMAND_ERROR)) is .Err(.StaleSession)
+    }
+    e.end_receive(r)?
+    let next = e.begin_receive(r.session)?
+    assert (try p.decode(e, ok)) is .Err(.InvalidReceiver)
+    assert (try raw.review_read_action(e, .User, "/read user")) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "whole chat reads exceed item pagination without leaking into private threads or clearing flags" {
+    let e = LocalEngine.new()
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let room = roster_room(s)
+    let _ = e.apply_read_action(r, .Unread { chat: room, enabled: true })?
+    let index = locate_chat(e, room)?
+    for i in 0..=MAX_HISTORY_COUNT {
+        e.state.chats[index].rows.push(local_row(i.to_i64(), .GroupReceived(17), true))
+    }
+    let _ = e.append(private_thread(s), local_row(1, .GroupReceived(17), true))?
+    validate_state(e.state)?
+    let raw = e.local_commands(r)?
+    let .Marked(n) = raw.execute(mut e, "/_read chat #42")? else { fail LocalError.InvalidItem }
+    assert n.items == MAX_HISTORY_COUNT + 1 && n.markers == 0
+    assert e.item(private_thread(s), 1)?.unread && local_unread_marker(e.state.chats[index], false)
+    assert e.apply_read_action(r, .User)? == ReadChanges { items: 1, markers: 1 }
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "viewed group messages without deadlines retain their exact timer through edits and reactions" {
+    let info = timed_room()?
+    let e = LocalEngine.new()
+    let chat = peer_setup(mut e, info, "${roster_row(17)},${roster_row(18)}")?
+    let r = e.begin_receive(chat.session)?
+    let entry = incoming_group_timer(origin_text(info, false))
+    let batch = e.decode_event(r, support_batch(entry))?
+    let _ = e.record_group_messages(chat, batch, FILE_LIMIT)?
+    let late = e.decode_event(r, incoming_group_timer(incoming_group_update(info, "first")))?
+    let _ = e.apply_read_action(r, .User)?
+    assert (try e.record_group_edit(chat, 7, late)) is .Err(.StaleSession)
+    let edits = e.clone()
+    let updated = incoming_group_timer(incoming_group_update(info, "first")).replace("rcvNew", "rcvRead")
+    let edit = edits.decode_event(r, updated)?
+    assert edits.record_group_edit(chat, 7, edit)? is .Updated(_)
+    assert account_read_timer(edits.item(chat, 7)?)
+    validate_state(edits.state)?
+    let access = ReactionAccess { chat, enabled: true }
+    let p = e.prepare_reaction(access, 7, .Heart, true)?
+    let response = room_heart(entry.replace("rcvNew", "rcvRead"), true, 1)
+    assert e.apply_reaction(access, p, response)? is .Applied { .. }
+    assert account_read_timer(e.item(chat, 7)?)
+    validate_state(e.state)?
+    e.end_receive(r)?
+}

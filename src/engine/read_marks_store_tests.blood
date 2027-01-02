@@ -1,0 +1,189 @@
+namespace vena_core
+
+priv fn schema_50_direct() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let event = timed_file_event(e, r)?
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    let _ = e.defer_file(r, text_chat(s), 8, later_choice(true, .Some(false)), .Some(11))?
+    e.end_receive(r)?
+    let _ = e.enqueue(text_chat(s), PendingItem { side: .Inbox, logical_id: 1, body: [1, 2] })?
+    let _ = e.enqueue(text_chat(s), PendingItem { side: .Outbox, logical_id: 2, body: [3, 4] })?
+    validate_state(e.state)?
+    e.state.version = 50
+    e.state
+}
+
+test "schema 50 migrates deferred files and both queues without inventing read choices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-account-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let state = schema_50_direct()?
+        let body = before_read_marks(std.json.encode(state))
+        assert body.contains("\"deferred\":{\"revision\":1") && !body.contains("\"read_marks\"")
+        publish_snapshot(path, 961, key.expose_bytes(), body)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+        assert bytes == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 961, key, .Migrate)?
+        let prior = {
+            errdefer LocalStore.release(move store)
+            state.version = LOCAL_SCHEMA
+            state.generation += 1
+            assert store.engine.state == state
+            let s = store.transaction { mut e => try startup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let job = store.engine.file_transfer(text_chat(s), 8)?
+            assert job.deferred is .Some(intent) && intent.choice == later_choice(true, .Some(false))
+            let raw = store.engine.local_commands(r)?
+            let result = store.transaction { mut e => try raw.execute(mut e, "/read user") }?
+            assert result is .Marked(changes) && changes.items == 1
+            let after = std.sys.Fs.read(path)?
+            assert store.apply_read_action(r, .User)? == ReadChanges {} && after == std.sys.Fs.read(path)?
+            assert store.engine.state.chats[0].queue == state.chats[0].queue
+            store.end_receive(r)?
+            (raw, job)
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        let r = again.transaction { mut e => try e.begin_receive(s) }?
+        let chat = text_chat(s)
+        assert account_read_timer(again.engine.item(chat, 8)?) && again.engine.next_direct_expiry(chat)? is .None
+        assert again.engine.file_transfer(chat, 8)? == prior.1
+        assert (try again.transaction { mut e => try prior.0.execute(mut e, "/read user") }) is .Err(.InvalidReceiver)
+        assert again.apply_read_action(r, .Chat(chat), .Some(0))? == ReadChanges {}
+        again.end_receive(r)?
+    }
+}
+
+test "schema 51 rejects lost markers, forged timers and relabelled prior fields without republishing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-account-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let e = LocalEngine.with_owner(961)
+        let old = schema_50_direct()?
+        let prior = before_read_marks(std.json.encode(old))
+        e.state = old.clone()
+        e.state.version = LOCAL_SCHEMA
+        let s = startup(mut e)?
+        let r = e.begin_receive(s)?
+        let _ = e.apply_read_action(r, .User)?
+        let current = std.json.encode(e.state)
+        let mark = "\"read_marks\":{\"manual\":false,\"unscheduled\":[8]}"
+        assert current.contains(mark)
+        for bad in [std.json.encode(old), prior.replace("\"queue\":", "\"lost\":"),
+            prior.replace("\"files\":[{", "\"files\":[{\"future\":true,"),
+            prior.replace("\"version\":50", "\"version\":$LOCAL_SCHEMA"),
+            current.replace("\"version\":$LOCAL_SCHEMA", "\"version\":50"),
+            current.replace(mark, "\"read_marks\":null"), current.replace("\"manual\":false,", ""),
+            current.replace(mark, "$mark,$mark"), current.replace("\"unscheduled\":[8]", "\"unscheduled\":[]"),
+            current.replace("\"unscheduled\":[8]", "\"unscheduled\":[8,8]"),
+            current.replace("\"unscheduled\":[8]", "\"unscheduled\":[9]"),
+            current.replace("\"unscheduled\":[8]", "\"unscheduled\":[8],\"extra\":0"),
+            current.replace("\"delete_at\":null", "\"delete_at\":42"),
+            current.replace("\"viewed\":true", "\"viewed\":false")] {
+            assert bad != prior && bad != current
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+        let i = locate_chat(e, private_thread(s))?
+        e.state.chats[i].read_marks = .Some(ChatReadMarks { manual: true })
+        assert (try validate_state(e.state)) is .Err(.InvalidStore)
+        e.end_receive(r)?
+    }
+}
+
+test "manual markers survive restart and obsolete acknowledgments cannot clear them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-manual-read-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let store = LocalStore.open(temp.path(), 961, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try feed_setup(mut e, "") }?
+            let chat = note_folder(r.session)
+            store.transaction { mut e => try e.register(chat, .None) }?
+            let _ = store.apply_read_action(r, .Unread { chat, enabled: true })?
+            let p = store.engine.prepare_read_action(r, .User)?
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(temp.path(), 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        let r = again.transaction { mut e => try e.begin_receive(s) }?
+        let before = again.transaction { mut e => try e.previews(s, 1) }?
+        assert before.chats[0].stats.unread_chat
+        assert (try prior.decode(again.engine, mark_ok())) is .Err(.InvalidReceiver)
+        assert again.apply_read_action(r, .User)? == ReadChanges { markers: 1 }
+        let after = again.transaction { mut e => try e.previews(s, 1) }?
+        assert !after.chats[0].stats.unread_chat
+        again.end_receive(r)?
+    }
+}
+
+test "schema 50 upgrade recovers a deferred offer on either side of every publication step" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(schema_50_direct()?)?
+    }
+}
+
+test "interrupted account read publishes all five scopes and manual flags together or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 961, key, .Create)?
+                let (prior, updated) = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try mark_fixture(mut e) }?
+                    let original = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    assert next.apply_read_action(r, .User)? == ReadChanges { items: 5, markers: 3 }
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_read_action(r, .User)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == original
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.apply_read_action(r, .User)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    (original, next.state.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 961, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let actual = opened.engine.state.clone()
+                assert actual.generation == prior.generation + 1
+                actual.generation = prior.generation
+                if actual != prior {
+                    assert actual == updated
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}

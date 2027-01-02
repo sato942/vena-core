@@ -23,9 +23,9 @@ pub linear enum CloseResult {
 }
 
 priv const SNAPSHOT_LIMIT: u64 = 16777216
-// Schema 50 separates the local decision to receive later from transfer
-// status. No earlier offer supplies a decision during migration.
-priv const LOCAL_SCHEMA: u64 = 50
+// Account reads can mark a timed message viewed without setting deleteAt.
+// Earlier writers cannot represent that state or local manual unread flags.
+priv const LOCAL_SCHEMA: u64 = 51
 
 // The first schema predates pending agent work.
 @derive(std.Json)
@@ -78,6 +78,7 @@ priv fn validate_state(state: LocalState, source_schema: u64 = LOCAL_SCHEMA) fai
     let member_owners: std.BTreeSet<str> = std.BTreeSet.new()
     for i in 0..state.chats.len() {
         let chat = state.chats[i]
+        validate_read_marks(chat)?
         if !state.users.contains(chat.user_id) { fail .InvalidStore }
         validate_submission(state, chat) catch { _ => fail .InvalidStore }
         let session = HistorySession { user_id: chat.user_id, generation: state.generation }
@@ -249,15 +250,15 @@ priv fn projection_layout(expected: std.json.Value, actual: std.json.Value, sche
     true
 }
 
-// Schemas 46–49 use the same layout except for the new field on
-// chats[*].files[*]. Compare every other token at its exact position.
-// This exception never applies to a key elsewhere in the document.
-priv fn same_pre_defer_record(current: std.json.DocNode, old: std.json.DocNode, depth: u64) -> bool {
+// Compare every original token. The only additions to schemas 46–50
+// are null read marks per chat and, before 50, null intent per file.
+priv fn same_legacy_record(current: std.json.DocNode, old: std.json.DocNode, schema: u64, depth: u64) -> bool {
     if !current.is_object() || !old.is_object() { return false }
-    if depth == 2 {
+    if depth == 1 || (depth == 2 && schema < 50) {
+        let name = if depth == 1 { "read_marks" } else { "deferred" }
         if current.len() != old.len() + 1 { return false }
-        let .Some(choice) = current.get("deferred") else { return false }
-        if !choice.is_null() || old.get("deferred") is .Some(_) { return false }
+        let .Some(choice) = current.get(name) else { return false }
+        if !choice.is_null() || old.get(name) is .Some(_) { return false }
     } else if current.len() != old.len() { return false }
     let fields = old.fields()
     while fields.next(old) is .Some(field) {
@@ -269,7 +270,7 @@ priv fn same_pre_defer_record(current: std.json.DocNode, old: std.json.DocNode, 
             let now = value.elems()
             while prior.next(field.value) is .Some(entry) {
                 let .Some(record) = now.next(value) else { return false }
-                if !same_pre_defer_record(record, entry, depth + 1) { return false }
+                if !same_legacy_record(record, entry, schema, depth + 1) { return false }
             }
         } else if !equal_custom_node(value, field.value) { return false }
     }
@@ -310,6 +311,7 @@ priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { Local
     } else if root.get("profiles") is .Some(_) { fail .InvalidStore }
     let entries = chats.elems()
     while entries.next(chats) is .Some(chat) {
+        check_read_layout(chat, schema)?
         check_moderation_layout(chat, schema)?
         check_sender_mark_layout(chat, schema)?
         check_group_reaction_layout(chat, schema)?
@@ -546,14 +548,14 @@ priv fn open_snapshot(data: [u8], owner: u64, key: [u8], mode: OpenMode) -> Loca
     let state = if schema == 1 { migrate_state(plain)? } else {
         let decoded = std.json.decode<LocalState>(plain) catch { _ => fail .InvalidStore }
         // Refuse a migration that would discard or default old fields.
-        if schema >= 46 && schema < 50 {
+        if schema >= 46 && schema < 51 {
             let encoded = std.json.encode(decoded)
             defer std.text.zeroize(mut encoded)
             if encoded != plain {
                 let check = std.json.Doc.parse_with(encoded, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
                     _ => fail .InvalidStore
                 }
-                if !same_pre_defer_record(check.root(), root, 0) { fail .InvalidStore }
+                if !same_legacy_record(check.root(), root, schema, 0) { fail .InvalidStore }
             }
         }
         if schema < 21 {

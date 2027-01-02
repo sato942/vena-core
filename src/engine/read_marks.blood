@@ -1,0 +1,162 @@
+namespace vena_core
+
+/// User and Chat mark new received items viewed. Unread only sets the
+/// manual conversation marker. A private thread has no manual marker.
+@derive(Copy, Eq)
+pub enum ReadAction {
+    User
+    Chat { chat: LocalChat }
+    Unread { chat: LocalChat, enabled: bool }
+}
+
+/// Counts describe the local journal. An explicit false overrides a
+/// supplied list flag even if no locally set marker needed clearing.
+@derive(Copy, Eq)
+pub struct ReadChanges {
+    pub items: u64 = 0
+    pub markers: u64 = 0
+}
+
+@derive(Eq, std.Json)
+priv struct ChatReadMarks {
+    manual: bool
+    // Exactly the sorted IDs of viewed incoming timers for which the
+    // account operation deliberately left deleteAt unset.
+    unscheduled: Vec<i64> = []
+}
+
+priv fn local_unread_marker(stored: StoredChat, fallback: bool) -> bool {
+    if stored.read_marks is .Some(marks) { marks.manual } else { fallback }
+}
+
+priv fn account_read_timer(row: LocalItem) -> bool {
+    row.viewed && !row.unread && (row.direction is .DirectReceived | .GroupReceived(_)) &&
+        row.timer is .Some(timer) && timer.delete_at is .None
+}
+
+priv fn check_read_layout(chat: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 51 {
+        if chat.get("read_marks") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(marks) = chat.get("read_marks") else { fail .InvalidStore }
+    if marks.is_null() { return }
+    let .Some(ids) = marks.get("unscheduled") else { fail .InvalidStore }
+    if marks.len() != 2 || marks.get("manual") is .None || !ids.is_array() || ids.len() > MAX_CHAT_ROWS {
+        fail .InvalidStore
+    }
+}
+
+priv fn validate_read_marks(stored: StoredChat) fails { LocalError } {
+    let expected: Vec<i64> = []
+    for row in stored.rows {
+        if account_read_timer(row) { expected.push(row.item_id) }
+    }
+    if stored.read_marks is .Some(marks) {
+        expected.sort()
+        if is_support(stored.target) || marks.unscheduled != expected { fail .InvalidStore }
+    } else if !expected.is_empty() { fail .InvalidStore }
+}
+
+priv fn forget_read_timers(mut stored: StoredChat, removed: std.BTreeSet<i64>, all: bool) {
+    if stored.read_marks is .Some(marks) && !marks.unscheduled.is_empty() {
+        let kept = marks.clone()
+        kept.unscheduled.retain { id => !all && !removed.contains(id) }
+        stored.read_marks = .Some(move kept)
+    }
+}
+
+// Resolve every target before touching any item. In particular an unavailable
+// private conversation must never silently fall out of an account operation.
+priv fn read_targets(engine: LocalEngine, owner: Receiver, action: ReadAction) -> Vec<u64> fails { LocalError } {
+    local_scope(engine, owner)?
+    let _ = engine.prepare_user_read()?
+    if action is .User {
+        let indexes: Vec<u64> = []
+        for stored in engine.state.chats {
+            if stored.user_id != owner.session.user_id { continue }
+            let chat = LocalChat { session: owner.session, target: stored.target }
+            indexes.push(locate_chat(engine, chat)?)
+        }
+        return indexes
+    }
+    let chat = match action {
+        .Chat(chat) | .Unread { chat, .. } => chat
+        .User => fail .InvalidRequest
+    }
+    if chat.session != owner.session { fail .StaleSession }
+    if is_support(chat.target) { fail .Unsupported }
+    [locate_chat(engine, chat)?]
+}
+
+priv fn set_manual_marker(mut stored: StoredChat, enabled: bool) -> u64 {
+    let prior = local_unread_marker(stored, false)
+    if stored.read_marks is .Some(marks) {
+        if prior == enabled { return 0 }
+        stored.read_marks = .Some(ChatReadMarks { manual: enabled, unscheduled: marks.unscheduled.clone() })
+    } else { stored.read_marks = .Some(ChatReadMarks { manual: enabled }) }
+    if prior == enabled { 0 } else { 1 }
+}
+
+priv fn mark_account_chat(mut stored: StoredChat, mut count: ReadChanges) {
+    let pending: Vec<i64> = []
+    for row in mut stored.rows {
+        if row.unread {
+            row.unread = false
+            row.viewed = true
+            count.items += 1
+        }
+        if account_read_timer(row) { pending.push(row.item_id) }
+    }
+    // The account SQL does not update per-member support statistics.
+    if !is_support(stored.target) {
+        if local_unread_marker(stored, false) { count.markers += 1 }
+        pending.sort()
+        stored.read_marks = .Some(ChatReadMarks { manual: false, unscheduled: move pending })
+    }
+}
+
+// A whole chat is not a paginated item list. Compute every new deadline
+// before applying any changes, including a failure on the last row.
+priv fn mark_whole_chat(mut stored: StoredChat, now_us: Option<i64>) -> u64 fails { LocalError } {
+    let deadlines: Vec<(u64, DirectTimer)> = []
+    for i in 0..stored.rows.len() {
+        let row = stored.rows[i]
+        if row.unread && row.timer is .Some(timer) && timer.delete_at is .None {
+            let .Some(now) = now_us else { fail .InvalidRequest }
+            let deadline = direct_deadline(timer, now)?
+            deadlines.push((i, DirectTimer { ttl_seconds: timer.ttl_seconds, delete_at: .Some(deadline) }))
+        }
+    }
+    for (index, timer) in deadlines { stored.rows[index].timer = .Some(timer) }
+    let changed: u64 = 0
+    for row in mut stored.rows {
+        if row.unread {
+            row.unread = false
+            row.viewed = true
+            changed += 1
+        }
+    }
+    changed
+}
+
+/// Apply a local operation. A clock is needed only when a single chat
+/// has a newly received timer to start. No delivery receipt is produced.
+pub fn LocalEngine.apply_read_action(mut engine: LocalEngine, owner: Receiver, action: ReadAction,
+    now_us: Option<i64> = .None) -> ReadChanges fails { LocalError } {
+    let indexes = read_targets(engine, owner, action)?
+    let changes = ReadChanges {}
+    for i in indexes {
+        match action {
+            .User => mark_account_chat(mut engine.state.chats[i], mut changes)
+            .Chat(_) => { changes.items = mark_whole_chat(mut engine.state.chats[i], now_us)? }
+            .Unread { enabled, .. } => { changes.markers = set_manual_marker(mut engine.state.chats[i], enabled) }
+        }
+    }
+    changes
+}
+
+pub fn LocalStore.apply_read_action(mut store: LocalStore, owner: Receiver, action: ReadAction,
+    now_us: Option<i64> = .None) -> ReadChanges needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_read_action(owner, action, now_us) }?
+}

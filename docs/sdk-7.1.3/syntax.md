@@ -6,6 +6,8 @@ The [generated command module](https://github.com/simplex-chat/simplex-chat/blob
 
 ## Available Blood formatters
 
+The [account and chat read commands](../independent.md#account-and-chat-read-state) have native spellings outside the generated item-list template. The review formats `/read user` as `/_read user` with the active numeric user ID.
+
 | Local text | Behavior in Vena |
 | --- | --- |
 | Chat and history | [`ChatRef.command_arg`](../../src/engine/chat_ref.blood) formats five target types. [`HistoryRequest.command`](../../src/engine/history.blood) adds the content tag, page and search in order. [`from_command`](../../src/commands/raw_commands.blood) accepts a canonical round trip. [Named history](../independent.md#scoped-history-shortcuts) requires an explicit count before search text starting with a digit. |

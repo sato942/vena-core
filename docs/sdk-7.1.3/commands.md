@@ -647,7 +647,7 @@ ChatApi · [`api_get_chat`](helpers.md#chats-and-custom-data)
 
 Returns [itemsReadForChat](messages.md#response-itemsreadforchat), [chatCmdError](messages.md#response-chatcmderror)
 
-**Vena** checks the exact local scope before changing selected [read markers](../../src/engine/local_history.blood). The [group result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1337-L1348) lacks a support scope. A [whole-thread support read](../independent.md#private-support-results) uses a separate core command and checks the returned member.
+**Vena** checks the exact local scope before changing selected [read markers](../../src/engine/local_history.blood). The [group result](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1337-L1348) lacks a support scope. A [whole-thread support read](../independent.md#private-support-results) uses a separate core command and checks the returned member. The separate [account and chat operations](../independent.md#account-and-chat-read-state) are native commands outside this generated template.
 
 ChatApi · [No dedicated wrapper](helpers.md#commands-without-a-convenience-method)
 

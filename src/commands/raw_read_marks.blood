@@ -1,0 +1,112 @@
+namespace vena_core
+
+priv fn parse_read_action(session: HistorySession, text: str) -> ReadAction fails { LocalError } {
+    if text == "/read user" { return .User }
+    if (try text.strip_prefix("/_read user ")) is .Ok(user) {
+        if decimal_id(user)? != session.user_id { fail .Unauthorized }
+        return .User
+    }
+    if (try text.strip_prefix("/_read chat ")) is .Ok(target) {
+        return .Chat(LocalChat { session, target: raw_target(target)? })
+    }
+    let rest = text.strip_prefix("/_unread chat ") catch { _ => fail .InvalidRequest }
+    let fields = rest.split_once(" ") catch { _ => fail .InvalidRequest }
+    let chat = LocalChat { session, target: raw_target(fields.before)? }
+    let enabled = match fields.after {
+        "on" => true
+        "off" => false
+        _ => fail .InvalidRequest
+    }
+    .Unread { chat, enabled }
+}
+
+priv fn read_action_command(session: HistorySession, action: ReadAction) -> str {
+    match action {
+        .User => "/_read user ${session.user_id}"
+        .Chat(chat) => "/_read chat ${chat.target.command_arg()}"
+        .Unread { chat, enabled } => {
+            let flag = if enabled { "on" } else { "off" }
+            "/_unread chat ${chat.target.command_arg()} $flag"
+        }
+    }
+}
+
+/// A scoped acknowledgment contains no target or item list. Keep the
+/// caller's exact request and selection separate from the supplied result.
+@sealed
+pub struct ReadReview {
+    priv profile: ProfileRead
+    priv users: UserRead
+    priv action: ReadAction
+    priv scopes: Vec<HistoryScope>
+    priv snapshots: Vec<str>
+}
+
+priv fn read_action_snapshot(stored: StoredChat) -> str fails { LocalError } {
+    let content = support_history_key(stored, .MarkRead)?
+    "$content/${file_digest(std.json.encode(stored.read_marks))}"
+}
+
+pub fn LocalEngine.prepare_read_action(engine: LocalEngine, owner: Receiver, action: ReadAction)
+    -> ReadReview fails { LocalError } {
+    let indexes = read_targets(engine, owner, action)?
+    let profile = engine.prepare_profile_read(owner, .Profile)?
+    let scopes: Vec<HistoryScope> = []
+    let snapshots: Vec<str> = []
+    for i in indexes {
+        let stored = engine.state.chats[i]
+        let chat = LocalChat { session: owner.session, target: stored.target }
+        scopes.push(bind_history_scope(engine, owner.session, chat)?)
+        snapshots.push(read_action_snapshot(stored)?)
+    }
+    ReadReview { profile, users: engine.prepare_user_read()?, action, scopes: move scopes, snapshots: move snapshots }
+}
+
+pub fn LocalCommands.review_read_action(commands: LocalCommands, engine: LocalEngine, action: ReadAction, text: str)
+    -> ReadReview fails { LocalError } {
+    let session = commands.owner.session
+    raw_session_scope(commands, engine, session, text)?
+    if parse_read_action(session, text)? != action { fail .InvalidRequest }
+    engine.prepare_read_action(commands.owner, action)?
+}
+
+priv fn check_read_review(engine: LocalEngine, review: ReadReview) fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_user_read(engine, review.users)?
+    let indexes = read_targets(engine, review.profile.owner, review.action)?
+    if indexes.len() != review.scopes.len() { fail .StaleSession }
+    for i in 0..indexes.len() {
+        let index = check_history_scope(engine, review.scopes[i])?
+        if index != indexes[i] || read_action_snapshot(engine.state.chats[index])? != review.snapshots[i] {
+            fail .StaleSession
+        }
+    }
+}
+
+pub fn ReadReview.command(review: ReadReview, engine: LocalEngine) -> str fails { LocalError } {
+    check_read_review(engine, review)?
+    read_action_command(review.profile.owner.session, review.action)
+}
+
+/// Return the acknowledged account ID only. The response cannot authorize
+/// a local write, identify which rows changed or establish peer delivery.
+pub fn ReadReview.decode(review: ReadReview, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<i64> fails { LocalError } {
+    check_read_review(engine, review)?
+    let session = review.profile.owner.session
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, "cmdOk") catch {
+        DirectFailure.Command(kind) => {
+            let .Some(error) = doc.root().get("result") else { fail .InvalidItem }
+            only_fields(error, ["type", "user", "chatError"])?
+            if error.get("user") is .Some(_) { checked_display_user(review.profile, error)? }
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 2 { fail .InvalidItem }
+    checked_display_user(review.profile, result)?
+    .Success(session.user_id)
+}

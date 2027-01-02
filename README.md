@@ -22,7 +22,7 @@ blood check
 blood lint
 ```
 
-For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [compiler upgrade](docs/blood-adoption.md#blood-0030) and [SDK store migration](docs/local-engine.md#conversion-to-schema-50) are separate steps.
+For a quick first run, use `blood test --engine native src/engine/chat_ref_tests.blood`. See the [setup notes](docs/guide.md#setup-notes) for Windows and offline use. The [compiler upgrade](docs/blood-adoption.md#blood-0030) and [SDK store migration](docs/local-engine.md#conversion-to-schema-51) are separate steps.
 
 ## Project progress
 
@@ -43,8 +43,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 50](docs/local-engine.md#conversion-to-schema-50) records [deferred file receipt](docs/independent.md#deferred-file-receipt) without starting a download. Keep a backup and open a copy of any schema 1–49 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
+[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 51](docs/local-engine.md#conversion-to-schema-51) preserves [account and chat read state](docs/independent.md#account-and-chat-read-state). Keep a backup and open a copy of any schema 1–50 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
 
-**Next up** · [Review account-wide read commands](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review chat clearing commands](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

@@ -148,6 +148,8 @@ Declared by [APIConnect](commands.md#apiconnect), [Connect](commands.md#connect)
 
 Declared by [APIDeleteChat](commands.md#apideletechat)
 
+The native [clear command](../independent.md#clearing-chat-history) has its own [core response](core-index.md#responses), `CRChatCleared` with `user` and `chatInfo`. This response has no generated Python tag and cannot substitute for `contactDeleted`.
+
 ### Response contactDeleted
 
 [L91](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L91) · `ContactDeleted` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)

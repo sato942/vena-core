@@ -1,0 +1,168 @@
+namespace vena_core
+
+/// Counts describe this local projection. The controller does not report
+/// item IDs, external path cleanup or which members it has expired.
+@derive(Eq)
+pub struct ChatClearChanges {
+    pub chat: LocalChat
+    pub items: u64
+    pub files: u64
+    pub private_threads: u64
+}
+
+@sealed
+pub struct ChatClearReview {
+    priv profile: ProfileRead
+    priv users: UserRead
+    priv scope: HistoryScope
+    priv threads: Vec<LocalChat>
+    priv snapshot: str
+    priv named: bool = false
+}
+
+// The controller deletes by group ID. Every local private registration
+// needs separate consent, including an empty or temporarily unavailable one.
+priv fn clear_selection(engine: LocalEngine, chat: LocalChat, threads: Vec<LocalChat>) fails { LocalError } {
+    if is_support(chat.target) { fail .Unsupported }
+    if threads.len() > engine.state.chats.len() { fail .InvalidRequest }
+    for i in 0..threads.len() {
+        let thread = threads[i]
+        if thread.session != chat.session { fail .StaleSession }
+        if !is_support(thread.target) || named_destination(thread) != chat { fail .Unauthorized }
+        for j in 0..i { if threads[j] == thread { fail .InvalidRequest } }
+    }
+    if !(chat.target is .Group(_)) { return }
+    for saved in engine.state.chats {
+        if saved.user_id != chat.session.user_id || !is_support(saved.target) { continue }
+        let other = LocalChat { session: chat.session, target: saved.target }
+        if named_destination(other) == chat && !threads.contains(other) { fail .Unauthorized }
+    }
+}
+
+priv fn clear_chat_key(engine: LocalEngine, chat: LocalChat, mut changes: ChatClearChanges)
+    -> str fails { LocalError } {
+    let stored = engine.state.chats[locate_chat(engine, chat)?]
+    require_idle_chat(stored)?
+    let revision = next_epoch(history_change(engine, chat))?
+    if stored.retired_files.len() + stored.files.len() > MAX_CHAT_ROWS { fail .LimitExceeded }
+    if chat.target is .Group(_) { let _ = next_epoch(roster_revision(stored))? }
+    changes.items += stored.rows.len()
+    changes.files += stored.files.len()
+    // A version or reaction record can change independently of the row.
+    let pages: Vec<str> = [read_action_snapshot(stored)?, "$revision/${stored.attachment_epoch}"]
+    let keys: Vec<str> = []
+    for entry in stored.edits {
+        keys.push(file_digest(std.json.encode(entry)))
+        support_page_key(mut keys, mut pages)
+    }
+    for entry in stored.moderations {
+        keys.push(file_digest(std.json.encode(entry)))
+        support_page_key(mut keys, mut pages)
+    }
+    for entry in stored.sender_marks {
+        keys.push(file_digest(std.json.encode(entry)))
+        support_page_key(mut keys, mut pages)
+    }
+    for entry in stored.group_reactions {
+        keys.push(file_digest(std.json.encode(entry)))
+        support_page_key(mut keys, mut pages)
+    }
+    pages.push(file_digest(std.json.encode(keys)))
+    file_digest(std.json.encode(pages))
+}
+
+priv fn clear_snapshot(engine: LocalEngine, chat: LocalChat, threads: Vec<LocalChat>)
+    -> (str, ChatClearChanges) fails { LocalError } {
+    clear_selection(engine, chat, threads)?
+    let changes = ChatClearChanges { chat, items: 0, files: 0, private_threads: threads.len() }
+    let keys: Vec<str> = [clear_chat_key(engine, chat, mut changes)?]
+    for thread in threads { keys.push(clear_chat_key(engine, thread, mut changes)?) }
+    (file_digest(std.json.encode(keys)), changes)
+}
+
+pub fn LocalEngine.prepare_chat_clear(engine: LocalEngine, owner: Receiver, chat: LocalChat,
+    private_threads: Vec<LocalChat> = []) -> ChatClearReview fails { LocalError } {
+    local_scope(engine, owner)?
+    if chat.session != owner.session { fail .StaleSession }
+    if is_support(chat.target) { fail .Unsupported }
+    let scope = bind_history_scope(engine, owner.session, chat)?
+    if scope.authority is .Some(read) && read.reviewed is .None { fail .Unavailable }
+    let profile = engine.prepare_profile_read(owner, .Profile)?
+    let (snapshot, _) = clear_snapshot(engine, chat, private_threads)?
+    ChatClearReview { profile, users: engine.prepare_user_read()?, scope, threads: private_threads.clone(), snapshot }
+}
+
+/// Preview the local counts before submitting a command. Recheck at apply.
+pub fn ChatClearReview.changes(review: ChatClearReview, engine: LocalEngine) -> ChatClearChanges fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_user_read(engine, review.users)?
+    let _ = check_history_scope(engine, review.scope)?
+    let chat = review.scope.chat
+    if review.named { check_named_destination(engine, chat)? }
+    let (snapshot, changes) = clear_snapshot(engine, chat, review.threads)?
+    if review.snapshot != snapshot { fail .StaleSession }
+    changes
+}
+
+pub fn ChatClearReview.command(review: ChatClearReview, engine: LocalEngine) -> str fails { LocalError } {
+    let _ = review.changes(engine)?
+    "/_clear chat ${review.scope.chat.target.command_arg()}"
+}
+
+/// Check a paired native acknowledgment without touching the journal.
+pub fn ChatClearReview.decode(review: ChatClearReview, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<ChatClearChanges> fails { LocalError } {
+    let changes = review.changes(engine)?
+    let chat = changes.chat
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), chat.session, "chatCleared") catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 3 { fail .InvalidItem }
+    checked_display_user(review.profile, result)?
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(info) = result.get("chatInfo") else { fail .InvalidItem }
+    direct_info(result, chat)?
+    complete_history_chat(user, info, chat.target) catch { _ => fail .InvalidItem }
+    let i = locate_chat(engine, chat)?
+    check_history_name(engine.state.chats[i], info) catch { _ => fail .Unauthorized }
+    if chat.target is .Direct(_) {
+        let .Some(saved) = engine.state.chats[i].metadata else { fail .Unavailable }
+        let .Some(node) = info.get("contact") else { fail .InvalidItem }
+        let current = direct_metadata(chat, node)?
+        reconcile_metadata(mut current, saved)?
+        if current.subject != saved.subject { fail .StaleSession }
+    } else if chat.target is .Group(_) {
+        group_source_info(engine, chat, info)?
+    }
+    .Success(changes)
+}
+
+/// Apply only the approved local histories. No cancellation, file unlink
+/// or member removal can be inferred from this response.
+pub fn LocalEngine.apply_chat_clear(mut engine: LocalEngine, review: ChatClearReview, envelope: str)
+    -> ConnectionResult<ChatClearChanges> fails { LocalError } {
+    let result = review.decode(engine, envelope)?
+    let .Success(changes) = result else { return result }
+    // All access, pending work, capacity and revision checks ran above.
+    // Keep the parent roster usable until the last private history is clear.
+    for thread in review.threads { engine.clear_history(thread)? }
+    engine.clear_history(changes.chat)?
+    if changes.chat.target is .Group(_) {
+        let i = locate_chat(engine, changes.chat)?
+        invalidate_roster(mut engine.state.chats[i])?
+        install_support(mut engine, changes.chat, .None)
+    }
+    result
+}
+
+pub fn LocalStore.apply_chat_clear(mut store: LocalStore, review: ChatClearReview, envelope: str)
+    -> ConnectionResult<ChatClearChanges> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_chat_clear(review, envelope) }?
+}

@@ -687,6 +687,8 @@ Returns [contactDeleted](messages.md#response-contactdeleted), [contactConnectio
 
 ChatApi · [`api_delete_chat`](helpers.md#chats-and-custom-data)
 
+**Vena** handles native [chat clearing](../independent.md#clearing-chat-history) separately. `/_clear chat` has its own `chatCleared` response. It does not set `chatDeleted`, remove a contact or delete a group.
+
 ## APISetGroupCustomData
 
 [L793](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_commands.py#L793) · Network usage no · `groupId: int` (int64) · `customData?: dict[str, object]`

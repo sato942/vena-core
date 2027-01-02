@@ -1,0 +1,342 @@
+namespace vena_core
+
+priv fn cleared_reply(info: str) -> str {
+    connection_answer("chatCleared", "\"chatInfo\":$info")
+}
+
+priv fn clear_threads(s: HistorySession) -> Vec<LocalChat> {
+    [private_thread(s), own_thread(s)]
+}
+
+priv fn clear_group_fixture(mut e: LocalEngine, info: str) -> Receiver fails { LocalError } {
+    let s = support_setup(mut e, info, with_summary(full_page_peer()))?
+    let r = e.begin_receive(s)?
+    let group = roster_room(s)
+    let _ = e.append(group, local_row(1, .GroupReceived(17), true))?
+    let _ = e.append(own_thread(s), local_row(1, .GroupSent, false))?
+    let _ = e.append(private_thread(s), local_row(1, .GroupReceived(17), true))?
+    let _ = e.apply_read_action(r, .Unread { chat: group, enabled: true })?
+    r
+}
+
+test "direct clearing compares numeric and named selections and a paired response once" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let folder = note_folder(r.session)
+    e.register(folder, .None)?
+    let _ = e.append(folder, local_row(1, .LocalSent, false))?
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    let _ = e.append(chat, local_row(2, .DirectSent, false))?
+    let _ = e.apply_read_action(r, .Unread { chat, enabled: true })?
+    let metadata = e.chat_metadata(chat)?
+    let reply = cleared_reply(full_page_contact())
+    let expected = ChatClearChanges { chat, items: 2, files: 0, private_threads: 0 }
+    let before = e.state.clone()
+    let p = e.prepare_chat_clear(r, chat)?
+    assert p.command(e)? == "/_clear chat @42" && p.decode(e, reply)? is .Success(count) && count == expected
+    for text in ["/_clear chat @42", "/clear @local", "/clear local", "/clear @'local'", "/clear 'local'"] {
+        let review = raw.review_chat_clear(e, chat, text)?
+        assert review.command(e)? == p.command(e)? && review.changes(e)? == expected
+        assert review.decode(e, reply)? is .Success(count) && count == expected
+        assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        let copy = e.clone()
+        assert copy.apply_chat_clear(review, reply)? is .Success(done) && done == expected
+        assert copy.chat_metadata(chat)? == metadata && copy.item(folder, 1)? == e.item(folder, 1)?
+        assert copy.history(read_page(chat, .Last(2)))?.items.is_empty()
+        assert local_unread_marker(copy.state.chats[0], false)
+        assert (try copy.apply_chat_clear(review, reply)) is .Err(.StaleSession)
+        let _ = copy.append(chat, local_row(3, .DirectReceived, true))?
+        assert (try copy.apply_chat_clear(p, reply)) is .Err(.StaleSession)
+        assert copy.item(chat, 3)?.unread
+        validate_state(copy.state)?
+    }
+    assert before == e.state
+    e.end_receive(r)?
+}
+
+test "one group command needs independent consent to every registered private thread" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let r = clear_group_fixture(mut e, info)?
+    let raw = e.local_commands(r)?
+    let s = r.session
+    let group = roster_room(s)
+    let threads = clear_threads(s)
+    let before = e.state.clone()
+    let ok = cleared_reply(ordinary_info(info))
+    assert (try e.prepare_chat_clear(r, group)) is .Err(.Unauthorized)
+    assert (try e.prepare_chat_clear(r, private_thread(s))) is .Err(.Unsupported)
+    assert (try e.prepare_chat_clear(r, own_thread(s))) is .Err(.Unsupported)
+    assert (try e.prepare_chat_clear(r, group, [threads[0]])) is .Err(.Unauthorized)
+    assert (try e.prepare_chat_clear(r, group, [threads[0], threads[0]])) is .Err(.InvalidRequest)
+    assert (try e.prepare_chat_clear(r, group, [threads[0], group])) is .Err(.Unauthorized)
+    let different = LocalChat { session: s, target: .GroupSupport(99) }
+    assert (try e.prepare_chat_clear(r, group, [threads[0], different])) is .Err(.Unauthorized)
+    for text in ["/_clear chat #42(_support)", "/_clear chat #42(_support:17)", "/clear Room", "/clear #Room(support)", "/clear #Room extra"] {
+        assert (try raw.review_chat_clear(e, group, text, threads)) is .Err(_)
+    }
+    let typed = e.prepare_chat_clear(r, group, [threads[1], threads[0]])?
+    for text in ["/_clear chat #42", "/clear #Room", "/clear #'Room'"] {
+        let copy = e.clone()
+        let p = raw.review_chat_clear(copy, group, text, threads)?
+        assert p.command(copy)? == "/_clear chat #42" && typed.command(copy)? == p.command(copy)?
+        assert (try p.decode(copy, cleared_reply(support_info(info, .None)))) is .Err(_)
+        assert (try p.decode(copy, ok.replace("demo-creator", "new-member"))) is .Err(_)
+        assert p.changes(copy)? == ChatClearChanges { chat: group, items: 3, files: 0, private_threads: 2 }
+        assert p.decode(copy, ok)? is .Success(count) && count.items == 3 && count.private_threads == 2
+        assert copy.state == before
+        assert copy.apply_chat_clear(p, ok)? is .Success(changes) && changes.files == 0
+        for stored in copy.state.chats { assert stored.rows.is_empty() }
+        assert local_unread_marker(copy.state.chats[0], false)
+        assert (try copy.saved_member(group, 17)) is .Err(_)
+        assert (try copy.support_summary(threads[0])) is .Err(_)
+        assert (try copy.apply_chat_clear(p, ok)) is .Err(.StaleSession)
+        validate_state(copy.state)?
+        let _ = refresh_support(mut copy, s, info, full_page_peer())?
+        assert copy.history(read_page(threads[0], .Last(2)))?.items.is_empty()
+    }
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "clear notes retires local files without starting transfers and keeps other folders private" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, "")?
+    let folder = note_folder(r.session)
+    e.register(folder, .None)?
+    let raw = e.local_commands(r)?
+    let access = file_access(folder)
+    let upload = e.prepare_attachments(access, [media_input(.File)], FILE_LIMIT)?
+    let added = submission_result(note_file_entry(11, 101, .File))
+    assert e.apply_attachments(access, upload, added)? is .Accepted(_)
+    let reply = cleared_reply(full_page_folder())
+    let p = raw.review_chat_clear(e, folder, "/clear *")?
+    assert p.command(e)? == "/_clear chat *42"
+    assert (try p.decode(e, reply.replace("noteFolderId\":42", "noteFolderId\":41"))) is .Err(_)
+    assert (try p.decode(e, reply.replace("userId\":7", "userId\":8"))) is .Err(_)
+    assert (try p.decode(e, cleared_reply(LOCAL))) is .Err(_)
+    let other = LocalChat { session: r.session, target: .Local(43) }
+    e.register(other, .None)?
+    let _ = e.append(other, local_row(11, .LocalSent, false))?
+    assert (try p.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_chat_clear(p, reply)) is .Err(.AlreadyExists)
+    assert (try raw.review_chat_clear(e, folder, "/clear *")) is .Err(.AlreadyExists)
+    let numeric = raw.review_chat_clear(e, folder, "/_clear chat *42")?
+    assert e.apply_chat_clear(numeric, reply)? is .Success(count) && count.items == 1 && count.files == 1
+    assert e.file_jobs(folder)?.is_empty() && e.item(other, 11)?.item_id == 11
+    assert (try e.apply_attachments(access, upload, added)) is .Err(.AlreadyExists)
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "chat clear requires the original profile contact connection and complete paired target" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let _ = e.append(chat, local_row(7, .DirectReceived, true))?
+    let p = e.prepare_chat_clear(r, chat)?
+    let before = e.state.clone()
+    let ok = cleared_reply(full_page_contact())
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${complete_connection_user()},\"chatError\":")
+    assert e.apply_chat_clear(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.apply_chat_clear(p, refusal)? is .CommandError(.Store)
+    assert e.apply_chat_clear(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [mark_ok(), cleared_reply(DIRECT), cleared_reply(full_page_folder()), ok.replace("chatCleared", "chatDeleted"),
+        ok.replace("contactId\":42", "contactId\":44"), ok.replace("connId\":11", "connId\":44"),
+        ok.replace("profileId\":5", "profileId\":6"), ok.replace("localDisplayName\":\"local", "localDisplayName\":\"older"),
+        ok.replace("userId\":7", "userId\":9"), ok.replace("profileId\":37", "profileId\":9"),
+        ok.replace("activeUser\":true", "activeUser\":false"), ok.replace("\"chatInfo\":", "\"count\":0,\"chatInfo\":"),
+        ok.replace("\"result\":", "\"id\":1,\"result\":"), refusal.replace("profileId\":37", "profileId\":8"),
+        refusal.replace("\"chatError\":", "\"contactId\":42,\"chatError\":")] {
+        assert bad != ok && bad != refusal
+        assert (try e.apply_chat_clear(p, bad)) is .Err(_)
+        assert e.state == before && p.command(e)? == "/_clear chat @42"
+    }
+    e.end_receive(r)?
+}
+
+test "late items read flags replacement leases and same ID reinsertions invalidate clear" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let _ = e.append(chat, local_row(7, .DirectReceived, true))?
+    let p = e.prepare_chat_clear(r, chat)?
+    let reply = cleared_reply(full_page_contact())
+    for variant in 0..7 {
+        let changed = e.clone()
+        match variant {
+            0 => { let _ = changed.append(chat, local_row(8, .DirectReceived, true))? }
+            1 => { let _ = changed.apply_read_action(r, .Chat(chat))? }
+            2 => { let _ = changed.apply_read_action(r, .Unread { chat, enabled: true })? }
+            3 => {
+                changed.delete_item(chat, 7)?
+                let _ = changed.append(chat, local_row(7, .DirectReceived, true))?
+            }
+            4 => {
+                changed.end_receive(r)?
+                let _ = changed.begin_receive(r.session)?
+            }
+            5 => {
+                changed.set_available(chat, false)?
+                changed.set_available(chat, true)?
+            }
+            _ => { let _ = changed.record_active_user(changed.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))? }
+        }
+        let before = changed.state.clone()
+        assert (try p.command(changed)) is .Err(_)
+        assert (try changed.apply_chat_clear(p, reply)) is .Err(_)
+        assert changed.state == before
+    }
+    e.end_receive(r)?
+}
+
+test "group clear checks late registration access and final private scope before removing any rows" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let r = clear_group_fixture(mut e, info)?
+    let s = r.session
+    let group = roster_room(s)
+    let thread = private_thread(s)
+    let p = e.prepare_chat_clear(r, group, [own_thread(s), thread])?
+    let ok = cleared_reply(ordinary_info(info))
+    for variant in 0..6 {
+        let copy = e.clone()
+        match variant {
+            0 => { let _ = copy.append(thread, local_row(8, .GroupReceived(17), true))? }
+            1 => {
+                let work = PendingItem { side: .Outbox, logical_id: 1, body: [5] }
+                let _ = copy.enqueue(thread, work)?
+            }
+            2 => { let _ = refresh_support(mut copy, s, info, roster_row(18))? }
+            3 => copy.set_available(thread, false)?
+            4 => copy.register(LocalChat { session: s, target: .MemberSupport { group_id: 42, member_id: 18 } }, .None)?
+            _ => record_history_change(mut copy, thread, std.u64.MAX)
+        }
+        let before = copy.state.clone()
+        assert (try p.command(copy)) is .Err(_)
+        assert (try copy.apply_chat_clear(p, ok)) is .Err(_)
+        assert copy.state == before && copy.item(group, 1)?.unread
+    }
+    e.end_receive(r)?
+}
+
+test "named clear checks unique local names and explicit selectors even after review" {
+    let e = LocalEngine.new()
+    let one = read_contact_example()?.replace("\"local\"", "\"أحمد علي\"")
+    let r = feed_setup(mut e, one)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    for bad in ["/clear @أحمد علي", "/clear @أحمد", "/clear @'أحمد علي' now", "/clear @42", "/clear *",
+        "/_clear chat @043", "/_clear chat @042", "/_clear chat @42 ", "/_clear chat *42", "/_clear chat #42",
+        "/_clear chat @42\n", "/_clear chat @42 1", "/clear #Room", "/clear  'أحمد علي'"] {
+        assert (try raw.review_chat_clear(e, chat, bad)) is .Err(_)
+    }
+    let first = raw.review_chat_clear(e, chat, "/clear @'أحمد علي'")?
+    let second = raw.review_chat_clear(e, chat, "/clear 'أحمد علي'")?
+    let numeric = raw.review_chat_clear(e, chat, "/_clear chat @42")?
+    let ok = cleared_reply(observed_contact_info(one))
+    assert first.command(e)? == second.command(e)? && first.decode(e, ok)? is .Success(_)
+    let other = LocalChat { session: r.session, target: .Direct(49) }
+    e.register(other, .None)?
+    assert (try first.command(e)) is .Err(.Unavailable)
+    record_initial(mut e, other, connection_answer("contactInfo", "\"contact\":${second_feed_contact(one)}"))?
+    assert (try first.command(e)) is .Err(.AlreadyExists)
+    assert (try e.apply_chat_clear(second, ok)) is .Err(.AlreadyExists)
+    assert numeric.command(e)? == "/_clear chat @42" && numeric.decode(e, ok)? is .Success(_)
+    e.end_receive(r)?
+}
+
+test "unresolved file submissions and active transfers block clearing without implicit cancellation" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let _ = e.append(chat, local_row(4, .DirectSent, false))?
+    let access = file_access(chat)
+    let p = e.prepare_chat_clear(r, chat)?
+    let ok = cleared_reply(full_page_contact())
+    let upload = single_upload(e, access)?
+    let reservation = reserve_file_messages(mut e, access, upload.batch, .None)?
+    let prior = e.state.clone()
+    assert (try e.clear_history(chat)) is .Err(.PendingWork)
+    assert (try e.prepare_chat_clear(r, chat)) is .Err(.PendingWork)
+    assert (try e.apply_chat_clear(p, ok)) is .Err(.PendingWork)
+    assert e.state == prior
+    abandon_submission(mut e, reservation)?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    let new_upload = single_upload(e, access)?
+    let saved = submission_result(media_entry(8, 91, "sndStored"))
+    assert e.apply_attachments(access, new_upload, saved)? is .Accepted(_)
+    let pending = e.state.clone()
+    assert (try e.prepare_chat_clear(r, chat)) is .Err(.PendingWork)
+    assert e.state == pending && !e.file_transfer(chat, 8)?.cancel_pending
+    e.end_receive(r)?
+}
+
+test "a whole clear checks more than a page and preserves pending work in other chats" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let other = note_folder(r.session)
+    e.register(other, .None)?
+    let work = PendingItem { side: .Inbox, logical_id: 1, body: [1, 2] }
+    let _ = e.enqueue(other, work)?
+    let prior = e.state.chats[1].clone()
+    let row = local_row(0, .DirectReceived, true)
+    row.timer = .Some(DirectTimer { ttl_seconds: 10 })
+    let _ = e.append(chat, row)?
+    let _ = e.apply_read_action(r, .User)?
+    for i in 1..=MAX_HISTORY_COUNT {
+        let _ = e.append(chat, local_row(i.to_i64(), .DirectSent, false))?
+    }
+    let p = e.prepare_chat_clear(r, chat)?
+    let ok = cleared_reply(full_page_contact())
+    assert e.apply_chat_clear(p, ok)? is .Success(count) && count.items == MAX_HISTORY_COUNT + 1
+    assert e.state.chats[1].queue == prior.queue && e.state.chats[0].rows.is_empty()
+    validate_state(e.state)?
+    e.end_receive(r)?
+}
+
+test "a star contact cannot steal the note clear and an empty folder consumes its review" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?.replace("\"local\"", "\"*\"")
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let folder = note_folder(r.session)
+    e.register(folder, .None)?
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    let raw = e.local_commands(r)?
+    assert (try raw.review_chat_clear(e, chat, "/clear *")) is .Err(.InvalidRequest)
+    let direct = raw.review_chat_clear(e, chat, "/clear @*")?
+    let note = raw.review_chat_clear(e, folder, "/clear *")?
+    assert direct.command(e)? == "/_clear chat @42" && note.command(e)? == "/_clear chat *42"
+    let ok = cleared_reply(full_page_folder())
+    assert e.apply_chat_clear(note, ok)? is .Success(count) && count.items == 0
+    assert (try e.apply_chat_clear(note, ok)) is .Err(.StaleSession)
+    assert e.item(chat, 1)?.unread && direct.changes(e)?.items == 1
+    e.end_receive(r)?
+}
+
+test "literal group names resembling a support selector require quotes and late threads need a new review" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?.replace("\"localDisplayName\":\"Room\"", "\"localDisplayName\":\"Room(_support)\"")
+    let group = peer_setup(mut e, info, full_page_peer())?
+    let r = e.begin_receive(group.session)?
+    let raw = e.local_commands(r)?
+    let _ = e.append(group, local_row(8, .GroupReceived(17), true))?
+    assert (try raw.review_chat_clear(e, group, "/clear #Room(_support)")) is .Err(.InvalidRequest)
+    let p = raw.review_chat_clear(e, group, "/clear #'Room(_support)'")?
+    let ok = cleared_reply(ordinary_info(info))
+    assert p.changes(e)?.private_threads == 0
+    let copy = e.clone()
+    assert copy.apply_chat_clear(p, ok)? is .Success(count) && count.items == 1
+    let thread = private_thread(group.session)
+    e.register(thread, .None)?
+    assert (try e.apply_chat_clear(p, ok)) is .Err(.Unauthorized)
+    assert e.item(group, 8)?.unread
+    let updated = e.prepare_chat_clear(r, group, [thread])?
+    assert e.apply_chat_clear(updated, ok)? is .Success(done) && done.items == 1 && done.private_threads == 1
+    validate_state(e.state)?
+    e.end_receive(r)?
+}

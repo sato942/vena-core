@@ -2651,7 +2651,7 @@ Use `record_file_offer(event, index, limits)` for a durable SMP or XFTP invitati
 | [`receive_into_at`](../src/files/file_timing.blood) | Also accepts timed direct offers. Requires current UTC microseconds and refuses to start receipt at or beyond an active deadline. |
 | `cancel_file` | Returns `/fcancel` for a nonterminal job once. The request stays pending until an observed terminal outcome. |
 | [`observe_file`](../src/files/file_events.blood) | Requires the current receiver, chat, item, explicit input channel and supplied envelope. Checks the active profile, transfer identity and any attached item. Returns whether stored state changed. |
-| `delete_item` or `clear_history` | Active jobs block removal. Clearing a terminal job retires its file ID. No filesystem entry is removed. |
+| `delete_item` or `clear_history` | Active jobs block removal. An unresolved attachment submission also blocks [clearing](#clearing-chat-history). Clearing a terminal job retires its file ID. No filesystem entry is removed. |
 | [Direct deletion](#direct-deletion) | A matching result can stop an active job locally or retire it with the message. Pending receipt or cancellation decisions block deletion. |
 
 Use `LocalStore.receive_into` to check the destination before publishing a request. Use `LocalStore.transaction` for `record_file_offer`, `cancel_file` and `observe_file`. Reopen with a fresh session and receiver. [Check XFTP status](#checking-xftp-file-status) before considering a retry. A missing reply alone cannot establish failure.
@@ -2914,6 +2914,27 @@ To compare a supplied response, first call [`prepare_read_action` or `review_rea
 
 [Behavior checks](../src/engine/read_marks_tests.blood) include five scopes, 1,001 messages in one chat, a revoked member, clock overflow, timed files, edits and reactions. [Store checks](../src/engine/read_marks_store_tests.blood) include lost fields, old reviews and interrupted saves.
 
+## Clearing chat history
+
+A clear keeps the chat registered. It can remove messages and the journal entries for their attachments. The [pinned controller](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1442-L1464) handles this separately from [deleting a chat](sdk-7.1.3/commands.md#apideletechat). The generated Python command inventory has no `APIClearChat` wrapper.
+
+| Selected chat | [Numeric form](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6785) | [Interactive forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6935-L6937) |
+| --- | --- | --- |
+| Direct | `/_clear chat @42` | `/clear @local`, `/clear local` or `/clear @'Two Words'` |
+| Group | `/_clear chat #42` | `/clear #Room` or `/clear #'Study Hall'` |
+| Notes | `/_clear chat *42` | `/clear *` |
+
+1. Select a registered `LocalChat` and a current receiver independently. Call [`engine.prepare_chat_clear(receiver, chat, private_threads)`](../src/engine/chat_clear.blood) or [`commands.review_chat_clear(engine, chat, text, private_threads)`](../src/commands/raw_chat_clear.blood). The final argument defaults to an empty list. Both paths require the saved active profile. Direct and group targets also need current metadata. The general executor rejects these commands.
+2. For a group, include **every registered private thread for that account and group** exactly once, including empty threads. SimpleX [selects files](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L212-L215) and [deletes items](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L232-L236) by group ID across scopes. Vena checks each registration and its current access before returning a command. A private scope cannot be the primary target. A newly registered thread or a lost membership invalidates the review. Registration does not prove that the controller has no additional threads.
+3. Inspect `review.changes(engine)` for local counts of items, file jobs and private threads. `review.command(engine)` returns the canonical numeric spelling. The [controller accepts quoted names](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7353-L7366). Vena also requires an unambiguous local name. Quote literal group names resembling support selectors. A bare star selects the [user’s note folder](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/NoteFolders.hs#L34-L37). If several folders are registered, use a numeric ID. A contact called `*` needs an explicit sigil or quoting.
+4. Pair the response with this exact request. `review.decode(engine, envelope)` checks the complete active user and chat in [`chatCleared`](sdk-7.1.3/core-index.md#responses) without changing history. `engine.apply_chat_clear(review, envelope)` rechecks the selection and applies a matching success. Use `store.apply_chat_clear` for durable changes. The returned counts describe Vena’s projection. The response contains no request ID, item IDs or removal counts. Never pair a previously used response with a fresh request.
+
+The [native file helper](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Internal.hs#L642-L645) requests cancellation and local cleanup. Notes have their own [file and item deletion](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/NoteFolders.hs#L61-L76). Vena refuses unresolved queues, reserved submissions and active transfers. It retires cleared file IDs, removes the corresponding local histories, edits, reaction records and timer references, and preserves manual unread flags. The [local operation](local-engine.md#history-selection) leaves caller files in place. The [direct](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Messages.hs#L199-L205) and group queries preserve chat banners. Vena can decode a banner in supplied history but has no dedicated stored banner row.
+
+The native group handler also checks [former members eligible for expiration](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Groups.hs#L1357-L1373). The response has no list of expired members. Vena invalidates the roster and support review. Refresh the roster before using private threads again. A successful clear cannot confirm file deletion, member removal or a change on a peer.
+
+[Behavior tests](../src/engine/chat_clear_tests.blood) cover aliases, receiver replacement, identity mismatch, private access, pending work, a 1,001-item history, repeated replies and late arrivals. [Store tests](../src/engine/chat_clear_store_tests.blood) verify that a caller file survives restart and a group and both private histories recover together across ten simulated interruptions. After an uncertain save, reopen before deciding what remains. Never resubmit an earlier clear automatically.
+
 ## Local raw operations
 
 For [profile and image reads](#profile-and-image-reads), compare `/profile`, `/p` or `/show profile image` through `review_profile_read`. The current receiver must have a saved profile.
@@ -3050,7 +3071,7 @@ To reproduce, create `.check` at the root and set `VENA_HISTORY_METRICS=1` and `
 
 ### Release boundary
 
-The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,150 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
+The manifest pins Blood 0.0.30, uses [the locked Blood image and regex packages](../package.lock) and grants no production host capabilities. The [opt-in probes](feasibility.md#run-the-probes) are a separate package. The [updated suite](compatibility.md#implementation-audit) passed all 2,164 cases on Windows and Debian in development and release modes. The release assessment remains open for peer interoperability, independent security review, durability and load tests beyond history, licensing, other platforms and distribution. Publishing the source leaves those checks open.
 
 ### Verification on 2026-12-28
 

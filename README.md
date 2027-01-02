@@ -43,8 +43,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 51](docs/local-engine.md#conversion-to-schema-51) preserves [account and chat read state](docs/independent.md#account-and-chat-read-state). Keep a backup and open a copy of any schema 1–50 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
+[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Schema 51](docs/local-engine.md#conversion-to-schema-51) preserves [account and chat read state](docs/independent.md#account-and-chat-read-state). [Chat clearing](docs/guide.md#clear-chat-history) also works with this format. Keep a backup and open a copy of any schema 1–50 store once with `.Migrate`. Older SDKs cannot open the upgraded copy.
 
-**Next up** · [Review chat clearing commands](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review chat deletion modes](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

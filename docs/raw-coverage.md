@@ -45,7 +45,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6781 | Local | [Whole-chat reads](independent.md#account-and-chat-read-state) cover contacts, groups and notes. [Private support](../src/groups/support/support_receiver_tests.blood) requires a separate review with the member result. |
 | 6782 | Local | [Selected items](../src/commands/raw_commands_tests.blood) use scoped local IDs. Timed items require a clock. |
 | 6783 | Local | [Manual unread markers](independent.md#account-and-chat-read-state) update the chat flag for contacts, groups and notes separately from individual items. |
-| 6784–6785 | Gap | Delete or clear an entire chat. |
+| 6784 | Gap | [Chat deletion modes](../PLAN.md#next-change) for a contact, pending connection or group. |
+| 6785 | Review | [Clear history](independent.md#clearing-chat-history) by numeric direct, group or note ID. Require independent consent for all registered private threads and a matching result. |
 | 6786–6787 | Review | [Numeric acceptance and rejection](../src/commands/raw_contact_decision.blood) check an independently reviewed request and decision. Explicit `incognito=off` and `notify=off` match the SDK defaults. Enabled options are unsupported. |
 | 6788–6796 | Gap | Service requests and badge operations. |
 | 6797 | Typed | [Service replies](../src/client/client_services.blood) use a saved request and [submission recovery](../src/client/service_recovery.blood). |
@@ -94,7 +95,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6926 | Review | [Named join](independent.md#joining-by-local-name) accepts `/join` and `/j`, including mute, with independent registration. |
 | 6927–6931 | Review | [Named member actions](independent.md#named-member-actions) compare approval, role, blocking and ordered removals with numeric requests at 6827 and 6829–6831. | [Prefix rules](independent.md#group-and-member-name-prefixes) allow mixed member lists. Blocking still requires `#`.
 | 6932 | Review | [Leaving by name](independent.md#named-rosters-and-leaving) accepts `/leave` and `/l` after checking the group and pending work. |
-| 6933–6937 | Gap | Deleting and clearing a chat or folder by name. |
+| 6933–6934 | Gap | Delete a group or contact by name. |
+| 6935–6937 | Review | [Clear by name](../src/commands/raw_chat_clear.blood) with an independently selected group, contact or sole note folder. Recheck lookup before applying the numeric result. |
 | 6938 | Review | [Named roster](../src/commands/raw_named_groups_tests.blood) accepts `/members` and `/ms` for a separately selected group. Returns visible saved rows only. |
 | 6939 | Review | [Private thread list](../src/groups/support/support_receiver_tests.blood) checks the group name, original receiver and member scope. |
 | 6940 | Review | [Numeric group list](independent.md#raw-contact-and-group-lists) checks the user, optional contact and search. The pinned store ignores the contact ID. |
@@ -190,6 +192,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [chat clearing commands](../PLAN.md#next-change) at [6785](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6785) and [6935–6937](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6935-L6937) with the [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1442-L1464). Check scope, file effects, pending work and member expiration.
+1. Compare [chat deletion modes](../PLAN.md#next-change) at [6784](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6784) and [6933–6934](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6933-L6934) with [APIDeleteChat](sdk-7.1.3/commands.md#apideletechat) and the [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1370-L1441). Check notification defaults, owner permissions, contact status, message cleanup and pending connections.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

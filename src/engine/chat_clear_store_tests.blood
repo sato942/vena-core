@@ -1,0 +1,133 @@
+namespace vena_core
+
+test "clearing a group and private histories is durable and requires a new roster on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-clear-group-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let path = std.path.join_in(std.path.host_flavor(), temp.path(), "vena.snapshot")
+        let info = full_page_group()?
+        let ok = cleared_reply(ordinary_info(info))
+        let store = LocalStore.open(temp.path(), 962, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try clear_group_fixture(mut e, info) }?
+            let group = roster_room(r.session)
+            let raw = store.engine.local_commands(r)?
+            let p = raw.review_chat_clear(store.engine, group, "/clear #Room", clear_threads(r.session))?
+            let prior = std.sys.Fs.read(path)?
+            assert store.apply_chat_clear(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert (try store.apply_chat_clear(p, ok.replace("demo-creator", "someone"))) is .Err(_)
+            assert prior == std.sys.Fs.read(path)?
+            assert store.apply_chat_clear(p, ok)? is .Success(n) && n.items == 3 && n.private_threads == 2
+            let saved = std.sys.Fs.read(path)?
+            assert saved != prior && (try store.apply_chat_clear(p, ok)) is .Err(.StaleSession)
+            assert saved == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(temp.path(), 962, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        let group = roster_room(s)
+        assert (try again.engine.saved_member(group, 17)) is .Err(_)
+        assert (try again.engine.item(private_thread(s), 1)) is .Err(_)
+        let _ = again.record_roster(again.engine.prepare_roster(group)?, peer_list(info, full_page_peer()))?
+        for chat in [group, own_thread(s), private_thread(s)] {
+            let page = again.transaction { mut e => try e.history(read_page(chat, .Last(1))) }?
+            assert page.items.is_empty()
+        }
+        assert local_unread_marker(again.engine.state.chats[0], false)
+        let r = again.transaction { mut e => try e.begin_receive(s) }?
+        let _ = again.transaction { mut e => try e.append(group, local_row(2, .GroupReceived(17), true)) }?
+        assert (try again.apply_chat_clear(old, ok)) is .Err(.InvalidReceiver)
+        assert again.engine.item(group, 2)?.unread
+        again.end_receive(r)?
+    }
+}
+
+test "clearing a note retires the journal ID and leaves caller bytes intact across restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-clear-file-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let path = std.path.join_in(std.path.host_flavor(), temp.path(), "demo.bin")
+        let bytes = std.sys.Random.bytes(33)?
+        std.sys.Fs.write(path, bytes)?
+        let store = LocalStore.open(temp.path(), 962, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try feed_setup(mut e, "") }?
+            let folder = note_folder(r.session)
+            store.transaction { mut e => try e.register(folder, .None) }?
+            let media = media_input(.File)
+            media.file_path = path.clone()
+            let access = file_access(folder)
+            let upload = store.engine.prepare_attachments(access, [media.clone()], FILE_LIMIT)?
+            let record = note_file_entry(11, 101, .File).replace("\"folder/demo.bin\"", std.json.encode(path))
+            let envelope = submission_result(record)
+            let result = store.transaction { mut e => try e.apply_attachments(access, upload, envelope) }?
+            assert result is .Accepted(_) && store.engine.file_transfer(folder, 11)?.file_id == 101
+            let p = store.engine.prepare_chat_clear(r, folder)?
+            assert store.apply_chat_clear(p, cleared_reply(full_page_folder()))? is .Success(n) && n.files == 1
+            assert std.sys.Fs.read(path)? == bytes
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(temp.path(), 962, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        assert again.engine.file_jobs(note_folder(s))?.is_empty()
+        assert again.engine.state.chats[0].retired_files == [101]
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "interrupted group clearing publishes all three histories and roster invalidation together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = full_page_group()?
+        let ok = cleared_reply(ordinary_info(info))
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 962, key, .Create)?
+                let (prior, updated) = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try clear_group_fixture(mut e, info) }?
+                    let original = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    let p = next.prepare_chat_clear(r, roster_room(r.session), clear_threads(r.session))?
+                    assert next.apply_chat_clear(p, ok)? is .Success(n) && n.items == 3
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_chat_clear(p, ok)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == original
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.apply_chat_clear(p, ok)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    (original, next.state.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 962, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let actual = opened.engine.state.clone()
+                assert actual.generation == prior.generation + 1
+                actual.generation = prior.generation
+                if actual != prior {
+                    assert actual == updated
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}

@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,150 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,112-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,164 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,126-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -400,6 +400,16 @@ Use `engine.apply_read_action(receiver, .User)` to mark new messages read across
 For one chat, pass `.Chat(chat)` and supply the current UTC time in microseconds when a new timed message needs a deadline. This keeps the manual flag. To change only that flag, use `.Unread { chat, enabled: true }` or set `enabled` to `false`. The flag overrides the chat list setting even when explicitly cleared. It cannot mark individual messages unread.
 
 The [raw commands](independent.md#account-and-chat-read-state) return `.Marked(changes)` with counts of changed items and manual flags. Include this variant when matching local results. Selected item reads still return `.Read`. To check a supplied reply separately, use `prepare_read_action` or `review_read_action` and pair the review with the response before calling `decode`. A matching `cmdOk` confirms the account only and makes no local changes.
+
+## Clear chat history
+
+To review a clear, select the chat independently of the command. Use `engine.prepare_chat_clear(receiver, chat)` for a typed request or `commands.review_chat_clear(engine, chat, text)` for [numeric and named forms](independent.md#clearing-chat-history). The general executor refuses clear commands.
+
+A group clear can also remove private support history. Pass every registered private thread for that group as the final argument. The default empty list is valid only when there are none. An inaccessible thread, outstanding queue, unresolved attachment submission or active transfer blocks the whole clear.
+
+Inspect `review.changes(engine)` before using `review.command(engine)`. The counts cover local items, file jobs and private threads. Pair the request with a complete `chatCleared` reply. Use `review.decode(engine, envelope)` to inspect the result without writing. To apply it once, call `store.apply_chat_clear(review, envelope)` or the engine equivalent. A late message or a replaced receiver makes the previous review unusable.
+
+After clearing a group, refresh the member list before opening a private thread. A clear leaves the chat registered, preserves its manual unread flag and leaves external files untouched. If a save was uncertain, reopen and inspect the current history before making a new decision.
 
 ## Read and switch profiles
 

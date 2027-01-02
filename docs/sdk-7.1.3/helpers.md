@@ -118,7 +118,7 @@ Vena implements [preferred link and connection results](../../src/connections/co
 | `api_list_contacts` | [APIListContacts](commands.md#apilistcontacts) | `contactsList.contacts`. Unpaged. |
 | `api_list_groups` | [APIListGroups](commands.md#apilistgroups) | `groupsList.groups`. Includes `contactId_` and search independently when supplied. Unpaged. |
 | `api_get_chats` | [APIGetChats](commands.md#apigetchats) | `apiChats.chats`. Requires pagination. Absent query becomes filters with favorite and unread false. Pending connections default off. See [Vena's last-page review](../independent.md#chat-lists-and-shortcuts). |
-| `api_delete_chat` | [APIDeleteChat](commands.md#apideletechat) | Defaults to full deletion with notify true. Only direct plus `contactDeleted` or group plus `groupDeletedUser` returns normally. Local targets and `contactConnectionDeleted` lack a success branch. |
+| `api_delete_chat` | [APIDeleteChat](commands.md#apideletechat) | Defaults to full deletion with notify true. Only direct plus `contactDeleted` or group plus `groupDeletedUser` returns normally. Local targets and `contactConnectionDeleted` lack a success branch. The separate native [clear command](../independent.md#clearing-chat-history) returns `chatCleared`. |
 | `api_set_group_custom_data` | [APISetGroupCustomData](commands.md#apisetgroupcustomdata) | `cmdOk` → no value. Omit absent data to clear. Empty object remains explicit. |
 | `api_set_contact_custom_data` | [APISetContactCustomData](commands.md#apisetcontactcustomdata) | Same replacement and omission rules. Requires `cmdOk`. |
 | `api_merge_contact_custom_data` | Via `api_set_contact_custom_data` | Uses the caller's contact ID and snapshot. Replaces the column after a one-key edit. |

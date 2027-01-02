@@ -687,6 +687,8 @@ Returns [contactDeleted](messages.md#response-contactdeleted), [contactConnectio
 
 ChatApi · [`api_delete_chat`](helpers.md#chats-and-custom-data)
 
+**Vena** checks [all three direct modes, groups and native pending connections](../independent.md#chat-deletion-modes) against independently selected targets. A group or pending connection always undergoes full removal. See [the SDK guide](../guide.md#delete-a-chat).
+
 **Vena** handles native [chat clearing](../independent.md#clearing-chat-history) separately. `/_clear chat` has its own `chatCleared` response. It does not set `chatDeleted`, remove a contact or delete a group.
 
 ## APISetGroupCustomData

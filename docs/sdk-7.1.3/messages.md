@@ -148,6 +148,8 @@ Declared by [APIConnect](commands.md#apiconnect), [Connect](commands.md#connect)
 
 Declared by [APIDeleteChat](commands.md#apideletechat)
 
+The native pending connection path checks this response against a [complete prior listing](../independent.md#chat-deletion-modes).
+
 The native [clear command](../independent.md#clearing-chat-history) has its own [core response](core-index.md#responses), `CRChatCleared` with `user` and `chatInfo`. This response has no generated Python tag and cannot substitute for `contactDeleted`.
 
 ### Response contactDeleted
@@ -155,6 +157,8 @@ The native [clear command](../independent.md#clearing-chat-history) has its own 
 [L91](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L91) · `ContactDeleted` · `user: User` → [User](records.md#user) · `contact: Contact` → [Contact](records.md#contact)
 
 Declared by [APIDeleteChat](commands.md#apideletechat)
+
+[Direct deletion](../independent.md#chat-deletion-modes) checks the original contact for `full`, the disconnected contact for `entity` and the `chatDeleted` flag for `messages`.
 
 ### Response contactInfo
 
@@ -185,6 +189,8 @@ Declared by [APIListContacts](commands.md#apilistcontacts)
 [L120](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L120) · `GroupDeletedUser` · `user: User` → [User](records.md#user) · `groupInfo: GroupInfo` → [GroupInfo](records.md#groupinfo) · `msgSigned: bool` · `localDeletion: bool`
 
 Declared by [APIDeleteChat](commands.md#apideletechat)
+
+[Group deletion](../independent.md#chat-deletion-modes) verifies the reviewed membership and both flags. `msgSigned` alone cannot establish delivery.
 
 ### Response groupLink
 

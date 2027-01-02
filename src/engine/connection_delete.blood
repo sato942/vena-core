@@ -1,0 +1,95 @@
+namespace vena_core
+
+/// Native pending connections have no Python ChatType. The independently
+/// selected ID must occur in a complete, receiver-bound chat list.
+@sealed
+pub struct PendingConnectionDelete {
+    priv profile: ProfileRead
+    priv users: UserRead
+    priv id: i64
+    priv mode: ChatDeleteMode
+    priv record: std.json.Value
+}
+
+priv fn check_pending_delete(engine: LocalEngine, review: PendingConnectionDelete) fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_user_read(engine, review.users)?
+    let user = review.profile.owner.session.user_id
+    let id = review.id
+    if retired_target(engine.state, user, .Connection, id) { fail .StaleSession }
+    if engine.state.retired_chats.len() >= MAX_RETIRED_CHATS { fail .LimitExceeded }
+    for decision in engine.state.contact_decisions {
+        if decision.request.user_id != user { continue }
+        if decision_binding(decision.status) is .Some(pair) && pair.1 == id { fail .Unauthorized }
+    }
+    for saved in engine.state.chats {
+        if saved.user_id != user { continue }
+        if saved.metadata is .Some(data) && data.subject is .Direct(person) && person.connection_id == .Some(id) {
+            fail .Unauthorized
+        }
+        let .Some(roster) = saved.roster else { continue }
+        for row in roster.members { if row.connection_id == .Some(id) { fail .Unauthorized } }
+        for old in roster.replaced_connections { if old.connection_id == id { fail .Unauthorized } }
+        for row in roster.member_chats {
+            if row.member_connection == id { fail .Unauthorized }
+            if row.direct is .Some(link) && link.connection_id == .Some(id) { fail .Unauthorized }
+        }
+    }
+}
+
+pub fn ChatListRead.prepare_connection_delete(read: ChatListRead, engine: LocalEngine, id: i64, listing: str,
+    mode: ChatDeleteMode = .Full(true), approve_ignored_mode: bool = false) -> PendingConnectionDelete fails { LocalError } {
+    if id < 0 || !read.request.pending_connections { fail .InvalidRequest }
+    if mode != .Full(true) && !approve_ignored_mode { fail .Unauthorized }
+    let .Success(list) = read.decode(engine, listing, .None, true)? else { fail .InvalidItem }
+    for row in list.chats {
+        if row.target != .Connection(id) { continue }
+        let record = row.info.get("contactConnection") catch { _ => fail .InvalidItem }
+        let review = PendingConnectionDelete {
+            profile: engine.prepare_profile_read(read.owner, .Profile)?, users: read.users.clone(), id, mode, record: record.clone()
+        }
+        check_pending_delete(engine, review)?
+        return review
+    }
+    fail .Unavailable
+}
+
+pub fn PendingConnectionDelete.command(review: PendingConnectionDelete, engine: LocalEngine) -> str fails { LocalError } {
+    check_pending_delete(engine, review)?
+    "/_delete :${review.id} ${delete_argument(review.mode)}"
+}
+
+pub fn PendingConnectionDelete.decode(review: PendingConnectionDelete, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<i64> fails { LocalError } {
+    check_pending_delete(engine, review)?
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), review.profile.owner.session, "contactConnectionDeleted") catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    if result.len() != 3 { fail .InvalidItem }
+    checked_display_user(review.profile, result)?
+    let .Some(node) = result.get("connection") else { fail .InvalidItem }
+    if !same_fields(review.record, node.to_value()) { fail .StaleSession }
+    .Success(review.id)
+}
+
+pub fn LocalEngine.apply_connection_delete(mut engine: LocalEngine, review: PendingConnectionDelete, envelope: str)
+    -> ConnectionResult<i64> fails { LocalError } {
+    let result = review.decode(engine, envelope)?
+    if result is .Success(id) {
+        let user_id = review.profile.owner.session.user_id
+        engine.state.retired_chats.push(RetiredChat { user_id, kind: .Connection, id, files: [] })
+    }
+    result
+}
+
+pub fn LocalStore.apply_connection_delete(mut store: LocalStore, review: PendingConnectionDelete, envelope: str)
+    -> ConnectionResult<i64> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_connection_delete(review, envelope) }?
+}

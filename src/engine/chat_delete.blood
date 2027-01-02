@@ -1,0 +1,198 @@
+namespace vena_core
+
+@derive(Copy, Eq)
+pub enum ChatDeleteMode {
+    Full { notify: bool }
+    Entity { notify: bool }
+    Messages
+}
+
+/// Counts describe removed local records. The group controller ignores
+/// mode and notify. It only reports signing in a successful response.
+@derive(Eq)
+pub struct ChatDeleteChanges {
+    pub chat: LocalChat
+    pub mode: ChatDeleteMode
+    pub removed: bool
+    pub items: u64
+    pub files: u64
+    pub private_threads: u64
+    pub linked_groups: u64
+    pub local_deletion: Option<bool> = .None
+    pub msg_signed: Option<bool> = .None
+}
+
+@sealed
+pub struct ChatDeleteReview {
+    priv clear: ChatClearReview
+    priv mode: ChatDeleteMode
+    priv links: Vec<DeleteLink>
+    priv group_state: str
+}
+
+priv fn delete_argument(mode: ChatDeleteMode) -> str {
+    match mode {
+        .Full(notify) => if notify { "full" } else { "full notify=off" }
+        .Entity(notify) => if notify { "entity" } else { "entity notify=off" }
+        .Messages => "messages"
+    }
+}
+
+priv fn group_local_deletion(actor: GroupMetadata) -> bool fails { LocalError } {
+    if actor.role != .Owner {
+        if member_state(actor.status) == .Current { fail .Unauthorized }
+        return true
+    }
+    !active_actor(actor.status) && actor.status != "pending_approval" && actor.status != "pending_review"
+}
+
+pub fn LocalEngine.prepare_chat_delete(engine: LocalEngine, owner: Receiver, chat: LocalChat,
+    mode: ChatDeleteMode = .Full(true), private_threads: Vec<LocalChat> = [], approve_ignored_mode: bool = false)
+    -> ChatDeleteReview fails { LocalError } {
+    if !(chat.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    if chat.target is .Group(_) && mode != .Full(true) && !approve_ignored_mode { fail .Unauthorized }
+    let clear = engine.prepare_chat_clear(owner, chat, private_threads)?
+    let review = ChatDeleteReview {
+        clear, mode, links: deletion_links(engine, chat, mode)?, group_state: deletion_group_state(engine, chat)?
+    }
+    let _ = review.changes(engine)?
+    review
+}
+
+pub fn ChatDeleteReview.changes(review: ChatDeleteReview, engine: LocalEngine) -> ChatDeleteChanges fails { LocalError } {
+    let counts = review.clear.changes(engine)?
+    let chat = counts.chat
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let mode = review.mode
+    let removed = chat.target is .Group(_) || mode is .Full(_)
+    let keep = !removed && mode is .Entity(_)
+    let result = ChatDeleteChanges {
+        chat, mode, removed, items: if keep { 0 } else { counts.items }, files: if keep { 0 } else { counts.files }
+        private_threads: counts.private_threads, linked_groups: review.links.len()
+    }
+    if removed { check_retirement_size(engine, chat)? }
+    if review.links != deletion_links(engine, chat, mode)? { fail .StaleSession }
+    if review.group_state != deletion_group_state(engine, chat)? { fail .StaleSession }
+    match data.subject {
+        .Direct(person) => {
+            if keep && person.status == .DeletedByUser && person.connection_id is .None { fail .Unavailable }
+            if !removed { let _ = next_epoch(data.revision)? }
+            if removed && data.local_name == review.clear.profile.reviewed.user.local_display_name { fail .Unauthorized }
+        }
+        .Group(actor) => {
+            if data.business_group is .Some(.Unresolved) { fail .Unavailable }
+            result.local_deletion = .Some(group_local_deletion(actor)?)
+        }
+    }
+    result
+}
+
+pub fn ChatDeleteReview.command(review: ChatDeleteReview, engine: LocalEngine) -> str fails { LocalError } {
+    let changes = review.changes(engine)?
+    "/_delete ${changes.chat.target.command_arg()} ${delete_argument(review.mode)}"
+}
+
+priv fn deletion_contact(chat: LocalChat, before: ChatMetadata, mode: ChatDeleteMode, node: std.json.DocNode)
+    -> ChatMetadata fails { LocalError } {
+    let _ = read_observed_contact(chat.session, node, true)?
+    let after = direct_metadata(chat, node)?
+    reconcile_metadata(mut after, before)?
+    let expected = before.clone()
+    let .Direct(old) = before.subject else { fail .Unauthorized }
+    let person = old.clone()
+    match mode {
+        .Full(_) => {}
+        .Entity(_) => {
+            person.status = .DeletedByUser
+            person.connection_id = .None
+            person.connection_status = .None
+            expected.invitation = .None
+            expected.updated_at = after.updated_at
+        }
+        .Messages => person.chat_deleted = true
+    }
+    expected.subject = .Direct(move person)
+    if expected != after { fail .StaleSession }
+    after
+}
+
+priv fn deletion_group(engine: LocalEngine, mut changes: ChatDeleteChanges, before: ChatMetadata,
+    result: std.json.DocNode) fails { LocalError } {
+    if result.len() != 5 { fail .InvalidItem }
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(group) = result.get("groupInfo") else { fail .InvalidItem }
+    complete_group_fields(user, group) catch { _ => fail .InvalidItem }
+    let id = observed_group_info(group) catch { _ => fail .InvalidItem }
+    if changes.chat.target != .Group(id) { fail .Unauthorized }
+    let identity = group_writer(engine, changes.chat.session)?
+    let current = group_metadata(group)?
+    check_group_identity(current, .Some(identity))?
+    if current.public_group is .None && current.business_group is .None {
+        group_writer_info(identity, group, current)?
+    }
+    reconcile_metadata(mut current, before)?
+    if current != before { fail .StaleSession }
+    let local = contact_flag(result, "localDeletion")?
+    let signed = contact_flag(result, "msgSigned")?
+    if changes.local_deletion != .Some(local) || (local && signed) { fail .InvalidItem }
+    changes.msg_signed = .Some(signed)
+}
+
+priv fn delete_result(review: ChatDeleteReview, engine: LocalEngine, envelope: str, mut update: Option<ChatMetadata>)
+    -> ConnectionResult<ChatDeleteChanges> fails { LocalError } {
+    let changes = review.changes(engine)?
+    let chat = changes.chat
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let tag = if chat.target is .Group(_) { "groupDeletedUser" } else { "contactDeleted" }
+    let result = direct_result(doc.root(), chat.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.clear.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    checked_display_user(review.clear.profile, result)?
+    if chat.target is .Group(_) {
+        deletion_group(engine, mut changes, data, result)?
+    } else {
+        if result.len() != 3 { fail .InvalidItem }
+        let .Some(node) = result.get("contact") else { fail .InvalidItem }
+        update = .Some(deletion_contact(chat, data, review.mode, node)?)
+    }
+    .Success(move changes)
+}
+
+pub fn ChatDeleteReview.decode(review: ChatDeleteReview, engine: LocalEngine, envelope: str)
+    -> ConnectionResult<ChatDeleteChanges> fails { LocalError } {
+    let update: Option<ChatMetadata> = .None
+    delete_result(review, engine, envelope, mut update)?
+}
+
+pub fn LocalEngine.apply_chat_delete(mut engine: LocalEngine, review: ChatDeleteReview, envelope: str)
+    -> ConnectionResult<ChatDeleteChanges> fails { LocalError } {
+    let update: Option<ChatMetadata> = .None
+    let result = delete_result(review, engine, envelope, mut update)?
+    let .Success(changes) = result else { return result }
+    let chat = changes.chat
+    let next = engine.clone()
+    if changes.removed {
+        retire_registration(mut next, chat, review.links)?
+    } else {
+        let .Some(read) = review.clear.scope.authority else { fail .Unavailable }
+        let .Some(after) = update else { fail .InvalidItem }
+        if changes.mode == .Messages { next.clear_history(chat)? }
+        let index = locate_chat(next, chat)?
+        let _ = commit_metadata(mut next.state.chats[index], read, move after)?
+    }
+    validate_state(next.state)?
+    engine = move next
+    result
+}
+
+pub fn LocalStore.apply_chat_delete(mut store: LocalStore, review: ChatDeleteReview, envelope: str)
+    -> ConnectionResult<ChatDeleteChanges> needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.apply_chat_delete(review, envelope) }?
+}

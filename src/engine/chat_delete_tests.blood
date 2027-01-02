@@ -1,0 +1,267 @@
+namespace vena_core
+
+priv fn removed_contact(record: str) -> str {
+    connection_answer("contactDeleted", "\"contact\":$record")
+}
+
+priv fn disconnected_contact(row: str) -> str fails { LocalError } {
+    let doc = direct_document(row)?
+    let .Some(conn) = doc.root().get("activeConn") else { fail .InvalidItem }
+    let active = conn.to_value().encode()
+    row.replace(",\"activeConn\":$active", "").replace("\"active\"", "\"deletedByUser\"")
+}
+
+priv fn removed_group(info: str, local: bool, signed: bool) -> str {
+    connection_answer("groupDeletedUser", "\"groupInfo\":$info,\"localDeletion\":$local,\"msgSigned\":$signed")
+}
+
+test "full direct deletion compares mode and name and retires only the selected registration" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let folder = note_folder(r.session)
+    e.register(folder, .None)?
+    let _ = e.append(folder, local_row(1, .LocalSent, false))?
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    let raw = e.local_commands(r)?
+    let ok = removed_contact(row)
+    let before = e.state.clone()
+    for text in ["/_delete @42", "/_delete @42 full", "/delete local", "/d @local notify=on", "/delete @'local' full notify=on"] {
+        let p = raw.review_chat_delete(e, chat, text)?
+        assert p.command(e)? == "/_delete @42 full"
+        assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+        assert p.decode(e, ok)? is .Success(n) && n.removed && n.items == 1 && n.private_threads == 0
+        let copy = e.clone()
+        assert copy.apply_chat_delete(p, ok)? is .Success(_)
+        assert (try copy.apply_chat_delete(p, ok)) is .Err(_)
+        assert (try copy.register(chat, .None)) is .Err(.AlreadyExists)
+        assert (try copy.item(chat, 1)) is .Err(_)
+        assert copy.item(folder, 1)? == e.item(folder, 1)?
+        assert copy.state.retired_chats == [RetiredChat { user_id: 7, kind: .Direct, id: 42, files: [] }]
+        let list = copy.prepare_chat_list(r, list_request(r.session))?
+        assert (try list.decode(copy, list_result(list_entry(full_page_contact()), list_user()))) is .Err(.StaleSession)
+        assert !retired_chat(copy.state, 8, chat.target) && !retired_chat(copy.state, 7, .Group(42))
+        validate_state(copy.state)?
+    }
+    for text in ["/_delete @42 notify=off", "/d @local full notify=off"] {
+        let p = raw.review_chat_delete(e, chat, text, .Full(false))?
+        assert p.command(e)? == "/_delete @42 full notify=off"
+    }
+    for text in ["/_delete @43", "/delete local2", "/_delete @42 messages", "/d @local entity", "/d #local",
+        "/delete @local notify=off", "/_delete user 42", "/_delete @420", "/_delete @42 full extra"] {
+        assert (try raw.review_chat_delete(e, chat, text)) is .Err(_)
+    }
+    assert (try e.prepare_chat_delete(r, folder)) is .Err(.Unsupported)
+    assert e.state == before
+}
+
+test "entity deletion keeps messages and removes only the reviewed contact connection" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    let saved = e.item(chat, 1)?
+    let raw = e.local_commands(r)?
+    let p = raw.review_chat_delete(e, chat, "/d 'local' entity notify=off", .Entity(false))?
+    assert p.command(e)? == "/_delete @42 entity notify=off"
+    let notify = raw.review_chat_delete(e, chat, "/_delete @42 entity notify=on", .Entity(true))?
+    assert notify.command(e)? == "/_delete @42 entity"
+    let ok = removed_contact(disconnected_contact(row)?)
+    assert (try p.decode(e, removed_contact(row))) is .Err(_)
+    assert (try p.decode(e, removed_contact(row.replace("\"active\"", "\"deletedByUser\"")))) is .Err(_)
+    assert (try p.decode(e, ok.replace("chatDeleted\":false", "chatDeleted\":true"))) is .Err(_)
+    assert p.decode(e, ok)? is .Success(changes) && !changes.removed && changes.items == 0 && changes.files == 0
+    assert e.apply_chat_delete(p, ok)? is .Success(_)
+    let person = e.saved_contact(chat)?
+    assert person.status == .DeletedByUser && person.connection_id is .None && !person.chat_deleted
+    assert e.item(chat, 1)? == saved && e.state.retired_chats.is_empty()
+    assert (try e.apply_chat_delete(p, ok)) is .Err(.StaleSession)
+    assert (try e.prepare_chat_delete(r, chat, .Entity(true))) is .Err(.Unavailable)
+    assert e.apply_chat_delete(e.prepare_chat_delete(r, chat)?, ok)? is .Success(n) && n.removed
+}
+
+test "messages deletion preserves active connection, rejects stale history and checks the flag" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let p = raw.review_chat_delete(e, chat, "/delete local messages", .Messages)?
+    let ok = removed_contact(row.replace("chatDeleted\":false", "chatDeleted\":true"))
+    assert p.command(e)? == "/_delete @42 messages"
+    assert (try raw.review_chat_delete(e, chat, "/_delete @42 messages notify=on", .Messages)) is .Err(_)
+    assert (try p.decode(e, removed_contact(row))) is .Err(_)
+    assert (try p.decode(e, ok.replace("connId\":11", "connId\":12"))) is .Err(_)
+    let _ = e.append(chat, local_row(1, .DirectReceived, true))?
+    assert (try e.apply_chat_delete(p, ok)) is .Err(.StaleSession)
+    let fresh = e.prepare_chat_delete(r, chat, .Messages)?
+    assert e.apply_chat_delete(fresh, ok)? is .Success(n) && !n.removed && n.items == 1
+    assert e.history(read_page(chat, .Last(1)))?.items.is_empty()
+    let person = e.saved_contact(chat)?
+    assert person.chat_deleted && person.connection_id == .Some(11) && person.status == .Active
+    assert e.state.retired_chats.is_empty() && (try e.apply_chat_delete(fresh, ok)) is .Err(.StaleSession)
+}
+
+test "deletion errors and changed user or contact snapshots cannot consume an approval" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let p = e.prepare_chat_delete(r, chat)?
+    let ok = removed_contact(row)
+    let before = e.state.clone()
+    assert e.apply_chat_delete(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+    assert e.apply_chat_delete(p, MUTATION_API_ERROR)? is .ApiError(.Agent)
+    for bad in [ok.replace("contactId\":42", "contactId\":43"), ok.replace("userId\":7", "userId\":8"),
+        ok.replace("localDisplayName\":\"local", "localDisplayName\":\"other"), ok.replace("profileId\":5", "profileId\":6"),
+        ok.replace("userContactId\":27", "userContactId\":28"), ok.replace("contactDeleted", "chatCleared"),
+        ok.replace("\"contact\":", "\"extra\":false,\"contact\":"), ok.replace("\"contactUsed\":true,", ""),
+        ok.replace("\"result\":", "\"remoteHostId\":2,\"result\":"), removed_contact(disconnected_contact(row)?)] {
+        assert bad != ok && (try e.apply_chat_delete(p, bad)) is .Err(_)
+    }
+    assert e.state == before
+    let _ = e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 9, body: [1] })?
+    assert (try p.command(e)) is .Err(.PendingWork)
+    assert (try e.apply_chat_delete(p, ok)) is .Err(.PendingWork)
+    e.end_receive(r)?
+    assert (try p.command(e)) is .Err(.InvalidReceiver)
+}
+
+test "group deletion requires all private threads and separate approval of ignored modes" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let r = clear_group_fixture(mut e, info)?
+    let group = roster_room(r.session)
+    let threads = clear_threads(r.session)
+    let raw = e.local_commands(r)?
+    let ok = removed_group(info, false, true)
+    let before = e.state.clone()
+    assert (try e.prepare_chat_delete(r, group)) is .Err(.Unauthorized)
+    assert (try e.prepare_chat_delete(r, threads[0])) is .Err(.Unsupported)
+    assert (try e.prepare_chat_delete(r, group, .Full(true), [threads[0]])) is .Err(.Unauthorized)
+    assert (try raw.review_chat_delete(e, group, "/_delete #42(_support)", .Full(true), threads)) is .Err(_)
+    for mode in [ChatDeleteMode.Messages, .Entity(true), .Full(false)] {
+        assert (try e.prepare_chat_delete(r, group, mode, threads)) is .Err(.Unauthorized)
+        let p = e.prepare_chat_delete(r, group, mode, threads, true)?
+        let approved = raw.review_chat_delete(e, group, p.command(e)?, mode, threads, true)?
+        assert approved.decode(e, ok)? is .Success(n) && n.removed && n.items == 3 && n.private_threads == 2
+        assert (try raw.review_chat_delete(e, group, "/d #Room", mode, threads, true)) is .Err(_)
+    }
+    for text in ["/delete #Room", "/d #'Room'", "/_delete #42 full"] {
+        let copy = e.clone()
+        let p = raw.review_chat_delete(copy, group, text, .Full(true), threads)?
+        assert p.command(copy)? == "/_delete #42 full"
+        assert (try p.decode(copy, removed_group(info, true, false))) is .Err(_)
+        assert (try p.decode(copy, ok.replace("demo-creator", "new"))) is .Err(_)
+        assert (try p.decode(copy, ok.replace(",\"msgSigned\":true", ""))) is .Err(_)
+        assert p.decode(copy, removed_group(info, false, false))? is .Success(n) && n.msg_signed == .Some(false)
+        assert copy.apply_chat_delete(p, ok)? is .Success(n) && n.local_deletion == .Some(false) && n.msg_signed == .Some(true)
+        assert copy.state.chats.is_empty() && copy.support.is_empty()
+        for chat in [group, threads[0], threads[1]] { assert (try copy.register(chat, .None)) is .Err(.AlreadyExists) }
+        validate_state(copy.state)?
+    }
+    assert e.state == before
+    let stale = e.prepare_chat_delete(r, group, .Full(true), threads)?
+    let _ = e.append(threads[0], local_row(2, .GroupReceived(17), true))?
+    assert (try e.apply_chat_delete(stale, ok)) is .Err(.StaleSession)
+}
+
+test "current nonowners cannot delete a group and former members can only delete locally" {
+    for status in ["connected", "left"] {
+        let info = full_page_group()?.replace("\"owner\"", "\"member\"").replace("\"creator\"", "\"$status\"")
+        let e = LocalEngine.new()
+        let r = feed_setup(mut e, "")?
+        let group = roster_room(r.session)
+        e.register(group, .None)?
+        record_initial(mut e, group, connection_answer("groupsList", "\"groups\":[$info]"))?
+        if status == "connected" {
+            assert (try e.prepare_chat_delete(r, group)) is .Err(.Unauthorized)
+        } else {
+            let p = e.prepare_chat_delete(r, group)?
+            assert (try p.decode(e, removed_group(info, true, true))) is .Err(_)
+            assert (try p.decode(e, removed_group(info, false, false))) is .Err(_)
+            assert e.apply_chat_delete(p, removed_group(info, true, false))? is .Success(n) && n.local_deletion == .Some(true)
+        }
+    }
+}
+
+test "deleting a mapped contact invalidates its roster while group deletion keeps the contact" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?.replace("\"profileId\":5", "\"profileId\":19")
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let old = e.prepare_chat_delete(r, chat)?
+    let group = roster_room(r.session)
+    e.register(group, .None)?
+    let info = full_page_group()?
+    let _ = e.record_roster(e.prepare_roster(group)?, peer_list(info, chat_peer(true)))?
+    assert e.saved_member(group, 17)?.contact_id == .Some(42)
+    assert (try old.command(e)) is .Err(.StaleSession)
+    let p = e.prepare_chat_delete(r, chat)?
+    assert p.changes(e)?.linked_groups == 1
+    let copy = e.clone()
+    assert copy.apply_chat_delete(p, removed_contact(row))? is .Success(_)
+    assert (try copy.saved_member(group, 17)) is .Err(_)
+    let other = e.prepare_chat_delete(r, group)?
+    assert e.apply_chat_delete(other, removed_group(info, false, false))? is .Success(_)
+    assert e.saved_contact(chat)?.connection_id == .Some(11)
+}
+
+test "named delete rejects a new collision and full deletion protects the active user name" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?.replace("\"local\"", "\"Two Words\"")
+    let r = feed_setup(mut e, row)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let p = raw.review_chat_delete(e, chat, "/d @'Two Words'")?
+    let numeric = e.prepare_chat_delete(r, chat)?
+    let other = LocalChat { session: r.session, target: .Direct(49) }
+    e.register(other, .None)?
+    record_initial(mut e, other, connection_answer("contactInfo", "\"contact\":${second_feed_contact(row)}"))?
+    assert (try p.command(e)) is .Err(.AlreadyExists)
+    assert numeric.command(e)? == "/_delete @42 full"
+    let owner = numeric.clear.profile.reviewed.user.local_display_name
+    let copy = LocalEngine.new()
+    let receiver = feed_setup(mut copy, row.replace("\"Two Words\"", std.json.encode(owner)))?
+    assert (try copy.prepare_chat_delete(receiver, text_chat(receiver.session))) is .Err(.Unauthorized)
+}
+
+test "an independent group link change invalidates deletion and outstanding confirmation blocks a new review" {
+    let e = LocalEngine.new()
+    let info = owned_group(GROUP_SIMPLE, "Room", false)?
+    let group = link_setup(mut e, info)?
+    let r = e.begin_receive(group.session)?
+    let p = e.prepare_chat_delete(r, group)?
+    let create = e.prepare_group_link(group, .Create(.Member))?
+    let _ = e.apply_group_link(create, link_frame(info, GROUP_LINK_A, true))?
+    assert (try p.command(e)) is .Err(.StaleSession)
+    let fresh = e.prepare_chat_delete(r, group)?
+    assert fresh.command(e)? == "/_delete #42 full"
+    let remove = e.prepare_group_link(group, .Delete)?
+    let _ = e.apply_group_link(remove, link_deleted(info))?
+    assert (try e.prepare_chat_delete(r, group)) is .Err(.PendingWork)
+}
+
+test "full contact deletion keeps a completed acceptance consumed across replay" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let r = e.begin_receive(s)?
+    let req = e.review_contact_request(r, detailed_preview("")?, true)?
+    let pending = e.decide_contact(req, .Accept)?
+    let row = decision_row()?
+    let accepting = connection_answer("acceptingContactRequest", "\"contact\":$row")
+    let connected = connection_answer("contactConnected", "\"contact\":$row")
+    assert e.apply_contact_decision(pending, accepting, true)? is .Success(.Accepting { .. })
+    assert e.register_accepted_contact(pending, connected, true)?
+    let chat = text_chat(s)
+    let _ = e.record_metadata(e.prepare_metadata(chat)?, connection_answer("contactInfo", "\"contact\":$row"))?
+    let p = e.prepare_chat_delete(r, chat)?
+    assert e.apply_chat_delete(p, removed_contact(row))? is .Success(_)
+    let before = e.state.clone()
+    assert (try e.register_accepted_contact(pending, connected, true)) is .Err(_)
+    assert e.state == before && e.state.chats.is_empty()
+    assert e.contact_decision(r, 33)?.status() is .Registered { .. }
+    validate_state(e.state)?
+}

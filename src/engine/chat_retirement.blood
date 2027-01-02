@@ -1,0 +1,189 @@
+namespace vena_core
+
+// A removed scope retains no names, messages, links, file paths or tokens.
+// Direct, group and pending connection IDs use independent namespaces.
+@derive(Copy, Eq, std.Json)
+priv enum RetiredKind { Direct, Group, Connection }
+
+@derive(Eq, std.Json)
+priv struct RetiredChat {
+    user_id: i64
+    kind: RetiredKind
+    id: i64
+    files: Vec<i64>
+}
+
+priv const MAX_RETIRED_CHATS: u64 = 4096
+
+priv fn retired_target(state: LocalState, user: i64, kind: RetiredKind, id: i64) -> bool {
+    for entry in state.retired_chats {
+        if entry.user_id == user && entry.kind == kind && entry.id == id { return true }
+    }
+    false
+}
+
+priv fn retired_chat(state: LocalState, user: i64, target: ChatRef) -> bool {
+    match target {
+        .Direct(id) => retired_target(state, user, .Direct, id)
+        .Group(id) | .GroupSupport(id) | .MemberSupport { group_id: id, .. } => retired_target(state, user, .Group, id)
+        .Local(_) => false
+    }
+}
+
+priv fn check_retired_layout(root: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 52 {
+        if root.get("retired_chats") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(rows) = root.get("retired_chats") else { fail .InvalidStore }
+    if !rows.is_array() || rows.len() > MAX_RETIRED_CHATS { fail .InvalidStore }
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let .Some(files) = row.get("files") else { fail .InvalidStore }
+        if !files.is_array() || files.len() > MAX_CHAT_ROWS { fail .InvalidStore }
+        let decoded = std.json.decode<RetiredChat>(row.to_value().encode()) catch { _ => fail .InvalidStore }
+        let check = std.json.Doc.parse(std.json.encode(decoded)) catch { _ => fail .InvalidStore }
+        if !same_fields(check.to_value(), row.to_value()) { fail .InvalidStore }
+    }
+}
+
+priv fn validate_retired_chats(state: LocalState) fails { LocalError } {
+    if state.retired_chats.len() > MAX_RETIRED_CHATS { fail .InvalidStore }
+    if state.retired_chats.is_empty() { return }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for entry in state.retired_chats {
+        if !state.users.contains(entry.user_id) || entry.id < 0 || entry.files.len() > MAX_CHAT_ROWS ||
+            (entry.kind == .Connection && !entry.files.is_empty()) { fail .InvalidStore }
+        let key = "${entry.user_id}/${std.json.encode(entry.kind)}/${entry.id}"
+        if !seen.insert(move key) { fail .InvalidStore }
+    }
+    for stored in state.chats {
+        if retired_chat(state, stored.user_id, stored.target) { fail .InvalidStore }
+    }
+}
+
+@derive(Eq)
+priv struct DeleteLink {
+    group: LocalChat
+    revision: u64
+    member: Option<i64>
+    related: str
+}
+
+// Link reviews and member contacts can advance independently of a roster.
+priv fn related_changes(roster: StoredRoster) -> str {
+    let keys: Vec<str> = [file_digest(std.json.encode(roster.links))]
+    for entry in roster.member_chats { keys.push(file_digest(std.json.encode(entry))) }
+    file_digest(std.json.encode(keys))
+}
+
+priv fn deletion_group_state(engine: LocalEngine, chat: LocalChat) -> str fails { LocalError } {
+    if !(chat.target is .Group(_)) { return "" }
+    let .Some(roster) = engine.state.chats[locate_chat(engine, chat)?].roster else { return "" }
+    related_changes(roster)
+}
+
+priv fn check_retirement_size(engine: LocalEngine, chat: LocalChat) fails { LocalError } {
+    if engine.state.retired_chats.len() >= MAX_RETIRED_CHATS { fail .LimitExceeded }
+    let count: u64 = 0
+    for saved in engine.state.chats {
+        if saved.user_id != chat.session.user_id ||
+            named_destination(LocalChat { session: chat.session, target: saved.target }) != chat { continue }
+        count += saved.retired_files.len() + saved.files.len()
+        if count > MAX_CHAT_ROWS { fail .LimitExceeded }
+    }
+}
+
+priv fn check_deletion_source(roster: StoredRoster, target: ChatRef) fails { LocalError } {
+    for pending in roster.submissions {
+        if pending.abandoned { continue }
+        if pending.source is .Contact { contact_id, .. } && target == .Direct(contact_id) { fail .PendingWork }
+        if pending.source is .Via { group_id, .. } && target == .Group(group_id) { fail .PendingWork }
+        if pending.shared is .Some(shared) && target == .Group(shared.group_id) { fail .PendingWork }
+    }
+}
+
+priv fn deletion_links(engine: LocalEngine, chat: LocalChat, mode: ChatDeleteMode) -> Vec<DeleteLink> fails { LocalError } {
+    let user = chat.session.user_id
+    let links: Vec<DeleteLink> = []
+    if creation_index(engine.state, user) is .Some(_) { fail .PendingWork }
+    if chat.target is .Direct(id) {
+        for profile in engine.state.profiles {
+            if profile.user.identity.user_contact_id == id { fail .Unauthorized }
+        }
+        for entry in engine.state.dormant { if entry.user_contact_id == id { fail .Unauthorized } }
+        for decision in engine.state.contact_decisions {
+            if decision.request.user_id != user || !unresolved_contact(decision.status) { continue }
+            if decision.request.contact_id == .Some(id) { fail .PendingWork }
+            if decision_binding(decision.status) is .Some(pair) && pair.0 == id { fail .PendingWork }
+        }
+    }
+    for stored in engine.state.chats {
+        if stored.user_id != user { continue }
+        let .Some(roster) = stored.roster else { continue }
+        check_deletion_source(roster, chat.target)?
+        let removing = stored.target == chat.target
+        let member: Option<i64> = .None
+        for row in roster.member_chats {
+            let linked = row.direct is .Some(binding) && chat.target == .Direct(binding.contact_id)
+            if !removing && !linked { continue }
+            if row.phase is .Creating | .Sending | .Accepting | .Checking { .. } { fail .PendingWork }
+            if linked { member = .Some(row.member_id) }
+        }
+        if removing && roster.links is .Some(saved) && saved.phase != .Reviewed { fail .PendingWork }
+        let .Direct(id) = chat.target else { continue }
+        if !(mode is .Full(_)) { continue }
+        let attached = member is .Some(_)
+        for row in roster.members { if row.contact_id == .Some(id) { attached = true } }
+        if !attached { continue }
+        if roster.links is .Some(saved) && saved.phase != .Reviewed { fail .PendingWork }
+        require_idle_chat(stored)?
+        let _ = next_epoch(roster.revision)?
+        links.push(DeleteLink {
+            group: LocalChat { session: chat.session, target: stored.target }, revision: roster.revision, member
+            related: related_changes(roster)
+        })
+    }
+    links
+}
+
+// Keep historical member observations, but revoke their authority. Only
+// a fresh roster can confirm how the controller detached the contact.
+priv fn retire_registration(mut engine: LocalEngine, chat: LocalChat, links: Vec<DeleteLink>) fails { LocalError } {
+    let (kind, id) = match chat.target {
+        .Direct(id) => (RetiredKind.Direct, id)
+        .Group(id) => (RetiredKind.Group, id)
+        _ => fail .Unsupported
+    }
+    for link in links {
+        let i = locate_chat(engine, link.group)?
+        let .Some(old) = engine.state.chats[i].roster else { fail .StaleSession }
+        let roster = old.clone()
+        if link.member is .Some(member) {
+            roster.member_chats.retain { row => row.member_id != member }
+            roster.replaced_connections.retain { row => row.member_id != member }
+        }
+        engine.state.chats[i].roster = .Some(move roster)
+        invalidate_roster(mut engine.state.chats[i])?
+        install_support(mut engine, link.group, .None)
+        install_public_names(mut engine, link.group, .None)
+    }
+    let files: Vec<i64> = []
+    let user_id = chat.session.user_id
+    for saved in engine.state.chats {
+        if saved.user_id != user_id || named_destination(LocalChat { session: chat.session, target: saved.target }) != chat {
+            continue
+        }
+        for old in saved.retired_files { files.push(old) }
+        for file in saved.files { files.push(file.file_id) }
+    }
+    engine.state.retired_chats.push(RetiredChat { user_id, kind, id, files: move files })
+    engine.state.chats.retain { row =>
+        row.user_id != user_id || named_destination(LocalChat { session: chat.session, target: row.target }) != chat
+    }
+    engine.history_changes.retain { row => named_destination(row.chat) != chat }
+    if kind == .Group {
+        install_support(mut engine, chat, .None)
+        install_public_names(mut engine, chat, .None)
+    }
+}

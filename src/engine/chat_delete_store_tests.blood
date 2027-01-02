@@ -1,0 +1,181 @@
+namespace vena_core
+
+priv fn prior_read_journal() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    e.state = schema_50_direct()?
+    e.state.version = LOCAL_SCHEMA
+    let s = startup(mut e)?
+    let r = e.begin_receive(s)?
+    let _ = e.apply_read_action(r, .User)?
+    let _ = e.apply_read_action(r, .Unread { chat: text_chat(s), enabled: true })?
+    e.end_receive(r)?
+    validate_state(e.state)?
+    e.state.version = 51
+    e.state
+}
+
+test "schema 51 retains manual unread, unscheduled timers, pending queues and deferred intent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-51-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let state = prior_read_journal()?
+        let body = before_chat_retirement(std.json.encode(state))
+        assert body.contains("\"manual\":true") && body.contains("\"unscheduled\":[8]") && !body.contains("retired_chats")
+        publish_snapshot(path, 961, key.expose_bytes(), body)?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+        assert bytes == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 961, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            state.version = LOCAL_SCHEMA
+            state.generation += 1
+            assert store.engine.state == state && store.engine.state.retired_chats.is_empty()
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        state.generation += 1
+        assert again.engine.state == state
+    }
+}
+
+test "interrupted schema 51 conversion retains the entire prior read journal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(prior_read_journal()?)?
+    }
+}
+
+test "lost, premature, overlapping and malformed retirements never republish" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-52-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let state = prior_read_journal()?
+        let early = std.json.encode(state)
+        let prior = before_chat_retirement(early)
+        state.version = LOCAL_SCHEMA
+        let empty = std.json.encode(state)
+        let entry = RetiredChat { user_id: 7, kind: .Direct, id: 75, files: [309] }
+        state.retired_chats.push(entry.clone())
+        validate_state(state)?
+        let current = std.json.encode(state)
+        let row = std.json.encode(entry)
+        for bad in [early, prior.replace("\"queue\":", "\"lost\":"), prior.replace("\"read_marks\":", "\"x\":"),
+            before_chat_retirement(empty), empty.replace("\"retired_chats\":[]", "\"retired_chats\":null"),
+            current.replace(row, "$row,$row"), current.replace(row, row.replace("\"id\":75", "\"id\":42")),
+            current.replace(row, row.replace("\"user_id\":7", "\"user_id\":99")),
+            current.replace(row, row.replace("\"files\":[309]", "\"files\":[309,309]")),
+            current.replace(row, row.replace("\"files\":[309]", "\"files\":[-1]")),
+            current.replace(row, row.replace("\"files\":", "\"other\":0,\"files\":")),
+            current.replace(row, row.replace("Direct", "Connection"))] {
+            assert bad != current && bad != empty && bad != prior
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "retired contact files and pending connections remain unavailable after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-retire-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let path = std.path.join_in(std.path.host_flavor(), temp.path(), "vena.snapshot")
+        let row = read_contact_example()?
+        let (listing, ack) = pending_delete_pair()?
+        let store = LocalStore.open(temp.path(), 963, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try feed_setup(mut e, row) }?
+            let chat = text_chat(r.session)
+            let request = list_request(r.session)
+            request.pending_connections = true
+            let read = store.engine.prepare_chat_list(r, request)?
+            let pending = read.prepare_connection_delete(store.engine, 81, listing)?
+            assert store.apply_connection_delete(pending, ack)? is .Success(81)
+            let access = file_access(chat)
+            let upload = single_upload(store.engine, access)?
+            let sent = submission_result(media_entry(8, 91, "sndStored"))
+            assert store.apply_attachments(access, upload, sent)? is .Accepted(_)
+            assert (try store.engine.prepare_chat_delete(r, chat)) is .Err(.PendingWork)
+            let complete = send_complete().replace(r#"{"userId":7,"activeUser":true}"#, complete_connection_user())
+            assert store.transaction { mut e => try e.observe_file(r, chat, 8, .Event, complete) }?
+            let p = store.engine.prepare_chat_delete(r, chat)?
+            let bytes = std.sys.Fs.read(path)?
+            assert store.apply_chat_delete(p, MUTATION_COMMAND_ERROR)? is .CommandError(.Store)
+            assert (try store.apply_chat_delete(p, ack)) is .Err(_)
+            assert bytes == std.sys.Fs.read(path)?
+            assert store.apply_chat_delete(p, removed_contact(row))? is .Success(n) && n.files == 1
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(temp.path(), 963, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        assert again.engine.state.chats.is_empty() && again.engine.state.retired_chats.len() == 2
+        assert retired_target(again.engine.state, 7, .Connection, 81)
+        assert (try again.transaction { mut e => try e.register(text_chat(s), .None) }) is .Err(.AlreadyExists)
+        let ids: std.BTreeSet<i64> = std.BTreeSet.new()
+        let _ = ids.insert(91)
+        assert (try check_file_ids(again.engine, s, ids)) is .Err(.AlreadyExists)
+        assert (try check_receipt_owner(again.engine, 8, 91)) is .Err(.Unauthorized)
+    }
+}
+
+test "interrupted group deletion removes all histories and installs the retirement together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = full_page_group()?
+        let ok = removed_group(info, false, true)
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 962, key, .Create)?
+                let (prior, updated) = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try clear_group_fixture(mut e, info) }?
+                    let original = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    let p = next.prepare_chat_delete(r, roster_room(r.session), .Full(true), clear_threads(r.session))?
+                    assert next.apply_chat_delete(p, ok)? is .Success(n) && n.items == 3
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.apply_chat_delete(p, ok)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == original
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.apply_chat_delete(p, ok)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    (original, next.state.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 962, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let actual = opened.engine.state.clone()
+                assert actual.generation == prior.generation + 1
+                actual.generation = prior.generation
+                if actual != prior {
+                    assert actual == updated
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}

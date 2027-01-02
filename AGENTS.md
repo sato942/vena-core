@@ -1,5 +1,9 @@
 # Working on Vena Core
 
+**Check instruction loading first.** If you cannot confirm full loading, read this entire file from disk before working. Identify the active tool and version. Check which files it selects and what limits apply after configuration and command-line overrides. In Codex, `project_doc_max_bytes` defaults to 32 KiB shared across selected project files. Report truncation or unknown limits.
+
+Before and after editing instructions, measure the selected files in the tool’s units (UTF-8 bytes for Codex). Stay below each applicable limit, including shared limits. Verify full loading when possible. Do not rely on a larger personal override. When restructuring, preserve every rule, link any relocated instructions as required reading and verify nothing was lost or weakened.
+
 [Start here](#start-every-development-cycle-with-blood) · [Adopt Blood capabilities](#adopt-every-applicable-blood-capability) · [Blood only](#blood-only) · [Progress](#maintain-the-progress-tracker) · [Documents](#document-map) · [Source and tests](#source-and-test-map) · [Verification](#demonstrate-and-document) · [Public changes](#public-changes)
 
 **In Vena Core, Blood is the new general-purpose programming language developed at [anomalyco/blood](https://github.com/anomalyco/blood).** We write this SDK in `.blood` files and use the `blood` compiler. The language is in early pre-alpha, so keep [package.blood](package.blood) aligned with the latest release and verify syntax and APIs on that compiler.
@@ -104,7 +108,7 @@ Use this directory for upstream declarations. Confirm Vena behavior in the linke
 
 When adding, renaming, moving or removing a document or reference inventory, update this map in the same change. Check that every project document has a direct relative link here and that all links and section anchors resolve.
 
-After editing `AGENTS.md`, measure its UTF-8 size and keep it below **28 KiB (28,672 bytes)**. Keep project-wide rules here and put feature-specific instructions in [SOURCE_MAP.md](SOURCE_MAP.md).
+Keep project-wide rules here and put feature-specific instructions in [SOURCE_MAP.md](SOURCE_MAP.md).
 
 ## Blood only
 

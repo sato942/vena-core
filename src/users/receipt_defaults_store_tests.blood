@@ -1,0 +1,149 @@
+namespace vena_core
+
+test "receipt defaults and two inherited contacts reopen together without retrying the old review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-receipts-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let users = receipt_users(false, false)
+        let chats = receipt_contact_list()?
+        let store = LocalStore.open(dir, 964, key, .Create)?
+        let saved = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try two_receipt_contacts(mut e) }?
+            let p = store.engine.prepare_receipt_defaults(r, reset_contacts(), receipt_users())?
+            let old = std.sys.Fs.read(path)?
+            assert store.confirm_receipt_defaults(p, MUTATION_COMMAND_ERROR, users)? == .CommandError(.Store)
+            assert store.confirm_receipt_defaults(p, mark_ok(), users, .Some(MUTATION_API_ERROR))? == .ApiError(.Agent)
+            assert (try store.confirm_receipt_defaults(p, mark_ok(), users, .Some(feed_list("")))) is .Err(_)
+            assert old == std.sys.Fs.read(path)?
+            assert store.confirm_receipt_defaults(p, mark_ok(), users, .Some(chats.clone()))? is .Listed(_)
+            let snapshot = std.sys.Fs.read(path)?
+            assert old != snapshot
+            let same = store.engine.prepare_receipt_defaults(r, reset_contacts(), users)?
+            assert store.confirm_receipt_defaults(same, mark_ok(), users, .Some(chats.clone()))? is .Listed(_)
+            assert snapshot == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            same
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 964, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let s = opened.transaction { mut e => try startup(mut e) }?
+        let r = opened.transaction { mut e => try e.begin_receive(s) }?
+        assert (try saved.command(opened.engine)) is .Err(_)
+        assert (try opened.confirm_receipt_defaults(saved, mark_ok(), users, .Some(chats))) is .Err(_)
+        assert !profile_data(opened.engine, s)?.user.send_receipts_contacts
+        assert saved_options(opened.engine, text_chat(s))? == selected_settings(.Muted, .None)
+        let other = LocalChat { session: s, target: .Direct(49) }
+        assert saved_options(opened.engine, other)? == selected_settings(.Mentions, .None, false)
+        assert saved_options(opened.engine, roster_room(s))? == selected_settings(.All, .Some(false))
+        let _ = opened.engine.prepare_receipt_defaults(r, reset_contacts(), users)?
+        opened.end_receive(r)?
+    }
+}
+
+test "visible account defaults persist across activation and restart while hidden profiles remain private" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-receipts-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let dir = temp.path()
+        let store = LocalStore.open(dir, 965, key, .Create)?
+        {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e =>
+                try initialize_receipt_profiles(mut e)
+            }?
+            let change = ReceiptDefaults { scope: .AllVisible, enabled: true }
+            let p = store.engine.prepare_receipt_defaults(r, change, three_receipt_users(false))?
+            let .Listed(directory) = store.confirm_receipt_defaults(p, RECEIPT_ALL_OK, three_receipt_users(true))?
+                else { fail LocalError.InvalidProfile }
+            assert directory.entries(store.engine)?[2] == .Hidden(11)
+            assert !std.json.encode(store.engine.state).contains("viewPwdHash")
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let opened = LocalStore.open(dir, 965, key, .Existing)?
+        defer LocalStore.release(move opened)
+        let s = opened.transaction { mut e => try startup(mut e) }?
+        assert profile_data(opened.engine, s)?.user.send_receipts_small_groups
+        let other = opened.transaction { mut e => try e.activate(9) }?
+        assert profile_data(opened.engine, other)?.user.send_receipts_small_groups
+        let .Some(i) = profile_index(opened.engine.state, 11) else { fail LocalError.InvalidProfile }
+        let hidden = opened.engine.state.profiles[i]
+        assert hidden.user.hidden && !hidden.user.send_receipts_small_groups && hidden.revision == 1
+    }
+}
+
+priv fn initialize_receipt_profiles(mut e: LocalEngine) -> Receiver fails { LocalError } {
+    let _ = e.create_profile(11)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(receipt_other(11, true, true)))?
+    receipt_other_setup(mut e)?
+}
+
+priv fn three_receipt_users(enabled: bool) -> str {
+    let first = roster_entry(receipt_switches(complete_connection_user(), true, enabled), 0)
+    let second = roster_entry(receipt_switches(receipt_other(9, false), true, enabled), 1)
+    let hidden = roster_entry(receipt_other(11, false, true), 0)
+    roster_result("$first,$second,$hidden")
+}
+
+test "interrupted receipt publication never splits profile flags from contact or group override resets" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        for group in [false, true] {
+            let prior = options_room(selected_settings(.Mentions, .Some(false)))?
+            let updated = options_room(selected_settings(.Mentions, .None))?
+            let change = if group { reset_groups() } else { reset_contacts() }
+            let users = receipt_users(group, group)
+            let list = if group { settings_list(updated) } else { receipt_contact_list()? }
+            let uncertain: u64 = 0
+            let changed: u64 = 0
+            for edge in 1..=5 {
+                for before in [true, false] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let store = LocalStore.open(".", 966, key, .Create)?
+                    let (original, complete) = {
+                        errdefer LocalStore.release(move store)
+                        let r = store.transaction { mut e =>
+                            if group { try clear_group_fixture(mut e, prior) }
+                            else { try two_receipt_contacts(mut e) }
+                        }?
+                        let old = store.engine.state.clone()
+                        let next = store.engine.clone()
+                        let p = next.prepare_receipt_defaults(r, change, receipt_users())?
+                        assert next.confirm_receipt_defaults(p, mark_ok(), users, .Some(list.clone()))? is .Listed(_)
+                        assert old != next.state && old.profiles != next.state.profiles && old.chats != next.state.chats
+                        let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                        let result = try store.confirm_receipt_defaults(p, mark_ok(), users, .Some(list.clone()))
+                        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                        assert hit && store.engine.state == old
+                        if result is .Err(.CommitUncertain) {
+                            uncertain += 1
+                            assert (try store.confirm_receipt_defaults(p, mark_ok(), users, .Some(list.clone()))) is .Err(.CommitUncertain)
+                        } else { assert result is .Err(.StoreFailure) }
+                        (old, next.state.clone())
+                    }
+                    store.release()
+                    let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                    let opened = LocalStore.open(".", 966, key, .Existing)?
+                    defer LocalStore.release(move opened)
+                    let current = opened.engine.state.clone()
+                    assert current.generation == original.generation + 1
+                    current.generation = original.generation
+                    if current != original {
+                        assert current == complete
+                        changed += 1
+                    }
+                }
+            }
+            assert uncertain > 0 && changed > 0 && changed < 10
+        }
+    }
+}

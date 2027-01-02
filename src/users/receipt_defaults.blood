@@ -1,0 +1,165 @@
+namespace vena_core
+
+/// The pinned "all" command covers both defaults of every non-hidden user.
+@derive(Copy, Eq)
+pub enum ReceiptScope {
+    AllVisible
+    Contacts { user_id: i64 }
+    SmallGroups { user_id: i64 }
+}
+
+/// The core resets a whole table, even on the numeric one-user command.
+@derive(Copy, Eq)
+pub enum ReceiptOverrides { Keep, ClearAcrossStore }
+
+@derive(Copy, Eq)
+pub struct ReceiptDefaults {
+    pub scope: ReceiptScope
+    pub enabled: bool
+    pub overrides: ReceiptOverrides = .Keep
+}
+
+@derive(Copy, Eq)
+priv struct ReceiptFlags {
+    contacts: bool
+    small_groups: bool
+}
+
+priv fn receipt_flags(user: UserRecord) -> ReceiptFlags {
+    ReceiptFlags { contacts: user.send_receipts_contacts, small_groups: user.send_receipts_small_groups }
+}
+
+priv fn requested_flags(change: ReceiptDefaults, user: UserRecord) -> ReceiptFlags {
+    let flags = receipt_flags(user)
+    match change.scope {
+        .AllVisible => if !user.hidden {
+            flags.contacts = change.enabled
+            flags.small_groups = change.enabled
+        }
+        .Contacts(id) => if user.identity.user_id == id { flags.contacts = change.enabled }
+        .SmallGroups(id) => if user.identity.user_id == id { flags.small_groups = change.enabled }
+    }
+    flags
+}
+
+priv fn set_receipt_flags(mut user: UserRecord, flags: ReceiptFlags) {
+    user.send_receipts_contacts = flags.contacts
+    user.send_receipts_small_groups = flags.small_groups
+}
+
+// Keep the ordinary directory's privacy boundary. The additional flags
+// let the verifier check that a hidden row was skipped by "all".
+priv struct ReceiptDirectory {
+    directory: UserDirectory
+    flags: Vec<ReceiptFlags>
+}
+
+@sealed
+pub struct ReceiptDefaultsReview {
+    priv profile: ProfileRead
+    priv change: ReceiptDefaults
+    priv prior: ReceiptDirectory
+    priv chats: Vec<MetadataRead>
+}
+
+priv fn receipt_directory(read: UserRead, active: ProfileSnapshot, envelope: str)
+    -> ConnectionResult<ReceiptDirectory> fails { LocalError } {
+    let listed = read_directory(read, envelope, .Some(active.clone()), true)?
+    let directory = match move listed {
+        .Listed(value) => move value
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+    }
+    let doc = direct_document(envelope)?
+    let .Some(result) = doc.root().get("result") else { fail .InvalidItem }
+    let .Some(rows) = result.get("users") else { fail .InvalidItem }
+    let flags: Vec<ReceiptFlags> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(entry) {
+        let .Some(user) = entry.get("user") else { fail .InvalidItem }
+        flags.push(ReceiptFlags { contacts: contact_flag(user, "sendRcptsContacts")?
+            small_groups: contact_flag(user, "sendRcptsSmallGroups")? })
+    }
+    .Success(ReceiptDirectory { directory: move directory, flags: move flags })
+}
+
+priv fn receipt_target(change: ReceiptDefaults, prior: ReceiptDirectory) fails { LocalError } {
+    let directory = prior.directory
+    let target = match change.scope {
+        .AllVisible => {
+            if change.overrides != .Keep { fail .InvalidRequest }
+            return
+        }
+        .Contacts(id) | .SmallGroups(id) => id
+    }
+    if target < 0 { fail .InvalidRequest }
+    // Neither the typed API nor a shortcut takes a password. Inactive
+    // hidden users and missing users are indistinguishable to the caller.
+    for entry in directory.entries {
+        if entry is .Visible { user, .. } && user.identity.user_id == target {
+            // Both clear_overrides statements lack a user predicate.
+            // The current receiver cannot read another user's chats.
+            if change.overrides == .ClearAcrossStore && directory.entries.len() != 1 { fail .Unavailable }
+            return
+        }
+    }
+    fail .Unauthorized
+}
+
+pub fn LocalEngine.prepare_receipt_defaults(engine: LocalEngine, owner: Receiver, change: ReceiptDefaults,
+    users: str) -> ReceiptDefaultsReview fails { LocalError } {
+    let profile = engine.prepare_profile_read(owner, .Profile)?
+    let read = engine.prepare_user_read()?
+    let .Success(prior) = receipt_directory(read, profile.reviewed, users)? else { fail .Unavailable }
+    receipt_target(change, prior)?
+    for marker in prior.directory.markers {
+        if profile_index(engine.state, marker.identity.user_id) is .Some(i) &&
+            engine.state.profiles[i].user.hidden != marker.hidden { fail .StaleSession }
+    }
+    let chats = receipt_chats(engine, owner, change)?
+    ReceiptDefaultsReview { profile, change, prior, chats }
+}
+
+priv fn check_receipt_review(review: ReceiptDefaultsReview, engine: LocalEngine) fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_user_read(engine, review.prior.directory.read)?
+    if review.change.overrides == .Keep { return }
+    for chat in review.chats { check_metadata_read(engine, chat)? }
+    if receipt_chats(engine, review.profile.owner, review.change)? != review.chats { fail .StaleSession }
+}
+
+pub fn ReceiptDefaultsReview.command(review: ReceiptDefaultsReview, engine: LocalEngine) -> str fails { LocalError } {
+    check_receipt_review(review, engine)?
+    receipt_defaults_command(review.change, .Numeric)
+}
+
+priv fn receipt_ack(review: ReceiptDefaultsReview, receipt: str) -> ConnectionResult<i64> fails { LocalError } {
+    if review.change.scope != .AllVisible { return account_ack(review.profile, receipt)? }
+    let doc = direct_document(receipt)?
+    let _ = user_result(doc.root(), review.prior.directory.read, "cmdOk") catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    .Success(review.profile.owner.session.user_id)
+}
+
+pub fn ReceiptDefaultsReview.verification_commands(review: ReceiptDefaultsReview, engine: LocalEngine, receipt: str)
+    -> ConnectionResult<Vec<str>> fails { LocalError } {
+    check_receipt_review(review, engine)?
+    match receipt_ack(review, receipt)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(_) => {}
+    }
+    let reads: Vec<str> = [review.prior.directory.read.list_command(engine)?]
+    if review.change.overrides == .ClearAcrossStore {
+        let session = review.profile.owner.session
+        if review.change.scope is .Contacts(_) { reads.push(engine.contacts_command(session)?) }
+        else { reads.push(engine.groups_command(session, .None, .None)?) }
+    }
+    .Success(move reads)
+}

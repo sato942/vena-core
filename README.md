@@ -43,8 +43,8 @@ For a quick first run, use `blood test --engine native src/engine/chat_ref_tests
 
 The [milestone checklist](PROGRESS.md) counts verified outcomes across all ten stages, including blocked work in the total. The percentage doesn’t estimate remaining effort or release readiness.
 
-[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Chat settings](docs/guide.md#change-chat-settings) cover notifications, receipts and favorites. [Personal filters](docs/guide.md#change-member-message-settings) keep new messages from blocked members out of local history. For [schema 54](docs/local-engine.md#conversion-to-schema-54), back up any schema 1–53 store and open a copy once with `.Migrate` using the original owner ID and key. Reopen with `.Existing`.
+[Image resizing](docs/guide.md#resize-an-image) matched the [official SimpleX core in 120 cases](docs/blood-adoption.md#comparison-with-the-official-core), including profile and message previews. [Receipt defaults](docs/guide.md#change-receipt-defaults) apply to contacts and small groups. [Chat settings](docs/guide.md#change-chat-settings) can override them. [Personal filters](docs/guide.md#change-member-message-settings) keep new messages from blocked members out of local history. For [schema 54](docs/local-engine.md#conversion-to-schema-54), back up any schema 1–53 store and open a copy once with `.Migrate` using the original owner ID and key. Reopen with `.Existing`.
 
-**Next up** · [Review receipt defaults](PLAN.md#remaining-work-independent-of-stage-4).
+**Next up** · [Review user notification settings](PLAN.md#remaining-work-independent-of-stage-4).
 
 [Verification results](docs/compatibility.md#implementation-audit) · [Reference SDK](docs/guide.md#reference-sdk) · [Implementation plan](PLAN.md)

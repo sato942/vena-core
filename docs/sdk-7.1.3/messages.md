@@ -116,7 +116,11 @@ Declared by [APIStopChat](commands.md#apistopchat)
 
 ### Response cmdOk
 
-For [chat settings](../independent.md#chat-notification-settings), `cmdOk` identifies the user. Verify the target and settings separately in a subsequent [contact](#response-contactinfo) or [group list](#response-groupslist) response.
+The [native constructor](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Controller.hs#L869) and Python record name the optional field `user_`. The [controller helpers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3812-L3813) distinguish a bare success from one carrying a user. Vena requires `user_` on scoped read acknowledgments, chat settings, [personal member settings](../independent.md#personal-member-settings) and single-user [receipt defaults](../independent.md#receipt-defaults). A supplied `user` is invalid here. Other response types such as `groupMembers` still use `user`.
+
+The global receipt command returns a bare success. The other receipt commands identify the acting account, which may differ from the selected user. Verify both defaults with a new [user list](#response-userslist) and any override reset with the affected chat list.
+
+For [chat settings](../independent.md#chat-notification-settings), `cmdOk.user_` identifies the user. Verify the target and settings separately in a subsequent [contact](#response-contactinfo) or [group list](#response-groupslist) response.
 
 The native [account and chat read commands](../independent.md#account-and-chat-read-state) require a matching active user for a successful review. The result carries no chat, item list or change count.
 
@@ -505,6 +509,8 @@ Declared by [APIGetUserServers](commands.md#apigetuserservers)
 [L408](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L408) · `UsersList` · `users: list[UserInfo]` → [UserInfo](records.md#userinfo)
 
 Declared by [ListUsers](commands.md#listusers)
+
+**Vena** verifies [receipt changes](../independent.md#receipt-defaults) against the complete directory. An active-user echo cannot establish the current database settings.
 
 ### Response apiChats
 

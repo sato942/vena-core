@@ -2,13 +2,13 @@
 
 2 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 54
 
-**Windows and Debian passed all 2,210 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 2,228 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Schema 54](docs/local-engine.md#conversion-to-schema-54) is the current store format.** Schemas 1–53 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [receipt defaults](#next-independent-task). Stage 4 live integration remains on hold.
+**[Schema 54](docs/local-engine.md#conversion-to-schema-54) is the current store format.** Schemas 1–53 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [user notification settings](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 329 implementation files and 539 sibling test files. The schema 53 comparison build is `88f8a0d`. The schema 52 comparison build is `a00e4cd`. The schema 51 comparison build is `bbf0786`. The schema 50 comparison build is `6b4534d`. The schema 49 comparison build is `0d43dd7`. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 333 implementation files and 542 sibling test files. The schema 53 comparison build is `88f8a0d`. The schema 52 comparison build is `a00e4cd`. The schema 51 comparison build is `bbf0786`. The schema 50 comparison build is `6b4534d`. The schema 49 comparison build is `0d43dd7`. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4) and [progress](PROGRESS.md). Follow the [project instructions](AGENTS.md#source-and-test-map) to review the [source and test map](SOURCE_MAP.md). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details, personal filters and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 2,210 | 2,210 |
-| Isolated SDK without relay code and sender or recipient state | 2,172 | 2,172 |
+| Full offline SDK including relay files | 2,228 | 2,228 |
+| Isolated SDK without relay code and sender or recipient state | 2,190 | 2,190 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 2,192 SDK tests from [88f8a0d](https://github.com/sato942/vena-core/commit/88f8a0d863517682b0e48a34a04429c3e2716534). Thirteen [personal filter cases](src/groups/member_settings_tests.blood) and five [store cases](src/groups/member_settings_store_tests.blood) cover role checks, readback, intake, migration and interrupted publication. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 2,210 SDK tests from [f69971b](https://github.com/sato942/vena-core/commit/f69971bac572a62564109b06857011728bd16767). Ten [receipt tests](src/users/receipt_defaults_tests.blood), five [override tests](src/chats/receipt_overrides_tests.blood) and three [store tests](src/users/receipt_defaults_store_tests.blood) cover the five forms, cached acknowledgments, stale responses, restart and interrupted writes. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
 
@@ -93,7 +93,9 @@ The [schema 52 comparison](docs/local-engine.md#conversion-to-schema-52) used th
 - [Deferred receipt](docs/independent.md#deferred-file-receipt) saves the latest local choice on an incoming offer. Check for a file ID collision across profiles, including retired IDs. `cmdOk` cannot prove the controller saved the choice. Compare a separate receive record against the strict two-day window. Reopening requires a new review. No automatic transfer runs.
 - [Account and chat reads](docs/independent.md#account-and-chat-read-state) use `apply_read_action` or the local executor. A user read checks all registered scopes before changing any, clears manual markers and leaves timers and support counters alone. Whole-chat reads need a clock for new timers. Private thread reads use their own result. `ReadReview.decode` only compares a supplied user acknowledgment.
 - [Chat clearing](docs/independent.md#clearing-chat-history) takes a current receiver, independent chat and every affected private registration. Preview `changes` before sending. Pair a complete `chatCleared` reply before `apply_chat_clear`. Active transfers and reserved submissions block clearing. A successful group clear requires a fresh roster. Existing files remain on disk.
-- [Chat settings](docs/guide.md#change-chat-settings) bind a complete contact or group record to the original receiver. Pair `cmdOk` with a fresh `contactInfo` or `groupsList`. When the result is uncertain, refresh before retrying. No agent or device behavior was exercised.
+- [Chat settings](docs/guide.md#change-chat-settings) bind a complete contact or group record to the original receiver. Pair `cmdOk.user_` with a fresh `contactInfo` or `groupsList`. When the result is uncertain, refresh before retrying. No agent or device behavior was exercised.
+- [Receipt defaults](docs/guide.md#change-receipt-defaults) use `/users` before and after. The global command changes both defaults for non-hidden accounts and returns a bare `cmdOk`. A scoped acknowledgment carries `user_` for the acting account. Only a single-profile store can verify a table-wide reset. Never infer a change from an acknowledgment or a cached `/user` reply.
+- The [shared acknowledgment reader](src/commands/raw_read_marks.blood) requires `user_` for account and chat reads, chat settings, member settings and one-user receipt defaults. Correct old synthetic fixtures that used `user`. Keep `user` on other response types. A verified old receipt pair can occur again on the same receiver. End the lease to discard that allowance.
 - [Personal member settings](docs/guide.md#change-member-message-settings) require a saved choice, the account acknowledgment and a complete `groupMembers` read. The named shortcut rejects moderators and higher roles. The numeric API has no such check. Personal unblocking leaves administrator restrictions intact. New intake is checked separately from history and callback observations.
 - [Chat deletion](docs/guide.md#delete-a-chat) defaults to full deletion. A direct `entity` keeps history and `messages` keeps the connection. Groups and pending connections ignore the mode, so Vena requires separate approval for any nondefault choice. The reply must match the selected record. No peer notice, connection teardown or external file removal was exercised.
 - [Private destination tests](src/files/file_publication_tests.blood) publish reviewed bytes through an exclusive link. Preserve existing names and require fresh approval after restart. The caller must control the directory and supply the expected digest.
@@ -208,10 +210,10 @@ The [schema 52 comparison](docs/local-engine.md#conversion-to-schema-52) used th
 
 ## Next independent task
 
-**Review receipt defaults.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
+**Review user notification settings.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
 
-1. Compare [all five forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6688-L6692) with [account selection and acknowledgments](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L542-L554). Check access to hidden users and keep global changes separate from one user’s defaults.
-2. Verify the effects of `clear_overrides` against affected contacts and groups, including unchanged per-chat choices. Cover refused or incomplete reads, restart and interrupted publication.
+1. Compare [numeric and current-user forms](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6699-L6704) for mute and unmute. Identify the active and selected users independently and check hidden-user refusal.
+2. Verify [both user records](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4475-L4489) in the privacy response. Preserve unrelated defaults and overrides. Exercise stale replies, interrupted writes and reopen.
 
 ### Related history
 

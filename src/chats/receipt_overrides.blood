@@ -1,0 +1,121 @@
+namespace vena_core
+
+priv fn receipt_chats(engine: LocalEngine, owner: Receiver, change: ReceiptDefaults) -> Vec<MetadataRead>
+    fails { LocalError } {
+    let reads: Vec<MetadataRead> = []
+    if change.overrides == .Keep { return reads }
+    for stored in engine.state.chats {
+        if stored.user_id != owner.session.user_id { fail .Unauthorized }
+        let included = match change.scope {
+            .Contacts(_) => stored.target is .Direct(_)
+            .SmallGroups(_) => stored.target is .Group(_)
+            .AllVisible => fail .InvalidRequest
+        }
+        if !included { continue }
+        let chat = LocalChat { session: owner.session, target: stored.target }
+        let read = engine.prepare_metadata(chat)?
+        let .Some(data) = read.reviewed else { fail .Unavailable }
+        if data.chat_settings is .None { fail .Unavailable }
+        reads.push(move read)
+    }
+    reads
+}
+
+// A complete contactsList or groupsList is independent of the user flags.
+// Compare every saved field, including the original connection or actor.
+priv fn receipt_chat_observations(engine: LocalEngine, review: ReceiptDefaultsReview, envelope: str)
+    -> ConnectionResult<Vec<ChatMetadata>> fails { LocalError } {
+    let session = review.profile.owner.session
+    let direct = review.change.scope is .Contacts(_)
+    let tag = if direct { "contactsList" } else { "groupsList" }
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let result = direct_result(doc.root(), session, tag) catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    // The fresh directory already verified the requested pair. List
+    // replies may carry that row or the still cached active user.
+    let bound = review.profile.clone()
+    let flags = requested_flags(review.change, bound.reviewed.user)
+    bound.receipt_echoes.push(flags)
+    checked_display_user(bound, result)?
+    let field = if direct { "contacts" } else { "groups" }
+    let .Some(rows) = result.get(field) else { fail .InvalidItem }
+    if result.len() != 3 || !rows.is_array() || rows.len() != review.chats.len() { fail .InvalidItem }
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    if direct { let _ = contact_list_rows(session, rows, true)? }
+    let index: std.BTreeMap<i64, u64> = std.BTreeMap.new()
+    let it = rows.elems()
+    let pos: u64 = 0
+    while it.next(rows) is .Some(node) {
+        let id = if direct { contact_id_field(node, "contactId")? } else { contact_id_field(node, "groupId")? }
+        if index.contains(id) { fail .InvalidItem }
+        index.insert(id, pos)
+        pos += 1
+    }
+    let updates: Vec<ChatMetadata> = []
+    for read in review.chats {
+        let id = match read.chat.target {
+            .Direct(key) | .Group(key) => key
+            _ => fail .InvalidRequest
+        }
+        let .Some(i) = index.get_cloned(id) else { fail .StaleSession }
+        let .Some(node) = rows.at(i) else { fail .InvalidItem }
+        let after = if direct {
+            let data = direct_metadata(read.chat, node)?
+            check_member_metadata(engine, read, data)?
+            data
+        } else {
+            let _ = observed_group_info(node) catch { _ => fail .InvalidItem }
+            complete_group_fields(user, node) catch { _ => fail .InvalidItem }
+            let data = group_metadata(node)?
+            check_group_identity(data, roster_identity(engine.state, session.user_id))?
+            data
+        }
+        validate_metadata(read.chat.target, after)?
+        let .Some(saved) = read.reviewed else { fail .Unavailable }
+        let .Some(options) = saved.chat_settings else { fail .Unavailable }
+        let inherited = options
+        inherited.send_receipts = .None
+        reconcile_metadata(mut after, saved)?
+        if after != expected_chat_settings(saved, inherited) { fail .StaleSession }
+        updates.push(move after)
+    }
+    .Success(move updates)
+}
+
+priv fn clear_receipt_overrides(mut engine: LocalEngine, review: ReceiptDefaultsReview, envelope: str)
+    -> ConnectionResult<bool> fails { LocalError } {
+    let observed = receipt_chat_observations(engine, review, envelope)?
+    let updates = match move observed {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(values) => move values
+    }
+    // Stage only affected chats. Revision overflow on the final row
+    // must leave even the first chat and all private reviews untouched.
+    let staged: Vec<(u64, StoredChat)> = []
+    for i in 0..updates.len() {
+        let read = review.chats[i]
+        if read.reviewed is .Some(saved) && saved == updates[i] { continue }
+        let slot = metadata_index(engine, read, true)?
+        let copy = engine.state.chats[slot].clone()
+        let result = commit_metadata(mut copy, read, updates[i].clone())?
+        if result != .Applied { fail .StaleSession }
+        staged.push((slot, move copy))
+    }
+    for (slot, chat) in move staged {
+        if chat.target is .Group(_) {
+            let group = LocalChat { session: review.profile.owner.session, target: chat.target }
+            install_support(mut engine, group, .None)
+            install_public_names(mut engine, group, .None)
+        }
+        engine.state.chats[slot] = move chat
+    }
+    .Success(true)
+}

@@ -1,0 +1,303 @@
+namespace vena_core
+
+priv const RECEIPT_ALL_OK: str = r#"{"result":{"type":"cmdOk"}}"#
+
+priv fn receipt_switches(user: str, contacts: bool, groups: bool) -> str {
+    user.replace("sendRcptsContacts\":true", "sendRcptsContacts\":$contacts")
+        .replace("sendRcptsSmallGroups\":false", "sendRcptsSmallGroups\":$groups")
+}
+
+priv fn receipt_users(contacts: bool = true, groups: bool = false) -> str {
+    roster_result(roster_entry(receipt_switches(complete_connection_user(), contacts, groups), 0))
+}
+
+priv fn receipt_other(id: i64, active: bool, hidden: bool = false) -> str {
+    let user = if hidden { hidden_demo_user(id, active, 0) } else { demo_user(id, active, 0) }
+    user.replace("\"activeOrder\":", "\"fullPreferences\":$SHARE_PREFS,\"activeOrder\":")
+}
+
+priv fn receipt_other_setup(mut e: LocalEngine, hidden: bool = false) -> Receiver fails { LocalError } {
+    let _ = e.create_profile(9)?
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(receipt_other(9, true, hidden)))?
+    let s = profile_setup(mut e)?
+    e.begin_receive(s)?
+}
+
+priv fn receipt_pair(active: str, other: str) -> str {
+    let a = roster_entry(active, 0)
+    let b = roster_entry(other, 3)
+    roster_result("$a,$b")
+}
+
+test "all visible users sets both defaults and requires an unscoped success and a fresh directory" {
+    for enabled in [true, false] {
+        let e = LocalEngine.new()
+        let r = receipt_other_setup(mut e)?
+        let user = complete_connection_user()
+        let other = receipt_other(9, false)
+        let prior = receipt_pair(user, other)
+        let change = ReceiptDefaults { scope: .AllVisible, enabled }
+        let p = e.prepare_receipt_defaults(r, change, prior)?
+        let cmd = if enabled { "/set receipts all on" } else { "/set receipts all off" }
+        let raw = e.local_commands(r)?
+        let q = raw.review_receipt_defaults(e, change, cmd, prior)?
+        assert p.command(e)? == cmd && q.command(e)? == cmd
+        assert (try raw.execute(mut e, cmd)) is .Err(.Unsupported)
+        assert p.verification_commands(e, RECEIPT_ALL_OK)? is .Success(reads) && reads == ["/users"]
+        let expected = receipt_switches(user, enabled, enabled)
+        let updated = receipt_switches(other, enabled, enabled)
+        let fresh = receipt_pair(updated, expected)
+        let before = e.state.clone()
+        assert (try e.confirm_receipt_defaults(p, mark_ok(), fresh)) is .Err(_)
+        for bad in [prior.clone(), receipt_pair(expected, other), receipt_pair(user, updated), receipt_users(enabled, enabled),
+            fresh.replace("profileId\":39", "profileId\":38"), fresh.replace("activeOrder\":0", "activeOrder\":1"),
+            fresh.replace("\"result\":", "\"remoteHostId\":7,\"result\":")] {
+            assert bad != fresh && (try e.confirm_receipt_defaults(p, RECEIPT_ALL_OK, bad)) is .Err(_)
+        }
+        assert e.state == before
+        let copy = e.clone()
+        let .Listed(confirmed) = e.confirm_receipt_defaults(p, RECEIPT_ALL_OK, fresh)? else { fail LocalError.InvalidProfile }
+        assert confirmed.entries(e)?.len() == 2
+        assert copy.confirm_receipt_defaults(q, RECEIPT_ALL_OK, fresh)? is .Listed(_)
+        assert copy.state == e.state
+        assert (try p.command(e)) is .Err(.StaleSession)
+        for row in e.state.profiles {
+            assert row.user.send_receipts_contacts == enabled && row.user.send_receipts_small_groups == enabled
+            assert row.revision == 2
+        }
+        validate_state(e.state)?
+    }
+}
+
+test "all skips hidden users and a numeric command cannot select an inactive hidden account" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e, true)?
+    let hidden = receipt_other(9, false, true)
+    let prior = receipt_pair(complete_connection_user(), hidden)
+    let before = e.state.clone()
+    for scope in [ReceiptScope.Contacts(9), .SmallGroups(9), .Contacts(4)] {
+        let change = ReceiptDefaults { scope, enabled: false }
+        assert (try e.prepare_receipt_defaults(r, change, prior)) is .Err(.Unauthorized)
+    }
+    let exposed = receipt_pair(complete_connection_user(), receipt_other(9, false))
+    assert (try e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .Contacts(9), enabled: true }, exposed)) is .Err(.StaleSession)
+    let p = e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .AllVisible, enabled: false }, prior)?
+    let off = receipt_switches(complete_connection_user(), false, false)
+    for bad in [receipt_switches(hidden, false, false), receipt_other(9, false), hidden.replace("profileId\":39", "profileId\":47")] {
+        assert (try e.confirm_receipt_defaults(p, RECEIPT_ALL_OK, receipt_pair(off, bad))) is .Err(_)
+    }
+    assert e.state == before
+    let .Listed(list) = e.confirm_receipt_defaults(p, RECEIPT_ALL_OK, receipt_pair(off, hidden))? else { fail LocalError.InvalidProfile }
+    assert list.entries(e)?[1] == .Hidden(9)
+    assert e.state.profiles[0] == before.profiles[0]
+    assert !profile_data(e, r.session)?.user.send_receipts_contacts
+}
+
+test "an active hidden profile can change its own receipt settings but all leaves it alone" {
+    let e = LocalEngine.new()
+    let s = e.create_profile(7)?
+    let user = receipt_other(7, true, true)
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(user))?
+    let _ = e.start(s, StartOptions {})?
+    let r = e.begin_receive(s)?
+    let initial = roster_result(roster_entry(user, 0))
+    let changed = roster_result(roster_entry(receipt_switches(user, true, true), 0))
+    let before = e.state.clone()
+    let all = e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .AllVisible, enabled: true }, initial)?
+    assert (try e.confirm_receipt_defaults(all, RECEIPT_ALL_OK, changed)) is .Err(_)
+    assert e.confirm_receipt_defaults(all, RECEIPT_ALL_OK, initial)? is .Listed(_)
+    assert e.state == before
+    let p = e.prepare_receipt_defaults(r, ReceiptDefaults { scope: .SmallGroups(7), enabled: true }, initial)?
+    let receipt = mark_ok().replace(complete_connection_user(), user)
+    assert e.confirm_receipt_defaults(p, receipt, changed)? is .Listed(_)
+    assert profile_data(e, s)?.user.send_receipts_small_groups
+    assert !std.json.encode(e.state).contains("viewPwdHash")
+}
+
+test "numeric receipt targets use the acting account acknowledgment and preserve every unrelated profile" {
+    let e = LocalEngine.new()
+    let r = receipt_other_setup(mut e)?
+    let active = complete_connection_user()
+    let other = receipt_other(9, false)
+    let prior = receipt_pair(active, other)
+    let change = ReceiptDefaults { scope: .Contacts(9), enabled: false }
+    let raw = e.local_commands(r)?
+    let p = raw.review_receipt_defaults(e, change, "/_set receipts contacts 9 off", prior)?
+    assert p.command(e)? == "/_set receipts contacts 9 off"
+    assert (try raw.review_receipt_defaults(e, change, "/set receipts contacts off", prior)) is .Err(.InvalidRequest)
+    let fresh = receipt_pair(active, receipt_switches(other, false, false))
+    let before = e.state.clone()
+    let wrong = mark_ok().replace(active, receipt_other(9, true))
+    assert (try e.confirm_receipt_defaults(p, wrong, fresh)) is .Err(_)
+    assert (try e.confirm_receipt_defaults(p, mark_ok(), receipt_pair(active, receipt_switches(other, false, true)))) is .Err(_)
+    assert e.state == before
+    assert e.confirm_receipt_defaults(p, mark_ok(), fresh)? is .Listed(_)
+    assert profile_data(e, r.session)? == before.profiles[1]
+    e.end_receive(r)?
+    let s = e.activate(9)?
+    let saved = profile_data(e, s)?
+    assert !saved.user.send_receipts_contacts && !saved.user.send_receipts_small_groups
+}
+
+test "implicit and numeric defaults preserve existing overrides and accept either spelling of keep" {
+    for groups in [true, false] {
+        let e = LocalEngine.new()
+        let options = selected_settings(.Muted, .Some(true))
+        let r = feed_setup(mut e, options_contact(options)?)?
+        let room = roster_room(r.session)
+        e.register(room, .None)?
+        record_initial(mut e, room, settings_list(options_room(options)?))?
+        let before = e.state.clone()
+        let scope = if groups { ReceiptScope.SmallGroups(7) } else { ReceiptScope.Contacts(7) }
+        let change = ReceiptDefaults { scope, enabled: groups }
+        let prior = receipt_users()
+        let fresh = receipt_users(groups, groups)
+        let base = if groups { "groups" } else { "contacts" }
+        let toggle = if groups { "on" } else { "off" }
+        let cmd = "/_set receipts $base 7 $toggle"
+        let shorthand = "/set receipts $base $toggle"
+        let raw = e.local_commands(r)?
+        let typed = e.prepare_receipt_defaults(r, change, prior)?
+        assert typed.command(e)? == cmd
+        assert typed.verification_commands(e, mark_ok())? is .Success(reads) && reads == ["/users"]
+        let reference = e.clone()
+        assert reference.confirm_receipt_defaults(typed, mark_ok(), fresh)? is .Listed(_)
+        for line in [cmd.clone(), shorthand.clone(), "$cmd clear_overrides=off", "$shorthand clear_overrides=off"] {
+            let copy = e.clone()
+            let p = raw.review_receipt_defaults(copy, change, line, prior)?
+            assert p.command(copy)? == cmd
+            assert copy.confirm_receipt_defaults(p, mark_ok(), fresh)? is .Listed(_)
+            assert copy.state == reference.state && copy.state.chats == before.chats
+        }
+        assert e.state == before
+        assert (try e.confirm_receipt_defaults(typed, mark_ok(), fresh, .Some(feed_list("")))) is .Err(.InvalidRequest)
+    }
+}
+
+test "receipt reviews reject aliases ambiguous input and any inferred table reset" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, "")?
+    let raw = e.local_commands(r)?
+    let prior = receipt_users()
+    let change = ReceiptDefaults { scope: .Contacts(7), enabled: false }
+    let cmd = "/_set receipts contacts 7 off"
+    for bad in [cmd.replace(" 7 ", " 07 "), cmd.replace("7", "8"), cmd.replace("off", "on"), cmd.replace("off", "false"),
+        cmd.replace("contacts", "groups"), "$cmd ", "$cmd\n", "$cmd clear_overrides=on", "$cmd clear_overrides=0",
+        "$cmd clear_overrides=off clear_overrides=off", "/set receipts contacts 7 off", "/set receipts all off",
+        "/set receipts contacts off clear_overrides=on", "/_set receipts contacts -1 off", "/set receipts contacts  off"] {
+        assert (try raw.review_receipt_defaults(e, change, bad, prior)) is .Err(.InvalidRequest)
+    }
+    let all = ReceiptDefaults { scope: .AllVisible, enabled: false }
+    assert (try raw.review_receipt_defaults(e, all, "/set receipts all off clear_overrides=off", prior)) is .Err(.InvalidRequest)
+    let invalid = ReceiptDefaults { scope: .AllVisible, enabled: true, overrides: .ClearAcrossStore }
+    assert (try e.prepare_receipt_defaults(r, invalid, prior)) is .Err(.InvalidRequest)
+    for bad in [roster_result(""), roster_result(roster_entry(profile_user(SIMPLE_PROFILE), 0)), receipt_users(false, false),
+        prior.replace("profileId\":37", "profileId\":38"), prior.replace("sendRcptsContacts\":true", "sendRcptsContacts\":null")] {
+        assert (try e.prepare_receipt_defaults(r, change, bad)) is .Err(_)
+    }
+}
+
+test "receipt confirmations reject stale profiles receivers refusals unrelated changes and partial results" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, "")?
+    let change = ReceiptDefaults { scope: .SmallGroups(7), enabled: true }
+    let p = e.prepare_receipt_defaults(r, change, receipt_users())?
+    let fresh = receipt_users(true, true)
+    let ok = mark_ok()
+    let before = e.state.clone()
+    for bad in [RECEIPT_ALL_OK.clone(), ok.replace("userId\":7", "userId\":6"), ok.replace("profileId\":37", "profileId\":47"),
+        ok.replace("\"result\":", "\"remoteHostId\":2,\"result\":"), ok.replace("\"user_\":", "\"extra\":0,\"user_\":"),
+        ok.replace("\"user_\":", "\"user\":"), ok.replace("\"user_\":", "\"user\":{},\"user_\":")] {
+        assert (try e.confirm_receipt_defaults(p, bad, fresh)) is .Err(_)
+    }
+    for bad in [receipt_users(), receipt_users(false, true), roster_result(""), fresh.replace("activeOrder\":1", "activeOrder\":2"),
+        fresh.replace("userId\":7", "userId\":8"), fresh.replace("showNtfs\":true", "showNtfs\":false"), fresh.replace("first", "third"),
+        fresh.replace("activeUser\":true", "activeUser\":false"), fresh.replace("activeUser\":true", "activeUser\":true,\"activeUser\":true"),
+        fresh.replace("fullPreferences", "unknown"), fresh.replace("profileId\":37", "profileId\":39")] {
+        assert bad != fresh && (try e.confirm_receipt_defaults(p, ok, bad)) is .Err(_)
+    }
+    assert e.confirm_receipt_defaults(p, MUTATION_COMMAND_ERROR, fresh)? == .CommandError(.Store)
+    assert e.confirm_receipt_defaults(p, MUTATION_API_ERROR, fresh)? == .ApiError(.Agent)
+    assert e.confirm_receipt_defaults(p, ok, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.confirm_receipt_defaults(p, ok, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.state == before
+    let copy = e.clone()
+    assert copy.confirm_receipt_defaults(p, ok, fresh)? is .Listed(_)
+    assert (try copy.confirm_receipt_defaults(p, ok, fresh)) is .Err(.StaleSession)
+    let next = copy.prepare_receipt_defaults(r, ReceiptDefaults { scope: .Contacts(7), enabled: false }, fresh)?
+    assert copy.confirm_receipt_defaults(next, ok, receipt_users(false, true))? is .Listed(_)
+    e.end_receive(r)?
+    let _ = e.begin_receive(r.session)?
+    assert (try e.confirm_receipt_defaults(p, ok, fresh)) is .Err(.InvalidReceiver)
+}
+
+test "cached receipt flags on cmdOk and chat readback expire with the exact receiver" {
+    let e = LocalEngine.new()
+    let options = selected_settings(.All, .Some(true))
+    let r = feed_setup(mut e, options_contact(options)?)?
+    let user = complete_connection_user()
+    let old = mark_ok()
+    let current = old.replace(user, receipt_switches(user, false, false))
+    let unrelated = old.replace(user, receipt_switches(user, true, true))
+    let change = ReceiptDefaults { scope: .Contacts(7), enabled: false }
+    let p = e.prepare_receipt_defaults(r, change, receipt_users())?
+    let target = receipt_users(false, false)
+    assert (try e.confirm_receipt_defaults(p, unrelated, target)) is .Err(.InvalidProfile)
+    assert (try e.confirm_receipt_defaults(p, old, receipt_users())) is .Err(_)
+    assert e.receipt_echoes.is_empty()
+    assert e.confirm_receipt_defaults(p, old, target)? is .Listed(_)
+    let read = e.prepare_read_action(r, .User)?
+    assert read.decode(e, current)? is .Success(7)
+    assert read.decode(e, old)? is .Success(7)
+    for bad in [unrelated.clone(), old.replace("profileId\":37", "profileId\":48"),
+        old.replace("showNtfs\":true", "showNtfs\":false"), old.replace("\"user_\":", "\"user\":"),
+        old.replace("activeUser\":true", "activeUser\":false"), old.replace("sendRcptsContacts\":true", "sendRcptsContacts\":1")] {
+        assert (try read.decode(e, bad)) is .Err(_)
+    }
+    let chat = text_chat(r.session)
+    let settings = e.prepare_chat_settings(r, chat, .Favorite(false))?
+    let fresh = settings_detail(selected_settings(.All, .Some(true), false))?
+    assert e.confirm_chat_settings(settings, old, fresh)? == .Applied
+    assert !profile_data(e, r.session)?.user.send_receipts_contacts
+    assert saved_options(e, chat)?.send_receipts == .Some(true)
+    e.end_receive(r)?
+    let next = e.begin_receive(r.session)?
+    let renewed = e.prepare_read_action(next, .User)?
+    assert (try read.decode(e, current)) is .Err(.InvalidReceiver)
+    assert (try renewed.decode(e, old)) is .Err(.InvalidProfile)
+    assert renewed.decode(e, current)? is .Success(7)
+}
+
+test "receipt clears accept the verified post-change user but reject unobserved flags on the chat list" {
+    let e = LocalEngine.new()
+    let r = two_receipt_contacts(mut e)?
+    let p = e.prepare_receipt_defaults(r, reset_contacts(), receipt_users())?
+    let user = complete_connection_user()
+    let reply = receipt_contact_list()?
+    let wrong = reply.replace(user, receipt_switches(user, false, true))
+    let fresh = reply.replace(user, receipt_switches(user, false, false))
+    let before = e.state.clone()
+    assert (try e.confirm_receipt_defaults(p, mark_ok(), receipt_users(false, false), .Some(wrong))) is .Err(.InvalidProfile)
+    assert e.state == before && e.receipt_echoes.is_empty()
+    assert e.confirm_receipt_defaults(p, mark_ok(), receipt_users(false, false), .Some(fresh))? is .Listed(_)
+    assert !profile_data(e, r.session)?.user.send_receipts_contacts
+}
+
+test "an inactive visible account without a snapshot stays an observation after a numeric receipt change" {
+    let e = LocalEngine.new()
+    let _ = e.create_profile(9)?
+    let r = feed_setup(mut e, "")?
+    let other = receipt_other(9, false)
+    let active = complete_connection_user()
+    let users = receipt_pair(active, other)
+    let change = ReceiptDefaults { scope: .SmallGroups(9), enabled: true }
+    let raw = e.local_commands(r)?
+    let p = raw.review_receipt_defaults(e, change, "/_set receipts groups 9 on clear_overrides=off", users)?
+    let initial = e.state.clone()
+    let fresh = receipt_pair(active, receipt_switches(other, true, true))
+    let .Listed(directory) = e.confirm_receipt_defaults(p, mark_ok(), fresh)? else { fail LocalError.InvalidItem }
+    let entries = directory.entries(e)?
+    let .Visible { user, .. } = entries[1] else { fail LocalError.InvalidProfile }
+    assert user.identity.user_id == 9 && !user.active && user.send_receipts_small_groups
+    assert e.state == initial && profile_index(e.state, 9) is .None
+}

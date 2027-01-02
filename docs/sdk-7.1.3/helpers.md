@@ -132,7 +132,7 @@ Vena implements [preferred link and connection results](../../src/connections/co
 | --- | --- | --- |
 | `api_get_active_user` | [ShowActiveUser](commands.md#showactiveuser) | `activeUser.user`. Only `ChatAPIError.error_type` equal to `noActiveUser` becomes `None`. |
 | `api_create_active_user` | [CreateActiveUser](commands.md#createactiveuser) | `activeUser.user`. Sets `pastTimestamp`, `userChatRelay` and `clientService` false. Adds profile only when supplied. |
-| `api_list_users` | [ListUsers](commands.md#listusers) | `usersList.users`. |
+| `api_list_users` | [ListUsers](commands.md#listusers) | `usersList.users`. The [native receipt review](../independent.md#receipt-defaults) uses this list to verify the affected accounts. There is no generated setter helper. |
 | `api_set_active_user` | [APISetActiveUser](commands.md#apisetactiveuser) | `activeUser.user`. Omits an absent view password. |
 | `api_delete_user` | [APIDeleteUser](commands.md#apideleteuser) | `cmdOk` → no value. Explicit queue deletion flag and optional view password. |
 | `api_update_profile` | [APIUpdateProfile](commands.md#apiupdateprofile) | `userProfileUpdated.updateSummary` or `None` on `userProfileNoChange`. Differs from `api_set_profile_address`. |

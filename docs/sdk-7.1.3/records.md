@@ -2783,6 +2783,8 @@ The [stored LocalItem](../../src/engine/local_history.blood) uses signed microse
 
 [L4011](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L4011) · `userId: int` (int64) · `agentUserId: int` (int64) · `userContactId: int` (int64) · `localDisplayName: str` · `profile: LocalProfile` → [LocalProfile](records.md#localprofile) · `fullPreferences: FullPreferences` → [FullPreferences](records.md#fullpreferences) · `activeUser: bool` · `activeOrder: int` (int64) · `viewPwdHash?: UserPwdHash` → [UserPwdHash](records.md#userpwdhash) · `showNtfs: bool` · `sendRcptsContacts: bool` · `sendRcptsSmallGroups: bool` · `autoAcceptMemberContacts: bool` · `autoAcceptGroupInvitations: bool` · `userMemberProfileUpdatedAt?: str` (ISO-8601 timestamp) · `userChatRelay: bool` · `clientService: bool` · `uiThemes?: UIThemeEntityOverrides` → [UIThemeEntityOverrides](records.md#uithemeentityoverrides)
 
+**Vena** verifies `sendRcptsContacts` and `sendRcptsSmallGroups` with a [fresh directory](../independent.md#receipt-defaults). The optional [per-chat setting](#chatsettings) can override the account default.
+
 ### UserChatRelay
 
 [L4031](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L4031) · `chatRelayId: int` (int64) · `address: str` · `relayProfile: RelayProfile` → [RelayProfile](records.md#relayprofile) · `domains: list[str]` · `preset: bool` · `tested?: bool` · `enabled: bool` · `deleted: bool`

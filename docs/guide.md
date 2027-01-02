@@ -27,7 +27,7 @@ For a first example, run `blood test --engine native src/engine/chat_ref_tests.b
 | [Attachments](#receive-text-and-track-attachments) | Review offers and track consent, progress and recovery. A recorded offer cannot authorize receipt. |
 | [Relay inspection](#inspect-a-relay-offer-offline) | Parse supplied SMP handshakes and invitation data. These checks cannot authenticate a live server. |
 
-On Blood 0.0.30, all **2,210 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,172-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
+On Blood 0.0.30, all **2,228 SDK tests** passed in development and release on Windows x64 and Debian x64 under WSL. The [implementation audit](compatibility.md#implementation-audit) records the separate 2,190-test build without relay state, six guide examples and five [storage, scheduling and loopback probes](feasibility.md#run-the-probes). Follow the [upgrade procedure](../AGENTS.md#start-every-development-cycle-with-blood) before development.
 
 ## Examples
 
@@ -399,7 +399,18 @@ Use `engine.apply_read_action(receiver, .User)` to mark new messages read across
 
 For one chat, pass `.Chat(chat)` and supply the current UTC time in microseconds when a new timed message needs a deadline. This keeps the manual flag. To change only that flag, use `.Unread { chat, enabled: true }` or set `enabled` to `false`. The flag overrides the chat list setting even when explicitly cleared. It cannot mark individual messages unread.
 
-The [raw commands](independent.md#account-and-chat-read-state) return `.Marked(changes)` with counts of changed items and manual flags. Include this variant when matching local results. Selected item reads still return `.Read`. To check a supplied reply separately, use `prepare_read_action` or `review_read_action` and pair the review with the response before calling `decode`. A matching `cmdOk` confirms the account only and makes no local changes.
+The [raw commands](independent.md#account-and-chat-read-state) return `.Marked(changes)` with counts of changed items and manual flags. Include this variant when matching local results. Selected item reads still return `.Read`. To check a supplied reply separately, use `prepare_read_action` or `review_read_action` and pair the review with the response before calling `decode`. A matching `cmdOk.user_` confirms the account only and makes no local changes.
+
+## Change receipt defaults
+
+To disable contact receipts for user 7 while preserving individual chat choices, start with a running session, its receiver and a saved active profile. Supply a complete `/users` result from the [registered directory](#read-and-switch-profiles).
+
+1. Choose `ReceiptDefaults { scope: .Contacts(7), enabled: false }`. Use `.SmallGroups(7)` for the small-group default. The separate `.AllVisible` operation changes both defaults on every non-hidden profile.
+2. Call `engine.prepare_receipt_defaults(receiver, change, before)?`. For text input, call `commands.review_receipt_defaults(engine, change, text, before)?` with the same independent choice. Inspect `review.command(engine)?`. The numeric command for this example is `/_set receipts contacts 7 off`.
+3. Call `review.verification_commands(engine, receipt)?`. On success, supply a fresh `/users` result. A single-user acknowledgment carries the acting account in `user_`. The global acknowledgment has no user. Neither can stand in for the directory.
+4. Call `store.confirm_receipt_defaults(review, receipt, after)?` or the same method on the engine. A successful `.Listed(directory)` provides the updated visible records. Handle command errors, API errors and rejected evidence before retrying.
+
+**Resetting chat overrides** requires `overrides: .ClearAcrossStore`. The [native write](independent.md#receipt-defaults) clears the entire contacts or groups table’s receipt overrides. Vena permits this only with one registered profile. Supply the additional complete chat list as `.Some(list)` in the fourth argument to confirmation. Refresh affected group rosters afterward. An omitted or explicit `off` reset flag keeps overrides. These calls only review text and supplied observations.
 
 ## Change member message settings
 

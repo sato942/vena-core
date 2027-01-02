@@ -1,0 +1,92 @@
+namespace vena_core
+
+// Compare by the full identity, independent of list order. Unread counts
+// are concurrent observations and never authorize changing a setting.
+priv fn check_receipt_users(review: ReceiptDefaultsReview, after: ReceiptDirectory) fails { LocalError } {
+    let before = review.prior.directory
+    let current = after.directory
+    if before.entries.len() != current.entries.len() { fail .InvalidProfile }
+    for i in 0..before.entries.len() {
+        let matched = false
+        for j in 0..current.entries.len() {
+            if before.markers[i] != current.markers[j] { continue }
+            matched = true
+            match before.entries[i] {
+                .Hidden(_) => {
+                    if review.prior.flags[i] != after.flags[j] { fail .StaleSession }
+                }
+                .Visible { user, .. } => {
+                    let .Visible { user: supplied, .. } = current.entries[j] else { fail .InvalidProfile }
+                    let expected = user.clone()
+                    set_receipt_flags(mut expected, requested_flags(review.change, user))
+                    if expected != supplied { fail .StaleSession }
+                }
+            }
+            break
+        }
+        if !matched { fail .InvalidProfile }
+    }
+}
+
+// A profile snapshot is an observation made while active. Never create
+// one from an inactive row or import another account's private fields.
+priv fn receipt_profiles(engine: LocalEngine, review: ReceiptDefaultsReview) -> Vec<ProfileSnapshot> fails { LocalError } {
+    let updates: Vec<ProfileSnapshot> = []
+    for entry in review.prior.directory.entries {
+        let .Visible { user, .. } = entry else { continue }
+        let .Some(i) = profile_index(engine.state, user.identity.user_id) else { continue }
+        let saved = engine.state.profiles[i]
+        if saved.user.identity != user.identity || saved.user.hidden != user.hidden { fail .InvalidProfile }
+        let flags = requested_flags(review.change, saved.user)
+        if receipt_flags(saved.user) == flags { continue }
+        let updated = saved.clone()
+        set_receipt_flags(mut updated.user, flags)
+        updated.revision = next_epoch(saved.revision)?
+        updates.push(move updated)
+    }
+    updates
+}
+
+/// A successful directory reports all visible results, including inactive
+/// users without a local profile snapshot. It has the new revision binding.
+pub fn LocalEngine.confirm_receipt_defaults(mut engine: LocalEngine, review: ReceiptDefaultsReview,
+    receipt: str, users: str, overrides: Option<str> = .None) -> UsersResult fails { LocalError } {
+    match review.verification_commands(engine, receipt)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(_) => {}
+    }
+    let active = review.profile.reviewed.clone()
+    let expected = requested_flags(review.change, active.user)
+    set_receipt_flags(mut active.user, expected)
+    let listed = receipt_directory(review.prior.directory.read, active, users)?
+    let after = match move listed {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(value) => move value
+    }
+    check_receipt_users(review, after)?
+    let profiles = receipt_profiles(engine, review)?
+    if review.change.overrides == .ClearAcrossStore {
+        let .Some(envelope) = overrides else { fail .Unavailable }
+        match clear_receipt_overrides(mut engine, review, envelope)? {
+            .CommandError(kind) => return .CommandError(kind)
+            .ApiError(kind) => return .ApiError(kind)
+            .Success(_) => {}
+        }
+    } else if overrides is .Some(_) { fail .InvalidRequest }
+    // No fallible work remains once the checked chat updates are visible.
+    let previous = receipt_flags(review.profile.reviewed.user)
+    if previous != expected && !engine.receipt_echoes.contains(previous) {
+        engine.receipt_echoes.push(previous)
+    }
+    for updated in move profiles { save_observation(mut engine.state, move updated) }
+    after.directory.read = user_read_snapshot(engine)
+    .Listed(move after.directory)
+}
+
+pub fn LocalStore.confirm_receipt_defaults(mut store: LocalStore, review: ReceiptDefaultsReview,
+    receipt: str, users: str, overrides: Option<str> = .None) -> UsersResult needs { std.sys.Fs, std.sys.Random }
+    fails { LocalError } {
+    store.transaction { mut e => try e.confirm_receipt_defaults(review, receipt, users, overrides) }?
+}

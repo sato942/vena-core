@@ -773,7 +773,7 @@ Returns [usersList](messages.md#response-userslist), [chatCmdError](messages.md#
 
 ChatApi · [`api_list_users`](helpers.md#users-and-member-contacts)
 
-**Vena** checks the [complete provisioned roster](../../src/users/user_reads.blood) and limits inactive hidden entries to their local user ID. Each entry must contain exactly `user` and `unreadCount`. Supplied optional fields are validated before returning the list.
+**Vena** checks the [complete provisioned roster](../../src/users/user_reads.blood) and limits inactive hidden entries to their local user ID. Each entry must contain exactly `user` and `unreadCount`. Supplied optional fields are validated before returning the list. A fresh directory also verifies the native [receipt defaults](../independent.md#receipt-defaults) commands. The five setters have no generated Python command.
 
 ## APISetActiveUser
 

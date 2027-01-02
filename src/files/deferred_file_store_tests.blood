@@ -1,0 +1,224 @@
+namespace vena_core
+
+priv fn schema_49_offer() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let r = later_setup(mut e)?
+    let chat = text_chat(r.session)
+    e.end_receive(r)?
+    let _ = e.enqueue(chat, PendingItem { side: .Inbox, logical_id: 1, body: [1, 2] })?
+    let _ = e.enqueue(chat, PendingItem { side: .Outbox, logical_id: 2, body: [3, 4] })?
+    validate_state(e.state)?
+    e.state.version = 49
+    e.state
+}
+
+test "schema 49 preserves both queues and an offered file without inventing a decision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-deferred-migrate-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let expected = schema_49_offer()?
+        let plain = before_deferred_files(std.json.encode(expected))
+        assert !plain.contains("\"deferred\"")
+        publish_snapshot(path, 961, key.expose_bytes(), plain)?
+        let before = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+        assert std.sys.Fs.read(path)? == before
+        let store = LocalStore.open(dir, 961, key, .Migrate)?
+        expected.version = LOCAL_SCHEMA
+        expected.generation += 1
+        {
+            errdefer LocalStore.release(move store)
+            assert store.engine.state == expected
+            let s = store.transaction { mut e => try startup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            assert store.engine.file_transfer(text_chat(s), 8)?.deferred is .None
+            assert !store.engine.deferred_file_candidate(r, text_chat(s), 8, later_record(), 100)?
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        expected.generation += 1
+        assert again.engine.state == expected
+    }
+}
+
+test "schema 50 rejects relabelled files, lost old fields and incomplete or impossible decisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-deferred-layout-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let old = schema_49_offer()?
+        let relabelled = std.json.encode(old)
+        let prior = before_deferred_files(relabelled)
+        let e = LocalEngine.with_owner(961)
+        let r = later_setup(mut e)?
+        let _ = e.defer_file(r, text_chat(r.session), 8, later_choice(true))?
+        let saved = std.json.encode(e.state)
+        for bad in [relabelled, prior.replace("\"version\":49", "\"version\":$LOCAL_SCHEMA"),
+            prior.replace("\"path_hash\":null", "\"wrong\":null"), prior.replace("\"files\":[{", "\"files\":[{\"extra\":1,"),
+            prior.replace("\"queue\":", "\"lost\":"), prior.replace("\"files\":[{", "\"files\":[{\"deferred\":{},"),
+            saved.replace("\"version\":$LOCAL_SCHEMA", "\"version\":49"),
+            saved.replace("\"revision\":1", "\"revision\":0"), saved.replace("\"approved_relays\":true,", ""),
+            saved.replace(",\"store_encrypted\":null", ""), saved.replace("\"choice\":", "\"bad\":0,\"choice\":")] {
+            assert bad != saved && bad != prior
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+        let out = LocalEngine.new()
+        let chat = text_chat(client_fixture(mut out)?)
+        let _ = sample_send(mut out, chat)?
+        let i = locate_chat(out, chat)?
+        out.state.chats[i].files[0].deferred = .Some(DeferredFileIntent { revision: 1, choice: later_choice() })
+        assert (try validate_state(out.state)) is .Err(.InvalidStore)
+        e.end_receive(r)?
+    }
+}
+
+test "deferred intent survives unscoped results and reopen but the old review cannot issue a command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.with_prefix("vena-deferred-reopen-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let choice = later_choice(false, .Some(true))
+        let store = LocalStore.open(dir, 961, key, .Create)?
+        let old = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try later_setup(mut e) }?
+            let chat = text_chat(r.session)
+            let commands = store.engine.local_commands(r)?
+            let before = std.sys.Fs.read(path)?
+            let text = "/_set_file_to_receive 91 approved_relays=off encrypt=on"
+            assert (try store.defer_file_raw(commands, chat, 8, later_choice(), text)) is .Err(.InvalidRequest)
+            assert before == std.sys.Fs.read(path)?
+            let p = store.defer_file_raw(commands, chat, 8, choice, text)?
+            assert p.command(store.engine)? == "/_set_file_to_receive 91 encrypt=on"
+            let after = std.sys.Fs.read(path)?
+            assert before != after && !std.json.encode(store.engine.state).contains("_set_file_to_receive")
+            assert p.decode(store.engine, MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert p.decode(store.engine, DEFER_OK)? == .UnscopedAcknowledgment
+            assert p.decode(store.engine, DEFER_OK)? == .UnscopedAcknowledgment
+            assert after == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            p
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        {
+            errdefer LocalStore.release(move again)
+            let s = again.transaction { mut e => try startup(mut e) }?
+            let r = again.transaction { mut e => try e.begin_receive(s) }?
+            let chat = text_chat(s)
+            let job = again.engine.file_transfer(chat, 8)?
+            assert job.phase == .Offered && job.path_hash is .None
+            assert job.deferred == .Some(DeferredFileIntent { revision: 1, choice })
+            assert (try old.command(again.engine)) is .Err(.InvalidReceiver)
+            assert (try old.decode(again.engine, DEFER_OK)) is .Err(.InvalidReceiver)
+            assert again.engine.deferred_file_candidate(r, chat, 8, later_record(), 101)?
+            let fresh = again.defer_file(r, chat, 8, later_choice(true))?
+            assert fresh.command(again.engine)? == "/_set_file_to_receive 91 approved_relays=on"
+            assert !again.engine.deferred_file_candidate(r, chat, 8, later_record(), 101)?
+            again.end_receive(r)?
+        }
+        close_clean(move again)?
+        let reopened = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move reopened)
+        let s = reopened.transaction { mut e => try startup(mut e) }?
+        let intent = DeferredFileIntent { revision: 2, choice: later_choice(true) }
+        assert reopened.engine.file_transfer(text_chat(s), 8)?.deferred == .Some(intent)
+    }
+}
+
+test "interrupted schema 49 upgrades preserve the complete offer and both queues" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(schema_49_offer()?)?
+    }
+}
+
+test "interrupted deferred saves expose the original offer or a complete local choice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let choice = later_choice(true, .Some(false))
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 961, key, .Create)?
+                let original = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try later_setup(mut e) }?
+                    let chat = text_chat(r.session)
+                    let prior = store.engine.file_transfer(chat, 8)?
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.defer_file(r, chat, 8, choice)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.file_transfer(chat, 8)? == prior
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.defer_file(r, chat, 8, choice)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    prior
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 961, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let chat = text_chat(opened.transaction { mut e => try startup(mut e) }?)
+                let job = opened.engine.file_transfer(chat, 8)?
+                if job != original {
+                    let expected = original.clone()
+                    expected.deferred = .Some(DeferredFileIntent { revision: 1, choice })
+                    assert job == expected
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}
+
+test "schema 49 attachment identities survive later choices and still distinguish different files" {
+    let info = mention_info()?
+    let sent = LocalEngine.new()
+    let room = group_caption_setup(mut sent, info)?
+    for job in sent.file_jobs(room)? {
+        assert file_binding_digest(job) == file_digest(before_deferred_files(std.json.encode(job)))
+    }
+    let e = LocalEngine.new()
+    let entry = group_edit_offer(info, .Image, "caption")
+    let (chat, r) = reaction_offer(mut e, info, entry)?
+    let id = media_info_id(.Image)
+    let row = e.item(chat, id)?
+    let prior = e.file_transfer(chat, id)?
+    let digest = file_digest(before_deferred_files(std.json.encode(prior)))
+    assert file_binding_digest(prior) == digest && row.group_edit_origin is .Some(_)
+    let media = edit_media_identity(row, .Some(prior.clone()))
+    let _ = e.defer_file(r, chat, id, later_choice(true))?
+    let changed = e.file_transfer(chat, id)?
+    assert changed != prior && file_binding_digest(changed) == digest
+    assert edit_media_identity(row, .Some(changed.clone())) == media
+    let original = e.decode_event(r, support_batch(entry))?
+    assert e.record_group_messages(chat, original, FILE_LIMIT)?.replayed == [id]
+    assert e.file_transfer(chat, id)? == changed
+    validate_state(e.state)?
+    changed.phase = .Requested
+    assert edit_media_identity(row, .Some(changed.clone())) == media
+    changed.name = "another.png"
+    assert edit_media_identity(row, .Some(changed)) != media
+    e.end_receive(r)?
+}

@@ -113,6 +113,8 @@ The [named handlers](https://github.com/simplex-chat/simplex-chat/blob/9764699e0
 
 [Raw file actions](../independent.md#raw-file-receipt-and-cancellation) match `/freceive` and `/fr` against an independently approved destination, and `/fcancel` and `/fc` against the chosen transfer. They record the same requests as the typed API. [XFTP status reads](../independent.md#checking-xftp-file-status) accept `/fstatus` and `/fs` for an active job.
 
+[Deferred receipt](../independent.md#deferred-file-receipt) uses the separate [`/_set_file_to_receive` parser branch](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7012). It selects a file ID and accepts the approval switch before the optional encryption switch. The [handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3575-L3580) returns an unscoped acknowledgment. The Python SDK has no generated command for this branch.
+
 Unrecorded tags or settings return `Unavailable`. See the [native Blood cases](../../src/commands/raw_commands_tests.blood) for the 25 typed and raw history comparisons, rejected syntax, rollback and reopen. [Member contact acceptance](../../src/groups/member_contacts/member_contact.blood) is a separate typed tracker and command builder. It has no raw execution route. Native administration, export, SQL, process control and extension hooks are unavailable.
 
 ## Reference parser coverage

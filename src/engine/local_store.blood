@@ -23,9 +23,9 @@ pub linear enum CloseResult {
 }
 
 priv const SNAPSHOT_LIMIT: u64 = 16777216
-// Schema 48 cannot represent explicit deletion roles in expanded group
-// preferences. Keep the same fields and require a deliberate upgrade.
-priv const LOCAL_SCHEMA: u64 = 49
+// Schema 50 separates the local decision to receive later from transfer
+// status. No earlier offer supplies a decision during migration.
+priv const LOCAL_SCHEMA: u64 = 50
 
 // The first schema predates pending agent work.
 @derive(std.Json)
@@ -249,6 +249,45 @@ priv fn projection_layout(expected: std.json.Value, actual: std.json.Value, sche
     true
 }
 
+// Schemas 46–49 use the same layout except for the new field on
+// chats[*].files[*]. Compare every other token at its exact position.
+// This exception never applies to a key elsewhere in the document.
+priv fn same_pre_defer_record(current: std.json.DocNode, old: std.json.DocNode, depth: u64) -> bool {
+    if !current.is_object() || !old.is_object() { return false }
+    if depth == 2 {
+        if current.len() != old.len() + 1 { return false }
+        let .Some(choice) = current.get("deferred") else { return false }
+        if !choice.is_null() || old.get("deferred") is .Some(_) { return false }
+    } else if current.len() != old.len() { return false }
+    let fields = old.fields()
+    while fields.next(old) is .Some(field) {
+        let key = field.key_str()
+        let .Some(value) = current.get(key) else { return false }
+        if (depth == 0 && key == "chats") || (depth == 1 && key == "files") {
+            if !value.is_array() || !field.value.is_array() || value.len() != field.value.len() { return false }
+            let prior = field.value.elems()
+            let now = value.elems()
+            while prior.next(field.value) is .Some(entry) {
+                let .Some(record) = now.next(value) else { return false }
+                if !same_pre_defer_record(record, entry, depth + 1) { return false }
+            }
+        } else if !equal_custom_node(value, field.value) { return false }
+    }
+    true
+}
+
+priv fn check_deferred_layout(job: std.json.DocNode, schema: u64) fails { LocalError } {
+    if schema < 50 {
+        if job.get("deferred") is .Some(_) { fail .InvalidStore }
+        return
+    }
+    let .Some(intent) = job.get("deferred") else { fail .InvalidStore }
+    if intent.is_null() { return }
+    let .Some(choice) = intent.get("choice") else { fail .InvalidStore }
+    if intent.len() != 2 || intent.get("revision") is .None || choice.len() != 2 ||
+        choice.get("approved_relays") is .None || choice.get("store_encrypted") is .None { fail .InvalidStore }
+}
+
 // The decoder supplies defaults for omitted fields and ignores unknown ones.
 // A migration must never invent an empty queue or discard newer work.
 priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { LocalError } {
@@ -362,6 +401,7 @@ priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { Local
             if !files.is_array() || files.len() > MAX_FILE_JOBS || !retired.is_array() || retired.len() > MAX_CHAT_ROWS { fail .InvalidStore }
             let jobs = files.elems()
             while jobs.next(files) is .Some(job) {
+                check_deferred_layout(job, schema)?
                 for field in ["item_id", "file_id", "name", "size", "protocol", "kind", "duration", "phase", "cancel_pending",
                     "progress", "descriptor", "warning", "preview_hash", "path_hash"] {
                     if job.get(field) is .None { fail .InvalidStore }
@@ -505,16 +545,15 @@ priv fn open_snapshot(data: [u8], owner: u64, key: [u8], mode: OpenMode) -> Loca
     check_snapshot_fields(root, schema)?
     let state = if schema == 1 { migrate_state(plain)? } else {
         let decoded = std.json.decode<LocalState>(plain) catch { _ => fail .InvalidStore }
-        // Schemas 46 through 48 used the same layout as 49. Before changing
-        // the version, reject any field lost or defaulted during decoding.
-        if schema >= 46 && schema < LOCAL_SCHEMA {
+        // Refuse a migration that would discard or default old fields.
+        if schema >= 46 && schema < 50 {
             let encoded = std.json.encode(decoded)
             defer std.text.zeroize(mut encoded)
             if encoded != plain {
                 let check = std.json.Doc.parse_with(encoded, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
                     _ => fail .InvalidStore
                 }
-                if !equal_custom_node(check.root(), root) { fail .InvalidStore }
+                if !same_pre_defer_record(check.root(), root, 0) { fail .InvalidStore }
             }
         }
         if schema < 21 {

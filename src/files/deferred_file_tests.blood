@@ -1,0 +1,283 @@
+namespace vena_core
+
+priv const DEFER_OK: str = r#"{"result":{"type":"cmdOk"}}"#
+
+priv fn later_choice(approved: bool = false, encrypt: Option<bool> = .None) -> DeferredFileChoice {
+    DeferredFileChoice { approved_relays: approved, store_encrypted: encrypt }
+}
+
+priv fn later_record(created: i64 = 100) -> DeferredFileRecord {
+    DeferredFileRecord { user_id: 7, file_id: 91, created_at_us: created, to_receive: true, new_file: true,
+        approved_relays: false }
+}
+
+priv fn later_setup(mut e: LocalEngine, smp: bool = false) -> Receiver fails { LocalError } {
+    let s = client_fixture(mut e)?
+    let r = e.begin_receive(s)?
+    let event = if smp { inline_event(e, r)? } else { sample_offer(e, r)? }
+    let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+    r
+}
+
+test "deferred receipt binds every relay and encryption option on XFTP and inline offers" {
+    for smp in [false, true] {
+        let e = LocalEngine.new()
+        let r = later_setup(mut e, smp)?
+        let chat = text_chat(r.session)
+        let raw = e.local_commands(r)?
+        let modes: Vec<(Option<bool>, str)> = [(.None, ""), (.Some(false), " encrypt=off"), (.Some(true), " encrypt=on")]
+        for (encrypted, suffix) in modes {
+            for approved in [false, true] {
+                let selection = later_choice(approved, encrypted)
+                let flags = if approved { " approved_relays=on" } else { "" }
+                let command = "/_set_file_to_receive 91$flags$suffix"
+                let typed = e.clone()
+                let p = typed.defer_file(r, chat, 8, selection)?
+                assert p.command(typed)? == command
+                let intent = DeferredFileIntent { revision: 1, choice: selection }
+                let job = typed.file_transfer(chat, 8)?
+                assert job.deferred == .Some(intent) && job.phase == .Offered && job.path_hash is .None
+                assert typed.item(chat, 8)? == e.item(chat, 8)?
+                let pending = typed.state.clone()
+                let spellings: Vec<str> = [command.clone()]
+                if !approved { spellings.push("/_set_file_to_receive 91 approved_relays=off$suffix") }
+                for text in spellings {
+                    let check = e.clone()
+                    assert (try raw.execute(mut check, text)) is .Err(.Unsupported)
+                    let q = raw.defer_file(mut check, chat, 8, selection, text)?
+                    assert q.command(check)? == command && check.state == pending
+                    assert q.decode(check, DEFER_OK)? == .UnscopedAcknowledgment
+                    assert p.decode(typed, DEFER_OK)? == .UnscopedAcknowledgment
+                    assert q.decode(check, DEFER_OK)? == .UnscopedAcknowledgment
+                    assert check.state == pending && typed.state == pending
+                }
+            }
+        }
+        e.end_receive(r)?
+    }
+}
+
+test "deferred raw text cannot supply consent, an override, a path or a different file" {
+    let e = LocalEngine.new()
+    let r = later_setup(mut e)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let line = "/_set_file_to_receive 91"
+    let prior = e.state.clone()
+    let choice = later_choice(true, .Some(false))
+    for text in [line.clone(), "$line encrypt=off", "$line approved_relays=on", "$line approved_relays=off encrypt=off",
+        "$line approved_relays=on encrypt=on", "$line encrypt=off approved_relays=on", "$line approved_relays=on encrypt=off ",
+        "$line approved_relays=on encrypt=off inline=on", "$line approved_relays=on encrypt=off name.bin",
+        "$line approved_relays=on encrypt=off\n/u", "$line approved_relays=on approved_relays=on encrypt=off",
+        "/_set_file_to_receive 091 approved_relays=on encrypt=off", "/_set_file_to_receive 8 approved_relays=on encrypt=off",
+        "/_set_file_to_receive 92 approved_relays=on encrypt=off", "/fr 91 approved_relays=on encrypt=off"] {
+        assert (try raw.defer_file(mut e, chat, 8, choice, text)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.defer_file(mut e, chat, 8, later_choice(), "$line approved_relays=on")) is .Err(.InvalidRequest)
+    assert (try raw.defer_file(mut e, chat, 8, later_choice(), "$line encrypt=off")) is .Err(.InvalidRequest)
+    assert (try e.defer_file(r, chat, 91, choice)) is .Err(.UnknownItem)
+    assert e.state == prior
+    e.end_receive(r)?
+}
+
+test "only an unscoped acknowledgment fits the deferred reply and refusals cannot change the choice" {
+    let e = LocalEngine.new()
+    let s = profile_setup(mut e)?
+    let chat = text_chat(s)
+    e.register(chat, .None)?
+    let r = e.begin_receive(s)?
+    let event = item_batch(inbound_media("rcvInvitation")).replace(r#"{"userId":7,"activeUser":true}"#, profile_user(SIMPLE_PROFILE))
+    let offer = e.decode_event(r, event)?
+    let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+    let review = e.defer_file(r, chat, 8, later_choice())?
+    let state = e.state.clone()
+    let refusal = MUTATION_COMMAND_ERROR.replace("\"chatError\":", "\"user\":${profile_user(SIMPLE_PROFILE)},\"chatError\":")
+    assert review.decode(e, refusal)? == .CommandError(.Store)
+    assert review.decode(e, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert review.decode(e, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    for bad in [refusal.replace("profileId\":37", "profileId\":9"), refusal.replace("userId\":7", "userId\":8"),
+        DEFER_OK.replace("\"cmdOk\"", "\"cmdOk\",\"fileId\":91"), DEFER_OK.replace("\"cmdOk\"", "\"rcvFileAccepted\""),
+        DEFER_OK.replace("\"cmdOk\"", "\"cmdOk\",\"user\":${profile_user(SIMPLE_PROFILE)}"),
+        DEFER_OK.replace("\"result\":", "\"extra\":0,\"result\":"), DEFER_OK.replace("\"type\":", "\"type\":\"cmdOk\",\"type\":")] {
+        assert bad != refusal && bad != DEFER_OK && (try review.decode(e, bad)) is .Err(.InvalidItem)
+    }
+    assert review.decode(e, DEFER_OK)? == .UnscopedAcknowledgment
+    assert state == e.state
+    let _ = e.record_active_user(e.prepare_user_read()?, active_result(profile_user(RICH_PROFILE)))?
+    assert (try review.decode(e, DEFER_OK)) is .Err(.StaleSession)
+    e.end_receive(r)?
+}
+
+test "deferred lookup uses the independent receive creation time and the strict two day cutoff" {
+    let e = LocalEngine.new()
+    let r = later_setup(mut e)?
+    let chat = text_chat(r.session)
+    let record = later_record()
+    assert !e.deferred_file_candidate(r, chat, 8, record, 100)?
+    let p = e.defer_file(r, chat, 8, later_choice())?
+    assert p.decode(e, DEFER_OK)? == .UnscopedAcknowledgment
+    let before = e.state.clone()
+    let edge: i64 = 172800000100
+    assert e.deferred_file_candidate(r, chat, 8, record, edge - 1)?
+    assert !e.deferred_file_candidate(r, chat, 8, record, edge)?
+    assert !e.deferred_file_candidate(r, chat, 8, record, edge + 1)?
+    assert !e.deferred_file_candidate(r, chat, 8, later_record(std.i64.MIN), std.i64.MAX)?
+    assert (try e.deferred_file_candidate(r, chat, 8, record, 99)) is .Err(.InvalidItem)
+    let mismatch = record
+    mismatch.approved_relays = true
+    assert !e.deferred_file_candidate(r, chat, 8, mismatch, 100)?
+    mismatch = record
+    mismatch.new_file = false
+    assert !e.deferred_file_candidate(r, chat, 8, mismatch, 100)?
+    mismatch = record
+    mismatch.to_receive = false
+    assert !e.deferred_file_candidate(r, chat, 8, mismatch, 100)?
+    mismatch = record
+    mismatch.user_id = 8
+    assert (try e.deferred_file_candidate(r, chat, 8, mismatch, 100)) is .Err(.Unauthorized)
+    mismatch = record
+    mismatch.file_id = 8
+    assert (try e.deferred_file_candidate(r, chat, 8, mismatch, 100)) is .Err(.Unauthorized)
+    assert e.state == before
+    e.end_receive(r)?
+}
+
+test "deferred review expires on repeated choices, offer changes, lost access and receiver replacement" {
+    let e = LocalEngine.new()
+    let r = later_setup(mut e)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let early = e.defer_file(r, chat, 8, later_choice())?
+    let changed = e.defer_file(r, chat, 8, later_choice(true, .Some(false)))?
+    assert changed.command(e)? == "/_set_file_to_receive 91 approved_relays=on encrypt=off"
+    let current = e.defer_file(r, chat, 8, later_choice())?
+    assert (try early.command(e)) is .Err(.StaleSession)
+    assert (try changed.decode(e, DEFER_OK)) is .Err(.StaleSession)
+    let job = e.file_transfer(chat, 8)?
+    assert job.deferred is .Some(intent) && intent.revision == 3
+    assert e.record_file_offer(sample_offer(e, r)?, 0, FILE_LIMIT)? is .Replay(_)
+    assert e.file_transfer(chat, 8)? == job
+    let edit = e.clone()
+    assert edit.observe_file(r, chat, 8, .Event, descriptor_event())?
+    assert (try current.command(edit)) is .Err(.StaleSession)
+    let copy = e.clone()
+    copy.set_available(chat, false)?
+    assert (try current.command(copy)) is .Err(.Unavailable)
+    copy.set_available(chat, true)?
+    assert (try current.decode(copy, DEFER_OK)) is .Err(.StaleSession)
+    assert e.cancel_file(r, chat, 8)? == "/fcancel 91"
+    assert (try current.command(e)) is .Err(.StaleSession)
+    assert (try e.defer_file(r, chat, 8, later_choice())) is .Err(.AlreadyExists)
+    assert !e.deferred_file_candidate(r, chat, 8, later_record(), 100)?
+    assert e.observe_file(r, chat, 8, .CancelResult, transfer_frame("rcvFileCancelled", RECEIVE_META))?
+    assert (try e.defer_file(r, chat, 8, later_choice())) is .Err(.AlreadyExists)
+    assert !e.deferred_file_candidate(r, chat, 8, later_record(), 100)?
+    e.end_receive(r)?
+    let next = e.begin_receive(r.session)?
+    assert (try current.command(e)) is .Err(.InvalidReceiver)
+    assert (try current.decode(e, MUTATION_COMMAND_ERROR)) is .Err(.InvalidReceiver)
+    assert (try raw.defer_file(mut e, chat, 8, later_choice(), "/_set_file_to_receive 91")) is .Err(.InvalidReceiver)
+    e.end_receive(next)?
+}
+
+test "receipt by ID alone refuses live and retired collisions in another profile even when disabled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("vena-cross-file-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let d = FileDestination { directory: temp.path(), leaf: "new.bin" }
+        for retired in [false, true] {
+            let e = LocalEngine.new()
+            let s = e.create_profile(9)?
+            let _ = e.start(s, StartOptions {})?
+            let other = text_chat(s)
+            e.register(other, .None)?
+            let old = e.begin_receive(s)?
+            let frame = item_batch(inbound_media("rcvInvitation")).replace("userId\":7", "userId\":9")
+            let event = e.decode_event(old, frame)?
+            let _ = e.record_file_offer(event, 0, FILE_LIMIT)?
+            if retired {
+                let _ = e.cancel_file(old, other, 8)?
+                let cancel = transfer_frame("rcvFileCancelled", RECEIVE_META).replace("userId\":7", "userId\":9")
+                assert e.observe_file(old, other, 8, .CancelResult, cancel)?
+                e.delete_item(other, 8)?
+            }
+            e.set_available(other, false)?
+            e.end_receive(old)?
+            e.stop()?
+            let chat = text_chat(client_fixture(mut e)?)
+            let r = e.begin_receive(chat.session)?
+            let raw = e.local_commands(r)?
+            let offer = sample_offer(e, r)?
+            let tracker = offer.file_offer(e, 0)?
+            assert (try tracker.receive_command(e, .Approve, .None, .None)) is .Err(.Unauthorized)
+            assert tracker.phase() == .Offered
+            let _ = e.record_file_offer(offer, 0, FILE_LIMIT)?
+            validate_state(e.state)?
+            let prior = e.state.clone()
+            assert (try e.defer_file(r, chat, 8, later_choice())) is .Err(.Unauthorized)
+            assert (try raw.defer_file(mut e, chat, 8, later_choice(), "/_set_file_to_receive 91")) is .Err(.Unauthorized)
+            assert (try e.receive_into(r, chat, 8, .Approve, d, .None)) is .Err(.Unauthorized)
+            let command = "/fr 91 approved_relays=on ${destination_path(d)?}"
+            assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .None, command)) is .Err(.Unauthorized)
+            assert prior == e.state && !std.sys.Fs.exists(destination_path(d)?)?
+            e.end_receive(r)?
+        }
+    }
+}
+
+test "deferred offers require a clock through command and acknowledgment and never start a timer" {
+    let e = LocalEngine.new()
+    let chat = text_chat(client_fixture(mut e)?)
+    let r = e.begin_receive(chat.session)?
+    let _ = e.record_file_offer(timed_file_event(e, r)?, 0, FILE_LIMIT)?
+    assert (try e.defer_file(r, chat, 8, later_choice())) is .Err(.InvalidRequest)
+    let before = e.defer_file(r, chat, 8, later_choice(), .Some(5))?
+    assert e.next_direct_expiry(chat)? is .None
+    assert e.mark_read_at(chat, [8], 10)? == 1
+    assert (try before.command(e, .Some(11))) is .Err(.StaleSession)
+    let due: i64 = 30000010
+    let raw = e.local_commands(r)?
+    let text = "/_set_file_to_receive 91"
+    let p = raw.defer_file(mut e, chat, 8, later_choice(), text, .Some(due - 1))?
+    assert p.command(e, .Some(due - 1))? == text
+    assert (try p.command(e)) is .Err(.InvalidRequest)
+    assert (try p.decode(e, DEFER_OK)) is .Err(.InvalidRequest)
+    assert (try p.command(e, .Some(due))) is .Err(.Unauthorized)
+    assert (try p.decode(e, DEFER_OK, .Some(due))) is .Err(.Unauthorized)
+    assert (try e.deferred_file_candidate(r, chat, 8, later_record(), due)) is .Err(.Unauthorized)
+    assert (try raw.defer_file(mut e, chat, 8, later_choice(), text, .Some(due))) is .Err(.Unauthorized)
+    assert e.next_direct_expiry(chat)? == .Some(due)
+    e.end_receive(r)?
+}
+
+test "deferred relay approval cannot replace consent, select a destination or accept transfer progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("vena-later-destination-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let d = FileDestination { directory: temp.path(), leaf: "choice.bin" }
+        let e = LocalEngine.new()
+        let r = later_setup(mut e)?
+        let chat = text_chat(r.session)
+        let _ = e.defer_file(r, chat, 8, later_choice(true, .Some(true)))?
+        let locked = e.state.clone()
+        assert (try e.receive_into(r, chat, 8, .Approve, d, .None)) is .Err(.Unsupported)
+        let raw = e.local_commands(r)?
+        let line = "/fr 91 approved_relays=on ${destination_path(d)?}"
+        assert (try raw.receive_into(mut e, chat, 8, .Approve, d, .None, line)) is .Err(.Unsupported)
+        assert e.state == locked
+        let p = e.defer_file(r, chat, 8, later_choice(true))?
+        let state = e.state.clone()
+        let accepted = transfer_frame("rcvFileAccepted", "\"chatItem\":${inbound_media("rcvAccepted")}")
+        assert (try e.observe_file(r, chat, 8, .ReceiveResult, accepted)) is .Err(_)
+        assert (try e.observe_file(r, chat, 8, .Event, receive_progress(1, 33))) is .Err(_)
+        assert (try e.receive_into(r, chat, 8, .Refuse, d, .None)) is .Err(.Unauthorized)
+        assert e.state == state && !std.sys.Fs.exists(destination_path(d)?)?
+        let _ = e.receive_into(r, chat, 8, .Approve, d, .None)?
+        assert (try p.decode(e, DEFER_OK)) is .Err(.StaleSession)
+        assert (try e.defer_file(r, chat, 8, later_choice())) is .Err(.AlreadyExists)
+        assert !e.deferred_file_candidate(r, chat, 8, later_record(), 100)?
+        assert e.observe_file(r, chat, 8, .ReceiveResult, accepted)?
+        assert e.file_transfer(chat, 8)?.phase == .Accepted
+        e.end_receive(r)?
+    }
+}

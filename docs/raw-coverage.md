@@ -144,7 +144,7 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 7008–7009 | Review | [Forwarding by file ID](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L4349-L4356) starts a [new attachment](independent.md#forwarding-by-file-id). [Both alias pairs](../src/messages/forwarding/file_resend_tests.blood) require one approved source and an independently selected destination. Local notes, private support, public posts and encrypted sources stay outside this review. |
 | 7010 | Gap | The [pinned handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3567-L3567) returns a command error for file descriptions. |
 | 7011 | Review | [Receipt](../src/commands/raw_files_tests.blood) accepts `/freceive` and `/fr` with explicit approval, an independent destination and matching inline choice. Encryption overrides and omitted paths are unsupported. |
-| 7012 | Gap | Marking a file for later receipt. It cannot authorize an immediate download. |
+| 7012 | Review | [Deferred file receipt](independent.md#deferred-file-receipt) checks the selected offer and both options, then saves local intent. The reply cannot confirm a write or start a download. |
 | 7013–7014 | Review | [Cancellation](../src/commands/raw_files.blood) accepts `/fcancel` and `/fc`. [Status](../src/files/file_status_tests.blood) accepts `/fstatus` and `/fs` for an active XFTP job. |
 | 7015 | Review | [Contact via address](../src/commands/raw_connections.blood) binds the account, contact revision and incognito choice. |
 | 7016 | Gap | Connecting to the default contact. |
@@ -189,6 +189,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [deferred file receipt](../PLAN.md#next-change) at [7012](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7012) with the [native handler](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L3575-L3580). Check relay approval, encryption options and the limits of the acknowledgment.
+1. Compare [account-wide read commands](../PLAN.md#next-change) at [6779–6780](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6779-L6780) with the [store update](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Store/Direct.hs#L672-L678). Check user scope, unread markers, viewed status and timer behavior.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

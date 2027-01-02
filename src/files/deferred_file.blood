@@ -1,0 +1,142 @@
+namespace vena_core
+
+/// An explicit request to receive later. With approved_relays false the
+/// controller still applies its own relay checks. Omission of encrypt uses
+/// the controller's setting and makes no claim about encryption at rest.
+@derive(Copy, Eq, std.Json)
+pub struct DeferredFileChoice {
+    pub approved_relays: bool
+    pub store_encrypted: Option<bool>
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DeferredFileIntent {
+    pub revision: u64
+    pub choice: DeferredFileChoice
+}
+
+@sealed
+pub struct DeferredFileReview {
+    priv owner: Receiver
+    priv scope: HistoryScope
+    priv row: LocalItem
+    priv job: FileTransfer
+}
+
+@derive(Copy, Eq)
+pub enum DeferredFileResult {
+    UnscopedAcknowledgment
+    CommandError { kind: HistoryErrorKind }
+    ApiError { kind: HistoryErrorKind }
+}
+
+priv fn deferred_command(id: i64, choice: DeferredFileChoice, explicit_off: bool) -> str {
+    let relay = if choice.approved_relays { " approved_relays=on" }
+        else if explicit_off { " approved_relays=off" } else { "" }
+    let encryption = flag_option(choice.store_encrypted, "encrypt")
+    "/_set_file_to_receive $id$relay$encryption"
+}
+
+priv fn record_deferred_file(mut engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64,
+    choice: DeferredFileChoice, raw: Option<str>, now_us: Option<i64>) -> DeferredFileReview fails { LocalError } {
+    let (i, j) = transfer_slot(engine, owner, chat, item_id)?
+    check_receipt_offer(engine, chat, item_id, i, j, now_us)?
+    let scope = bind_history_scope(engine, owner.session, chat)?
+    let job = engine.state.chats[i].files[j].clone()
+    if raw is .Some(text) && text != deferred_command(job.file_id, choice, false) &&
+        text != deferred_command(job.file_id, choice, true) { fail .InvalidRequest }
+    let row = engine.item(chat, item_id)?
+    let prior = if job.deferred is .Some(old) { old.revision } else { 0u64 }
+    job.deferred = .Some(DeferredFileIntent { revision: next_epoch(prior)?, choice })
+    validate_transfer(job, row)?
+    engine.state.chats[i].files[j].deferred = job.deferred
+    DeferredFileReview { owner, scope, row, job }
+}
+
+/// Record an explicit local decision before exposing request text. Every
+/// invocation supersedes the previous review, including identical choices.
+pub fn LocalEngine.defer_file(mut engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64,
+    choice: DeferredFileChoice, now_us: Option<i64> = .None) -> DeferredFileReview fails { LocalError } {
+    record_deferred_file(mut engine, owner, chat, item_id, choice, .None, now_us)?
+}
+
+pub fn LocalCommands.defer_file(commands: LocalCommands, mut engine: LocalEngine, chat: LocalChat, item_id: i64,
+    choice: DeferredFileChoice, text: str, now_us: Option<i64> = .None) -> DeferredFileReview fails { LocalError } {
+    raw_session_scope(commands, engine, chat.session, text)?
+    record_deferred_file(mut engine, commands.owner, chat, item_id, choice, .Some(text.clone()), now_us)?
+}
+
+pub fn LocalStore.defer_file(mut store: LocalStore, owner: Receiver, chat: LocalChat, item_id: i64,
+    choice: DeferredFileChoice, now_us: Option<i64> = .None) -> DeferredFileReview
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.defer_file(owner, chat, item_id, choice, now_us) }?
+}
+
+pub fn LocalStore.defer_file_raw(mut store: LocalStore, commands: LocalCommands, chat: LocalChat, item_id: i64,
+    choice: DeferredFileChoice, text: str, now_us: Option<i64> = .None) -> DeferredFileReview
+    needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try commands.defer_file(mut e, chat, item_id, choice, text, now_us) }?
+}
+
+priv fn check_deferred_file(review: DeferredFileReview, engine: LocalEngine, now_us: Option<i64>)
+    -> DeferredFileIntent fails { LocalError } {
+    let chat = review.scope.chat
+    let id = review.row.item_id
+    let (i, j) = transfer_slot(engine, review.owner, chat, id)?
+    let _ = check_history_scope(engine, review.scope)?
+    if engine.state.chats[i].files[j] != review.job || engine.item(chat, id)? != review.row { fail .StaleSession }
+    check_receipt_offer(engine, chat, id, i, j, now_us)?
+    let .Some(intent) = review.job.deferred else { fail .StaleSession }
+    intent
+}
+
+pub fn DeferredFileReview.command(review: DeferredFileReview, engine: LocalEngine, now_us: Option<i64> = .None)
+    -> str fails { LocalError } {
+    let intent = check_deferred_file(review, engine, now_us)?
+    deferred_command(review.job.file_id, intent.choice, false)
+}
+
+/// The controller returns cmdOk without a user, a file or a row count.
+/// Pairing and replay can never turn that into confirmation of a write.
+pub fn DeferredFileReview.decode(review: DeferredFileReview, engine: LocalEngine, envelope: str,
+    now_us: Option<i64> = .None) -> DeferredFileResult fails { LocalError } {
+    let _ = check_deferred_file(review, engine, now_us)?
+    let .Some(authority) = review.scope.authority else { fail .Unavailable }
+    let doc = direct_document(envelope)?
+    let _ = user_result(doc.root(), authority.users, "cmdOk") catch {
+        DirectFailure.Command(kind) => return .CommandError(kind)
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    .UnscopedAcknowledgment
+}
+
+/// Independent observation of the receive record, never reconstructed from
+/// a message timestamp, cmdOk or the local request.
+@derive(Copy, Eq)
+pub struct DeferredFileRecord {
+    pub user_id: i64
+    pub file_id: i64
+    pub created_at_us: i64
+    pub to_receive: bool
+    pub new_file: bool
+    pub approved_relays: bool
+}
+
+/// Compare a supplied record with the saved choice and the core's strict
+/// two-day lookup. A match neither starts a job nor approves a destination.
+pub fn LocalEngine.deferred_file_candidate(engine: LocalEngine, owner: Receiver, chat: LocalChat, item_id: i64,
+    record: DeferredFileRecord, now_us: i64) -> bool fails { LocalError } {
+    let (i, j) = transfer_slot(engine, owner, chat, item_id)?
+    let _ = engine.prepare_user_read()?
+    let job = engine.state.chats[i].files[j]
+    if record.user_id != chat.session.user_id || record.file_id != job.file_id { fail .Unauthorized }
+    let .Some(intent) = job.deferred else { return false }
+    if job.phase != .Offered || job.cancel_pending { return false }
+    check_receipt_offer(engine, chat, item_id, i, j, .Some(now_us))?
+    if !record.to_receive || !record.new_file || record.approved_relays != intent.choice.approved_relays { return false }
+    if record.created_at_us > now_us { fail .InvalidItem }
+    // An overflowing positive age is necessarily outside the window.
+    let .Ok(elapsed) = try now_us.checked_sub(record.created_at_us) else { return false }
+    elapsed < 172800000000
+}

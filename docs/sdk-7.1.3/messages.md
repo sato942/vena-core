@@ -116,6 +116,8 @@ Declared by [APIStopChat](commands.md#apistopchat)
 
 ### Response cmdOk
 
+The separate native [deferred receipt command](../independent.md#deferred-file-receipt) returns this tag without a user, file ID or row count. Vena treats it as an unscoped acknowledgment.
+
 [L65](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_responses.py#L65) · `CmdOk` · `user_?: User` → [User](records.md#user)
 
 Declared by [APISetGroupCustomData](commands.md#apisetgroupcustomdata), [APISetContactCustomData](commands.md#apisetcontactcustomdata), [APISetUserAutoAcceptMemberContacts](commands.md#apisetuserautoacceptmembercontacts), [APISetUserAutoAcceptGroupInvitations](commands.md#apisetuserautoacceptgroupinvitations), [APIDeleteUser](commands.md#apideleteuser), [APISetNetworkConfig](commands.md#apisetnetworkconfig)

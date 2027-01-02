@@ -1,0 +1,223 @@
+namespace vena_core
+
+priv const DEFAULT_CHAT_OPTIONS: str = r#"{"enableNtfs":"all","favorite":false}"#
+
+priv fn selected_settings(mode: GroupNotifications, receipts: Option<bool>, favorite: bool = true) -> ChatSettings {
+    ChatSettings { notifications: mode, send_receipts: receipts, favorite }
+}
+
+priv fn options_contact(options: ChatSettings) -> str fails { LocalError } {
+    read_contact_example()?.replace(DEFAULT_CHAT_OPTIONS, options.json())
+}
+
+priv fn options_room(options: ChatSettings) -> str fails { LocalError } {
+    full_page_group()?.replace(DEFAULT_CHAT_OPTIONS, options.json())
+}
+
+priv fn settings_detail(options: ChatSettings) -> str fails { LocalError } {
+    detail_example(options_contact(options)?, read_stats_example())
+}
+
+priv fn settings_list(info: str) -> str {
+    connection_answer("groupsList", "\"groups\":[$info]")
+}
+
+priv fn saved_options(engine: LocalEngine, chat: LocalChat) -> ChatSettings fails { LocalError } {
+    let .Some(data) = engine.chat_metadata(chat)? else { fail .Unavailable }
+    let .Some(options) = data.chat_settings else { fail .Unavailable }
+    options
+}
+
+test "notification shortcuts preserve favorite and each receipt choice on both direct and group chats" {
+    for receipts in [Option<bool>.None, .Some(true), .Some(false)] {
+        let e = LocalEngine.new()
+        let saved = selected_settings(.All, receipts)
+        let r = feed_setup(mut e, options_contact(saved)?)?
+        let room = roster_room(r.session)
+        e.register(room, .None)?
+        record_initial(mut e, room, settings_list(options_room(saved)?))?
+        let raw = e.local_commands(r)?
+        for (chat, name) in [(text_chat(r.session), "@local"), (room, "#Room")] {
+            let target = chat.target.command_arg()
+            let inspect = if chat == room { "/_groups 7" } else { "/_info @42" }
+            for (mode, verb) in [(GroupNotifications.Muted, "/mute"), (.Mentions, "/unmute mentions"), (.All, "/unmute")] {
+                let desired = selected_settings(mode, receipts)
+                let request = ChatSettingsChange.Notifications(mode)
+                let typed = e.prepare_chat_settings(r, chat, request)?
+                let named = raw.review_chat_settings(e, chat, request, "$verb $name")?
+                let text = "/_settings $target ${desired.json()}"
+                let numeric = raw.review_chat_settings(e, chat, request, text)?
+                assert named.command(e)? == text && numeric.command(e)? == text && typed.command(e)? == text
+                assert (try raw.execute(mut e, text)) is .Err(.Unsupported)
+                assert (try raw.execute(mut e, "$verb $name")) is .Err(.Unsupported)
+                assert named.verification_command(e, mark_ok())? is .Success(read) && read == inspect
+                assert named.settings(e)? == desired && saved_options(e, chat)? == saved
+                let reply = if chat == room { settings_list(options_room(desired)?) } else { settings_detail(desired)? }
+                let first = e.clone()
+                let second = e.clone()
+                let expected = if mode == .All { MetadataResult.Unchanged } else { MetadataResult.Applied }
+                assert first.confirm_chat_settings(named, mark_ok(), reply)? == expected
+                assert second.confirm_chat_settings(numeric, mark_ok(), reply)? == expected
+                assert first.state == second.state && saved_options(first, chat)? == desired
+                if mode != .All { assert (try first.confirm_chat_settings(typed, mark_ok(), reply)) is .Err(.StaleSession) }
+                validate_state(first.state)?
+            }
+        }
+    }
+}
+
+test "receipt inheritance is omission and preserves a muted filter and a favorite" {
+    let e = LocalEngine.new()
+    let initial = selected_settings(.Muted, .None)
+    let r = feed_setup(mut e, options_contact(initial)?)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    for (arg, receipts) in [("on", Option<bool>.Some(true)), ("off", .Some(false)), ("default", .None)] {
+        let p = raw.review_chat_settings(e, chat, .Receipts(receipts), "/receipts @'local' $arg")?
+        let proposed = selected_settings(.Muted, receipts)
+        assert p.settings(e)? == proposed
+        assert p.command(e)?.contains("sendRcpts") == (receipts is .Some(_))
+        if arg == "off" {
+            assert p.command(e)? == r#"/_settings @42 {"enableNtfs":"none","sendRcpts":false,"favorite":true}"#
+        }
+        if arg == "default" {
+            assert p.command(e)? == r#"/_settings @42 {"enableNtfs":"none","favorite":true}"#
+        }
+        assert e.confirm_chat_settings(p, mark_ok(), settings_detail(proposed)?)? == .Applied
+    }
+    assert saved_options(e, chat)? == initial
+}
+
+test "a complete numeric replacement and favorite-only edit drive preview filters without changing unread state" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let requested = selected_settings(.Mentions, .Some(false))
+    let text = r#"/_settings @42 {"favorite": true, "sendRcpts": false, "enableNtfs": "mentions"}"#
+    let p = raw.review_chat_settings(e, chat, .Replace(requested), text)?
+    assert p.command(e)? == r#"/_settings @42 {"enableNtfs":"mentions","sendRcpts":false,"favorite":true}"#
+    let q = list_request(r.session)
+    q.query = .Filters { favorite: true, unread: false }
+    let list = e.prepare_chat_list(r, q)?
+    let flags = ChatListSettings { chat, favorite: false, chat_ts: 4, unread_chat: false }
+    assert list.read(mut e, [flags.clone()])?.chats.is_empty()
+    assert e.confirm_chat_settings(p, mark_ok(), settings_detail(requested)?)? == .Applied
+    assert list.read(mut e, [flags.clone()])?.chats.len() == 1
+    let clear = e.prepare_chat_settings(r, chat, .Favorite(false))?
+    let next = selected_settings(.Mentions, .Some(false), false)
+    assert clear.settings(e)? == next
+    assert e.confirm_chat_settings(clear, mark_ok(), settings_detail(next)?)? == .Applied
+    flags.favorite = true
+    assert list.read(mut e, [flags])?.chats.is_empty()
+}
+
+test "settings require complete choices and reject cross-target raw forms and extra fields" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let raw = e.local_commands(r)?
+    let desired = ChatSettingsChange.Notifications(.Muted)
+    let valid = r#"/_settings @42 {"enableNtfs":"none","favorite":false}"#
+    for wrong in ["/mute local", "/mute #local", "/mute @local extra", "/unmute @local", "/mute @42",
+        "/mute  @local", "/receipts @local off", "/mute @local\n", "/mute *", "/_settings #42 {}",
+        valid.replace("@42", "@042"), valid.replace("@42", "@43"), valid.replace("@42", ":42"),
+        valid.replace("none", "silent"), valid.replace("false", "true"), valid.replace("false", "0"),
+        valid.replace(",\"favorite\":false", ""), valid.replace("\"favorite\":", "\"enabled\":true,\"favorite\":"),
+        valid.replace("\"favorite\":", "\"favorite\":false,\"favorite\":"),
+        valid.replace("\"favorite\":", "\"sendRcpts\":null,\"favorite\":"),
+        valid.replace("\"favorite\":", "\"sendRcpts\":false,\"favorite\":"), "$valid ", "$valid\n"] {
+        assert (try raw.review_chat_settings(e, chat, desired, wrong)) is .Err(.InvalidRequest)
+    }
+    assert (try raw.review_chat_settings(e, chat, .Receipts(.None), "/receipts @local off")) is .Err(.InvalidRequest)
+    for other in [note_folder(r.session), own_thread(r.session), private_thread(r.session)] {
+        assert (try e.prepare_chat_settings(r, other, desired)) is .Err(.Unsupported)
+    }
+    let reduced = LocalEngine.new()
+    let owner = feed_setup(mut reduced, metadata_direct(30, ""))?
+    assert (try reduced.prepare_chat_settings(owner, text_chat(owner.session), desired)) is .Err(.Unavailable)
+}
+
+test "a matching account acknowledgment needs a paired fresh complete observation of only the requested change" {
+    let e = LocalEngine.new()
+    let r = feed_setup(mut e, read_contact_example()?)?
+    let chat = text_chat(r.session)
+    let p = e.prepare_chat_settings(r, chat, .Receipts(.Some(true)))?
+    let ack = mark_ok()
+    let reply = settings_detail(selected_settings(.All, .Some(true), false))?
+    let before = e.state.clone()
+    for wrong in [ack.replace("userId\":7", "userId\":8"), ack.replace("profileId\":37", "profileId\":36"),
+        ack.replace("activeUser\":true", "activeUser\":false"), ack.replace("\"user\":", "\"contactId\":42,\"user\":"),
+        ack.replace("\"result\":", "\"remoteHostId\":1,\"result\":"), reply.clone(), r#"{"result":{"type":"cmdOk"}}"#] {
+        assert wrong != ack && (try e.confirm_chat_settings(p, wrong, reply)) is .Err(_)
+    }
+    for wrong in [ack.clone(), reply.replace("sendRcpts\":true", "sendRcpts\":false"),
+        reply.replace("contactId\":42", "contactId\":45"), reply.replace("connId\":11", "connId\":12"),
+        reply.replace("favorite\":false", "favorite\":true"), reply.replace("enableNtfs\":\"all", "enableNtfs\":\"none"),
+        reply.replace("updatedAt\":\"1970-01-01T00:00:01Z", "updatedAt\":\"1970-01-01T00:00:02Z"),
+        reply.replace("localDisplayName\":\"local", "localDisplayName\":\"other"), reply.replace("userId\":7", "userId\":8"),
+        reply.replace("profileId\":5", "profileId\":4"), reply.replace("\"sendRcpts\":true,", ""),
+        reply.replace("\"favorite\":false", "\"favorite\":false,\"extra\":false"),
+        reply.replace("\"contact\":", "\"contact\":{},\"contact\":"), reply.replace("connectionStats_", "unknown")] {
+        assert wrong != reply && (try e.confirm_chat_settings(p, ack, wrong)) is .Err(_)
+    }
+    assert e.confirm_chat_settings(p, MUTATION_COMMAND_ERROR, reply)? == .CommandError(.Store)
+    assert e.confirm_chat_settings(p, MUTATION_API_ERROR, reply)? == .ApiError(.Agent)
+    assert e.confirm_chat_settings(p, ack, MUTATION_API_ERROR)? == .ApiError(.Agent)
+    assert e.confirm_chat_settings(p, ack, MUTATION_COMMAND_ERROR)? == .CommandError(.Store)
+    assert e.state == before
+}
+
+test "named settings recheck ambiguous quoted names, replaced receivers and updated metadata" {
+    let e = LocalEngine.new()
+    let row = read_contact_example()?.replace("\"local\"", "\"Two Words\"")
+    let r = feed_setup(mut e, row)?
+    let raw = e.local_commands(r)?
+    let chat = text_chat(r.session)
+    let request = ChatSettingsChange.Notifications(.Muted)
+    let named = raw.review_chat_settings(e, chat, request, "/mute @'Two Words'")?
+    assert (try raw.review_chat_settings(e, chat, request, "/mute @Two Words")) is .Err(.InvalidRequest)
+    let numeric = e.prepare_chat_settings(r, chat, request)?
+    let second = LocalChat { session: r.session, target: .Direct(49) }
+    e.register(second, .None)?
+    assert (try named.command(e)) is .Err(.Unavailable)
+    record_initial(mut e, second, connection_answer("contactInfo", "\"contact\":${second_feed_contact(row)}"))?
+    assert (try named.verification_command(e, mark_ok())) is .Err(.AlreadyExists)
+    let updated = row.replace("favorite\":false", "favorite\":true")
+    assert e.record_metadata(e.prepare_metadata(chat)?, detail_example(updated, read_stats_example()))? == .Applied
+    assert (try numeric.command(e)) is .Err(.StaleSession)
+    let fresh = e.prepare_chat_settings(r, chat, request)?
+    e.end_receive(r)?
+    let _ = e.begin_receive(r.session)?
+    assert (try fresh.command(e)) is .Err(.InvalidReceiver)
+}
+
+test "group receipts and notifications require the original actor and invalidate obsolete group reviews" {
+    let e = LocalEngine.new()
+    let info = full_page_group()?
+    let r = clear_group_fixture(mut e, info)?
+    let room = roster_room(r.session)
+    let raw = e.local_commands(r)?
+    let p = raw.review_chat_settings(e, room, .Receipts(.Some(false)), "/receipts #'Room' off")?
+    let changed = selected_settings(.All, .Some(false), false)
+    let fresh = options_room(changed)?
+    let reply = settings_list(fresh)
+    let before = e.state.clone()
+    for bad in [settings_list("$fresh,$fresh"), reply.replace("demo-creator", "other"),
+        reply.replace("memberRole\":\"owner", "memberRole\":\"member"), reply.replace("groupId\":42", "groupId\":41"),
+        reply.replace("memberContactId\":27", "memberContactId\":28"), reply.replace("sendRcpts\":false", "sendRcpts\":true"),
+        reply.replace("\"favorite\":false", "\"favorite\":true"), reply.replace("groupsList", "groupDeletedUser")] {
+        assert bad != reply && (try e.confirm_chat_settings(p, mark_ok(), bad)) is .Err(_)
+    }
+    assert before == e.state && e.saved_member(room, 17)?.member_id == 17
+    assert e.confirm_chat_settings(p, mark_ok(), reply)? == .Applied
+    assert saved_options(e, room)? == changed && (try e.saved_member(room, 17)) is .Err(_)
+    assert (try e.item(private_thread(r.session), 1)) is .Err(_)
+    let _ = e.record_roster(e.prepare_roster(room)?, peer_list(fresh, with_summary(full_page_peer())))?
+    assert e.item(private_thread(r.session), 1)?.unread
+    let mute = raw.review_chat_settings(e, room, .Notifications(.Muted), "/mute #Room")?
+    let muted = options_room(selected_settings(.Muted, .Some(false), false))?
+    assert e.confirm_chat_settings(mute, mark_ok(), settings_list(muted))? == .Applied
+    let _ = e.record_roster(e.prepare_roster(room)?, peer_list(muted, with_summary(full_page_peer())))?
+    assert e.join_notifications(room)? == .Muted
+}

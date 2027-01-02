@@ -1,0 +1,190 @@
+namespace vena_core
+
+priv fn settings_fixture(mut e: LocalEngine) -> Receiver fails { LocalError } {
+    let r = feed_setup(mut e, options_contact(selected_settings(.All, .Some(false)))?)?
+    let room = roster_room(r.session)
+    e.register(room, .None)?
+    record_initial(mut e, room, settings_list(options_room(selected_settings(.Mentions, .None))?))?
+    let (listing, ack) = pending_delete_pair()?
+    let request = list_request(r.session)
+    request.pending_connections = true
+    let list = e.prepare_chat_list(r, request)?
+    let pending = list.prepare_connection_delete(e, 81, listing)?
+    let _ = e.apply_connection_delete(pending, ack)?
+    r
+}
+
+priv fn previous_settings_store() -> LocalState fails { LocalError } {
+    let e = LocalEngine.with_owner(961)
+    let r = settings_fixture(mut e)?
+    e.end_receive(r)?
+    validate_state(e.state)?
+    e.state.version = 52
+    legacy_chat_settings(mut e.state)
+    e.state
+}
+
+test "schema 52 upgrade preserves group filters and retired IDs without inventing missing choices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-settings-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let expected = previous_settings_store()?
+        publish_snapshot(path, 961, key.expose_bytes(), before_chat_settings(std.json.encode(expected)))?
+        let bytes = std.sys.Fs.read(path)?
+        assert cannot_open(dir, 961, key, .Existing)? == LocalError.MigrationRequired
+        assert cannot_open(dir, 962, key, .Migrate)? == LocalError.Authentication
+        assert bytes == std.sys.Fs.read(path)?
+        let store = LocalStore.open(dir, 961, key, .Migrate)?
+        {
+            errdefer LocalStore.release(move store)
+            expected.version = LOCAL_SCHEMA
+            expected.generation += 1
+            assert store.engine.state == expected
+            assert retired_target(store.engine.state, 7, .Connection, 81)
+            let s = store.transaction { mut e => try startup(mut e) }?
+            let r = store.transaction { mut e => try e.begin_receive(s) }?
+            let chat = text_chat(s)
+            let room = roster_room(s)
+            for target in [chat, room] {
+                assert (try store.engine.prepare_chat_settings(r, target, .Favorite(false))) is .Err(.Unavailable)
+            }
+            let .Some(data) = store.engine.chat_metadata(room)? else { fail LocalError.InvalidStore }
+            assert data.invitation is .Some(.Group { notifications: .Some(.Mentions), .. })
+            let contact = selected_settings(.All, .Some(false))
+            let group = selected_settings(.Mentions, .None)
+            assert store.record_metadata(store.engine.prepare_metadata(chat)?, settings_detail(contact)?)? == .Applied
+            assert store.record_metadata(store.engine.prepare_metadata(room)?, settings_list(options_room(group)?))? == .Applied
+            assert store.engine.prepare_chat_settings(r, chat, .Favorite(true))?.settings(store.engine)? == contact
+            assert store.engine.prepare_chat_settings(r, room, .Favorite(true))?.settings(store.engine)? == group
+            store.end_receive(r)?
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        assert saved_options(again.engine, text_chat(s))? == selected_settings(.All, .Some(false))
+        assert saved_options(again.engine, roster_room(s))? == selected_settings(.Mentions, .None)
+    }
+}
+
+test "damaged options and premature settings cannot rewrite the protected snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-settings-bad-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let e = LocalEngine.with_owner(961)
+        let r = settings_fixture(mut e)?
+        e.end_receive(r)?
+        let body = std.json.encode(e.state)
+        let group = std.json.encode(selected_settings(.Mentions, .None))
+        let prior = std.json.encode(previous_settings_store()?)
+        let previous = before_chat_settings(prior)
+        for bad in [prior.clone(), previous.replace("\"retired_chats\":", "\"lost\":"),
+            body.replace(",\"chat_settings\":$group", ""), body.replace("\"favorite\":true", "\"favorite\":0"),
+            body.replace("\"send_receipts\":null,", ""), body.replace("\"favorite\":true", "\"favorite\":true,\"extra\":false"),
+            body.replace(group, std.json.encode(selected_settings(.All, .None)))] {
+            assert bad != body && bad != previous
+            publish_snapshot(path, 961, key.expose_bytes(), bad)?
+            let bytes = std.sys.Fs.read(path)?
+            assert cannot_open(dir, 961, key, .Migrate)? == LocalError.InvalidStore
+            assert bytes == std.sys.Fs.read(path)?
+        }
+    }
+}
+
+test "interrupting schema 52 upgrade retains either the original or the complete migration" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        interrupted_group_upgrade(previous_settings_store()?)?
+    }
+}
+
+test "contact settings survive reopen and failed or unchanged pairs leave the file alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let temp = std.r#test.TempDir.with_prefix("vena-notifications-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/vena.snapshot"
+        let desired = selected_settings(.Muted, .Some(false))
+        let reply = settings_detail(desired)?
+        let store = LocalStore.open(dir, 961, key, .Create)?
+        let prior = {
+            errdefer LocalStore.release(move store)
+            let r = store.transaction { mut e => try settings_fixture(mut e) }?
+            let chat = text_chat(r.session)
+            let p = store.engine.prepare_chat_settings(r, chat, .Notifications(.Muted))?
+            let bytes = std.sys.Fs.read(path)?
+            assert store.confirm_chat_settings(p, MUTATION_COMMAND_ERROR, reply)? == .CommandError(.Store)
+            assert store.confirm_chat_settings(p, mark_ok(), MUTATION_API_ERROR)? == .ApiError(.Agent)
+            assert (try store.confirm_chat_settings(p, mark_ok(), settings_detail(selected_settings(.Muted, .None))?)) is .Err(_)
+            assert bytes == std.sys.Fs.read(path)?
+            assert store.confirm_chat_settings(p, mark_ok(), reply)? == .Applied
+            let next = store.engine.prepare_chat_settings(r, chat, .Notifications(.Muted))?
+            let snapshot = std.sys.Fs.read(path)?
+            assert store.confirm_chat_settings(next, mark_ok(), reply)? == .Unchanged
+            assert snapshot == std.sys.Fs.read(path)?
+            store.end_receive(r)?
+            next
+        }
+        close_clean(move store)?
+        let again = LocalStore.open(dir, 961, key, .Existing)?
+        defer LocalStore.release(move again)
+        let s = again.transaction { mut e => try startup(mut e) }?
+        assert saved_options(again.engine, text_chat(s))? == desired
+        assert (try prior.command(again.engine)) is .Err(_)
+    }
+}
+
+test "an interrupted settings write preserves or invalidates the group roster atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+        defer std.crypto.Secret.wipe(move key)
+        let info = full_page_group()?
+        let ok = settings_list(options_room(selected_settings(.Mentions, .None, false))?)
+        let uncertain: u64 = 0
+        let changed: u64 = 0
+        for edge in 1..=5 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let store = LocalStore.open(".", 962, key, .Create)?
+                let (prior, updated) = {
+                    errdefer LocalStore.release(move store)
+                    let r = store.transaction { mut e => try clear_group_fixture(mut e, info) }?
+                    let original = store.engine.state.clone()
+                    let next = store.engine.clone()
+                    let p = next.prepare_chat_settings(r, roster_room(r.session), .Notifications(.Mentions))?
+                    assert next.confirm_chat_settings(p, mark_ok(), ok)? == .Applied
+                    let _ = std.sim.Disk.run(.Cut { at: edge, before })?
+                    let result = try store.confirm_chat_settings(p, mark_ok(), ok)
+                    let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail LocalError.InvalidStore }
+                    assert hit && store.engine.state == original
+                    if result is .Err(.CommitUncertain) {
+                        uncertain += 1
+                        assert (try store.confirm_chat_settings(p, mark_ok(), ok)) is .Err(.CommitUncertain)
+                    } else { assert result is .Err(.StoreFailure) }
+                    (original, next.state.clone())
+                }
+                store.release()
+                let _ = std.sim.Disk.run(.CutCrash { seed: edge })?
+                let opened = LocalStore.open(".", 962, key, .Existing)?
+                defer LocalStore.release(move opened)
+                let actual = opened.engine.state.clone()
+                assert actual.generation == prior.generation + 1
+                actual.generation = prior.generation
+                if actual != prior {
+                    assert actual == updated
+                    changed += 1
+                }
+            }
+        }
+        assert uncertain > 0 && changed > 0 && changed < 10
+    }
+}

@@ -1,14 +1,14 @@
 # Vena Core handover
 
-2 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 52
+2 January 2027 · Dubai · `main` · Blood 0.0.30 · storage schema 53
 
-**Windows and Debian passed all 2,180 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
+**Windows and Debian passed all 2,192 SDK tests in both native modes.** The [earlier Windows development refusals](docs/compatibility.md#windows-test-runner) did not recur on the updated source. Their cause remains unconfirmed. Security settings were unchanged during this work.
 
-**[Schema 52](docs/local-engine.md#conversion-to-schema-52) is the current store format.** Schemas 1–51 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [chat notification settings](#next-independent-task). Stage 4 live integration remains on hold.
+**[Schema 53](docs/local-engine.md#conversion-to-schema-53) is the current store format.** Schemas 1–52 require explicit migration. Keep the original and migrate a copy with the same owner ID and key. Earlier readers report `.NewerSchema` for upgraded stores. Next, [member message settings](#next-independent-task). Stage 4 live integration remains on hold.
 
 ## Start here
 
-1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 324 implementation files and 535 sibling test files. The schema 51 comparison build is `bbf0786`. The schema 50 comparison build is `6b4534d`. The schema 49 comparison build is `0d43dd7`. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
+1. Check `git status -sb --untracked-files=all` before editing. The [source tree](docs/guide.md#project-layout) has 326 implementation files and 537 sibling test files. The schema 52 comparison build is `a00e4cd`. The schema 51 comparison build is `bbf0786`. The schema 50 comparison build is `6b4534d`. The schema 49 comparison build is `0d43dd7`. The schema 48 comparison build is `5ce9652`. The schema 47 comparison build is `4596f58`. The two schema 46 comparison builds are `93b1155` and `27a68ee`.
 2. Follow the [Blood release procedure](AGENTS.md#start-every-development-cycle-with-blood). Blood is the programming language used for all SDK code, tests and temporary helpers. Use [Blood only](AGENTS.md#blood-only), synthetic inputs and disposable stores. Keep production grants empty.
 3. Read [the plan](PLAN.md#remaining-work-independent-of-stage-4) and [progress](PROGRESS.md). Follow the [project instructions](AGENTS.md#source-and-test-map) to review the [source and test map](SOURCE_MAP.md). Overall progress is **58/83 (70%)**. Stage 1 is **5/6** with the independent controller comparison open. Stage 5 is **9/11** with both peer demonstrations open. Stage 6 is **7/9** after the utility, callback and lifecycle comparisons. Stage 7 is **9/11** after moderation, member details and later invitations. Stage 8 is **7/9** after local byte publication, destination and cleanup checks. Follow the [tracker rules](AGENTS.md#maintain-the-progress-tracker) when evidence changes.
 
@@ -32,12 +32,12 @@ The [implementation audit](docs/compatibility.md#implementation-audit) records t
 
 | Scope | Native development | Native release |
 | --- | ---: | ---: |
-| Full offline SDK including relay files | 2,180 | 2,180 |
-| Isolated SDK without relay code and sender or recipient state | 2,142 | 2,142 |
+| Full offline SDK including relay files | 2,192 | 2,192 |
+| Isolated SDK without relay code and sender or recipient state | 2,154 | 2,154 |
 | Separate storage, scheduler and loopback probes | 5 | 5 |
 | [Guide examples](docs/guide.md#examples) | 6 | 6 |
 
-Discovery retained all 2,164 SDK tests from [bbf0786](https://github.com/sato942/vena-core/commit/bbf0786a2143cddd0b986dd186d4a181cf59b0bd). Ten [chat deletion tests](src/engine/chat_delete_tests.blood), one [pending connection case](src/engine/connection_delete_tests.blood) and five [store cases](src/engine/chat_delete_store_tests.blood) cover the new behavior, migration and interrupted publication. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
+Discovery retained all 2,180 SDK tests from [a00e4cd](https://github.com/sato942/vena-core/commit/a00e4cda459ea37ca561064f79d33f8734a7d105). Seven [settings cases](src/chats/chat_settings_tests.blood) and five [store cases](src/chats/chat_settings_store_tests.blood) cover commands, confirmation, restart and interrupted publication. Default and optional lexicon lint passed with zero findings. The six [guide examples](docs/guide.md#examples) ran in the SDK namespace. Debian also passed the full suite with AddressSanitizer.
 
 The [schema 46 check](docs/local-engine.md#conversion-to-schema-46) started with a 4,754-byte synthetic snapshot written by the Windows SDK at `67d490b`. Copies on Windows and Debian each refused `.Existing` without rewriting the file. After `.Migrate`, each refreshed the roster, reacted to reply 11 and reopened with four hearts including the local choice. The sender mark on item 8 and the quotation of its original text survived. Each host then opened a copy from the other, refreshed the roster and checked the four reported members in order. The read left the snapshot bytes unchanged.
 
@@ -50,6 +50,8 @@ For the [schema 49 comparison](docs/local-engine.md#conversion-to-schema-49), th
 For the [schema 50 comparison](docs/local-engine.md#conversion-to-schema-50), the SDK at `0d43dd7` wrote three synthetic journals. On both platforms the updated reader required migration and preserved a direct offer with both queues, a group attachment with reactions and a pending resend. A fresh review resolved the resend. The old reader rejected a schema 50 snapshot in both modes without rewriting it.
 
 The [schema 51 comparison](docs/local-engine.md#conversion-to-schema-51) used three synthetic journals written by `6b4534d`. Windows and Debian required migration and preserved a deferred direct file with both queues, a timed group batch and a reacted attachment. An account read survived reopen in each case. The old reader refused a schema 51 copy in both modes and left its bytes unchanged.
+
+The [schema 53 comparison](docs/local-engine.md#conversion-to-schema-53) used four snapshots written by `a00e4cd` on each host. The previous group filter, retired pending connection, file choices, timers and reactions survived migration and reopen. Settings remained unavailable until a fresh read. The previous reader refused the updated copy without rewriting it in either open mode.
 
 The [schema 52 comparison](docs/local-engine.md#conversion-to-schema-52) used the schema 51 writer from `bbf0786` on both hosts. Explicit migration and reopen preserved all three journals, including manual unread state and a timed item already viewed without a deadline. The old reader refused the migrated direct snapshot in either mode without rewriting it.
 
@@ -89,6 +91,7 @@ The [schema 52 comparison](docs/local-engine.md#conversion-to-schema-52) used th
 - [Deferred receipt](docs/independent.md#deferred-file-receipt) saves the latest local choice on an incoming offer. Check for a file ID collision across profiles, including retired IDs. `cmdOk` cannot prove the controller saved the choice. Compare a separate receive record against the strict two-day window. Reopening requires a new review. No automatic transfer runs.
 - [Account and chat reads](docs/independent.md#account-and-chat-read-state) use `apply_read_action` or the local executor. A user read checks all registered scopes before changing any, clears manual markers and leaves timers and support counters alone. Whole-chat reads need a clock for new timers. Private thread reads use their own result. `ReadReview.decode` only compares a supplied user acknowledgment.
 - [Chat clearing](docs/independent.md#clearing-chat-history) takes a current receiver, independent chat and every affected private registration. Preview `changes` before sending. Pair a complete `chatCleared` reply before `apply_chat_clear`. Active transfers and reserved submissions block clearing. A successful group clear requires a fresh roster. Existing files remain on disk.
+- [Chat settings](docs/guide.md#change-chat-settings) bind a complete contact or group record to the original receiver. Pair `cmdOk` with a fresh `contactInfo` or `groupsList`. When the result is uncertain, refresh before retrying. No agent or device behavior was exercised.
 - [Chat deletion](docs/guide.md#delete-a-chat) defaults to full deletion. A direct `entity` keeps history and `messages` keeps the connection. Groups and pending connections ignore the mode, so Vena requires separate approval for any nondefault choice. The reply must match the selected record. No peer notice, connection teardown or external file removal was exercised.
 - [Private destination tests](src/files/file_publication_tests.blood) publish reviewed bytes through an exclusive link. Preserve existing names and require fresh approval after restart. The caller must control the directory and supply the expected digest.
 - [Receive cancellation recovery](src/files/receive_cancellation_store_tests.blood) preserves ambiguous status until a paired observation. Fixed descriptor substitution reproduced at `7630fad`, checked the prior item carried by a group sender event and handled `rcvFileAcceptedSndCancelled` on both native paths.
@@ -197,21 +200,25 @@ The [schema 52 comparison](docs/local-engine.md#conversion-to-schema-52) used th
 - [Crossed member invitations](docs/independent.md#crossed-member-invitations) preserve the prior direct contact until a fresh roster and an approved inspection confirm a retained, prepared or started connection. A new receiver can recover the saved review. The event omits the original request needed to reproduce the tie-break.
 - [Older invitations](docs/independent.md#older-member-invitations) can start without a direct connection ID. A lost acceptance remains reserved. [Raw inspection and acceptance](src/commands/raw_member_acceptance_tests.blood) enforce the same contact choice and receiver scope.
 - [Named joins](docs/independent.md#joining-by-local-name) support `/join` and `/j` with optional mute. The numeric join keeps its existing mode. The reply carries the earlier settings, so check `join_notifications` after a fresh roster. [Restart tests](src/groups/invitations/named_join_store_tests.blood) distinguish acceptance, observed settings and active membership.
-- [Schema 52](docs/local-engine.md#conversion-to-schema-52) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–51 explicitly. An old display cannot establish a card identity.
+- [Schema 53](docs/local-engine.md#conversion-to-schema-53) is the [current writer](src/engine/local_store.blood). Migrate disposable copies from schemas 1–52 explicitly. An old display cannot establish a card identity.
 - The former forwarding task is covered by [rich group link forwarding](docs/independent.md#forwarding-rich-links-from-ordinary-groups). Later work also covers [live direct text](docs/independent.md#live-direct-text), [reaction recovery](docs/independent.md#recovering-messages-from-peer-reactions), [service reply recovery](docs/independent.md#recovering-service-replies), [private support intake](docs/independent.md#receiving-private-support-messages), [welcome cards](docs/independent.md#welcome-chat-cards) and [contact domain claims](docs/independent.md#contact-domain-claims).
 
 ## Next independent task
 
-**Review chat notification settings.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
+**Review member message settings.** See the [next planned change](PLAN.md#next-change) and [uncovered parser forms](docs/raw-coverage.md#what-still-needs-comparison).
+
+1. Compare [named blocking](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L2120-L2127) with the [numeric member operation](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1961-L1967). The shortcut rejects moderators and higher roles. Check what the numeric form permits independently.
+2. Read back the same group member and verify `showMessages`. Test identity replacement, stale results and restart. Keep personal filtering separate from administrator blocking.
+
+### Related history
 
 [Sent group replies](src/messages/groups/group_reply.blood) require one observed original. The [shortcut](src/commands/raw_named_group_reply.blood) also requires an unambiguous local prefix and excludes groups with nonempty private support history. Old reviews expire after source edits, local removal, changed membership or restart. Stored snapshots remain readable after source removal and author retirement. Older builds that require direct-only quotations cannot read a group reply.
 
-[Received group text](src/messages/groups/incoming_group_messages.blood) can contain an optional quote direction, local ID and shared ID. The stored `received_quote` never authorizes access to an original. A later edit must retain it. [Storage evidence](src/messages/groups/received_group_reply_store_tests.blood) includes retirement and independent first-read expiry. Schema 44 introduced these rows. Schema 52 retains the same quotation fields.
+[Received group text](src/messages/groups/incoming_group_messages.blood) can contain an optional quote direction, local ID and shared ID. The stored `received_quote` never authorizes access to an original. A later edit must retain it. [Storage evidence](src/messages/groups/received_group_reply_store_tests.blood) includes retirement and independent first-read expiry. Schema 44 introduced these rows. Schema 53 retains the same quotation fields.
 
 [Ordinary group attachment reactions](docs/independent.md#reactions-to-ordinary-group-attachments) check the latest file and caption, including changes to a transfer in progress. A fresh roster is required after reopen. Legacy unbound receipts stay unbound on replay.
 
-1. Compare [APIDeleteChat](docs/sdk-7.1.3/commands.md#apideletechat) and [api_delete_chat](docs/sdk-7.1.3/helpers.md#chats-and-custom-data) with the [mode parser](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L7128-L7136). Include `/delete`, `/d` and the implicit notification choice.
-2. Review the [contact, pending connection and group results](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1370-L1441). A direct `messages` deletion also sets `chatDeleted`. Preserve the distinction from [clearing history](docs/independent.md#clearing-chat-history). Use disposable stores for replay and interrupted updates. Keep peer effects unverified.
+[Chat deletion](docs/independent.md#chat-deletion-modes) covers [contact, pending connection and group results](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L1370-L1441). Direct `messages` deletion also sets `chatDeleted`. [Clearing history](docs/independent.md#clearing-chat-history) leaves the flag alone.
 
 ## Keep Stage 4 separate
 
@@ -222,7 +229,7 @@ The [Stage 4 tracker](PLAN.md#stage-4-blood-dependencies) records the latest com
 <details>
 <summary>Historical notes through schema 28</summary>
 
-These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-52) for current migration requirements.
+These notes describe earlier work. Use the [current audit](docs/compatibility.md#implementation-audit) for counts and the [storage guide](docs/local-engine.md#conversion-to-schema-53) for current migration requirements.
 
 [Prepared welcomes](docs/independent.md#prepared-welcome-messages) cover eight known content types across the three contact paths. [Tests](src/connections/link_welcome_tests.blood) check display text, status, substitutions, file isolation, replay and reopen. The prepared record carries the welcome ID. The immediate row can omit it. Reject any conflicting echo. The report branch has a read row and an unread count of one.
 

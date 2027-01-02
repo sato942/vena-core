@@ -116,6 +116,8 @@ Declared by [APIStopChat](commands.md#apistopchat)
 
 ### Response cmdOk
 
+For [chat settings](../independent.md#chat-notification-settings), `cmdOk` identifies the user. Verify the target and settings separately in a subsequent [contact](#response-contactinfo) or [group list](#response-groupslist) response.
+
 The native [account and chat read commands](../independent.md#account-and-chat-read-state) require a matching active user for a successful review. The result carries no chat, item list or change count.
 
 The separate native [deferred receipt command](../independent.md#deferred-file-receipt) returns this tag without a user, file ID or row count. Vena treats it as an unscoped acknowledgment.

@@ -8,6 +8,8 @@ The [generated command module](https://github.com/simplex-chat/simplex-chat/blob
 
 The [account and chat read commands](../independent.md#account-and-chat-read-state) have native spellings outside the generated item-list template. The review formats `/read user` as `/_read user` with the active numeric user ID.
 
+The native [chat settings command](../independent.md#chat-notification-settings) takes a [ChatSettings](records.md#chatsettings) object. `ChatSettings.json()` emits `enableNtfs`, optional `sendRcpts` and `favorite`. An omitted receipt override inherits the account choice. Explicit `false` disables receipts.
+
 For [chat deletion](../independent.md#chat-deletion-modes), `review_chat_delete` compares the omitted and explicit forms. The numeric command always includes `full`, `entity` or `messages`. Only `full` and `entity` can include `notify=off`. An explicit `notify=on` normalizes to the default. A named group accepts no mode suffix.
 
 For [chat clearing](../independent.md#clearing-chat-history), `review_chat_clear` compares the exact name or numeric form with a selected chat. `ChatClearReview.command` produces `/_clear chat` with a numeric chat reference. The command has no delete mode or notification argument.

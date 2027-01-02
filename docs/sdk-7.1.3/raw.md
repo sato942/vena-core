@@ -20,6 +20,8 @@ The [Blood executor](../../src/commands/raw_commands.blood) requires a live loca
 | `/_get tags 7` | `Tags` from `record_tags` for the current user and receiver. |
 | `/network` or `/net` | `Network` from [`record_network`](../../src/commands/network_settings.blood) on that receiver. No host settings are read or changed. |
 
+For [chat settings](../independent.md#chat-notification-settings), `review_chat_settings` checks `/mute`, `/unmute`, `/unmute mentions` or `/receipts` with an explicit `@` or `#` name. `/_settings` takes a numeric chat and a complete object. The account acknowledgment needs a separate target read.
+
 For [chat deletion](../independent.md#chat-deletion-modes), `review_chat_delete` checks the selected contact or group and mode against `/_delete`, `/delete` or `/d`. The group name form has no suffix. `review_connection_delete` checks the native `:id` form against a complete pending list. Groups and pending connections ignore the requested mode. A nondefault choice requires explicit approval of full removal.
 
 For [clearing history](../independent.md#clearing-chat-history), use `review_chat_clear` with the receiver’s independently selected chat. Accept `/_clear chat @42`, `/_clear chat #42`, `/_clear chat *42`, `/clear @local`, `/clear local`, `/clear #Room` or `/clear *` for the matching selection. Quote names containing spaces. A group requires consent for each affected private thread. Applying the reviewed result requires a complete `chatCleared` response.
@@ -178,7 +180,7 @@ The left column is the source address in `Library/Commands.hs` at core commit `9
 
 | Source | Command families and distinctions |
 | --- | --- |
-| [6675–6680](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6675-L6680) | Mute, unmute, mentions-only, per-chat receipts, block or unblock a member locally. |
+| [6675–6680](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6675-L6680) | [Chat settings](../independent.md#chat-notification-settings) cover mute, unmute, mentions only and receipts. The last two branches block or unblock one member locally. |
 | [6681–6708](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6681-L6708) | Create user from JSON or name, relay user, bot, list, select or show user (`/u`), global/contact/group receipts, automatic member and group acceptance, hide/unhide, mute/unmute, client service and user deletion. Numeric and name forms differ. |
 | [6709–6721](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6709-L6721) | Start, check running, stop, app activation with optional restore, suspension, connection difference with optional IDs and resubscribe all. |
 | [6722–6730](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6722-L6730) | Legacy temporary, files and remote-host folders, combined file paths, encryption of local files and contact merging. |

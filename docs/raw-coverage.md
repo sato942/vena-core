@@ -12,7 +12,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 
 | Parser lines | Route | Evidence and limits |
 | --- | --- | --- |
-| 6675–6680 | Gap | Named mute, receipts and member filtering. Group-wide blocking is a different operation. |
+| 6675–6678 | Review | [Mute, unmute, mentions and receipts](independent.md#chat-notification-settings) require a unique local `@` or `#` name and a complete saved record. |
+| 6679–6680 | Gap | Personal member filtering. Group-wide blocking is a different operation. |
 | 6681 | Review | [User creation](../src/commands/raw_users.blood) compares the full helper JSON with the requested profile and defaults. |
 | 6682 | Review | [Named creation](independent.md#raw-user-commands) accepts a display name and optional lossless short description with default flags. |
 | 6683–6684 | Gap | Interactive relay users and bot syntax. |
@@ -78,7 +79,8 @@ For [numeric chat targets](../src/commands/raw_commands.blood), supply canonical
 | 6868 | Gap | Interactive network options. |
 | 6869 | Local | [Bare `/network` or `/net`](../src/commands/raw_commands_tests.blood) reads the saved snapshot. |
 | 6870–6871 | Held | Reconnect one server or all servers. |
-| 6872–6873 | Gap | Chat and member settings. |
+| 6872 | Review | [Chat settings](../src/commands/raw_chat_settings.blood) compare a complete object to the selected contact or group and intended change. [Confirmation](../src/chats/chat_settings_tests.blood) requires a fresh read. |
+| 6873 | Gap | Member settings. |
 | 6874 | Review | [Group member details](../src/groups/member_info_tests.blood) require both group and member ID. |
 | 6875 | Review | [Single group information](independent.md#group-information-commands) checks `groupInfo` against the registered group. |
 | 6876 | Held | Updating group data from a link requires an independent remote lookup. |
@@ -192,6 +194,6 @@ The [raw-operation milestone](../PROGRESS.md#9-raw-operations-remote-control-and
 
 [Group requests](../src/commands/raw_group_receiver_tests.blood) and [private support](../src/groups/support/support_receiver_tests.blood) now reject obsolete raw receivers, including late results.
 
-1. Compare [chat notification settings](../PLAN.md#next-change) at [6675–6678](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6675-L6678) and [6872](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6872). Preserve unrelated settings and verify changes with a fresh read.
+1. Compare [member message settings](../PLAN.md#next-change) at [6679–6680](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6679-L6680) and [6873](https://github.com/simplex-chat/simplex-chat/blob/9764699e0fca7c6d226331f3043aadf80ba3a945/src/Simplex/Chat/Library/Commands.hs#L6873). Compare role checks and verify `showMessages` for the original member.
 2. Extend the [reviewed shortcuts](independent.md#message-shortcuts) where the typed operation supports the same outcome. Keep group cards and [quotes in live or mixed group sends](independent.md#quoted-text-in-ordinary-groups) open.
 3. Compare additional forms only where the typed operation has a matching behavior. Preserve unsupported cases and the [live integration hold](../PLAN.md#stage-4-blood-dependencies).

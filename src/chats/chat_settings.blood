@@ -1,0 +1,185 @@
+namespace vena_core
+
+/// The same notification choices apply to contacts and groups. None for
+/// send_receipts means inherit. An absent ChatSettings means unknown.
+@derive(Copy, Eq, std.Json)
+pub struct ChatSettings {
+    pub notifications: GroupNotifications
+    pub send_receipts: Option<bool>
+    pub favorite: bool
+}
+
+priv fn notification_mode(value: str) -> GroupNotifications fails { LocalError } {
+    match value {
+        "all" => .All
+        "mentions" => .Mentions
+        "none" => .Muted
+        _ => fail .InvalidItem
+    }
+}
+
+// Reduced observations can omit a required field. They cannot establish
+// the complete replacement object used by the native settings command.
+priv fn read_chat_options(settings: std.json.DocNode) -> Option<ChatSettings> fails { LocalError } {
+    only_fields(settings, ["enableNtfs", "sendRcpts", "favorite"])?
+    let receipts: Option<bool> = .None
+    if settings.get("sendRcpts") is .Some(_) { receipts = .Some(contact_flag(settings, "sendRcpts")?) }
+    let favorite: Option<bool> = .None
+    if settings.get("favorite") is .Some(_) { favorite = .Some(contact_flag(settings, "favorite")?) }
+    if settings.get("enableNtfs") is .None { return .None }
+    let notifications = notification_mode(contact_string(settings, "enableNtfs")?)?
+    let .Some(flag) = favorite else { return .None }
+    .Some(ChatSettings { notifications, send_receipts: receipts, favorite: flag })
+}
+
+priv fn observed_chat_options(node: std.json.DocNode) -> Option<ChatSettings> fails { LocalError } {
+    let .Some(settings) = node.get("chatSettings") else { return .None }
+    read_chat_options(settings)?
+}
+
+pub fn ChatSettings.json(settings: ChatSettings) -> str {
+    let mode = match settings.notifications {
+        .All => "all"
+        .Mentions => "mentions"
+        .Muted => "none"
+    }
+    let receipts = if settings.send_receipts is .Some(value) { ",\"sendRcpts\":$value" } else { "" }
+    "{\"enableNtfs\":\"$mode\"$receipts,\"favorite\":${settings.favorite}}"
+}
+
+/// A shortcut replaces exactly one field. The complete native command
+/// can also set favorite or replace all three reviewed values at once.
+@derive(Copy, Eq)
+pub enum ChatSettingsChange {
+    Notifications { mode: GroupNotifications }
+    Receipts { enabled: Option<bool> }
+    Favorite { enabled: bool }
+    Replace { settings: ChatSettings }
+}
+
+@sealed
+pub struct ChatSettingsReview {
+    priv read: MetadataRead
+    priv profile: ProfileRead
+    priv proposed: ChatSettings
+}
+
+pub fn LocalEngine.prepare_chat_settings(engine: LocalEngine, owner: Receiver, chat: LocalChat,
+    change: ChatSettingsChange) -> ChatSettingsReview fails { LocalError } {
+    if !(chat.target is .Direct(_) | .Group(_)) { fail .Unsupported }
+    if owner.session != chat.session { fail .StaleSession }
+    let profile = engine.prepare_profile_read(owner, .Profile)?
+    let read = engine.prepare_metadata(chat)?
+    read.raw_owner = .Some(owner)
+    let .Some(saved) = read.reviewed else { fail .Unavailable }
+    let .Some(current) = saved.chat_settings else { fail .Unavailable }
+    let proposed = current
+    match change {
+        .Notifications(mode) => proposed.notifications = mode
+        .Receipts(enabled) => proposed.send_receipts = enabled
+        .Favorite(enabled) => proposed.favorite = enabled
+        .Replace(settings) => proposed = settings
+    }
+    ChatSettingsReview { read, profile, proposed }
+}
+
+pub fn ChatSettingsReview.settings(review: ChatSettingsReview, engine: LocalEngine) -> ChatSettings fails { LocalError } {
+    check_profile_read(review.profile, engine)?
+    check_metadata_read(engine, review.read)?
+    review.proposed
+}
+
+pub fn ChatSettingsReview.command(review: ChatSettingsReview, engine: LocalEngine) -> str fails { LocalError } {
+    let settings = review.settings(engine)?
+    "/_settings ${review.read.chat.target.command_arg()} ${settings.json()}"
+}
+
+/// A cmdOk only identifies the account. Return the command for an
+/// independent read, never update a target based on the acknowledgment.
+pub fn ChatSettingsReview.verification_command(review: ChatSettingsReview, engine: LocalEngine, receipt: str)
+    -> ConnectionResult<str> fails { LocalError } {
+    let _ = review.settings(engine)?
+    match account_ack(review.profile, receipt)? {
+        .CommandError(kind) => .CommandError(kind)
+        .ApiError(kind) => .ApiError(kind)
+        .Success(_) => .Success(review.read.command(engine)?)
+    }
+}
+
+priv fn settings_observation(engine: LocalEngine, review: ChatSettingsReview, envelope: str)
+    -> ConnectionResult<ChatMetadata> fails { LocalError } {
+    let read = review.read
+    let chat = read.chat
+    let doc = direct_document(envelope)?
+    if doc.root().len() != 1 { fail .InvalidItem }
+    let tag = if chat.target is .Direct(_) { "contactInfo" } else { "groupsList" }
+    let result = direct_result(doc.root(), chat.session, tag) catch {
+        DirectFailure.Command(kind) => {
+            checked_display_refusal(review.profile, doc.root())?
+            return .CommandError(kind)
+        }
+        DirectFailure.Api(kind) => return .ApiError(kind)
+        _ => fail .InvalidItem
+    }
+    checked_display_user(review.profile, result)?
+    if chat.target is .Direct(_) {
+        let _ = read_contact_details(engine, chat, envelope, true)?
+        let .Some(contact) = result.get("contact") else { fail .InvalidItem }
+        let observed = direct_metadata(chat, contact)?
+        check_member_metadata(engine, read, observed)?
+        return .Success(move observed)
+    }
+    let .Some(user) = result.get("user") else { fail .InvalidItem }
+    let .Some(groups) = result.get("groups") else { fail .InvalidItem }
+    if result.len() != 3 || !groups.is_array() { fail .InvalidItem }
+    if groups.len() > MAX_HISTORY_ITEMS { fail .LimitExceeded }
+    let rows = groups.elems()
+    while rows.next(groups) is .Some(group) {
+        let _ = observed_group_info(group) catch { _ => fail .InvalidItem }
+        complete_group_fields(user, group) catch { _ => fail .InvalidItem }
+    }
+    read_metadata_result(engine, read, envelope)?
+}
+
+// Neither native UPDATE touches updatedAt. Reconcile field ordering but
+// reject a different identity, timestamp, preference or unrelated change.
+priv fn expected_chat_settings(saved: ChatMetadata, settings: ChatSettings) -> ChatMetadata {
+    let expected = saved.clone()
+    expected.chat_settings = .Some(settings)
+    if saved.invitation is .Some(.Group { contact_profile_id, direct_messages, host_id, inviter_contact_id, .. }) {
+        expected.invitation = .Some(.Group {
+            contact_profile_id, direct_messages, notifications: .Some(settings.notifications), host_id, inviter_contact_id
+        })
+    }
+    expected
+}
+
+pub fn LocalEngine.confirm_chat_settings(mut engine: LocalEngine, review: ChatSettingsReview, receipt: str, observation: str)
+    -> MetadataResult fails { LocalError } {
+    match review.verification_command(engine, receipt)? {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(_) => {}
+    }
+    let result = settings_observation(engine, review, observation)?
+    let after = match move result {
+        .CommandError(kind) => return .CommandError(kind)
+        .ApiError(kind) => return .ApiError(kind)
+        .Success(value) => move value
+    }
+    let .Some(saved) = review.read.reviewed else { fail .Unavailable }
+    reconcile_metadata(mut after, saved)?
+    if after != expected_chat_settings(saved, review.proposed) { fail .StaleSession }
+    let i = metadata_index(engine, review.read, true)?
+    let outcome = commit_metadata(mut engine.state.chats[i], review.read, move after)?
+    if outcome == .Applied && review.read.chat.target is .Group(_) {
+        install_support(mut engine, review.read.chat, .None)
+        install_public_names(mut engine, review.read.chat, .None)
+    }
+    outcome
+}
+
+pub fn LocalStore.confirm_chat_settings(mut store: LocalStore, review: ChatSettingsReview, receipt: str, observation: str)
+    -> MetadataResult needs { std.sys.Fs, std.sys.Random } fails { LocalError } {
+    store.transaction { mut e => try e.confirm_chat_settings(review, receipt, observation) }?
+}

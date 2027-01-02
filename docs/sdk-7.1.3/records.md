@@ -1035,6 +1035,8 @@ The [stored LocalItem](../../src/engine/local_history.blood) uses signed microse
 
 [L1394](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L1394) · `enableNtfs: MsgFilter` → [MsgFilter](variants.md#msgfilter) · `sendRcpts?: bool` · `favorite: bool`
 
+[Vena’s settings review](../independent.md#chat-notification-settings) requires both mandatory fields. An omitted `sendRcpts` inherits the account choice. A partial observation leaves the complete settings unknown.
+
 ### ChatStats
 
 [L1399](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L1399) · `unreadCount: int` (int) · `unreadMentions: int` (int) · `reportsCount: int` (int) · `minUnreadItemId: int` (int64) · `unreadChat: bool`

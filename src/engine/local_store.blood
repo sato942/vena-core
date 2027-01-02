@@ -23,9 +23,9 @@ pub linear enum CloseResult {
 }
 
 priv const SNAPSHOT_LIMIT: u64 = 16777216
-// Removing a chat must not release its file IDs or permit an old
-// registration to be resurrected by a repeated result.
-priv const LOCAL_SCHEMA: u64 = 52
+// An older group notification filter cannot establish a contact or
+// group's receipt override and favorite flag.
+priv const LOCAL_SCHEMA: u64 = 53
 
 // The first schema predates pending agent work.
 @derive(std.Json)
@@ -251,16 +251,19 @@ priv fn projection_layout(expected: std.json.Value, actual: std.json.Value, sche
     true
 }
 
-// Compare every original token. Allow only an empty retirement list,
-// null read marks before 51 and null deferred receipt before 50.
-priv fn same_legacy_record(current: std.json.DocNode, old: std.json.DocNode, schema: u64, depth: u64) -> bool {
+@derive(Copy, Eq)
+priv enum LegacyRecord { State, Chat, File, Metadata }
+
+// Compare every original token. Allow only the fields introduced
+// after the original writer, each at its own location and default.
+priv fn same_legacy_record(current: std.json.DocNode, old: std.json.DocNode, schema: u64, kind: LegacyRecord) -> bool {
     if !current.is_object() || !old.is_object() { return false }
-    if depth == 0 {
+    if kind == .State && schema < 52 {
         let .Some(retired) = current.get("retired_chats") else { return false }
         if current.len() != old.len() + 1 || !retired.is_array() || retired.len() != 0 ||
             old.get("retired_chats") is .Some(_) { return false }
-    } else if (depth == 1 && schema < 51) || (depth == 2 && schema < 50) {
-        let name = if depth == 1 { "read_marks" } else { "deferred" }
+    } else if (kind == .Metadata && schema < 53) || (kind == .Chat && schema < 51) || (kind == .File && schema < 50) {
+        let name = if kind == .Metadata { "chat_settings" } else if kind == .Chat { "read_marks" } else { "deferred" }
         if current.len() != old.len() + 1 { return false }
         let .Some(choice) = current.get(name) else { return false }
         if !choice.is_null() || old.get(name) is .Some(_) { return false }
@@ -269,13 +272,16 @@ priv fn same_legacy_record(current: std.json.DocNode, old: std.json.DocNode, sch
     while fields.next(old) is .Some(field) {
         let key = field.key_str()
         let .Some(value) = current.get(key) else { return false }
-        if (depth == 0 && key == "chats") || (depth == 1 && key == "files") {
+        if kind == .Chat && key == "metadata" && !field.value.is_null() {
+            if !same_legacy_record(value, field.value, schema, .Metadata) { return false }
+        } else if (kind == .State && key == "chats") || (kind == .Chat && key == "files") {
+            let child = if kind == .State { LegacyRecord.Chat } else { LegacyRecord.File }
             if !value.is_array() || !field.value.is_array() || value.len() != field.value.len() { return false }
             let prior = field.value.elems()
             let now = value.elems()
             while prior.next(field.value) is .Some(entry) {
                 let .Some(record) = now.next(value) else { return false }
-                if !same_legacy_record(record, entry, schema, depth + 1) { return false }
+                if !same_legacy_record(record, entry, schema, child) { return false }
             }
         } else if !equal_custom_node(value, field.value) { return false }
     }
@@ -334,6 +340,7 @@ priv fn check_snapshot_fields(root: std.json.DocNode, schema: u64) fails { Local
                 if schema < 11 { added.push("group_profile") }
                 if schema < 14 { added.push("public_group") }
                 if schema < 40 { added.push("business_group") }
+                if schema < 53 { added.push("chat_settings") }
                 if !projection_layout(expected.to_value(), data.to_value(), schema, added) { fail .InvalidStore }
             }
         } else if chat.get("metadata") is .Some(_) { fail .InvalidStore }
@@ -554,14 +561,14 @@ priv fn open_snapshot(data: [u8], owner: u64, key: [u8], mode: OpenMode) -> Loca
     let state = if schema == 1 { migrate_state(plain)? } else {
         let decoded = std.json.decode<LocalState>(plain) catch { _ => fail .InvalidStore }
         // Refuse a migration that would discard or default old fields.
-        if schema >= 46 && schema < 52 {
+        if schema >= 46 && schema < LOCAL_SCHEMA {
             let encoded = std.json.encode(decoded)
             defer std.text.zeroize(mut encoded)
             if encoded != plain {
                 let check = std.json.Doc.parse_with(encoded, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
                     _ => fail .InvalidStore
                 }
-                if !same_legacy_record(check.root(), root, schema, 0) { fail .InvalidStore }
+                if !same_legacy_record(check.root(), root, schema, .State) { fail .InvalidStore }
             }
         }
         if schema < 21 {

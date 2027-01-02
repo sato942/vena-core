@@ -505,6 +505,8 @@ The [native tag type](https://github.com/simplex-chat/simplex-chat/blob/9764699e
 
 ### MsgFilter
 
+In [Vena chat settings](../independent.md#chat-notification-settings), `GroupNotifications.Muted`, `.All` and `.Mentions` correspond to the three literals below. These choices also apply to contacts.
+
 [L2604](https://github.com/simplex-chat/simplex-chat/blob/b7b05a261860395c234528ecb09d31b99d38ec8d/packages/simplex-chat-python/src/simplex_chat/types/_types.py#L2604) · Literal · `"none"`, `"all"`, `"mentions"`
 
 ### MsgReaction
